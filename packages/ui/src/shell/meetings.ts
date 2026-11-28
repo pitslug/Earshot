@@ -164,9 +164,12 @@ function workWord(m: MeetingListItem, work: MeetingWork | undefined): string {
  * meeting is in its life: "D Mon YYYY HH:MM · Recording...", "... · N min · Transcribing..."
  * (or "Finding speakers...", "Summarising...", "Waiting...", "Finishing..."), "... · Interrupted",
  * "... · N min · Draft transcript", "... · N min · New summary" or "D Mon YYYY HH:MM · N min".
- * `work`: what the window heard the meeting's work doing (`MeetingWork`). */
-export function secondaryLine(m: MeetingListItem, work?: MeetingWork): string {
-  const parts = [`${recordedDate(m.started_at_ms)} ${clockTime(m.started_at_ms)}`];
+ * `work`: what the window heard the meeting's work doing (`MeetingWork`). `timeOnly` leaves the
+ * date out ("HH:MM · ..."), for a group that already says the day (the phone's Today and
+ * Yesterday, T10.2d). */
+export function secondaryLine(m: MeetingListItem, work?: MeetingWork, timeOnly = false): string {
+  const time = clockTime(m.started_at_ms);
+  const parts = [timeOnly ? time : `${recordedDate(m.started_at_ms)} ${time}`];
   if (m.state === "Recording") return `${parts[0]} · Recording...`;
   if (m.duration_ms !== null) {
     parts.push(`${Math.max(1, Math.round(m.duration_ms / 60_000))} min`);

@@ -302,3 +302,19 @@ fn phone_meeting_detail_of_a_stored_meeting() {
     // The phone knows none of the user's other computers and nothing waits.
     assert_eq!(d.waiting_for, None);
 }
+
+#[test]
+fn phone_app_info_is_the_crates_version_in_the_desktops_shape() {
+    let dir = PathBuf::from("phone-data");
+    let info = app_info_in(Some(dir.clone()));
+    assert_eq!(info.version, env!("CARGO_PKG_VERSION"));
+    assert!(!info.version.is_empty());
+    assert_eq!(info.data_dir, dir.display().to_string());
+    // The shape of the desktop's `AppInfo` (bindings.ts): exactly these two fields.
+    let json = serde_json::to_value(&info).unwrap();
+    let mut keys: Vec<_> = json.as_object().unwrap().keys().cloned().collect();
+    keys.sort();
+    assert_eq!(keys, ["data_dir", "version"]);
+    // No data folder known: empty, as the desktop says.
+    assert_eq!(app_info_in(None).data_dir, "");
+}

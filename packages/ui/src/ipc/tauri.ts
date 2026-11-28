@@ -1,6 +1,8 @@
 // The Tauri implementation of `Ipc`: the only module that calls the generated bindings
 // (and through them `@tauri-apps/api`).
 
+import { onBackButtonPress } from "@tauri-apps/api/app";
+
 import { commands, events } from "./bindings";
 import { type Ipc, type IpcError, IpcFailure } from "./ipc";
 import { phoneIpc } from "./phone";
@@ -23,9 +25,49 @@ export function createAndroidIpc(): Ipc {
   return phoneIpc({
     listMeetings: async () => unwrap(await commands.listMeetings()),
     getMeeting: async (meeting) => unwrap(await commands.getMeeting(meeting)),
+    appInfo: () => commands.appInfo(),
   });
 }
 
+/** The Android hardware or gesture Back (T10.2d): Tauri's `onBackButtonPress` (2.9+, plugin
+ * `app` event `back-button`, allowed by `core:default`). While any listener is registered
+ * Android no longer goes back or leaves the app on its own, so the phone registers one only
+ * while it has something to close; `stop` unregisters it, also when it is called before the
+ * registration has finished.
+ *
+ * Tauri keeps the listeners natively, by channel, in `Plugin.listeners`, across a reload of the
+ * page (tauri 2.12.4 `mobile/android/.../plugin/Plugin.kt`: `removeListener` needs the channel
+ * id and nothing clears the list, so a new page cannot find or remove an old page's channel). A
+ * page that goes away with a listener still registered would leave every Back sent to a dead
+ * channel until the process ends, so the listener is also released on `pagehide`.
+ *
+ * A refused `remove_listener` leaves the channel registered, so Android's own Back stays off:
+ * a later press then reaches this handler, which does not act on it but asks Tauri to remove
+ * the channel again. The trap lasts until a retry is accepted or the app restarts; it is never
+ * an unhandled rejection. */
+export function androidBackButton(onBack: () => void): () => void {
+  let stopped = false;
+  const listener = onBackButtonPress(() => {
+    if (stopped) release();
+    else onBack();
+  });
+  // A refused registration leaves Android's own Back in place: nothing to report.
+  listener.catch(() => {});
+  function release() {
+    listener.then(
+      (l) => l.unregister().catch(() => {}),
+      () => {},
+    );
+  }
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    window.removeEventListener("pagehide", stop);
+    release();
+  };
+  window.addEventListener("pagehide", stop);
+  return stop;
+}
 /** `Ipc` over the app's Rust commands and events. */
 export function createTauriIpc(): Ipc {
   // Numbers the searches in the order they are sent, so Rust never lets an older one replace a

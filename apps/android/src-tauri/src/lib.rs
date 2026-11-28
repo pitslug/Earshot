@@ -297,6 +297,33 @@ async fn get_meeting(
         .map_err(|_| PhoneError::new("internal", READ_FAILED_COPY, false))?
 }
 
+/// What the app is and where its data lives: the desktop's `AppInfo` (bindings.ts), field for
+/// field, so the shared `appInfo` binding reads it unchanged (T10.2d).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AppInfo {
+    /// The app version (the workspace version, as the desktop's).
+    pub version: String,
+    /// The app's own files folder, empty when Android gave none.
+    pub data_dir: String,
+}
+
+/// The [`AppInfo`] of this build with `data_dir` as its data folder.
+#[must_use]
+pub fn app_info_in(data_dir: Option<PathBuf>) -> AppInfo {
+    AppInfo {
+        version: env!("CARGO_PKG_VERSION").into(),
+        data_dir: data_dir
+            .map(|d| d.display().to_string())
+            .unwrap_or_default(),
+    }
+}
+
+/// The app version and data directory (the desktop's `app_info`), for the Settings about line.
+#[tauri::command]
+fn app_info(app: tauri::AppHandle) -> AppInfo {
+    app_info_in(app.path().app_data_dir().ok())
+}
+
 /// Starts the app: the entry point Android calls, and `main` on a desktop build.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -313,7 +340,11 @@ pub fn run() {
             start_opening(&slot, root);
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![list_meetings, get_meeting])
+        .invoke_handler(tauri::generate_handler![
+            list_meetings,
+            get_meeting,
+            app_info
+        ])
         .run(tauri::generate_context!());
     if let Err(e) = built {
         // Nothing else can report it: the window never opened.
