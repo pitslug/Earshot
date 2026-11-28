@@ -1461,7 +1461,7 @@ fn run(
     }
     // A summary written by a later step of the order, or none because every step failed
     // (T12.63b): one banner saying what became of each step.
-    let cx = crate::summary_order::StepContext::read(svc);
+    let cx = crate::summary_order::context(svc);
     if let Some(banner) = crate::summary_order::steps_banner(&host.steps, &cx) {
         send(banner);
     } else if crate::summary_order::tried_steps(&host.steps) <= 1
@@ -1754,7 +1754,7 @@ pub(crate) fn meeting_summary(
             crate::summary_order::with_writers(models, keys, &claude, &codex, None, |w| {
                 crate::summary_order::writer_start_checks(svc, &steps, w)
             });
-        let cx = crate::summary_order::StepContext::read(svc);
+        let cx = crate::summary_order::context(svc);
         return Ok(MeetingSummary {
             summary,
             no_summary,

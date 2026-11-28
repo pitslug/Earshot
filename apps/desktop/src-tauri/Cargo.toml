@@ -89,6 +89,9 @@ windows = { version = "0.62", features = [
 ] }
 
 [dev-dependencies]
+# The meeting written the way the runtime writes it, shared by the views' tests (T10.2b1b); a
+# dev edge only (net guard TEST_SUPPORT_PACKAGES).
+earshot-views-testkit = { path = "../../../crates/earshot-views-testkit" }
 # The refusal the update tests name.
 earshot-update = { path = "../../../crates/earshot-update" }
 # Generates the TypeScript bindings in the drift test (same pin as tauri-specta's).

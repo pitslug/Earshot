@@ -22,6 +22,8 @@ use rand_core::SeedableRng;
 
 use super::*;
 use crate::testutil::{T0, TempDir, services};
+use earshot_runtime::offload::WriterKind;
+use earshot_views::summary_order::{earlier_text, run_note, run_note_stopped, word_key};
 
 const DESK: DeviceId = DeviceId::from_bytes([0x5d; 16]);
 const LOCAL: OrderStep = OrderStep::LOCAL;
@@ -1164,7 +1166,7 @@ fn summary_order_detail_note_says_a_run_was_stopped_or_moves_on() {
     assert!(
         note.starts_with(&format!(
             "You stopped this summary and asked {} to stop",
-            crate::offload::waiting_device_name_in(None)
+            earshot_views::offload::waiting_device_name_in(None)
         )),
         "{note}"
     );
@@ -1666,7 +1668,7 @@ fn summary_order_online_service_row_is_labelled_as_its_step_view() {
             ordered(&svc, &host, &[StepChoice::Endpoint], Some(v));
         }
         let row = order_view(&svc, &host).unwrap().online;
-        let want = step_view(step, &StepContext::read(&svc));
+        let want = step_view(step, &context(&svc));
         assert_eq!(
             row.label.as_deref(),
             Some(want.label.as_str()),

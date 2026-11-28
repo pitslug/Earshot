@@ -1273,9 +1273,11 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 name = "earshot-android"
 version = "0.9.2"
 dependencies = [
+ "earshot-core",
  "earshot-runtime",
  "earshot-store",
  "earshot-views",
+ "earshot-views-testkit",
  "serde",
  "serde_json",
  "tauri",
@@ -1363,6 +1365,7 @@ dependencies = [
  "earshot-sync-server",
  "earshot-update",
  "earshot-views",
+ "earshot-views-testkit",
  "rand_chacha",
  "rand_core",
  "rusqlite",
@@ -1557,11 +1560,24 @@ dependencies = [
  "earshot-core",
  "earshot-runtime",
  "earshot-store",
+ "earshot-views-testkit",
  "rand_chacha",
  "rand_core",
  "rusqlite",
  "serde",
+ "serde_json",
  "specta",
+]
+
+[[package]]
+name = "earshot-views-testkit"
+version = "0.9.2"
+dependencies = [
+ "earshot-core",
+ "earshot-runtime",
+ "earshot-store",
+ "rand_chacha",
+ "rand_core",
 ]
 
 [[package]]

@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use earshot_core::identity::EntityId;
 use earshot_runtime::RuntimeError;
 use earshot_views::ViewError;
 
@@ -247,4 +248,57 @@ fn phone_store_open_whose_thread_cannot_start_fills_the_slot_once() {
         slot.services(Duration::ZERO).unwrap_err(),
         data_folder_error(None)
     );
+}
+
+/// T10.2b1b: the phone answers the meeting detail with the desktop's shared builder: an id it
+/// cannot read is `invalid_id`, an unknown meeting `meeting_not_found`, each with the copy both
+/// apps share; a command before the store has opened waits for it.
+#[test]
+fn phone_meeting_detail_reads_through_the_shared_builder() {
+    let dir = TempDir::new("detail");
+    let slot = Arc::new(StoreSlot::default());
+    let unknown = EntityId::from_bytes([9; 16]).to_string();
+    let asker = {
+        let (slot, unknown) = (Arc::clone(&slot), unknown.clone());
+        std::thread::spawn(move || detail_from(&slot, &unknown, Duration::from_secs(600)))
+    };
+    assert!(
+        slot.wait_for_waiters(1, Duration::from_secs(60)),
+        "the command never started waiting"
+    );
+    slot.fill(open_services(&dir.0.join("app-data")));
+    assert_eq!(
+        asker.join().unwrap().unwrap_err(),
+        PhoneError::from(ViewError::NotFound)
+    );
+    let e = detail_from(&slot, "not an id", Duration::ZERO).unwrap_err();
+    assert_eq!(
+        (e.kind.as_str(), e.message.as_str(), e.retryable),
+        (
+            earshot_views::INVALID_ID_KIND,
+            earshot_views::INVALID_ID_COPY,
+            false
+        )
+    );
+}
+
+/// T10.2b1b: a meeting stored the way the runtime stores it reads through the phone's detail
+/// command: its header, transcript and speakers come from the shared builder.
+#[test]
+fn phone_meeting_detail_of_a_stored_meeting() {
+    let dir = TempDir::new("detail-stored");
+    let slot = Arc::new(StoreSlot::default());
+    slot.fill(open_services(&dir.0.join("app-data")));
+    let services = slot.services(Duration::ZERO).unwrap();
+    let f = earshot_views_testkit::call_meeting(&services, 1);
+    let d = detail_from(&slot, &f.meeting.to_string(), Duration::ZERO).unwrap();
+    assert_eq!(d.id, f.meeting.to_string());
+    assert_eq!(d.header.title, "Vendor review");
+    let lines: Vec<String> = d.transcript.iter().map(|r| r.segment_id.clone()).collect();
+    let want: Vec<String> = f.segments.iter().map(ToString::to_string).collect();
+    assert_eq!(lines, want);
+    assert_eq!(d.transcript[0].text, "shall we split the order");
+    assert_eq!(d.speakers.len(), 3);
+    // The phone knows none of the user's other computers and nothing waits.
+    assert_eq!(d.waiting_for, None);
 }

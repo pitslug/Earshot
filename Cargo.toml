@@ -18,6 +18,7 @@ members = [
     "crates/earshot-hardware",
     "crates/earshot-runtime",
     "crates/earshot-views",
+    "crates/earshot-views-testkit",
     "crates/earshot-cli",
     "apps/desktop/src-tauri",
     "apps/android/src-tauri",

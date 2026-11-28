@@ -15,9 +15,16 @@ earshot-runtime = { path = "../earshot-runtime", default-features = false }
 # tauri-specta, with `=`.
 specta = { version = "=2.0.0-rc.25", features = ["derive"] }
 serde = { version = "1.0.229", features = ["derive"] }
+# The copy table of the order of summary writers and the handover words (same version as
+# earshot-runtime).
+serde_json = "1.0.154"
+# A meeting kept on this computer is read under the caller's store lock (`keep_local`).
+earshot-store = { path = "../earshot-store" }
 
 [dev-dependencies]
-earshot-store = { path = "../earshot-store" }
+# The meeting written the way the runtime writes it, shared by the views' tests (T10.2b1b); a
+# dev edge only (net guard TEST_SUPPORT_PACKAGES).
+earshot-views-testkit = { path = "../earshot-views-testkit" }
 # Seeded row ids in tests (same versions as earshot-runtime).
 rand_chacha = { version = "0.10.0", default-features = false }
 rand_core = { version = "0.10.1", default-features = false }

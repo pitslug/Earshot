@@ -9,12 +9,17 @@
 
 #![forbid(unsafe_code)]
 
+pub mod detail;
+pub mod keep_local;
 mod list;
 mod meeting;
+pub mod offload;
+pub mod summary_order;
 
 pub use list::{MeetingListItem, MeetingListView, MeetingState, meeting_list};
 pub use meeting::{CaptureMode, backend_label, needs_name};
 
+use earshot_core::identity::EntityId;
 use earshot_runtime::RuntimeError;
 
 // ---- what both apps' IPC errors share (T10.2b1a) ----
@@ -28,6 +33,12 @@ pub const MEETING_NOT_FOUND_KIND: &str = "meeting_not_found";
 
 /// What both apps say about an unknown or deleted meeting.
 pub const MEETING_NOT_FOUND_COPY: &str = "This meeting no longer exists.";
+
+/// The error kind of an id the app sent that is not one (a hyphenated UUID).
+pub const INVALID_ID_KIND: &str = "invalid_id";
+
+/// What both apps say about an id they cannot read.
+pub const INVALID_ID_COPY: &str = "The app sent an id it cannot read.";
 
 /// The error kind of a database saved by a newer Earshot; the UI shows its own screen for it.
 pub const NEWER_DATA_KIND: &str = "newer_data";
@@ -75,6 +86,8 @@ pub enum DamageScope {
     Total,
     /// Meetings and folders (the meeting list).
     MeetingsAndFolders,
+    /// Damaged parts of one meeting (a meeting page that could not be read).
+    Meeting(EntityId),
 }
 
 /// Where a view reports the damaged rows it read past (T14.65): the app's damage scans. A view

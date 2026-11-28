@@ -336,7 +336,7 @@ pub struct AppInfo {
     pub data_dir: String,
 }
 
-pub use earshot_views::{MeetingListView, MeetingState};
+pub use earshot_views::MeetingListView;
 
 impl From<earshot_views::ViewError> for IpcError {
     /// A view that could not be built, in the words the command gave before the views moved
@@ -359,6 +359,7 @@ impl earshot_views::DamageReport for ScanReports {
             earshot_views::DamageScope::MeetingsAndFolders => {
                 crate::damage::Scope::MeetingsAndFolders
             }
+            earshot_views::DamageScope::Meeting(id) => crate::damage::Scope::Meeting(id),
         };
         crate::damage::report(scope, count);
     }

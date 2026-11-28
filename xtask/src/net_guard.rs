@@ -42,12 +42,12 @@ use crate::purity::CARGO_TIMEOUT;
 pub const NET_PACKAGE: &str = "earshot-net";
 
 /// Workspace members exempt from the check (dev tools, never shipped).
-pub const EXEMPT_PACKAGES: &[&str] = &["xtask", "earshot-llm-replay"];
+pub const EXEMPT_PACKAGES: &[&str] = &["xtask", "earshot-llm-replay", "earshot-views-testkit"];
 
 /// Non-shipped test-support members (also in [`EXEMPT_PACKAGES`]). A shipped crate may
 /// use them only as a dev-dependency; one in a shipped crate's normal dependency graph is
 /// a violation, so test code (a loopback mock server) cannot reach a shipped binary.
-pub const TEST_SUPPORT_PACKAGES: &[&str] = &["earshot-llm-replay"];
+pub const TEST_SUPPORT_PACKAGES: &[&str] = &["earshot-llm-replay", "earshot-views-testkit"];
 
 /// HTTP client (and client-stack) crates that only `earshot-net` may pull in.
 pub const HTTP_CLIENT_CRATES: &[&str] = &[

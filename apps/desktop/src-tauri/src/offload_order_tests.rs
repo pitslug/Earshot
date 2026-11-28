@@ -157,10 +157,8 @@ fn offload_host_continues_an_order_run_with_the_next_step() {
     });
     assert_eq!(answer, ContinueAnswer::Started);
     let first = rx.recv_timeout(Duration::from_secs(30)).unwrap();
-    let message = crate::summary_order::continue_note(
-        HAND_BACK_DESK,
-        &crate::summary_order::StepContext::read(&svc),
-    );
+    let message =
+        crate::summary_order::continue_note(HAND_BACK_DESK, &crate::summary_order::context(&svc));
     assert!(
         message.starts_with("Invented hand-back desk could not write the summary"),
         "the note names the computer: {message}"
