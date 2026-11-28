@@ -1,6 +1,6 @@
 // The phone's screens (T10.2b2): bottom tabs Meetings | Record | Settings, the meeting list and a
 // meeting's read-only Summary and Transcript, over only the commands `earshot-android` registers.
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 
@@ -20,14 +20,28 @@ import { CRASH_COPY } from "../shell/RootErrorBoundary";
 import { recordingIpc } from "../test/recordingIpc";
 import { EarshotThemeProvider } from "../theme/EarshotThemeProvider";
 import { type ManualTimer, createManualTimer } from "../time";
-import { PHONE_ABOUT, PhoneErrorBoundary, PhoneRoot, RECORD_COMING } from "./PhoneShell";
+import { sampleDetail } from "../ipc/mockDetail";
+import {
+  type BackButton,
+  PHONE_ABOUT,
+  PHONE_KEPT_LOCAL,
+  PHONE_STALE_NAMES,
+  PHONE_STALE_TRANSCRIPT,
+  PhoneErrorBoundary,
+  PhoneRoot,
+  RECORD_COMING,
+} from "./PhoneShell";
 
 /** The phone's app as `main.tsx` renders it, over `base` behind the phone's allow-list, with
  * every call the screens make recorded (refused ones included). */
-function renderPhone(base: Ipc = createMockIpc({ now: SAMPLE_NOW }), timer: ManualTimer = createManualTimer(SAMPLE_NOW)) {
+function renderPhone(
+  base: Ipc = createMockIpc({ now: SAMPLE_NOW }),
+  timer: ManualTimer = createManualTimer(SAMPLE_NOW),
+  props: { backButton?: BackButton; centreRecord?: boolean } = {},
+) {
   const { ipc, calls } = recordingIpc(phoneIpc(base));
   const user = userEvent.setup();
-  render(<PhoneRoot ipc={ipc} timer={timer} />);
+  render(<PhoneRoot ipc={ipc} timer={timer} {...props} />);
   return { calls, user, timer };
 }
 
@@ -96,15 +110,18 @@ async function listLoaded() {
   await waitFor(() => expect(screen.queryByRole("progressbar", { name: "Loading meetings" })).toBeNull());
 }
 
+/** Noon on Tuesday 3 Nov 2026, local time: 2 Nov is Yesterday, 1 Nov is Last week. */
+const TUESDAY_NOON = at(10, 3, 12, 0);
+
 /** Every state the desktop's list names, on meetings with a new summary too, at fixed local
- * times, with the line the phone shows for each. */
+ * times, with the line the phone shows for each (with `TUESDAY_NOON` as now). */
 function busyMeetings(): [MeetingListItem, string][] {
   const [a, b, c, d] = sampleMeetings(SAMPLE_NOW);
   return [
-    [{ ...a, started_at_ms: at(10, 2, 9, 5), state: "Recording", duration_ms: null, new_summary: true }, "2 Nov 2026 09:05"],
+    [{ ...a, started_at_ms: at(10, 2, 9, 5), state: "Recording", duration_ms: null, new_summary: true }, "09:05"],
     [
       { ...b, started_at_ms: at(10, 2, 8, 0), duration_ms: 34 * 60_000, state: "Processing", summary_elsewhere: true },
-      "2 Nov 2026 08:00 · 34 min",
+      "08:00 · 34 min",
     ],
     [{ ...c, started_at_ms: at(10, 1, 17, 30), state: "Interrupted", duration_ms: null }, "1 Nov 2026 17:30"],
     [
@@ -142,7 +159,7 @@ describe("phone shell", () => {
     expect(meetings.map((m) => secondaryLine(m)).join(" ")).toMatch(
       /Recording\.\.\..*(Finishing|Summary).*Interrupted.*Draft transcript/,
     );
-    renderPhone(createMockIpc({ now: SAMPLE_NOW, meetings }));
+    renderPhone(createMockIpc({ now: SAMPLE_NOW, meetings }), createManualTimer(TUESDAY_NOON));
     await listLoaded();
     const text = main().textContent ?? "";
     for (const word of ["Recording", "Finishing", "Interrupted", "Draft transcript", "New summary", "Waiting"]) {
@@ -340,5 +357,141 @@ describe("phone shell", () => {
     await user.click(within(nav()).getByRole("button", { name: "Meetings" }));
     await listLoaded();
     expect(new Set(calls)).toEqual(new Set(PHONE_COMMANDS));
+  });
+  it("phone shell: Today and Yesterday rows show the time only, older groups keep the date", async () => {
+    const [a, b, c] = sampleMeetings(SAMPLE_NOW);
+    const meetings: MeetingListItem[] = [
+      { ...a, started_at_ms: at(10, 3, 10, 15), duration_ms: 30 * 60_000 },
+      { ...b, started_at_ms: at(10, 2, 16, 40), duration_ms: 45 * 60_000 },
+      { ...c, started_at_ms: at(9, 28, 9, 0), duration_ms: 20 * 60_000 },
+    ];
+    renderPhone(createMockIpc({ meetings }), createManualTimer(TUESDAY_NOON));
+    await listLoaded();
+    const line = (group: string) =>
+      within(within(main()).getByRole("list", { name: group }))
+        .getAllByRole("button")
+        .map((b) => b.lastElementChild?.textContent);
+    expect(line("Today")).toEqual(["10:15 · 30 min"]);
+    expect(line("Yesterday")).toEqual(["16:40 · 45 min"]);
+    expect(line("Last week")).toEqual(["28 Oct 2026 09:00 · 20 min"]);
+  });
+
+  it("phone shell: the hardware Back closes an open meeting and is left to Android on the list", async () => {
+    const pressed: (() => void)[] = [];
+    let stops = 0;
+    const backButton: BackButton = (onBack) => {
+      pressed.push(onBack);
+      return () => {
+        stops += 1;
+      };
+    };
+    const { user } = renderPhone(undefined, undefined, { backButton });
+    await listLoaded();
+    // On the list nothing listens: Android does what it normally does.
+    expect(pressed).toEqual([]);
+    const first = sampleMeetings(SAMPLE_NOW)[1];
+    await user.click(within(main()).getByRole("button", { name: new RegExp(`^${first.title}`) }));
+    await screen.findByRole("heading", { level: 1, name: first.title });
+    expect(pressed).toHaveLength(1);
+    expect(stops).toBe(0);
+    act(() => pressed[0]());
+    expect(await screen.findByRole("heading", { level: 1, name: "Meetings" })).toBeInTheDocument();
+    expect(stops).toBe(1);
+    await listLoaded();
+    // The on-screen arrow releases it too.
+    await user.click(within(main()).getByRole("button", { name: new RegExp(`^${first.title}`) }));
+    await screen.findByRole("heading", { level: 1, name: first.title });
+    expect(pressed).toHaveLength(2);
+    await user.click(screen.getByRole("button", { name: "Back to meetings" }));
+    await screen.findByRole("heading", { level: 1, name: "Meetings" });
+    expect(stops).toBe(2);
+    // A meeting left open under another tab gives the button back to Android.
+    await listLoaded();
+    await user.click(within(main()).getByRole("button", { name: new RegExp(`^${first.title}`) }));
+    await screen.findByRole("heading", { level: 1, name: first.title });
+    await user.click(within(nav()).getByRole("button", { name: "Settings" }));
+    expect(stops).toBe(3);
+    expect(pressed).toHaveLength(3);
+  });
+
+  it("phone shell: a meeting reopens on the tab last used", async () => {
+    const { user } = renderPhone();
+    await listLoaded();
+    const [, first, second] = sampleMeetings(SAMPLE_NOW);
+    await user.click(within(main()).getByRole("button", { name: new RegExp(`^${first.title}`) }));
+    expect(screen.getByRole("tab", { name: "Summary" })).toHaveAttribute("aria-selected", "true");
+    await user.click(screen.getByRole("tab", { name: "Transcript" }));
+    await user.click(screen.getByRole("button", { name: "Back to meetings" }));
+    await listLoaded();
+    await user.click(within(main()).getByRole("button", { name: new RegExp(`^${second.title}`) }));
+    expect(await screen.findByRole("heading", { level: 1, name: second.title })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "Transcript" })).toHaveAttribute("aria-selected", "true");
+    await user.click(screen.getByRole("tab", { name: "Summary" }));
+    await user.click(screen.getByRole("button", { name: "Back to meetings" }));
+    await listLoaded();
+    await user.click(within(main()).getByRole("button", { name: new RegExp(`^${first.title}`) }));
+    expect(screen.getByRole("tab", { name: "Summary" })).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("phone shell: Settings shows the app's version", async () => {
+    const { user } = renderPhone(createMockIpc({ now: SAMPLE_NOW, appInfo: { version: "9.8.7", data_dir: "" } }));
+    await listLoaded();
+    await user.click(within(nav()).getByRole("button", { name: "Settings" }));
+    const about = within(main()).getByRole("region", { name: "About" });
+    expect(await within(about).findByText("Version 9.8.7")).toBeInTheDocument();
+    expect(within(about).getByText(PHONE_ABOUT)).toBeInTheDocument();
+  });
+
+  it("phone shell: the detail says when its summary is out of date or kept on your computers", async () => {
+    const item = sampleMeetings(SAMPLE_NOW)[1];
+    const open = async (data: Parameters<typeof createMockIpc>[0]) => {
+      const { user } = renderPhone(createMockIpc({ now: SAMPLE_NOW, ...data }));
+      await listLoaded();
+      await user.click(within(main()).getByRole("button", { name: new RegExp(`^${item.title}`) }));
+      await screen.findByRole("heading", { name: "TL;DR" });
+      const text = main().textContent ?? "";
+      cleanup();
+      return text;
+    };
+    const plain = await open({});
+    for (const note of [PHONE_STALE_TRANSCRIPT, PHONE_STALE_NAMES, PHONE_KEPT_LOCAL]) expect(plain).not.toContain(note);
+
+    const stale = await open({ details: { [item.id]: { ...sampleDetail(item), summary_stale: true } } });
+    expect(stale).toContain(PHONE_STALE_TRANSCRIPT);
+    expect(stale).not.toContain(PHONE_STALE_NAMES);
+    expect(stale).not.toContain(PHONE_KEPT_LOCAL);
+
+    const names = await open({
+      details: { [item.id]: { ...sampleDetail(item), summary_stale: true, summary_stale_names: true } },
+    });
+    expect(names).toContain(PHONE_STALE_NAMES);
+    expect(names).not.toContain(PHONE_STALE_TRANSCRIPT);
+
+    const kept = await open({ keptLocal: [item.id] });
+    expect(kept).toContain(PHONE_KEPT_LOCAL);
+    expect(kept).not.toContain(PHONE_STALE_TRANSCRIPT);
+    // Nothing to press: the desktop's Re-summarise and Allow stay there.
+    for (const t of [stale, names, kept]) expect(t).not.toMatch(/Re-summarise|Allow|Let /);
+  });
+
+  it("phone shell: Record is an ordinary tab unless the centre button is asked for", async () => {
+    renderPhone();
+    await listLoaded();
+    const plain = within(nav()).getByRole("button", { name: "Record" });
+    expect(plain).not.toHaveAttribute("data-centre");
+    cleanup();
+
+    const { user } = renderPhone(undefined, undefined, { centreRecord: true });
+    await listLoaded();
+    const tabs = within(nav()).getAllByRole("button");
+    expect(tabs.map((t) => t.textContent)).toEqual(["Meetings", "Record", "Settings"]);
+    const centre = within(nav()).getByRole("button", { name: "Record" });
+    expect(centre).toHaveAttribute("data-centre", "true");
+    // The round button is at least the 48 px touch target.
+    const round = centre.querySelector("[data-centre-circle]");
+    expect(round).not.toBeNull();
+    await user.click(centre);
+    expect(centre).toHaveAttribute("aria-current", "page");
+    expect(within(main()).getByText(RECORD_COMING)).toBeInTheDocument();
   });
 });

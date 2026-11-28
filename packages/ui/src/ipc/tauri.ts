@@ -1,6 +1,8 @@
 // The Tauri implementation of `Ipc`: the only module that calls the generated bindings
 // (and through them `@tauri-apps/api`).
 
+import { onBackButtonPress } from "@tauri-apps/api/app";
+
 import { commands, events } from "./bindings";
 import { type Ipc, type IpcError, IpcFailure } from "./ipc";
 import { phoneIpc } from "./phone";
@@ -23,7 +25,28 @@ export function createAndroidIpc(): Ipc {
   return phoneIpc({
     listMeetings: async () => unwrap(await commands.listMeetings()),
     getMeeting: async (meeting) => unwrap(await commands.getMeeting(meeting)),
+    appInfo: () => commands.appInfo(),
   });
+}
+
+/** The Android hardware or gesture Back (T10.2d): Tauri's `onBackButtonPress` (2.9+, plugin
+ * `app` event `back-button`, allowed by `core:default`). While a listener is registered Android
+ * no longer goes back or leaves the app on its own, so the phone registers one only while it has
+ * something to close; `stop` unregisters it, also when it is called before the registration has
+ * finished. */
+export function androidBackButton(onBack: () => void): () => void {
+  let stopped = false;
+  const listener = onBackButtonPress(() => onBack());
+  // A refused registration leaves Android's own Back in place: nothing to report.
+  listener.catch(() => {});
+  return () => {
+    if (stopped) return;
+    stopped = true;
+    listener.then(
+      (l) => void l.unregister(),
+      () => {},
+    );
+  };
 }
 
 /** `Ipc` over the app's Rust commands and events. */

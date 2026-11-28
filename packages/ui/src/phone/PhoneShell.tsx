@@ -11,6 +11,7 @@ import {
   MessageBar,
   MessageBarActions,
   MessageBarBody,
+  MessageBarTitle,
   Radio,
   RadioGroup,
   Spinner,
@@ -53,6 +54,30 @@ export const PHONE_ABOUT =
 /** What the theme's "System" does on the phone. */
 export const PHONE_THEME_SYSTEM = "System follows the light or dark setting of your phone.";
 
+/** The detail's note on a summary that cites lines of an earlier transcript (the desktop's note
+ * offers Re-summarise; the phone only says so). */
+export const PHONE_STALE_TRANSCRIPT = "This summary is out of date: it refers to lines of an earlier transcript.";
+
+/** The detail's note on a summary that uses a speaker's earlier name. */
+export const PHONE_STALE_NAMES = "This summary is out of date: it uses a speaker's earlier name.";
+
+/** The title of the detail's note on a meeting kept on the user's own computers (T12.13). */
+export const PHONE_KEPT_LOCAL_TITLE = "Kept on your computers";
+
+/** What that note says: the phone writes no summary, so it names no writer to allow. */
+export const PHONE_KEPT_LOCAL =
+  "Its summary is written only by a model running on one of your own computers, never by an online service.";
+
+/** The Android Back (T10.2d): called with what to do on a press, returns a function that stops
+ * listening. The phone listens only while a meeting is open, so on the list Android does what
+ * it normally does. `androidBackButton` in the app; none in the browser preview. */
+export type BackButton = (onBack: () => void) => () => void;
+
+/** The about line's version, as Settings shows it. */
+export function versionLine(version: string): string {
+  return `Version ${version}`;
+}
+
 /** What the list says when the phone holds no meeting. */
 export const NO_MEETINGS = "No meetings on this phone yet.";
 
@@ -62,9 +87,12 @@ export const NO_MEETINGS = "No meetings on this phone yet.";
  * they would mislead (Interrupted while it records elsewhere, Unprocessed when its final pass
  * found no speech). The phone neither records nor syncs yet, so it shows the desktop's line for
  * a settled meeting and nothing more. */
-export function phoneLine(m: MeetingListItem): string {
-  return secondaryLine({ ...m, state: "Ready", new_summary: false, summary_elsewhere: false });
+export function phoneLine(m: MeetingListItem, timeOnly = false): string {
+  return secondaryLine({ ...m, state: "Ready", new_summary: false, summary_elsewhere: false }, undefined, timeOnly);
 }
+
+/** The groups whose heading already says the day, so their rows show only the time (T10.2d). */
+const DAY_GROUPS = new Set(["today", "yesterday"]);
 
 /** The phone's `Ipc`: only what `earshot-android` registers can be called from here. */
 function usePhoneIpc(): PhoneIpc {
@@ -240,42 +268,101 @@ const useStyles = makeStyles({
     color: tokens.colorBrandForeground1,
     fontWeight: tokens.fontWeightSemibold,
   },
+  // The `centreRecord` variant: the bar lets the raised circle overflow its top edge.
+  tabsCentre: {
+    overflow: "visible",
+  },
+  centreButton: {
+    justifyContent: "flex-end",
+    paddingBottom: tokens.spacingVerticalXS,
+    position: "relative",
+  },
+  centreCircle: {
+    position: "absolute",
+    top: "-28px",
+    left: "50%",
+    transform: "translateX(-50%)",
+    width: "64px",
+    height: "64px",
+    borderRadius: tokens.borderRadiusCircular,
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: tokens.colorBrandBackground,
+    color: tokens.colorNeutralForegroundOnBrand,
+    boxShadow: tokens.shadow8,
+    border: `4px solid ${tokens.colorNeutralBackground2}`,
+    boxSizing: "border-box",
+  },
+  centreCircleSelected: {
+    backgroundColor: tokens.colorBrandBackgroundPressed,
+  },
+  note: {
+    flexShrink: 0,
+  },
 });
 
 type Section = "meetings" | "record" | "settings";
 
 /** The phone's app: the theme, the error boundary, `ipc` and the shell. `timer` and `now` give
- * the list's day (injected in tests); `children` stands in for the shell (tests). */
+ * the list's day (injected in tests); `children` stands in for the shell (tests). `backButton`
+ * and `centreRecord` go to `PhoneShell`. */
 export function PhoneRoot({
   ipc,
   timer = realTimer,
   now = timer.now,
+  backButton,
+  centreRecord = false,
   children,
 }: {
   ipc: Ipc;
   timer?: Timer;
   now?: () => number;
+  backButton?: BackButton;
+  centreRecord?: boolean;
   children?: ReactNode;
 }) {
   return (
     <EarshotThemeProvider>
       <PhoneErrorBoundary>
-        <IpcProvider ipc={ipc}>{children ?? <PhoneShell timer={timer} now={now} />}</IpcProvider>
+        <IpcProvider ipc={ipc}>
+          {children ?? <PhoneShell timer={timer} now={now} backButton={backButton} centreRecord={centreRecord} />}
+        </IpcProvider>
       </PhoneErrorBoundary>
     </EarshotThemeProvider>
   );
 }
 
-/** The bottom tabs and the page each opens. */
-export function PhoneShell({ timer, now }: { timer: Timer; now: () => number }) {
+/** The bottom tabs and the page each opens. `backButton`: the Android Back, listened to while a
+ * meeting is open (none: only the on-screen arrow closes it). `centreRecord`: Record as a larger
+ * round button raised above the bar, a variant for the owner to compare (T10.2d; the preview's
+ * `?centreRecord=1`), off by default. */
+export function PhoneShell({
+  timer,
+  now,
+  backButton,
+  centreRecord = false,
+}: {
+  timer: Timer;
+  now: () => number;
+  backButton?: BackButton;
+  centreRecord?: boolean;
+}) {
   const styles = useStyles();
   const [section, setSection] = useState<Section>("meetings");
   const [open, setOpen] = useState<MeetingListItem | null>(null);
+  // The detail's tab, kept while the app runs so a meeting reopens on the one last used.
+  const [tab, setTab] = useState<Tab>("summary");
   const choose = (s: Section) => {
     // Meetings pressed on Meetings goes back to the list, as the system's tabs do.
     if (s === "meetings" && section === "meetings") setOpen(null);
     setSection(s);
   };
+  const meetingShown = section === "meetings" && open !== null;
+  useEffect(() => {
+    if (!meetingShown || backButton === undefined) return;
+    return backButton(() => setOpen(null));
+  }, [meetingShown, backButton]);
   return (
     <div className={styles.app}>
       <main className={styles.page}>
@@ -283,7 +370,7 @@ export function PhoneShell({ timer, now }: { timer: Timer; now: () => number }) 
           open === null ? (
             <MeetingsPage timer={timer} now={now} onOpen={setOpen} />
           ) : (
-            <PhoneMeeting item={open} onBack={() => setOpen(null)} />
+            <PhoneMeeting item={open} tab={tab} onTab={setTab} onBack={() => setOpen(null)} />
           )
         ) : section === "record" ? (
           <RecordPage />
@@ -291,9 +378,13 @@ export function PhoneShell({ timer, now }: { timer: Timer; now: () => number }) 
           <SettingsPage />
         )}
       </main>
-      <nav aria-label="Sections" className={styles.tabs}>
+      <nav aria-label="Sections" className={mergeClasses(styles.tabs, centreRecord && styles.tabsCentre)}>
         <TabButton label="Meetings" icon={<MeetingsIcon />} selected={section === "meetings"} onPress={() => choose("meetings")} />
-        <TabButton label="Record" icon={<RecordIcon />} selected={section === "record"} onPress={() => choose("record")} />
+        {centreRecord ? (
+          <CentreRecordButton selected={section === "record"} onPress={() => choose("record")} />
+        ) : (
+          <TabButton label="Record" icon={<RecordIcon />} selected={section === "record"} onPress={() => choose("record")} />
+        )}
         <TabButton label="Settings" icon={<SettingsIcon />} selected={section === "settings"} onPress={() => choose("settings")} />
       </nav>
     </div>
@@ -321,6 +412,26 @@ function TabButton({
     >
       {icon}
       <span>{label}</span>
+    </button>
+  );
+}
+
+/** Record as a round button raised above the bar (the `centreRecord` variant): the whole column
+ * is the touch target, the circle alone 64 px. */
+function CentreRecordButton({ selected, onPress }: { selected: boolean; onPress(): void }) {
+  const styles = useStyles();
+  return (
+    <button
+      type="button"
+      data-centre="true"
+      className={mergeClasses(styles.tabButton, styles.centreButton, selected && styles.tabSelected)}
+      aria-current={selected ? "page" : undefined}
+      onClick={onPress}
+    >
+      <span data-centre-circle className={mergeClasses(styles.centreCircle, selected && styles.centreCircleSelected)}>
+        <RecordIcon />
+      </span>
+      <span>Record</span>
     </button>
   );
 }
@@ -374,7 +485,7 @@ function MeetingsPage({ timer, now, onOpen }: { timer: Timer; now: () => number;
                 <li key={m.id}>
                   <button type="button" className={styles.row} data-meeting={m.id} onClick={() => onOpen(m)}>
                     <Body1Strong className={styles.rowTitle}>{displayTitle(m)}</Body1Strong>{" "}
-                    <Caption1 className={styles.rowLine}>{phoneLine(m)}</Caption1>
+                    <Caption1 className={styles.rowLine}>{phoneLine(m, DAY_GROUPS.has(g.key))}</Caption1>
                   </button>
                 </li>
               ))}
@@ -388,12 +499,22 @@ function MeetingsPage({ timer, now, onOpen }: { timer: Timer; now: () => number;
 type Tab = "summary" | "transcript";
 
 /** A meeting's Summary and Transcript, read-only (T10.2b2). */
-function PhoneMeeting({ item, onBack }: { item: MeetingListItem; onBack(): void }) {
+function PhoneMeeting({
+  item,
+  tab,
+  onTab,
+  onBack,
+}: {
+  item: MeetingListItem;
+  tab: Tab;
+  onTab(t: Tab): void;
+  onBack(): void;
+}) {
   const styles = useStyles();
   const ipc = usePhoneIpc();
   const [detail, setDetail] = useState<MeetingDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [tab, setTab] = useState<Tab>("summary");
+  const setTab = onTab;
   const [cited, setCited] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
   const rows = useRef(new Map<string, HTMLDivElement>());
@@ -463,11 +584,37 @@ function PhoneMeeting({ item, onBack }: { item: MeetingListItem; onBack(): void 
       {detail !== null && (
         <div className={styles.meetingBody}>
           {tab === "summary" ? (
-            <ReadOnlySummary detail={detail} onCite={openCitation} />
+            <>
+              <PhoneSummaryNotes detail={detail} />
+              <ReadOnlySummary detail={detail} onCite={openCitation} />
+            </>
           ) : (
             <ReadOnlyTranscript detail={detail} cited={cited} rowRef={rowRef} />
           )}
         </div>
+      )}
+    </>
+  );
+}
+
+/** The notes above the summary that apply on the phone, in its own words (T10.2d): out of
+ * date (no Re-summarise here) and kept on the user's computers (no writer to allow here; not
+ * while another computer writes the summary, as on the desktop). */
+function PhoneSummaryNotes({ detail }: { detail: MeetingDetail }) {
+  const styles = useStyles();
+  return (
+    <>
+      {detail.summary_stale && (
+        <MessageBar intent="warning" layout="multiline" className={styles.note}>
+          <MessageBarBody>{detail.summary_stale_names ? PHONE_STALE_NAMES : PHONE_STALE_TRANSCRIPT}</MessageBarBody>
+        </MessageBar>
+      )}
+      {detail.kept_local !== null && detail.waiting_for === null && (
+        <MessageBar intent="info" layout="multiline" className={styles.note}>
+          <MessageBarBody>
+            <MessageBarTitle>{PHONE_KEPT_LOCAL_TITLE}</MessageBarTitle> {PHONE_KEPT_LOCAL}
+          </MessageBarBody>
+        </MessageBar>
       )}
     </>
   );
@@ -512,8 +659,21 @@ function RecordPage() {
 
 function SettingsPage() {
   const styles = useStyles();
+  const ipc = usePhoneIpc();
   const { choice, setChoice } = useThemeChoice();
   const themeId = useId();
+  // The app's version; nothing is shown until it is known, and nothing if it cannot be read.
+  const [version, setVersion] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    ipc.appInfo().then(
+      (info) => live && setVersion(info.version),
+      () => {},
+    );
+    return () => {
+      live = false;
+    };
+  }, [ipc]);
   return (
     <>
       <h1 className={styles.heading}>
@@ -535,6 +695,7 @@ function SettingsPage() {
           About
         </Subtitle2>
         <Body1>{PHONE_ABOUT}</Body1>
+        {version !== null && <Caption1 className={styles.muted}>{versionLine(version)}</Caption1>}
       </section>
     </>
   );

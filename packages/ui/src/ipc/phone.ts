@@ -7,7 +7,7 @@ import { EVENT_METHODS, type Ipc, type IpcError, IpcFailure } from "./ipc";
 
 /** The commands `earshot-android` registers (`apps/android/src-tauri`), by their `Ipc` names. A
  * command joins this list in the same commit as its registration there. */
-export const PHONE_COMMANDS = ["listMeetings", "getMeeting"] as const;
+export const PHONE_COMMANDS = ["listMeetings", "getMeeting", "appInfo"] as const;
 
 /** What the phone can ask of Rust. */
 export type PhoneIpc = Pick<Ipc, (typeof PHONE_COMMANDS)[number]>;
@@ -33,5 +33,6 @@ export function phoneIpc(base: PhoneIpc): Ipc {
   }
   ipc.listMeetings = () => base.listMeetings();
   ipc.getMeeting = (meeting: string) => base.getMeeting(meeting);
+  ipc.appInfo = () => base.appInfo();
   return ipc as unknown as Ipc;
 }
