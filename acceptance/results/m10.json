@@ -1,0 +1,47 @@
+{
+  "milestone": "m10",
+  "requested_backend": null,
+  "timestamp": "2026-11-28T21:35:54Z",
+  "host": "x86_64-pc-windows-msvc",
+  "commit": "1d88bfc-dirty",
+  "backends": [
+    "cpu"
+  ],
+  "results": [
+    {
+      "id": "asr.wer_ami_sdm",
+      "metric": "AMI SDM, in-person pipeline, Parakeet TDT 0.6B v2 CPU",
+      "op": "<=",
+      "threshold": 40.0,
+      "unit": "%",
+      "value": 34.83516483516483,
+      "passed": null,
+      "backend": "cpu",
+      "pass": true,
+      "reason": "34.83516483516483 <= 40"
+    }
+  ],
+  "checks": [
+    {
+      "name": "informational: in-person SDM DER from stored lines",
+      "pass": true,
+      "detail": "informational, not a threshold; from stored transcript lines; not comparable with dia.der_ami_sdm: 26.09% over 1177 s (missed 259.4 s, false alarm 34.7 s, confusion 13.0 s; NIST collar 0.25 s per side; 0 lines without a speaker); model parakeet-tdt-0.6b-v2 on the CPU"
+    },
+    {
+      "name": "WER scoring",
+      "pass": true,
+      "detail": "each hypothesis word counted once: a word in two or more overlapping segments in the one it overlaps most (ties to the segment that started earlier, then the earlier speaker), a word in no segment as an insertion; IS1009a: WER 31.56% (S 108, D 392, I 105, N 1917); outside segments 0 words (0 deletions); 1638 hypothesis words: 1593 in one segment, 45 in no segment (insertions); 270 in two or more segments, scored once (296 segments not given them); post warnings 0 (none); ES2004a: WER 37.22% (S 140, D 745, I 95, N 2633); outside segments 0 words (0 deletions); 1917 hypothesis words: 1892 in one segment, 25 in no segment (insertions); 375 in two or more segments, scored once (451 segments not given them); post warnings 1 (VoiceWithoutWords 1); total: WER 34.84% (S 248, D 1137, I 200, N 4550); outside segments 0 words; 3555 hypothesis words: 3485 in one segment, 70 in no segment (insertions); 645 in two or more segments, scored once (747 segments not given them)"
+    },
+    {
+      "name": "informational: alternative WER readings",
+      "pass": true,
+      "detail": "informational readings not chosen, never the gated value (34.84%): every word in every segment its start lies in, words in no segment unscored (T10.6c) 37.85% (S 482, D 738, I 502, N 4550); every placement, words in no segment as insertions 39.38% (S 482, D 738, I 572, N 4550); each word once, words in no segment unscored 33.30% (S 248, D 1137, I 130, N 4550)"
+    },
+    {
+      "name": "in-person pipeline",
+      "pass": true,
+      "detail": "speaker models: segmentation fully on the CPU true, embedding fully on the CPU true; IS1009a: mic only true, no echo lock true, CPU true, stretches reused, speaker windows reused (stopped early), 4 speakers, runtime events none, stopping warnings none, recording problems 0 (none), scratch removed true; ES2004a: mic only true, no echo lock true, CPU true, stretches reused, speaker windows reused (stopped early), 4 speakers, runtime events none, stopping warnings none, recording problems 0 (none), scratch removed true"
+    }
+  ],
+  "pass": true
+}

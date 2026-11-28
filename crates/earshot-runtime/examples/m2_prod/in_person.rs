@@ -1,7 +1,7 @@
 //! `m2_prod --in-person` (T10.6c): the harness of `accept m10`'s `asr.wer_ami_sdm` (PLAN.md 4.2,
 //! M10) and the SDM DER beside it, measured through the in-person pipeline of T10.4b on the AMI
 //! single distant microphone. It never chooses the model: `--model` names it, and `accept m10`
-//! passes the one named in `xtask/src/accept/m10.rs` (`M10_MODEL`, set by T10.6a).
+//! passes the one named in `xtask/src/accept/m10.rs` (`M10_MODEL`: Parakeet TDT 0.6B v2, T10.6a).
 //!
 //! Setup (fixed before measuring):
 //!
@@ -34,19 +34,25 @@
 //!
 //! Scoring:
 //!
-//! - `asr.wer_ami_sdm` (%, the gated value): the stored Final segments' words (production already
-//!   dropped non-speech) against the oracle segments, references and scoring of
-//!   `asr.wer_ami_ihm` and `ami_sdm` (`refs::AmiHeadset::score`, unchanged): the hypothesis of a
-//!   speaker's segment is the meeting's words whose start lies in `[segment start, segment
-//!   end)`, joined by `refs::hypothesis_text`. A word inside overlapping segments of two
-//!   speakers is in both hypotheses (a distant mic hears both); a word starting outside every
-//!   segment of every speaker is not scored. Corpus WER over summed `WerCounts`.
-//! - What the gated value leaves out, reported beside it (counts only): `unscored_words`, the
-//!   words placed in two or more speakers' segments (`double_scored_words`, `extra_placements`),
-//!   and informational alternative readings (`alternatives`), which never replace the gated
-//!   value: the unscored words counted as insertions; each word scored once (a word in
-//!   overlapping segments goes to the containing segment that started last, ties to the
-//!   earlier speaker in load order, a definition fixed before measuring); and both together.
+//! - `asr.wer_ami_sdm` (%, the gated value; the owner's scoring of 2026-11-29): the stored Final
+//!   segments' words (production already dropped non-speech) against the oracle segments and
+//!   references of `asr.wer_ami_ihm` and `ami_sdm` (`refs::AmiHeadset::score`, unchanged; a
+//!   speaker's reference in a segment is their words starting in `[segment start, segment end)`).
+//!   Each hypothesis word is counted exactly once. A word whose start lies in a segment of some
+//!   speaker is scored in one segment only ([`place_word`]): among the segments that hold its
+//!   start, the one its `[start, end)` overlaps most; equal overlaps go to the segment that
+//!   started earlier, then to the earlier speaker in load order (the tie-break, this harness's,
+//!   fixed before measuring). The other segments do not get it, so their speakers' words count
+//!   as deletions as normal. A word whose start lies in no segment of any speaker is an
+//!   insertion. The speakers' words outside every segment are deletions in their own bucket.
+//!   Hypotheses are joined by `refs::hypothesis_text`; corpus WER over summed `WerCounts`.
+//! - Reported beside it (counts only): `placed_words` and `unsegmented_words` (which sum to
+//!   `hypothesis_words`), `multi_segment_words` (words whose start lay in two or more segments)
+//!   and `extra_placements` (the segments that did not get them), and the readings the owner did
+//!   not choose (`alternatives`, informational, never the gated value): every word in every
+//!   segment its start lies in with words in no segment unscored (the T10.6c reading); every
+//!   placement with words in no segment as insertions; and each word once with words in no
+//!   segment unscored.
 //! - `informational.der_ami_sdm_from_lines` (`accept m10` reports it as a Check): the stored
 //!   Final segments' spans with their speaker rows (what the pipeline keeps; its diarisation
 //!   turns are not stored) against the pinned AMI `only_words` RTTMs (`rttm::parse_rttm`, as
@@ -133,20 +139,69 @@ fn with_insertions(mut counts: WerCounts, extra: usize) -> WerCounts {
     counts
 }
 
+/// Where one hypothesis word is scored (module docs, "Scoring").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Placement {
+    /// The (speaker, segment) the word is scored in; `None` when its start lies in no segment
+    /// of any speaker (it is then an insertion).
+    pub chosen: Option<(usize, usize)>,
+    /// How many segments, over every speaker, hold the word's start.
+    pub containing: usize,
+}
+
+/// The segment `w` is scored in: among the segments (of every speaker, `spans` in load order)
+/// whose `[start, end)` holds the word's start, the one its `[start, end)` overlaps most;
+/// equal overlaps go to the segment that started earlier, then to the earlier speaker in load
+/// order, then to the earlier segment of that speaker. A word with no duration overlaps every
+/// containing segment by 0, so the tie-break decides. Fixed before measuring (the owner's rule
+/// of 2026-11-29; the tie-break is this harness's).
+pub fn place_word(w: &Word, spans: &[&[(f64, f64)]]) -> Placement {
+    let start = seconds(w.start);
+    let end = seconds(w.end).max(start);
+    let mut chosen: Option<((usize, usize), f64, f64)> = None;
+    let mut containing = 0;
+    for (i, speaker) in spans.iter().enumerate() {
+        for (j, &span) in speaker.iter().enumerate() {
+            if !(start >= span.0 && start < span.1) {
+                continue;
+            }
+            containing += 1;
+            let overlap = end.min(span.1) - start;
+            let better = match chosen {
+                None => true,
+                Some((_, o, s)) => overlap > o || (overlap == o && span.0 < s),
+            };
+            if better {
+                chosen = Some(((i, j), overlap, span.0));
+            }
+        }
+    }
+    Placement {
+        chosen: chosen.map(|(at, _, _)| at),
+        containing,
+    }
+}
+
 /// One meeting scored (module docs, "Scoring").
 #[derive(Default)]
 struct MeetingScore {
-    /// The gated reading: every word in every segment its start lies in.
+    /// The gated reading: each word in the one segment [`place_word`] gives it, words in no
+    /// segment as insertions, the speakers' words outside every segment as deletions.
     score: Score,
-    /// Each word scored once.
-    single: WerCounts,
-    /// The speakers' words outside every segment (deletions in both readings).
+    /// Not chosen: every word in every segment its start lies in, words in no segment
+    /// unscored (the T10.6c reading).
+    every_placement: WerCounts,
+    /// Not chosen: each word once, words in no segment unscored.
+    unsegmented_unscored: WerCounts,
+    /// The speakers' words outside every segment (deletions in every reading).
     outside: WerCounts,
-    /// Hypothesis words starting outside every segment.
-    unscored: usize,
-    /// Hypothesis words placed in two or more segments.
-    double_scored: usize,
-    /// Placements beyond the first, summed over those words.
+    /// Hypothesis words scored in exactly one segment.
+    placed: usize,
+    /// Hypothesis words starting in no segment (insertions in the gated reading).
+    unsegmented: usize,
+    /// Hypothesis words whose start lies in two or more segments (each scored once).
+    multi_segment: usize,
+    /// Segments holding a word's start that were not given it, summed over those words.
     extra_placements: usize,
 }
 
@@ -154,64 +209,54 @@ struct MeetingScore {
 /// recording).
 fn score_meeting(speakers: &[&refs::AmiHeadset], words: &[Word]) -> MeetingScore {
     let mut out = MeetingScore::default();
-    // (speaker, segment) of each word's placements, and its single placement.
-    let mut single_hyps: Vec<Vec<Vec<Word>>> = speakers
+    let spans: Vec<&[(f64, f64)]> = speakers.iter().map(|h| h.plan.spans.as_slice()).collect();
+    let mut hyps: Vec<Vec<Vec<Word>>> = speakers
         .iter()
         .map(|h| vec![Vec::new(); h.plan.spans.len()])
         .collect();
     for w in words {
-        let mut places = Vec::new();
-        for (i, h) in speakers.iter().enumerate() {
-            for (j, &span) in h.plan.spans.iter().enumerate() {
-                if starts_in(w, span) {
-                    places.push((i, j, span.0));
-                }
+        let p = place_word(w, &spans);
+        match p.chosen {
+            None => out.unsegmented += 1,
+            Some((i, j)) => {
+                out.placed += 1;
+                hyps[i][j].push(w.clone());
             }
         }
-        match places.len() {
-            0 => out.unscored += 1,
-            n => {
-                if n > 1 {
-                    out.double_scored += 1;
-                    out.extra_placements += n - 1;
-                }
-                // The containing segment that started last; ties to the earlier speaker.
-                let mut best = places[0];
-                for &p in &places[1..] {
-                    if p.2 > best.2 {
-                        best = p;
-                    }
-                }
-                single_hyps[best.0][best.1].push(w.clone());
-            }
+        if p.containing > 1 {
+            out.multi_segment += 1;
+            out.extra_placements += p.containing - 1;
         }
     }
+    // Each hypothesis word is counted exactly once: in one segment or as an insertion.
+    assert_eq!(out.placed + out.unsegmented, words.len());
     for (i, h) in speakers.iter().enumerate() {
-        let hyps: Vec<String> = h
+        let once: Vec<String> = hyps[i].iter().map(|ws| refs::hypothesis_text(ws)).collect();
+        let once = h.score(&once).unwrap_or_else(|e| fail(e));
+        for (&c, r) in once.segments.iter().zip(&h.ranges) {
+            out.score.add(c, r.len(), Duration::ZERO);
+            out.unsegmented_unscored += c;
+        }
+        let every: Vec<String> = h
             .plan
             .spans
             .iter()
             .map(|&span| refs::hypothesis_text(&words_in_span(words, span)))
             .collect();
-        let counts = h.score(&hyps).unwrap_or_else(|e| fail(e));
-        for (&c, r) in counts.segments.iter().zip(&h.ranges) {
-            out.score.add(c, r.len(), Duration::ZERO);
-        }
-        let single: Vec<String> = single_hyps[i]
-            .iter()
-            .map(|ws| refs::hypothesis_text(ws))
-            .collect();
-        let single = h.score(&single).unwrap_or_else(|e| fail(e));
-        for &c in &single.segments {
-            out.single += c;
+        let every = h.score(&every).unwrap_or_else(|e| fail(e));
+        for &c in &every.segments {
+            out.every_placement += c;
         }
         // Speaker words outside every segment: deletions, in their own bucket (as ami.rs).
         if !h.plan.outside.is_empty() {
-            out.score.add(counts.outside, 0, Duration::ZERO);
-            out.single += counts.outside;
-            out.outside += counts.outside;
+            out.score.add(once.outside, 0, Duration::ZERO);
+            out.unsegmented_unscored += once.outside;
+            out.every_placement += every.outside;
+            out.outside += once.outside;
         }
     }
+    // Words in no segment of any speaker: insertions in the gated reading.
+    out.score.counts.insertions += out.unsegmented;
     out
 }
 
@@ -532,9 +577,11 @@ pub fn run(
     let speaker_models = speaker_placement(models);
     let set = refs::load_ami_sdm(fixtures, &refs::AMI_MEETINGS).unwrap_or_else(|e| fail(e));
     let mut score = Score::default();
-    let mut single = WerCounts::default();
+    let mut every_placement = WerCounts::default();
+    let mut unsegmented_unscored = WerCounts::default();
     let mut outside = WerCounts::default();
-    let (mut unscored, mut double_scored, mut extra_placements) = (0usize, 0usize, 0usize);
+    let (mut placed, mut unsegmented) = (0usize, 0usize);
+    let (mut multi_segment, mut extra_placements) = (0usize, 0usize);
     let mut der_results = Vec::new();
     let mut meetings = Vec::new();
     let mut without_speaker = 0usize;
@@ -563,10 +610,12 @@ pub fn run(
         score.counts += s.score.counts;
         score.items += s.score.items;
         score.audio_s += s.score.audio_s;
-        single += s.single;
+        every_placement += s.every_placement;
+        unsegmented_unscored += s.unsegmented_unscored;
         outside += s.outside;
-        unscored += s.unscored;
-        double_scored += s.double_scored;
+        placed += s.placed;
+        unsegmented += s.unsegmented;
+        multi_segment += s.multi_segment;
         extra_placements += s.extra_placements;
         let rttm_path = fixtures.join(format!("ami/rttm/{meeting}.rttm"));
         let rttm_text = std::fs::read(&rttm_path)
@@ -581,8 +630,9 @@ pub fn run(
         report["score"] = counts_json(s.score.counts);
         report["outside_segments"] = counts_json(s.outside);
         report["hypothesis_words"] = json!(ran.words.len());
-        report["unscored_words"] = json!(s.unscored);
-        report["double_scored_words"] = json!(s.double_scored);
+        report["placed_words"] = json!(s.placed);
+        report["unsegmented_words"] = json!(s.unsegmented);
+        report["multi_segment_words"] = json!(s.multi_segment);
         report["extra_placements"] = json!(s.extra_placements);
         report["der"] = der_json(&r);
         report["lines_without_speaker"] = json!(without);
@@ -639,15 +689,16 @@ pub fn run(
             "model": model,
             "score": counts_json(gated),
             "outside_segments": counts_json(outside),
-            "unscored_words": unscored,
-            "double_scored_words": double_scored,
+            "hypothesis_words": placed + unsegmented,
+            "placed_words": placed,
+            "unsegmented_words": unsegmented,
+            "multi_segment_words": multi_segment,
             "extra_placements": extra_placements,
             "alternatives": {
-                "note": "informational readings, never the gated value",
-                "unscored_as_insertions": counts_json(with_insertions(gated, unscored)),
-                "each_word_once": counts_json(single),
-                "each_word_once_unscored_as_insertions":
-                    counts_json(with_insertions(single, unscored)),
+                "note": "informational readings the owner did not choose, never the gated value",
+                "every_placement_unsegmented_unscored": counts_json(every_placement),
+                "every_placement": counts_json(with_insertions(every_placement, unsegmented)),
+                "unsegmented_unscored": counts_json(unsegmented_unscored),
             },
         }],
         "informational": [{
@@ -819,12 +870,28 @@ mod tests {
             .collect()
     }
 
+    fn timed(text: &str, start_ms: u64, end_ms: u64) -> Word {
+        Word {
+            end: MeetingTime::from_millis(end_ms),
+            ..named(text, start_ms)
+        }
+    }
+
+    fn sdin(c: WerCounts) -> (usize, usize, usize, usize) {
+        (c.ref_words, c.substitutions, c.deletions, c.insertions)
+    }
+
+    fn gated(s: &MeetingScore) -> (usize, usize, usize, usize) {
+        sdin(s.score.counts)
+    }
+
     #[test]
-    fn m2_prod_in_person_scoring_counts_overlaps_unscored_and_outside_words() {
+    fn m2_prod_in_person_scoring_counts_unsegmented_words_as_insertions_and_each_word_once() {
         let set = speakers();
         let refs: Vec<&refs::AmiHeadset> = set.iter().collect();
-        // Every reference word recognised, "beta" at 1.6 s lies in A's and B's segments, and
-        // one word starts outside every segment (5.0 s).
+        // Every reference word recognised; "beta" (1.6-1.7 s) starts in A's and B's segments
+        // and overlaps both by 0.1 s, so it goes to A's (started earlier), where it is A's
+        // reference; one word starts in no segment (5.0 s).
         let words = [
             named("alpha", 1_100),
             named("beta", 1_600),
@@ -833,27 +900,106 @@ mod tests {
             named("stray", 5_000),
         ];
         let s = score_meeting(&refs, &words);
-        assert_eq!(s.unscored, 1);
-        assert_eq!(s.double_scored, 1);
-        assert_eq!(s.extra_placements, 1);
+        assert_eq!((s.placed, s.unsegmented), (4, 1));
+        assert_eq!(s.placed + s.unsegmented, words.len());
+        assert_eq!((s.multi_segment, s.extra_placements), (1, 1));
         // A's word outside its segments is a deletion in its own bucket.
-        assert_eq!(s.outside.ref_words, 1);
-        assert_eq!(s.outside.deletions, 1);
-        // Gated: "beta" is also an insertion in B's segment. 5 reference words (4 in
-        // segments + 1 outside), errors: 1 deletion (gap) + 1 insertion (beta in B).
-        let g = s.score.counts;
+        assert_eq!(sdin(s.outside), (1, 0, 1, 0));
+        // Gated: 5 reference words (4 in segments + 1 outside); errors: the outside deletion
+        // and the word in no segment as an insertion.
+        assert_eq!(gated(&s), (5, 0, 1, 1));
+        // Not chosen: each word once with the word in no segment unscored.
+        assert_eq!(sdin(s.unsegmented_unscored), (5, 0, 1, 0));
+        // Not chosen (T10.6c): "beta" is also an insertion in B's segment, "stray" unscored.
+        assert_eq!(sdin(s.every_placement), (5, 0, 1, 1));
+        // Negative control: the old double count, with the word in no segment as an insertion
+        // as the owner chose, differs from the gated reading by the second placement of "beta".
         assert_eq!(
-            (g.ref_words, g.substitutions, g.deletions, g.insertions),
-            (5, 0, 1, 1)
+            sdin(with_insertions(s.every_placement, s.unsegmented)),
+            (5, 0, 1, 2)
         );
-        // Each word once: "beta" goes to B's segment (it started last, 1.5 > 1.0), so A loses
-        // it (a deletion) and B gains it (an insertion).
-        let o = s.single;
+    }
+
+    // Two invented speakers whose segments overlap from 2.0 to 2.6 s: P's 1.0-2.6, Q's 2.0-3.5.
+    const P_WORDS: &str = r#"<nite:root>
+   <w nite:id="p1" starttime="1.2" endtime="1.4">orange</w>
+</nite:root>"#;
+    const P_SEGMENTS: &str = r#"<nite:root>
+   <segment nite:id="ps1" channel="1" transcriber_start="1.0" transcriber_end="2.6"></segment>
+</nite:root>"#;
+    const Q_WORDS: &str = r#"<nite:root>
+   <w nite:id="q1" starttime="2.3" endtime="2.9">violet</w>
+</nite:root>"#;
+    const Q_SEGMENTS: &str = r#"<nite:root>
+   <segment nite:id="qs1" channel="2" transcriber_start="2.0" transcriber_end="3.5"></segment>
+</nite:root>"#;
+
+    fn headset(n: u8, name: &str, words: &str, segments: &str) -> refs::AmiHeadset {
+        let audio: Arc<[f32]> = vec![0.0; 16_000 * 6].into();
+        refs::AmiHeadset::new(
+            "IS1009a",
+            (n, name),
+            (0.0, 6.0),
+            words,
+            segments,
+            (refs::AmiMic::Sdm, audio),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn m2_prod_in_person_a_word_in_two_segments_is_scored_once_in_the_larger_overlap() {
+        let p = headset(1, "P", P_WORDS, P_SEGMENTS);
+        let q = headset(2, "Q", Q_WORDS, Q_SEGMENTS);
+        // "violet" (2.3-2.9 s) starts in both segments; it overlaps P's by 0.3 s and Q's by
+        // 0.6 s, so it is scored in Q's only.
+        let words = [timed("orange", 1_200, 1_400), timed("violet", 2_300, 2_900)];
+        let s = score_meeting(&[&p, &q], &words);
+        assert_eq!((s.placed, s.unsegmented), (2, 0));
+        assert_eq!((s.multi_segment, s.extra_placements), (1, 1));
+        assert_eq!(gated(&s), (2, 0, 0, 0));
+        // Negative control: the old double count gives P's segment an insertion as well.
+        assert_eq!(sdin(s.every_placement), (2, 0, 0, 1));
+        assert_ne!(gated(&s), sdin(s.every_placement));
+        // The same word, shorter (2.3-2.5 s), overlaps both by 0.2 s: the tie goes to P's
+        // segment (started earlier), so P has an insertion and Q's reference word is a
+        // deletion, as normal; it is still scored once.
+        let words = [timed("orange", 1_200, 1_400), timed("violet", 2_300, 2_500)];
+        let s = score_meeting(&[&p, &q], &words);
+        assert_eq!(gated(&s), (2, 0, 1, 1));
+        assert_eq!(sdin(s.every_placement), (2, 0, 0, 1));
+    }
+
+    #[test]
+    fn m2_prod_in_person_placement_rule_and_tie_break() {
+        let a: &[(f64, f64)] = &[(1.0, 2.0), (3.0, 3.5)];
+        let b: &[(f64, f64)] = &[(1.5, 2.6)];
+        let c: &[(f64, f64)] = &[(1.0, 2.0)];
+        // In no segment: no placement.
+        let none = place_word(&timed("x", 2_700, 2_800), &[a, b]);
+        assert_eq!((none.chosen, none.containing), (None, 0));
+        // The start decides membership: a word starting just before a segment is not in it.
+        let before = place_word(&timed("x", 2_950, 3_200), &[a, b]);
+        assert_eq!((before.chosen, before.containing), (None, 0));
+        // One segment.
+        let one = place_word(&timed("x", 3_100, 3_200), &[a, b]);
+        assert_eq!((one.chosen, one.containing), (Some((0, 1)), 1));
+        // Two segments, larger overlap wins: 1.8-2.4 overlaps A's by 0.2 s and B's by 0.6 s.
+        let larger = place_word(&timed("x", 1_800, 2_400), &[a, b]);
+        assert_eq!((larger.chosen, larger.containing), (Some((1, 0)), 2));
+        // Equal overlaps: the segment that started earlier, whatever the load order.
+        let tie = timed("x", 1_600, 1_700);
+        assert_eq!(place_word(&tie, &[a, b]).chosen, Some((0, 0)));
+        assert_eq!(place_word(&tie, &[b, a]).chosen, Some((1, 0)));
+        // A word with no duration overlaps every segment by 0: the same tie-break.
         assert_eq!(
-            (o.ref_words, o.substitutions, o.deletions, o.insertions),
-            (5, 0, 2, 1)
+            place_word(&timed("x", 1_600, 1_600), &[b, a]).chosen,
+            Some((1, 0))
         );
-        assert_eq!(with_insertions(g, s.unscored).insertions, 2);
+        // Equal overlaps and equal starts: the earlier speaker in load order.
+        assert_eq!(place_word(&tie, &[a, c]).chosen, Some((0, 0)));
+        assert_eq!(place_word(&tie, &[c, a]).chosen, Some((0, 0)));
+        assert_eq!(place_word(&tie, &[c, a]).containing, 2);
     }
 
     #[test]
@@ -869,7 +1015,7 @@ mod tests {
         assert_eq!(s.score.counts.errors(), 0);
     }
 
-    // A third invented speaker whose one segment starts exactly when A's first does.
+    // A third invented speaker whose one segment starts and ends exactly when A's first does.
     const C_WORDS: &str = r#"<nite:root>
    <w nite:id="c1" starttime="4.0" endtime="4.2">epsilon</w>
 </nite:root>"#;
@@ -878,29 +1024,23 @@ mod tests {
 </nite:root>"#;
 
     #[test]
-    fn m2_prod_in_person_each_word_once_breaks_equal_starts_by_load_order() {
-        let audio: Arc<[f32]> = vec![0.0; 16_000 * 6].into();
+    fn m2_prod_in_person_equal_segments_go_to_the_earlier_speaker_in_load_order() {
         let a = speakers().remove(0);
-        let c = refs::AmiHeadset::new(
-            "IS1009a",
-            (3, "C"),
-            (0.0, 6.0),
-            C_WORDS,
-            C_SEGMENTS,
-            (refs::AmiMic::Sdm, audio),
-        )
-        .unwrap();
-        assert_eq!(a.plan.spans[0].0, c.plan.spans[0].0, "equal starts");
+        let c = headset(3, "C", C_WORDS, C_SEGMENTS);
+        assert_eq!(a.plan.spans[0], c.plan.spans[0], "equal segments");
         let words = [named("alpha", 1_100), named("beta", 1_600)];
         // A loaded first: both words go to A's segment, where they are its reference.
         let first = score_meeting(&[&a, &c], &words);
-        assert_eq!(first.single.insertions, 0);
-        assert_eq!(first.double_scored, 2);
+        assert_eq!(first.score.counts.insertions, 0);
+        assert_eq!(first.multi_segment, 2);
         // C loaded first: both go to C's empty segment (insertions) and A loses them.
         let second = score_meeting(&[&c, &a], &words);
-        assert_eq!(second.single.insertions, 2);
-        assert_eq!(second.single.deletions, first.single.deletions + 2);
-        // The gated reading does not depend on the order.
-        assert_eq!(first.score.counts, second.score.counts);
+        assert_eq!(second.score.counts.insertions, 2);
+        assert_eq!(
+            second.score.counts.deletions,
+            first.score.counts.deletions + 2
+        );
+        // The every-placement reading does not depend on the order.
+        assert_eq!(first.every_placement, second.every_placement);
     }
 }

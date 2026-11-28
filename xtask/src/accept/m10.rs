@@ -1,19 +1,19 @@
-//! `accept m10` (T10.6c harness; T10.6a decides the model): `asr.wer_ami_sdm` (PLAN.md 4.2,
+//! `accept m10` (T10.6c harness, T10.6a model and scoring): `asr.wer_ami_sdm` (PLAN.md 4.2,
 //! M10) measured through the in-person pipeline of T10.4b on the AMI single distant
 //! microphone, by `m2_prod --in-person` of earshot-runtime (built first, then the executable
 //! spawned under the deadline, never `cargo run`), and the SDM DER of that pipeline as an
 //! informational Check (the only `dia.der_ami_sdm` row is M3's; an m10 row is the owner's
 //! decision; this one comes from the stored transcript lines and is not comparable with it).
 //!
-//! The model comes only from [`M10_MODEL`]. Until T10.6a sets it the runner refuses to
-//! measure ([`MODEL_UNDECIDED`]); it never chooses a model itself. The row's metric text names
-//! whisper small.en q5, which PLAN D22 keeps out of every threshold (manifest set `choice`), so
-//! the owner decides between that model with a D22 exception and the in-person CPU default.
+//! The model comes only from [`M10_MODEL`]: Parakeet TDT 0.6B v2 on the CPU, a PLAN D22
+//! default (the owner, 2026-11-29). The runner never chooses a model itself.
 //!
-//! What the gated WER leaves out (words outside every oracle segment, words placed in two
-//! speakers' segments) and the alternative readings beside it reach the committed summary as
-//! Checks, because a measurement's detail does not. The owner decides the scoring definition;
-//! the alternatives never replace the gated value.
+//! Scoring (the owner, 2026-11-29; `m2_prod`'s `in_person.rs` docs): each hypothesis word is
+//! counted once, a word in two overlapping oracle segments in the one it overlaps most (ties
+//! to the segment that started earlier, then to the earlier speaker in load order), and a word
+//! in no segment as an insertion. How the words were placed and the readings the owner did not
+//! choose reach the committed summary as Checks, because a measurement's detail does not; the
+//! alternatives never replace the gated value.
 //!
 //! The row says CPU: `--backend` may only be `cpu` (or absent). The thresholds are read from
 //! `acceptance/thresholds.toml` by the framework, never here.
@@ -28,17 +28,15 @@ use super::{Check, Ctx, Measurement, RunOutput};
 use crate::ci::cargo_command;
 use crate::proc::run_with_timeout;
 
-/// The transcription model `asr.wer_ami_sdm` measures: the one place it is named. `None`
-/// until T10.6a sets it, once the owner decides between whisper small.en q5_1 (the row's
-/// text, which needs a PLAN D22 exception) and the in-person CPU default; while `None`,
-/// `accept m10` refuses to measure ([`MODEL_UNDECIDED`]).
-pub const M10_MODEL: Option<&str> = None;
+/// The transcription model `asr.wer_ami_sdm` measures: the one place it is named. Parakeet
+/// TDT 0.6B v2 (its `backends::PARAKEET_MODELS` / manifest name), the first rung of the CPU
+/// English ladder (PLAN D22), set by T10.6a on the owner's decision of 2026-11-29. Were it
+/// ever `None`, `accept m10` would refuse to measure ([`MODEL_UNDECIDED`]).
+pub const M10_MODEL: Option<&str> = Some("parakeet-tdt-0.6b-v2");
 
 /// The refusal while [`M10_MODEL`] is not set.
-pub const MODEL_UNDECIDED: &str = "accept m10: model not decided (T10.6a): asr.wer_ami_sdm \
-     names whisper small.en q5, which PLAN D22 keeps out of every threshold; the owner decides \
-     between it (with a D22 exception) and the in-person CPU default, and T10.6a sets \
-     xtask/src/accept/m10.rs M10_MODEL";
+pub const MODEL_UNDECIDED: &str = "accept m10: no model set: asr.wer_ami_sdm measures the model \
+     named in xtask/src/accept/m10.rs M10_MODEL (the owner's decision, PLAN.md section 7)";
 
 /// The PLAN.md 4.2 id of milestone m10.
 pub const WER_ID: &str = "asr.wer_ami_sdm";
@@ -270,25 +268,31 @@ fn only_entry<'a>(json: &'a Value, list: &str, id: &str, model: &str) -> Result<
     Ok(entry)
 }
 
-/// The WER scoring Check (counts only, never text): per meeting and in total, the gated WER
-/// with S/D/I, the speakers' words outside every segment, hypothesis words, unscored words,
-/// words scored in two speakers' segments and the final pass's warnings by kind.
+/// What the scoring rule says, at the head of the scoring Check.
+pub const SCORING_RULE: &str = "each hypothesis word counted once: a word in two or more \
+     overlapping segments in the one it overlaps most (ties to the segment that started \
+     earlier, then the earlier speaker), a word in no segment as an insertion";
+
+/// The WER scoring Check (counts only, never text): the rule, then per meeting and in total
+/// the gated WER with S/D/I, the speakers' words outside every segment, hypothesis words and
+/// how they were placed, and per meeting the final pass's warnings by kind.
 fn scoring_check(json: &Value, wer: &Value) -> Result<Check> {
-    let mut parts = Vec::new();
+    let mut parts = vec![SCORING_RULE.to_owned()];
     for m in meetings(json)? {
         let name = name_of(m)?;
         let what = format!("meeting {name}");
         let outside = &m["outside_segments"];
         parts.push(format!(
-            "{name}: WER {}; outside segments {} words ({} deletions); {} hypothesis words; \
-             {} unscored; {} scored in two or more speakers' segments ({} extra placements); \
-             post warnings {} ({})",
+            "{name}: WER {}; outside segments {} words ({} deletions); {} hypothesis words: \
+             {} in one segment, {} in no segment (insertions); {} in two or more segments, \
+             scored once ({} segments not given them); post warnings {} ({})",
             counts(&m["score"], &what)?,
             uint(outside, "ref_words", &what)?,
             uint(outside, "deletions", &what)?,
             uint(m, "hypothesis_words", &what)?,
-            uint(m, "unscored_words", &what)?,
-            uint(m, "double_scored_words", &what)?,
+            uint(m, "placed_words", &what)?,
+            uint(m, "unsegmented_words", &what)?,
+            uint(m, "multi_segment_words", &what)?,
             uint(m, "extra_placements", &what)?,
             uint(&m["post_warnings"], "count", &what)?,
             kinds(&m["post_warnings"]["kinds"], &what)?,
@@ -296,18 +300,22 @@ fn scoring_check(json: &Value, wer: &Value) -> Result<Check> {
     }
     let outside = &wer["outside_segments"];
     parts.push(format!(
-        "total: WER {}; outside segments {} words; {} unscored; {} scored in two or more \
-         speakers' segments ({} extra placements)",
+        "total: WER {}; outside segments {} words; {} hypothesis words: {} in one segment, {} \
+         in no segment (insertions); {} in two or more segments, scored once ({} segments not \
+         given them)",
         counts(&wer["score"], WER_ID)?,
         uint(outside, "ref_words", WER_ID)?,
-        uint(wer, "unscored_words", WER_ID)?,
-        uint(wer, "double_scored_words", WER_ID)?,
+        uint(wer, "hypothesis_words", WER_ID)?,
+        uint(wer, "placed_words", WER_ID)?,
+        uint(wer, "unsegmented_words", WER_ID)?,
+        uint(wer, "multi_segment_words", WER_ID)?,
         uint(wer, "extra_placements", WER_ID)?,
     ));
     Ok(Check::new(SCORING_CHECK, true, parts.join("; ")))
 }
 
-/// The alternative readings beside the gated value (informational, always passes).
+/// The readings the owner did not choose, beside the gated value (informational, always
+/// passes).
 fn alternatives_check(wer: &Value, gated: f64) -> Result<Check> {
     let alt = &wer["alternatives"];
     let what = format!("{WER_ID} alternatives");
@@ -315,11 +323,13 @@ fn alternatives_check(wer: &Value, gated: f64) -> Result<Check> {
         ALTERNATIVES_CHECK,
         true,
         format!(
-            "informational, never the gated value ({gated:.2}%): unscored words as insertions \
-             {}; each word scored once {}; each word once with unscored words as insertions {}",
-            counts(&alt["unscored_as_insertions"], &what)?,
-            counts(&alt["each_word_once"], &what)?,
-            counts(&alt["each_word_once_unscored_as_insertions"], &what)?,
+            "informational readings not chosen, never the gated value ({gated:.2}%): every \
+             word in every segment its start lies in, words in no segment unscored (T10.6c) \
+             {}; every placement, words in no segment as insertions {}; each word once, words \
+             in no segment unscored {}",
+            counts(&alt["every_placement_unsegmented_unscored"], &what)?,
+            counts(&alt["every_placement"], &what)?,
+            counts(&alt["unsegmented_unscored"], &what)?,
         ),
     ))
 }
@@ -363,9 +373,77 @@ fn wer_of([s, d, i, n]: [u64; 4], what: &str) -> Result<f64> {
     Ok(100.0 * (s + d + i) as f64 / n as f64)
 }
 
+/// The per-meeting word counts whose totals must be the meetings' sums.
+const WORD_KEYS: [&str; 5] = [
+    "hypothesis_words",
+    "placed_words",
+    "unsegmented_words",
+    "multi_segment_words",
+    "extra_placements",
+];
+
+/// Each hypothesis word counted exactly once: `hypothesis_words` is the words scored in one
+/// segment plus the words in no segment.
+fn check_each_word_once(v: &Value, what: &str) -> Result<()> {
+    let hyp = uint(v, "hypothesis_words", what)?;
+    let placed = uint(v, "placed_words", what)?;
+    let unsegmented = uint(v, "unsegmented_words", what)?;
+    if placed + unsegmented != hyp {
+        bail!(
+            "m2_prod --in-person: {what} has {hyp} hypothesis words, but {placed} in one \
+             segment and {unsegmented} in no segment"
+        );
+    }
+    Ok(())
+}
+
+/// The readings not chosen agree with the gated counts: each word once with words in no
+/// segment unscored is the gated reading less those insertions; every placement differs from
+/// its unscored form by the same insertions; every reading scores the same reference words;
+/// each WER matches its own counts.
+fn check_alternatives(wer: &Value, gated: [u64; 4]) -> Result<()> {
+    let alt = &wer["alternatives"];
+    let what = format!("{WER_ID} alternatives");
+    let unsegmented = uint(wer, "unsegmented_words", WER_ID)?;
+    let once = sdin(&alt["unsegmented_unscored"], &what)?;
+    let every = sdin(&alt["every_placement"], &what)?;
+    let every_unscored = sdin(&alt["every_placement_unsegmented_unscored"], &what)?;
+    let plus = |[s, d, i, n]: [u64; 4]| [s, d, i + unsegmented, n];
+    if plus(once) != gated {
+        bail!(
+            "m2_prod --in-person: {what}: each word once {once:?} plus {unsegmented} \
+             insertions is not the gated {gated:?}"
+        );
+    }
+    if plus(every_unscored) != every {
+        bail!(
+            "m2_prod --in-person: {what}: every placement {every:?} is not {every_unscored:?} \
+             plus {unsegmented} insertions"
+        );
+    }
+    if every[3] != gated[3] {
+        bail!("m2_prod --in-person: {what}: every placement scores other reference words");
+    }
+    for key in [
+        "unsegmented_unscored",
+        "every_placement",
+        "every_placement_unsegmented_unscored",
+    ] {
+        let c = sdin(&alt[key], &what)?;
+        let own = wer_of(c, &what)?;
+        if (own - num(&alt[key], "wer_percent", &what)?).abs() > RECOMPUTE_EPSILON {
+            bail!("m2_prod --in-person: {what} {key} WER does not match its counts");
+        }
+    }
+    Ok(())
+}
+
 /// The gated value is recomputed from the total counts, the total equals the sum of the
-/// meetings' counts, each meeting's WER matches its own counts, and the meetings are exactly
-/// the pinned SDM set (`refs::AMI_MEETINGS`, in order). Any mismatch fails.
+/// meetings' counts, each meeting's WER matches its own counts, each hypothesis word is counted
+/// exactly once (per meeting and in total), the word counts and outside words total the
+/// meetings' sums, the readings not chosen agree with the gated counts
+/// ([`check_alternatives`]), and the meetings are exactly the pinned SDM set
+/// (`refs::AMI_MEETINGS`, in order). Any mismatch fails.
 fn check_totals(json: &Value, wer: &Value, value: f64) -> Result<()> {
     let list = meetings(json)?;
     let names = list.iter().map(name_of).collect::<Result<Vec<_>>>()?;
@@ -381,13 +459,8 @@ fn check_totals(json: &Value, wer: &Value, value: f64) -> Result<()> {
         bail!("m2_prod --in-person: {WER_ID} is {value}, but its counts give {recomputed}");
     }
     let mut sum = [0u64; 4];
-    let mut extra_sums = [0u64; 4];
-    let extra_keys = [
-        "unscored_words",
-        "double_scored_words",
-        "extra_placements",
-        "outside_ref_words",
-    ];
+    let mut word_sums = [0u64; WORD_KEYS.len()];
+    let mut outside_sum = 0u64;
     for m in list {
         let what = format!("meeting {}", name_of(m)?);
         let c = sdin(&m["score"], &what)?;
@@ -398,31 +471,30 @@ fn check_totals(json: &Value, wer: &Value, value: f64) -> Result<()> {
         for (a, b) in sum.iter_mut().zip(c) {
             *a += b;
         }
-        let values = [
-            uint(m, "unscored_words", &what)?,
-            uint(m, "double_scored_words", &what)?,
-            uint(m, "extra_placements", &what)?,
-            uint(&m["outside_segments"], "ref_words", &what)?,
-        ];
-        for (a, b) in extra_sums.iter_mut().zip(values) {
-            *a += b;
+        check_each_word_once(m, &what)?;
+        for (a, key) in word_sums.iter_mut().zip(WORD_KEYS) {
+            *a += uint(m, key, &what)?;
         }
+        outside_sum += uint(&m["outside_segments"], "ref_words", &what)?;
     }
     if sum != total {
         bail!("m2_prod --in-person: {WER_ID} counts {total:?} are not the meetings' sum {sum:?}");
     }
-    let totals = [
-        uint(wer, "unscored_words", WER_ID)?,
-        uint(wer, "double_scored_words", WER_ID)?,
-        uint(wer, "extra_placements", WER_ID)?,
-        uint(&wer["outside_segments"], "ref_words", WER_ID)?,
-    ];
-    for ((key, t), s) in extra_keys.iter().zip(totals).zip(extra_sums) {
+    check_each_word_once(wer, WER_ID)?;
+    for (key, s) in WORD_KEYS.iter().zip(word_sums) {
+        let t = uint(wer, key, WER_ID)?;
         if t != s {
             bail!("m2_prod --in-person: {WER_ID} {key} {t} is not the meetings' sum {s}");
         }
     }
-    Ok(())
+    let outside = uint(&wer["outside_segments"], "ref_words", WER_ID)?;
+    if outside != outside_sum {
+        bail!(
+            "m2_prod --in-person: {WER_ID} outside ref_words {outside} is not the meetings' \
+             sum {outside_sum}"
+        );
+    }
+    check_alternatives(wer, total)
 }
 
 /// The runtime event kinds of one meeting that are in [`FAILING_RUNTIME_WARNINGS`].
@@ -514,12 +586,12 @@ pub fn evaluate(json: &Value, model: &str) -> Result<RunOutput> {
     check_totals(json, wer, value)?;
     let der = only_entry(json, "informational", DER_ID, model)?;
     let der_value = num(der, "value", DER_ID)?;
-    let unscored = uint(wer, "unscored_words", WER_ID)?;
+    let unsegmented = uint(wer, "unsegmented_words", WER_ID)?;
     let mut m = Measurement::value(WER_ID, value, "%");
     m.backend = Some(BACKEND.into());
     m.detail = Some(format!(
-        "model {model}; {unscored} unscored words outside every oracle segment (see the \
-         {SCORING_CHECK} check)"
+        "model {model}; each word scored once; {unsegmented} words in no oracle segment \
+         counted as insertions (see the {SCORING_CHECK} check)"
     ));
     let der_detail = format!(
         "informational, not a threshold; {DER_SOURCE}: {der_value:.2}% over {:.0} s (missed \
@@ -572,8 +644,9 @@ mod tests {
                 "score": wer_counts(30.0, 10, 10, 10, 100),
                 "outside_segments": {"ref_words": 3, "deletions": 3},
                 "hypothesis_words": 95,
-                "unscored_words": 6,
-                "double_scored_words": 4,
+                "placed_words": 89,
+                "unsegmented_words": 6,
+                "multi_segment_words": 4,
                 "extra_placements": 4,
             })
         };
@@ -590,13 +663,15 @@ mod tests {
                 "id": WER_ID, "value": 30.0, "unit": "%", "backend": "cpu", "model": model,
                 "score": wer_counts(30.0, 20, 20, 20, 200),
                 "outside_segments": {"ref_words": 6, "deletions": 6},
-                "unscored_words": 12,
-                "double_scored_words": 8,
+                "hypothesis_words": 190,
+                "placed_words": 178,
+                "unsegmented_words": 12,
+                "multi_segment_words": 8,
                 "extra_placements": 8,
                 "alternatives": {
-                    "unscored_as_insertions": wer_counts(37.5, 20, 20, 35, 200),
-                    "each_word_once": wer_counts(31.0, 20, 21, 21, 200),
-                    "each_word_once_unscored_as_insertions": wer_counts(37.0, 20, 21, 33, 200),
+                    "every_placement_unsegmented_unscored": wer_counts(27.5, 20, 20, 15, 200),
+                    "every_placement": wer_counts(33.5, 20, 20, 27, 200),
+                    "unsegmented_unscored": wer_counts(24.0, 20, 20, 8, 200),
                 },
             }],
             "informational": [{
@@ -620,9 +695,25 @@ mod tests {
     }
 
     #[test]
-    fn m10_runner_refuses_while_the_model_is_not_decided() {
+    fn m10_measures_parakeet_tdt_0_6b_v2_the_first_rung_of_the_cpu_english_ladder() {
+        // The owner's decision (2026-11-29): a PLAN D22 default, so it is the CPU English
+        // ladder's first model in the manifest.
+        assert_eq!(M10_MODEL, Some("parakeet-tdt-0.6b-v2"));
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let manifest =
+            crate::manifest::Manifest::load(&crate::models::manifest_path(root)).unwrap();
+        let ladder = manifest
+            .ladders
+            .iter()
+            .find(|l| l.backend == "cpu" && l.scope == "english")
+            .unwrap();
+        assert_eq!(ladder.models.first().map(String::as_str), M10_MODEL);
+    }
+
+    #[test]
+    fn m10_runner_refuses_while_no_model_is_set() {
         let e = model_to_measure(None).unwrap_err().to_string();
-        assert!(e.contains("model not decided (T10.6a)"), "{e}");
+        assert!(e.contains("no model set"), "{e}");
         assert_eq!(model_to_measure(Some("a-model")).unwrap(), "a-model");
         // The whole runner refuses before building or reading anything: the root does not exist.
         let missing = Path::new("this-folder-does-not-exist-m10");
@@ -729,15 +820,15 @@ mod tests {
         let out = evaluate(&sample("a-model"), "a-model").unwrap();
         let scoring = check(&out, SCORING_CHECK);
         let d = scoring.detail.as_deref().unwrap();
+        assert!(d.starts_with(SCORING_RULE), "{d}");
         for want in [
             "IS1009a: WER 30.00% (S 10, D 10, I 10, N 100)",
             "outside segments 3 words (3 deletions)",
-            "95 hypothesis words",
-            "6 unscored",
-            "4 scored in two or more speakers' segments (4 extra placements)",
+            "95 hypothesis words: 89 in one segment, 6 in no segment (insertions)",
+            "4 in two or more segments, scored once (4 segments not given them)",
             "post warnings 2 (RepetitionDropped 2)",
             "total: WER 30.00% (S 20, D 20, I 20, N 200)",
-            "12 unscored",
+            "190 hypothesis words: 178 in one segment, 12 in no segment (insertions)",
         ] {
             assert!(d.contains(want), "{want} missing from {d}");
         }
@@ -745,10 +836,14 @@ mod tests {
         assert!(alt.pass);
         let d = alt.detail.as_deref().unwrap();
         assert!(
-            d.starts_with("informational, never the gated value (30.00%)"),
+            d.starts_with("informational readings not chosen, never the gated value (30.00%)"),
             "{d}"
         );
-        for want in ["37.50%", "31.00%", "37.00%"] {
+        for want in [
+            "(T10.6c) 27.50% (S 20, D 20, I 15, N 200)",
+            "as insertions 33.50%",
+            "unscored 24.00%",
+        ] {
             assert!(d.contains(want), "{want} missing from {d}");
         }
         // The gated measurement is the gated value, never an alternative.
@@ -764,8 +859,8 @@ mod tests {
             out.checks.clone(),
         );
         let short = serde_json::to_string(&super::super::summary(&report)).unwrap();
-        assert!(short.contains("6 unscored"), "{short}");
-        assert!(short.contains("37.50%"), "{short}");
+        assert!(short.contains("6 in no segment (insertions)"), "{short}");
+        assert!(short.contains("33.50%"), "{short}");
     }
 
     #[test]
@@ -773,8 +868,10 @@ mod tests {
         let good = sample("a-model");
         assert!(evaluate(&good, "a-model").is_ok());
         for key in [
-            "unscored_words",
-            "double_scored_words",
+            "hypothesis_words",
+            "placed_words",
+            "unsegmented_words",
+            "multi_segment_words",
             "extra_placements",
             "score",
             "outside_segments",
@@ -788,8 +885,9 @@ mod tests {
             "score",
             "outside_segments",
             "hypothesis_words",
-            "unscored_words",
-            "double_scored_words",
+            "placed_words",
+            "unsegmented_words",
+            "multi_segment_words",
             "extra_placements",
             "post_warnings",
             "runtime_events",
@@ -803,12 +901,21 @@ mod tests {
             j["meetings"][1].as_object_mut().unwrap().remove(key);
             assert!(evaluate(&j, "a-model").is_err(), "meeting without {key}");
         }
-        let mut j = good.clone();
-        j["metrics"][0]["alternatives"]
-            .as_object_mut()
-            .unwrap()
-            .remove("each_word_once");
-        assert!(evaluate(&j, "a-model").is_err());
+        for key in [
+            "every_placement_unsegmented_unscored",
+            "every_placement",
+            "unsegmented_unscored",
+        ] {
+            let mut j = good.clone();
+            j["metrics"][0]["alternatives"]
+                .as_object_mut()
+                .unwrap()
+                .remove(key);
+            assert!(
+                evaluate(&j, "a-model").is_err(),
+                "alternatives without {key}"
+            );
+        }
         let mut j = good.clone();
         j.as_object_mut().unwrap().remove("speaker_models");
         assert!(evaluate(&j, "a-model").is_err());
@@ -907,10 +1014,56 @@ mod tests {
         assert!(fails(
             &|j| j["meetings"][1]["score"]["wer_percent"] = json!(29.0)
         ));
-        // A total of reported words that is not the meetings' sum.
-        for key in ["unscored_words", "double_scored_words", "extra_placements"] {
+        // A total of reported words that is not the meetings' sum (kept consistent with
+        // itself where a key takes part in the each-word-once rule).
+        for key in ["multi_segment_words", "extra_placements"] {
             assert!(fails(&|j| j["metrics"][0][key] = json!(99)), "{key}");
         }
+        assert!(fails(&|j| {
+            j["metrics"][0]["hypothesis_words"] = json!(191);
+            j["metrics"][0]["placed_words"] = json!(179);
+        }));
+    }
+
+    #[test]
+    fn m10_evaluate_counts_each_hypothesis_word_exactly_once() {
+        let good = sample("a-model");
+        let fails = |f: &dyn Fn(&mut Value)| {
+            let mut j = good.clone();
+            f(&mut j);
+            evaluate(&j, "a-model").is_err()
+        };
+        // A meeting whose words in one segment and in no segment do not make up its words.
+        assert!(fails(&|j| j["meetings"][0]["placed_words"] = json!(90)));
+        assert!(fails(&|j| j["meetings"][1]["hypothesis_words"] = json!(94)));
+        // The same in total, with the meetings' sums still matching each key.
+        assert!(fails(&|j| {
+            for m in j["meetings"].as_array_mut().unwrap() {
+                m["placed_words"] = json!(90);
+            }
+            j["metrics"][0]["placed_words"] = json!(180);
+        }));
+        // A word in no segment that the gated counts do not hold as an insertion: each word
+        // once with them unscored must be the gated reading less exactly those insertions.
+        assert!(fails(&|j| {
+            j["metrics"][0]["alternatives"]["unsegmented_unscored"] =
+                wer_counts(30.0, 20, 20, 20, 200);
+        }));
+        // Every placement must differ from its unscored form by the same insertions.
+        assert!(fails(&|j| {
+            j["metrics"][0]["alternatives"]["every_placement"] = wer_counts(32.5, 20, 20, 25, 200);
+        }));
+        // Every reading scores the same reference words.
+        assert!(fails(&|j| {
+            j["metrics"][0]["alternatives"]["every_placement_unsegmented_unscored"] =
+                wer_counts(100.0 * 55.0 / 210.0, 20, 20, 15, 210);
+            j["metrics"][0]["alternatives"]["every_placement"] =
+                wer_counts(100.0 * 67.0 / 210.0, 20, 20, 27, 210);
+        }));
+        // An alternative whose WER is not its counts'.
+        assert!(fails(&|j| {
+            j["metrics"][0]["alternatives"]["unsegmented_unscored"]["wer_percent"] = json!(25.0);
+        }));
         assert!(fails(
             &|j| j["metrics"][0]["outside_segments"]["ref_words"] = json!(7)
         ));
