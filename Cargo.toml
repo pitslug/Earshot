@@ -15,6 +15,7 @@ members = [
     "crates/earshot-sync-server",
     "crates/earshot-worker",
     "crates/earshot-capture-wasapi",
+    "crates/earshot-capture-android",
     "crates/earshot-hardware",
     "crates/earshot-runtime",
     "crates/earshot-views",

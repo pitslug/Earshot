@@ -16,6 +16,10 @@ use earshot_views::{DamageReport, DamageScope, MeetingListView, ViewError};
 use serde::Serialize;
 use tauri::{Manager, State};
 
+/// The microphone foreground service's plugin (T10.3).
+#[cfg(target_os = "android")]
+pub mod recorder;
+
 /// An IPC failure as the phone's UI sees it: the shape of the desktop's `IpcError` (`kind`,
 /// `message`, `retryable`), so the shared UI reads it the same way. Its messages are coarse
 /// fixed copy chosen here; whether the phone shares the desktop's copy for each runtime error
@@ -327,7 +331,10 @@ fn app_info(app: tauri::AppHandle) -> AppInfo {
 /// Starts the app: the entry point Android calls, and `main` on a desktop build.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let built = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "android")]
+    let builder = builder.plugin(recorder::plugin());
+    let built = builder
         .setup(|app| {
             let slot = Arc::new(StoreSlot::default());
             app.manage(PhoneState {

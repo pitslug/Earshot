@@ -60,6 +60,14 @@ It runs `tauri android build --apk --target aarch64` in `apps/android` (the `@ea
 - **reqwest:** Tauri depends on it on Android and calls it only under `cfg(all(dev, mobile))`, its dev-server proxy. The net guard allows it in `earshot-android`'s Android graph only as a direct dependency of `tauri` (`net_guard::ALLOWED_BENEATH`, D26). Tauri's `dev` cfg means "no `custom-protocol` feature", not the debug profile. So `earshot-android` turns `custom-protocol` on by default, and no build of it compiles the proxy unless default features are turned off for a dev build against the Vite server.
 - **Unsigned:** installing on the phone needs a signing key. That and the app's version (the APK says `1.0` until `tauri.conf.json` gets one) are open.
 
+## Recording (T10.3)
+
+- **Path of the audio:** `CaptureService` (a microphone foreground service in the app module, `gen/android/app/src/main/java/io/github/pitslug/earshot/`) reads 20 ms PCM16 mono chunks at 48 kHz from `AudioRecord` on its own thread and calls `nativeChunk`, a JNI method on the service class. The library is already loaded in the process, so the call lands in `earshot-capture-android`'s `android.rs`, which copies the chunk and queues it for `AndroidSource` (the core `AudioSource`). PCM never crosses Tauri's plugin bridge.
+- **Start and stop:** the Kotlin `RecorderPlugin`, registered by `earshot-android`'s `recorder` module and called only from Rust (no capability names it), asks for the microphone (and notifications on Android 13+), then starts the service with the session id. Nothing calls it yet: T10.4 makes meetings.
+- **Manifest:** `RECORD_AUDIO`, `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_MICROPHONE`, `POST_NOTIFICATIONS`, `WAKE_LOCK`, and the service with `foregroundServiceType="microphone"`. Still no `INTERNET` in release builds.
+- **Release builds:** R8 keeps `CaptureService`'s class name and native methods (`proguard-rules.pro`); the JNI symbols must be in the library's dynamic symbol table (`llvm-readelf --dyn-symbols` on `libearshot_android_lib.so` lists `Java_io_github_pitslug_earshot_CaptureService_nativeChunk` and `_nativeFailed`).
+- **Timestamps** are the monotonic clock: `AudioRecord.getTimestamp(TIMEBASE_MONOTONIC)` or `System.nanoTime()` on the Kotlin side, `CLOCK_MONOTONIC` for the session origin in Rust.
+
 ## Not covered
 
 - llama.cpp (local summaries), the store, the network crate and the runtime were not built for Android. T10.1's scope is the core and the two recogniser engines. Summaries on Android are not in v2's scope.
