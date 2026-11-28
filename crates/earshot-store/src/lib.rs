@@ -10,7 +10,8 @@
 //! - [`Store::delete_meeting`]: deletes a meeting (files before rows, tombstones, export
 //!   records, device-local records the caller names, a truncating checkpoint).
 //! - [`export_note`], [`validate_vault`]: atomic Obsidian export with re-export merge and
-//!   find-by-`earshot_id`.
+//!   find-by-`earshot_id`, reaching the vault only through a [`VaultFs`] ([`StdVaultFs`]
+//!   for the local file system).
 //! - [`encode_versioned`], [`split_version`]: the `version u32 LE | JSON` framing of the
 //!   device-local records.
 
@@ -27,6 +28,7 @@ mod replaced;
 mod repo;
 mod schema;
 mod sync;
+mod vault_fs;
 mod versioned;
 
 pub use audio::{
@@ -60,4 +62,5 @@ pub use sync::{
     AfterApply, Applied, ApplyRules, HELD_REPLACED_KEY, Held, HoldReason, Incoming,
     MAX_CLOCK_AHEAD_MS, OutboxPage, RequestsMark, SyncKinds, SyncedRow, removal_repair_tx,
 };
+pub use vault_fs::{StdVaultFs, VaultEntry, VaultFs, VaultStat};
 pub use versioned::{encode_versioned, split_version};

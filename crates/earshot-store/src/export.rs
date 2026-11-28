@@ -68,6 +68,12 @@
 //! write re-reads the record inside the same `with_store` call and keeps its id, so a
 //! concurrent export of the same meeting never changes it.
 //!
+//! # Vault access
+//!
+//! The export reaches the vault only through a [`VaultFs`] (T10.5a): the caller passes
+//! [`crate::StdVaultFs`] for the local file system. The renames, temps, probes and syncs
+//! named above are its operations; its docs say which operation carries which rule.
+//!
 //! # Serialisation
 //!
 //! Exports of one meeting run one at a time (T6.4c, review A8): each holds the meeting's
@@ -92,8 +98,6 @@
 //! optimistic checks above stay as a second line (an update's rename, which no store
 //! access guards).
 
-use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -103,7 +107,7 @@ use earshot_core::model::{ExportRecord, ExportRepo, MeetingRepo, RepoError, Vaul
 use rand_core::Rng;
 
 use crate::db::{Store, StoreError, StoreTx};
-use crate::fsutil::{rename_noreplace, sync_dir};
+use crate::vault_fs::VaultFs;
 
 /// Bytes read from the top of a note when looking for its `earshot_id`.
 const ID_SCAN_BYTES: u64 = 64 * 1024;
@@ -151,19 +155,20 @@ impl std::fmt::Display for VaultError {
 impl std::error::Error for VaultError {}
 
 /// Checks that `vault` exists, is a directory and is writable (a probe file is created and
-/// removed). Used when the vault path is saved in settings and before every export.
+/// removed), all through `fs`. Used when the vault path is saved in settings and before
+/// every export.
 ///
 /// # Errors
 /// [`VaultError`].
-pub fn validate_vault(vault: &Path) -> Result<(), VaultError> {
-    let meta = match std::fs::metadata(vault) {
+pub fn validate_vault(fs: &dyn VaultFs, vault: &Path) -> Result<(), VaultError> {
+    let meta = match fs.stat(vault) {
         Ok(m) => m,
         Err(_) => return Err(VaultError::Missing(vault.to_owned())),
     };
-    if !meta.is_dir() {
+    if !meta.is_dir {
         return Err(VaultError::NotADirectory(vault.to_owned()));
     }
-    probe(vault)
+    probe(fs, vault)
         .map(|_| ())
         .map_err(|e| VaultError::NotWritable(vault.to_owned(), e))
 }
@@ -196,17 +201,20 @@ fn join(vault: &Path, rel: &VaultPath) -> PathBuf {
     p
 }
 
+/// Whether something is at `path` (`Path::exists`: its `stat` succeeds).
+fn exists(fs: &dyn VaultFs, path: &Path) -> bool {
+    fs.stat(path).is_ok()
+}
+
 /// The `earshot_id` of the note at `path`, from its first [`ID_SCAN_BYTES`].
-fn note_id(path: &Path) -> Option<EntityId> {
-    let mut buf = Vec::new();
-    let f = File::open(path).ok()?;
-    f.take(ID_SCAN_BYTES).read_to_end(&mut buf).ok()?;
+fn note_id(fs: &dyn VaultFs, path: &Path) -> Option<EntityId> {
+    let buf = fs.read_head(path, ID_SCAN_BYTES).ok()?;
     earshot_id_of(&String::from_utf8_lossy(&buf))
 }
 
 /// The render's path, or `<stem> (n).md` for the first `n >= 2` that is free.
-fn free_path(vault: &Path, wanted: &VaultPath) -> Result<VaultPath, StoreError> {
-    if !join(vault, wanted).exists() {
+fn free_path(fs: &dyn VaultFs, vault: &Path, wanted: &VaultPath) -> Result<VaultPath, StoreError> {
+    if !exists(fs, &join(vault, wanted)) {
         return Ok(wanted.clone());
     }
     let s = wanted.as_str();
@@ -214,7 +222,7 @@ fn free_path(vault: &Path, wanted: &VaultPath) -> Result<VaultPath, StoreError> 
     for n in 2..10_000 {
         let candidate = VaultPath::new(&format!("{stem} ({n}).md"))
             .map_err(|e| StoreError::Corrupt(e.to_string()))?;
-        if !join(vault, &candidate).exists() {
+        if !exists(fs, &join(vault, &candidate)) {
             return Ok(candidate);
         }
     }
@@ -482,26 +490,25 @@ impl Drop for HeldLease {
 ///
 /// # Errors
 /// The create error (the folder is not writable), or a metadata error.
-fn probe(dir: &Path) -> std::io::Result<SystemTime> {
-    probe_with(dir, &mut next_seq)
+fn probe(fs: &dyn VaultFs, dir: &Path) -> std::io::Result<SystemTime> {
+    probe_with(fs, dir, &mut next_seq)
 }
 
 /// [`probe`] with the sequence numbers drawn from `seq` (tests).
-fn probe_with(dir: &Path, seq: &mut dyn FnMut() -> u64) -> std::io::Result<SystemTime> {
+fn probe_with(
+    fs: &dyn VaultFs,
+    dir: &Path,
+    seq: &mut dyn FnMut() -> u64,
+) -> std::io::Result<SystemTime> {
     for _ in 0..TEMP_ATTEMPTS {
         let path = dir.join(format!(
             ".earshot-probe-{}-{}{TMP_SUFFIX}",
             std::process::id(),
             seq()
         ));
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(f) => {
-                // Ours from here: removed whatever happens next.
-                drop(f);
-                let t = std::fs::metadata(&path).and_then(|m| m.modified());
-                let _ = std::fs::remove_file(&path);
-                return t;
-            }
+        // `VaultFs::probe` creates exclusively and removes what it created.
+        match fs.probe(&path) {
+            Ok(t) => return Ok(t),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
         }
@@ -514,44 +521,43 @@ fn probe_with(dir: &Path, seq: &mut dyn FnMut() -> u64) -> std::io::Result<Syste
 
 /// The folder's own clock: the modification time of a [`probe`] created in `dir` now (on a
 /// network share, the server's clock). `None` if no probe can be created.
-fn dir_clock(dir: &Path) -> Option<SystemTime> {
-    probe(dir).ok()
+fn dir_clock(fs: &dyn VaultFs, dir: &Path) -> Option<SystemTime> {
+    probe(fs, dir).ok()
 }
 
 /// Removes `.*.earshot-tmp` files in `dir` that are stale ([`temp_is_stale`]) against the
 /// reference time `now`.
-fn clean_stray_temps_at(dir: &Path, now: SystemTime) {
-    let Ok(rd) = std::fs::read_dir(dir) else {
+fn clean_stray_temps_at(fs: &dyn VaultFs, dir: &Path, now: SystemTime) {
+    let Ok(rd) = fs.list(dir) else {
         return;
     };
-    for e in rd.filter_map(Result::ok) {
-        let name = e.file_name().to_string_lossy().into_owned();
+    for e in rd {
+        let name = e.name.to_string_lossy().into_owned();
         if !(name.starts_with('.') && name.ends_with(TMP_SUFFIX)) {
             continue;
         }
-        let stale = e
-            .metadata()
-            .and_then(|m| m.modified())
-            .is_ok_and(|t| temp_is_stale(t, now));
+        let stale = e.modified.is_some_and(|t| temp_is_stale(t, now));
         if stale {
-            let _ = std::fs::remove_file(e.path());
+            let _ = fs.remove(&dir.join(&e.name));
         }
     }
 }
 
-/// Temp-file state of one export or one batch: the folders already swept (each is swept
-/// once), the clock that judges temp age (production: [`dir_clock`], the folder's own
-/// clock) and the source of temp sequence numbers.
-pub(crate) struct TempFiles {
+/// Temp-file state of one export or one batch: the vault's file operations, the folders
+/// already swept (each is swept once), the clock that judges temp age (production:
+/// [`dir_clock`], the folder's own clock) and the source of temp sequence numbers.
+pub(crate) struct TempFiles<'f> {
+    fs: &'f dyn VaultFs,
     swept: std::collections::BTreeSet<PathBuf>,
-    clock: fn(&Path) -> Option<SystemTime>,
+    clock: fn(&dyn VaultFs, &Path) -> Option<SystemTime>,
     seq: Box<dyn FnMut() -> u64>,
 }
 
-impl TempFiles {
-    /// Production settings: the folder clock and the process-wide sequence.
-    fn new() -> Self {
+impl<'f> TempFiles<'f> {
+    /// Production settings over `fs`: the folder clock and the process-wide sequence.
+    fn new(fs: &'f dyn VaultFs) -> Self {
         TempFiles {
+            fs,
             swept: std::collections::BTreeSet::new(),
             clock: dir_clock,
             seq: Box::new(next_seq),
@@ -564,8 +570,8 @@ impl TempFiles {
         if !self.swept.insert(dir.to_owned()) {
             return;
         }
-        if let Some(now) = (self.clock)(dir) {
-            clean_stray_temps_at(dir, now);
+        if let Some(now) = (self.clock)(self.fs, dir) {
+            clean_stray_temps_at(self.fs, dir, now);
         }
     }
 
@@ -578,7 +584,7 @@ impl TempFiles {
         let dir = path
             .parent()
             .ok_or_else(|| StoreError::Corrupt(format!("{} has no folder", path.display())))?;
-        std::fs::create_dir_all(dir)?;
+        self.fs.create_dir_all(dir)?;
         self.sweep(dir);
         let name = path
             .file_name()
@@ -587,18 +593,13 @@ impl TempFiles {
         for _ in 0..TEMP_ATTEMPTS {
             let seq = (self.seq)();
             let tmp = dir.join(format!(".{name}.{}-{seq}{TMP_SUFFIX}", std::process::id()));
-            let mut f = match OpenOptions::new().write(true).create_new(true).open(&tmp) {
-                Ok(f) => f,
+            // `VaultFs::write_new` creates exclusively, syncs, and removes what it created
+            // when it cannot finish.
+            match self.fs.write_new(&tmp, content) {
+                Ok(()) => return Ok(tmp),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e.into()),
-            };
-            // From here the temp is ours.
-            if let Err(e) = f.write_all(content).and_then(|()| f.sync_all()) {
-                drop(f);
-                let _ = std::fs::remove_file(&tmp);
-                return Err(e.into());
             }
-            return Ok(tmp);
         }
         Err(StoreError::Io(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
@@ -644,15 +645,17 @@ impl ExportDb for Store {
 /// edit, a store error such as a retryable `Busy`, an I/O error), so no export leaves its
 /// temp in the user's vault. Only a test hook's simulated crash
 /// ([`OwnedTemp::crashed`]) leaves it, as a real crash would.
-struct OwnedTemp {
+struct OwnedTemp<'f> {
+    fs: &'f dyn VaultFs,
     path: PathBuf,
     /// Renamed into place, or left by a simulated crash: not removed.
     keep: std::cell::Cell<bool>,
 }
 
-impl OwnedTemp {
-    fn new(path: PathBuf) -> Self {
+impl<'f> OwnedTemp<'f> {
+    fn new(fs: &'f dyn VaultFs, path: PathBuf) -> Self {
         Self {
+            fs,
             path,
             keep: std::cell::Cell::new(false),
         }
@@ -673,30 +676,32 @@ impl OwnedTemp {
     }
 }
 
-impl Drop for OwnedTemp {
+impl Drop for OwnedTemp<'_> {
     fn drop(&mut self) {
         if !self.keep.get() {
-            let _ = std::fs::remove_file(&self.path);
+            let _ = self.fs.remove(&self.path);
         }
     }
 }
 
 /// Length and modification time: what "the note changed since it was read" compares.
-fn stamp_of(path: &Path) -> std::io::Result<(u64, SystemTime)> {
-    let m = std::fs::metadata(path)?;
-    Ok((m.len(), m.modified()?))
+fn stamp_of(fs: &dyn VaultFs, path: &Path) -> std::io::Result<(u64, SystemTime)> {
+    let m = fs.stat(path)?;
+    Ok((m.len, m.modified?))
 }
 
-/// Exports `rendered` (the note of `meeting`) into `vault` for `device`; see the module
-/// docs for the steps.
+/// Exports `rendered` (the note of `meeting`) into `vault` for `device`, reaching the vault
+/// only through `fs`; see the module docs for the steps.
 ///
 /// # Errors
 /// [`StoreError::Vault`] for an unusable vault; [`StoreError::Repo`] if the meeting does not
 /// exist or is deleted (also when it is deleted while the export runs: no record is written);
 /// [`StoreError::ConcurrentEdit`] (retryable) when the note changed while it was being
 /// replaced. In every error case the user's note is left as it was. I/O and SQLite errors.
+#[allow(clippy::too_many_arguments)]
 pub fn export_note<D: ExportDb + ?Sized, C: Clock + ?Sized, R: Rng + ?Sized>(
     store: &mut D,
+    fs: &dyn VaultFs,
     vault: &Path,
     device: DeviceId,
     meeting: EntityId,
@@ -704,7 +709,7 @@ pub fn export_note<D: ExportDb + ?Sized, C: Clock + ?Sized, R: Rng + ?Sized>(
     clock: &C,
     rng: &mut R,
 ) -> Result<ExportReport, StoreError> {
-    validate_vault(vault).map_err(StoreError::Vault)?;
+    validate_vault(fs, vault).map_err(StoreError::Vault)?;
     export_with_hook(
         store,
         vault,
@@ -714,7 +719,7 @@ pub fn export_note<D: ExportDb + ?Sized, C: Clock + ?Sized, R: Rng + ?Sized>(
         clock,
         rng,
         &mut |_| Ok(()),
-        &mut TempFiles::new(),
+        &mut TempFiles::new(fs),
     )
 }
 
@@ -727,7 +732,8 @@ pub struct ExportItem<'a> {
     pub rendered: &'a RenderedExport,
 }
 
-/// Exports many meetings ("export all" / "export changed"): the vault is validated once and
+/// Exports many meetings ("export all" / "export changed") through `fs`: the vault is
+/// validated once and
 /// each folder's stale temps are swept once for the whole batch. Each meeting gets its own result; one failure does not
 /// stop the others.
 ///
@@ -736,14 +742,15 @@ pub struct ExportItem<'a> {
 /// per-meeting errors are as for [`export_note`].
 pub fn export_notes<D: ExportDb + ?Sized, C: Clock + ?Sized, R: Rng + ?Sized>(
     store: &mut D,
+    fs: &dyn VaultFs,
     vault: &Path,
     device: DeviceId,
     items: &[ExportItem<'_>],
     clock: &C,
     rng: &mut R,
 ) -> Result<Vec<Result<ExportReport, StoreError>>, StoreError> {
-    validate_vault(vault).map_err(StoreError::Vault)?;
-    let mut temps = TempFiles::new();
+    validate_vault(fs, vault).map_err(StoreError::Vault)?;
+    let mut temps = TempFiles::new(fs);
     Ok(items
         .iter()
         .map(|it| {
@@ -775,7 +782,7 @@ fn export_with_hook<D: ExportDb + ?Sized, C: Clock + ?Sized, R: Rng + ?Sized>(
     clock: &C,
     rng: &mut R,
     before_commit: &mut dyn FnMut(&Path) -> std::io::Result<()>,
-    temps: &mut TempFiles,
+    temps: &mut TempFiles<'_>,
 ) -> Result<ExportReport, StoreError> {
     export_with_timing(
         store,
@@ -803,7 +810,7 @@ fn export_with_timing<D: ExportDb + ?Sized, C: Clock + ?Sized, R: Rng + ?Sized>(
     clock: &C,
     rng: &mut R,
     before_commit: &mut dyn FnMut(&Path) -> std::io::Result<()>,
-    temps: &mut TempFiles,
+    temps: &mut TempFiles<'_>,
     timing: LeaseTiming,
 ) -> Result<ExportReport, StoreError> {
     with_export_lease(
@@ -854,7 +861,7 @@ fn export_leased<D: ExportDb + ?Sized, C: Clock + ?Sized, R: Rng + ?Sized>(
     clock: &C,
     rng: &mut R,
     before_commit: &mut dyn FnMut(&Path) -> std::io::Result<()>,
-    temps: &mut TempFiles,
+    temps: &mut TempFiles<'_>,
 ) -> Result<ExportReport, StoreError> {
     let record = store.with_store(|s| {
         live_meeting(s, meeting)?;
@@ -871,9 +878,12 @@ fn export_leased<D: ExportDb + ?Sized, C: Clock + ?Sized, R: Rng + ?Sized>(
     // name. Exactly one existing file is read (the target's `earshot_id`), and a file that
     // names another meeting or no meeting is never replaced.
     store.vault_work_starts();
-    let ours = |rel: &VaultPath| note_id(&join(vault, rel)) == Some(meeting);
+    // Every vault operation below goes through `fs` (`VaultFs` docs: which operation
+    // carries which rule).
+    let fs = temps.fs;
+    let ours = |rel: &VaultPath| note_id(fs, &join(vault, rel)) == Some(meeting);
     let found = match &record {
-        Some(r) if !join(vault, &r.path).exists() || ours(&r.path) => Some(r.path.clone()),
+        Some(r) if !exists(fs, &join(vault, &r.path)) || ours(&r.path) => Some(r.path.clone()),
         // Another meeting's note or the user's own file sits at the recorded path (the
         // note was moved and something else took its name): a new note and a new claim.
         Some(_) => None,
@@ -905,47 +915,47 @@ fn export_leased<D: ExportDb + ?Sized, C: Clock + ?Sized, R: Rng + ?Sized>(
     };
 
     let (rel, action) = match found {
-        Some(rel) if !join(vault, &rel).exists() => {
+        Some(rel) if !exists(fs, &join(vault, &rel)) => {
             // The recorded note was moved or deleted: it is written again where it was
             // recorded (a note the user moved is theirs now, T14.63). A file that appears at
             // the name meanwhile is never replaced: retryable.
             let path = join(vault, &rel);
-            let tmp = OwnedTemp::new(temps.write(&path, content.as_bytes())?);
+            let tmp = OwnedTemp::new(fs, temps.write(&path, content.as_bytes())?);
             before_commit(&path).inspect_err(|_| tmp.crashed())?;
-            match rename_noreplace(tmp.path(), &path) {
+            match fs.rename_noreplace(tmp.path(), &path) {
                 Ok(()) => tmp.renamed(),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     return Err(StoreError::ConcurrentEdit(path));
                 }
                 Err(e) => return Err(e.into()),
             }
-            sync_dir(path.parent().unwrap_or(vault))?;
+            fs.sync_dir(path.parent().unwrap_or(vault))?;
             (rel, ExportAction::Created)
         }
         Some(rel) => {
             let path = join(vault, &rel);
-            let before = stamp_of(&path)?;
-            let existing = std::fs::read(&path)?;
+            let before = stamp_of(fs, &path)?;
+            let existing = fs.read(&path)?;
             // The whole note is the render (T14.63): nothing of the old file is kept.
             if content.as_bytes() == existing.as_slice() {
                 (rel, ExportAction::Unchanged)
             } else {
-                let tmp = OwnedTemp::new(temps.write(&path, content.as_bytes())?);
+                let tmp = OwnedTemp::new(fs, temps.write(&path, content.as_bytes())?);
                 before_commit(&path).inspect_err(|_| tmp.crashed())?;
                 // Last look before replacing: a change since the read means a concurrent
                 // edit (Obsidian, LiveSync) in flight; stop rather than replace it unseen.
-                if stamp_of(&path).ok() != Some(before) || std::fs::read(&path)? != existing {
+                if stamp_of(fs, &path).ok() != Some(before) || fs.read(&path)? != existing {
                     return Err(StoreError::ConcurrentEdit(path));
                 }
-                std::fs::rename(tmp.path(), &path)?;
+                fs.replace(tmp.path(), &path)?;
                 tmp.renamed();
-                sync_dir(path.parent().unwrap_or(vault))?;
+                fs.sync_dir(path.parent().unwrap_or(vault))?;
                 (rel, ExportAction::Updated)
             }
         }
         None => {
-            let mut rel = free_path(vault, &rendered.path)?;
-            let tmp = OwnedTemp::new(temps.write(&join(vault, &rel), content.as_bytes())?);
+            let mut rel = free_path(fs, vault, &rendered.path)?;
+            let tmp = OwnedTemp::new(fs, temps.write(&join(vault, &rel), content.as_bytes())?);
             let mut attempt = 0;
             // The record as this export last saw it: read at the start, then its own claim.
             let mut seen = record.as_ref().map(|r| r.path.clone());
@@ -998,7 +1008,7 @@ fn export_leased<D: ExportDb + ?Sized, C: Clock + ?Sized, R: Rng + ?Sized>(
                         current.map_or_else(|| target.clone(), |r| join(vault, &r.path)),
                     ));
                 }
-                match rename_noreplace(tmp.path(), &target) {
+                match fs.rename_noreplace(tmp.path(), &target) {
                     Ok(()) => {
                         tmp.renamed();
                         break;
@@ -1008,19 +1018,19 @@ fn export_leased<D: ExportDb + ?Sized, C: Clock + ?Sized, R: Rng + ?Sized>(
                         // created it at the recorded path): never a second note for one
                         // earshot_id, retryable, and a retry writes to it. Only this one
                         // file is read.
-                        if note_id(&target) == Some(meeting) {
+                        if note_id(fs, &target) == Some(meeting) {
                             return Err(StoreError::ConcurrentEdit(target));
                         }
                         attempt += 1;
                         if attempt >= CREATE_ATTEMPTS {
                             return Err(e.into());
                         }
-                        rel = free_path(vault, &rendered.path)?;
+                        rel = free_path(fs, vault, &rendered.path)?;
                     }
                     Err(e) => return Err(e.into()),
                 }
             }
-            sync_dir(join(vault, &rel).parent().unwrap_or(vault))?;
+            fs.sync_dir(join(vault, &rel).parent().unwrap_or(vault))?;
             (rel, ExportAction::Created)
         }
     };
@@ -1041,8 +1051,10 @@ mod tests {
     use earshot_core::prompt::Template;
     use rand_chacha::ChaCha8Rng;
     use rand_core::SeedableRng;
+    use std::fs::OpenOptions;
 
     use super::*;
+    use crate::vault_fs::StdVaultFs;
 
     const DEVICE: DeviceId = DeviceId::from_bytes([0xd5; 16]);
 
@@ -1120,7 +1132,7 @@ mod tests {
                 &self.clock,
                 &mut self.rng,
                 hook,
-                &mut TempFiles::new(),
+                &mut TempFiles::new(&StdVaultFs),
             )
         }
 
@@ -1343,8 +1355,12 @@ mod tests {
     fn export_concurrent_temps_of_the_same_note_do_not_clobber_each_other() {
         let w = W::new("sametmp");
         let target = w.vault.join("Meetings").join("same.md");
-        let a = TempFiles::new().write(&target, b"export A").unwrap();
-        let b = TempFiles::new().write(&target, b"export B").unwrap();
+        let a = TempFiles::new(&StdVaultFs)
+            .write(&target, b"export A")
+            .unwrap();
+        let b = TempFiles::new(&StdVaultFs)
+            .write(&target, b"export B")
+            .unwrap();
         assert_ne!(a, b, "each export has its own temp");
         assert_eq!(std::fs::read(&a).unwrap(), b"export A", "A's temp intact");
         assert_eq!(std::fs::read(&b).unwrap(), b"export B");
@@ -1368,15 +1384,19 @@ mod tests {
         static CLOCK_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
-    fn fake_clock(_: &Path) -> Option<SystemTime> {
+    fn fake_clock(_: &dyn VaultFs, _: &Path) -> Option<SystemTime> {
         CLOCK_CALLS.with(|c| c.set(c.get() + 1));
         FAKE_NOW.with(std::cell::Cell::get)
     }
 
     /// Test temp-file state: an injected clock and fixed sequence numbers.
-    fn temps_with(clock: fn(&Path) -> Option<SystemTime>, seqs: Vec<u64>) -> TempFiles {
+    fn temps_with(
+        clock: fn(&dyn VaultFs, &Path) -> Option<SystemTime>,
+        seqs: Vec<u64>,
+    ) -> TempFiles<'static> {
         let mut it = seqs.into_iter();
         TempFiles {
+            fs: &StdVaultFs,
             swept: std::collections::BTreeSet::new(),
             clock,
             seq: Box::new(move || it.next().expect("enough sequence numbers")),
@@ -1392,7 +1412,7 @@ mod tests {
         fn export_with(
             &mut self,
             r: &RenderedExport,
-            temps: &mut TempFiles,
+            temps: &mut TempFiles<'_>,
         ) -> Result<ExportReport, StoreError> {
             self.clock.advance_ms(1000);
             export_with_hook(
@@ -1418,7 +1438,7 @@ mod tests {
         // Another process's young temp holds the name this write draws first.
         let theirs = dir.join(format!(".note.md.{}-7{TMP_SUFFIX}", std::process::id()));
         std::fs::write(&theirs, "theirs").unwrap();
-        let mut temps = temps_with(|_| None, vec![7, 8]);
+        let mut temps = temps_with(|_, _| None, vec![7, 8]);
         let ours = temps.write(&target, b"ours").unwrap();
         assert_eq!(
             ours,
@@ -1427,7 +1447,7 @@ mod tests {
         assert_eq!(std::fs::read(&ours).unwrap(), b"ours");
         assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "theirs");
         // Every name taken: an error, and still nothing removed.
-        let mut all_taken = temps_with(|_| None, vec![7; TEMP_ATTEMPTS]);
+        let mut all_taken = temps_with(|_, _| None, vec![7; TEMP_ATTEMPTS]);
         assert!(all_taken.write(&target, b"x").is_err());
         assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "theirs");
     }
@@ -1460,8 +1480,8 @@ mod tests {
     fn export_sweep_judges_temps_by_the_injected_folder_clock() {
         // Production wiring: the folder clock, not the local clock.
         assert!(std::ptr::fn_addr_eq(
-            TempFiles::new().clock,
-            dir_clock as fn(&Path) -> Option<SystemTime>
+            TempFiles::new(&StdVaultFs).clock,
+            dir_clock as fn(&dyn VaultFs, &Path) -> Option<SystemTime>
         ));
 
         // (i) A share whose clock runs an hour ahead: another process's live temp is stamped
@@ -1559,7 +1579,7 @@ mod tests {
         ));
         std::fs::write(&theirs, "theirs").unwrap();
         let mut seqs = [3u64, 4].into_iter();
-        probe_with(&dir, &mut || seqs.next().unwrap()).unwrap();
+        probe_with(&StdVaultFs, &dir, &mut || seqs.next().unwrap()).unwrap();
         let names: Vec<String> = std::fs::read_dir(&dir)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -1570,12 +1590,12 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "theirs");
         // Every name taken: an error, nothing removed.
-        assert!(probe_with(&dir, &mut || 3).is_err());
+        assert!(probe_with(&StdVaultFs, &dir, &mut || 3).is_err());
         assert!(theirs.exists());
         // The folder clock leaves no probe behind.
         let empty = w.vault.join("Q");
         std::fs::create_dir_all(&empty).unwrap();
-        assert!(dir_clock(&empty).is_some());
+        assert!(dir_clock(&StdVaultFs, &empty).is_some());
         assert_eq!(std::fs::read_dir(&empty).unwrap().count(), 0);
     }
 
@@ -1605,7 +1625,7 @@ mod tests {
         let dir = w.vault.join("Share");
         std::fs::create_dir_all(&dir).unwrap();
         // On a local disk the folder clock is the local clock, and the probe is removed.
-        let probe_t = dir_clock(&dir).unwrap();
+        let probe_t = dir_clock(&StdVaultFs, &dir).unwrap();
         let skew = probe_t
             .duration_since(SystemTime::now())
             .unwrap_or_else(|e| e.duration());
@@ -1616,9 +1636,9 @@ mod tests {
         let live = dir.join(format!(".a.md.1-0{TMP_SUFFIX}"));
         std::fs::write(&live, "x").unwrap();
         stamp_file(&live, share_now);
-        clean_stray_temps_at(&dir, share_now);
+        clean_stray_temps_at(&StdVaultFs, &dir, share_now);
         assert!(live.exists());
-        clean_stray_temps_at(&dir, share_now + 2 * HOUR);
+        clean_stray_temps_at(&StdVaultFs, &dir, share_now + 2 * HOUR);
         assert!(!live.exists());
     }
 
@@ -1665,6 +1685,7 @@ mod tests {
         };
         let err = export_note(
             &mut db,
+            &StdVaultFs,
             &w.vault,
             DEVICE,
             w.meeting.id,
@@ -1695,6 +1716,7 @@ mod tests {
         db.log.clear();
         let report = export_note(
             &mut db,
+            &StdVaultFs,
             &w.vault,
             DEVICE,
             w.meeting.id,
@@ -1753,7 +1775,7 @@ mod tests {
                 }
                 Ok(())
             },
-            &mut TempFiles::new(),
+            &mut TempFiles::new(&StdVaultFs),
         )
     }
 
@@ -1803,6 +1825,7 @@ mod tests {
             a_report = Some(
                 export_note(
                     &mut Shared(&cell),
+                    &StdVaultFs,
                     &vault,
                     DEVICE,
                     meeting,
@@ -1901,6 +1924,7 @@ mod tests {
             before: Some(Box::new(|| {
                 let b = export_note(
                     &mut Shared(&cell),
+                    &StdVaultFs,
                     &vault,
                     DEVICE,
                     meeting,
@@ -1913,7 +1937,14 @@ mod tests {
             })),
         };
         let err = export_note(
-            &mut db, &w.vault, DEVICE, meeting, &r_a, &w.clock, &mut w.rng,
+            &mut db,
+            &StdVaultFs,
+            &w.vault,
+            DEVICE,
+            meeting,
+            &r_a,
+            &w.clock,
+            &mut w.rng,
         )
         .unwrap_err();
         drop(db);
@@ -1934,6 +1965,7 @@ mod tests {
         // A retry replaces B's note.
         let again = export_note(
             &mut Shared(&cell),
+            &StdVaultFs,
             &vault,
             DEVICE,
             meeting,
@@ -1965,6 +1997,7 @@ mod tests {
             a_report = Some(
                 export_note(
                     &mut Shared(&cell),
+                    &StdVaultFs,
                     &vault,
                     DEVICE,
                     meeting,
@@ -2031,6 +2064,7 @@ mod tests {
                         calls: 0,
                         fail_at,
                     },
+                    &StdVaultFs,
                     &w.vault,
                     DEVICE,
                     w.meeting.id,
@@ -2083,6 +2117,7 @@ mod tests {
         let err = export_b_with(&mut w, &cell, &r, &mut || {
             let a = export_note(
                 &mut Shared(&cell),
+                &StdVaultFs,
                 &vault,
                 DEVICE,
                 meeting,
@@ -2172,6 +2207,7 @@ mod tests {
             };
             export_note(
                 &mut db,
+                &StdVaultFs,
                 &vault,
                 DEVICE,
                 meeting,
@@ -2200,7 +2236,7 @@ mod tests {
                     .is_ok();
                 Ok(())
             },
-            &mut TempFiles::new(),
+            &mut TempFiles::new(&StdVaultFs),
         )
         .unwrap();
         assert!(waited, "A must wait for B's lease");
@@ -2246,7 +2282,7 @@ mod tests {
             &w.clock,
             &mut w.rng,
             &mut no_hook,
-            &mut TempFiles::new(),
+            &mut TempFiles::new(&StdVaultFs),
             short,
         )
         .unwrap_err();
@@ -2372,7 +2408,7 @@ mod tests {
                         }
                         Ok(())
                     },
-                    &mut TempFiles::new(),
+                    &mut TempFiles::new(&StdVaultFs),
                 )
                 .unwrap_err()
             };
@@ -2445,7 +2481,7 @@ mod tests {
             &w.clock,
             &mut ChaCha8Rng::seed_from_u64(41),
             &mut no_hook,
-            &mut TempFiles::new(),
+            &mut TempFiles::new(&StdVaultFs),
         )
     }
 
@@ -2494,7 +2530,7 @@ mod tests {
                     &w.clock,
                     &mut w.rng,
                     &mut no_hook,
-                    &mut TempFiles::new(),
+                    &mut TempFiles::new(&StdVaultFs),
                 )
                 .unwrap();
             }
@@ -2609,6 +2645,117 @@ mod tests {
         assert_eq!(
             cell.borrow().local_value(&lease_key(w.meeting.id)).unwrap(),
             theirs
+        );
+    }
+
+    // ---- T10.5a ----
+
+    fn export_in_memory(
+        w: &mut W,
+        fs: &crate::vault_fs::memory::MemVaultFs,
+        vault: &Path,
+        r: &RenderedExport,
+    ) -> Result<ExportReport, StoreError> {
+        w.clock.advance_ms(1000);
+        export_note(
+            &mut w.store,
+            fs,
+            vault,
+            DEVICE,
+            w.meeting.id,
+            r,
+            &w.clock,
+            &mut w.rng,
+        )
+    }
+
+    #[test]
+    fn export_reaches_the_vault_only_through_vault_fs() {
+        use crate::vault_fs::memory::MemVaultFs;
+        // The vault exists only in the fake; its path names no real folder, so any vault
+        // work done with std (a validation, a folder, a temp, a rename) would fail or show
+        // up on disk.
+        let mut w = W::new("vault-fs");
+        let vault = w.vault.join("vault-in-memory");
+        let fs = MemVaultFs::with_dir(&vault);
+        assert!(validate_vault(&fs, &vault).is_ok());
+        assert!(matches!(
+            validate_vault(&fs, &vault.join("missing")),
+            Err(VaultError::Missing(_))
+        ));
+
+        let r1 = w.render("one");
+        let note = join(&vault, &r1.path);
+        let dir = note.parent().unwrap().to_owned();
+        fs.create_dir_all(&dir).unwrap();
+        // A crashed export's temp, stale by the fake folder clock, and a live one.
+        let stale = dir.join(format!(".crashed.md.1-0{TMP_SUFFIX}"));
+        fs.put(&stale, b"old", fs.now() - HOUR);
+        let young = dir.join(format!(".other.md.1-0{TMP_SUFFIX}"));
+        fs.put(&young, b"live", fs.now());
+        assert!(matches!(
+            validate_vault(&fs, &young),
+            Err(VaultError::NotADirectory(_))
+        ));
+
+        // Create (no record): a temp, the claim, the no-replace rename.
+        let created = export_in_memory(&mut w, &fs, &vault, &r1).unwrap();
+        assert_eq!(
+            (created.action, &created.path),
+            (ExportAction::Created, &r1.path)
+        );
+        assert_eq!(fs.file(&note).unwrap(), r1.to_file().into_bytes());
+        assert!(fs.file(&stale).is_none(), "a stale temp is swept");
+        assert!(fs.file(&young).is_some(), "a live temp is kept");
+        // The same render again: nothing written.
+        let same = export_in_memory(&mut w, &fs, &vault, &r1).unwrap();
+        assert_eq!(same.action, ExportAction::Unchanged);
+        // Update: the re-check, then the replace.
+        let r2 = w.render("two");
+        let updated = export_in_memory(&mut w, &fs, &vault, &r2).unwrap();
+        assert_eq!(updated.action, ExportAction::Updated);
+        assert_eq!(fs.file(&note).unwrap(), r2.to_file().into_bytes());
+        // The note deleted: written again at the recorded path.
+        fs.remove(&note).unwrap();
+        let again = export_in_memory(&mut w, &fs, &vault, &r2).unwrap();
+        assert_eq!(
+            (again.action, &again.path),
+            (ExportAction::Created, &r1.path)
+        );
+        assert_eq!(
+            fs.files(),
+            vec![young.clone(), note.clone()],
+            "sorted paths"
+        );
+        let rec = w
+            .store
+            .export_record(w.meeting.id, DEVICE)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec.path, r1.path);
+
+        // Every operation was reached through the trait.
+        for op in [
+            "stat",
+            "read",
+            "read_head",
+            "list",
+            "create_dir_all",
+            "write_new",
+            "probe",
+            "rename_noreplace",
+            "replace",
+            "remove",
+            "sync_dir",
+        ] {
+            assert!(fs.calls(op) > 0, "{op} never called");
+        }
+        // And nothing reached the real file system.
+        assert!(!vault.exists(), "no real vault folder was created");
+        assert_eq!(
+            std::fs::read_dir(&w.vault).unwrap().count(),
+            0,
+            "nothing was written beside it"
         );
     }
 }

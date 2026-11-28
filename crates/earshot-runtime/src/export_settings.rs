@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 
 use earshot_core::export::ExportOptions;
 use earshot_core::model::VaultPath;
-use earshot_store::{Store, VaultError, validate_vault};
+use earshot_store::{StdVaultFs, Store, VaultError, validate_vault};
 
 pub use crate::local::UnknownSetting;
 use crate::local::{DeviceRecord, setting_of};
@@ -248,7 +248,7 @@ pub fn validate(vault: &str, folder: &str) -> Result<ObsidianSettings, ObsidianS
     let folder = check_folder(folder)?;
     let vault = vault_path(vault)?;
     if let Some(v) = &vault {
-        validate_vault(v).map_err(ObsidianSettingsError::Vault)?;
+        validate_vault(&StdVaultFs, v).map_err(ObsidianSettingsError::Vault)?;
     }
     Ok(ObsidianSettings { vault, folder })
 }

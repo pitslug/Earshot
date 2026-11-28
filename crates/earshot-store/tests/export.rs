@@ -11,7 +11,9 @@ use earshot_core::identity::{DeviceId, Hlc, ManualClock};
 use earshot_core::model::{ExportRepo, Meeting, MeetingRepo, Stamp};
 use earshot_core::prompt::Template;
 use earshot_core::summary::{ActionItem, SummaryV1};
-use earshot_store::{ExportAction, Store, StoreError, VaultError, export_note, validate_vault};
+use earshot_store::{
+    ExportAction, StdVaultFs, Store, StoreError, VaultError, export_note, validate_vault,
+};
 use rand_chacha::ChaCha8Rng;
 use rand_core::SeedableRng;
 
@@ -95,6 +97,7 @@ impl World {
         let vault = self.vault();
         export_note(
             &mut self.store,
+            &StdVaultFs,
             &vault,
             DEVICE,
             self.meeting.id,
@@ -139,16 +142,16 @@ fn files(dir: &Path) -> Vec<String> {
 fn export_validate_vault_requires_an_existing_writable_directory() {
     let tmp = TempDir::new("vault-check");
     assert!(matches!(
-        validate_vault(&tmp.path().join("missing")),
+        validate_vault(&StdVaultFs, &tmp.path().join("missing")),
         Err(VaultError::Missing(_))
     ));
     let file = tmp.path().join("file.md");
     std::fs::write(&file, "x").unwrap();
     assert!(matches!(
-        validate_vault(&file),
+        validate_vault(&StdVaultFs, &file),
         Err(VaultError::NotADirectory(_))
     ));
-    validate_vault(tmp.path()).unwrap();
+    validate_vault(&StdVaultFs, tmp.path()).unwrap();
     assert_eq!(
         files(tmp.path()),
         vec!["file.md"],
@@ -426,6 +429,7 @@ fn export_requires_the_meeting_in_the_store() {
     let ghost = earshot_core::identity::EntityId::from_bytes([9; 16]);
     let err = export_note(
         &mut w.store,
+        &StdVaultFs,
         &vault,
         DEVICE,
         ghost,
