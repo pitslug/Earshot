@@ -1,0 +1,12 @@
+# What `cargo xtask meeteval-cases` (T10.6a) installs before building meeteval from its source
+# archive: meeteval's build dependencies (setuptools, Cython, numpy: its setup.py imports all
+# three) and its one run-time dependency on the tcORC-WER path (numpy, imported by its
+# pseudo-word-level timing). Wheels only, hash-pinned for CPython 3.14 on Windows x64,
+# installed with `pip install --require-hashes --no-deps --only-binary :all:`. Picked from
+# PyPI's JSON on 2026-11-29. meeteval's other declared dependencies are left out on purpose:
+# kaldialign is imported only inside a function the tcORC path never calls
+# (meeteval/wer/wer/utils.py), scipy and packaging are imported nowhere in the package; the
+# tool fails if any import is missing.
+setuptools==84.2.1 --hash=sha256:ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2
+cython==3.3.2 --hash=sha256:53d681bee402add71745229efc99e3e7e6521a4acc3ff61b115a3b1f0c460321
+numpy==2.5.4 --hash=sha256:2ca144f15135b6212a5c47b1e2aeca6e412f102f95a2d5d88d8aec77eb255de3

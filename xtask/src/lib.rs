@@ -21,6 +21,7 @@ pub mod flac;
 pub mod llama_dlls;
 pub mod llama_guard;
 pub mod manifest;
+pub mod meeteval;
 pub mod model_eval;
 pub mod models;
 pub mod native_flags;
