@@ -18,9 +18,15 @@
 //!
 //! Past the last rung the last rung stays ([`InPersonReason::NoLowerRung`]). Threads follow
 //! the T6.10b rule ([`crate::backends::live_whisper_threads`]) for the one track an in-person
-//! meeting has; hot or on battery, the rule's two-track budget instead (the budget a call
-//! gives each track): a judgement, so a warm phone in a pocket shares its cores as a call
-//! would. Warm and unknown change nothing here: only hot is named by the plan.
+//! meeting has; hot or on battery, the same rule's two-track budget instead (what a call gives
+//! each of its tracks; a judgement). That budget is fewer threads only where the rule's cap of
+//! [`crate::backends::MAX_LIVE_THREADS_PER_TRACK`] does not bind: on 8 cores 4 becomes 2, on 16
+//! or more both are 4. Warm and unknown change neither the model nor the threads.
+//!
+//! The rule has no memory: it is called once per meeting, at its start, with the host's own
+//! choice as [`InPersonInputs::chosen`], never an earlier answer of this rule. A model change
+//! during a meeting would break the final pass's reuse of the live stretches, which keys on the
+//! exact model id (`post::reusable`).
 //!
 //! # The cleanup ([`CleanupScheduler`])
 //!
@@ -28,17 +34,21 @@
 //! the end is best effort in order of value.
 //! 1. Speakers first: the final pass (meeting-wide clustering and naming over the live speaker
 //!    windows, the store write) runs at once, whatever the thermal state: it is what makes the
-//!    meeting's transcript final.
-//! 2. Re-transcription only with spare capacity ([`Capacity::spare`]) and never when hot; a run
-//!    the device grows hot during is cancelled and may start again later.
+//!    meeting's transcript final. The scheduler sets it no bound of its own: the caller runs it
+//!    under the after-meeting watch (`run_after_watched`, `left_unprocessed`, T9.22) and reports a
+//!    left or failed pass as `finished(CleanupStep::Speakers, false)`, which ends the cleanup.
+//! 2. Re-transcription only with spare capacity ([`Capacity::spare`]): a run is cancelled when
+//!    capacity stops being spare (hot, warm, on battery, a live backlog behind). A cancelled run
+//!    is waited for ([`CleanupAction::Wait`] until it reports) before another may start, and
+//!    each run carries its own [`RunId`], so a late report is never taken as another run's.
 //! 3. Never more than [`CLEANUP_DEADLINE`] (30 minutes, D20's rule, [`STRETCH_MAX_BACKLOG`])
-//!    after the end: past it the re-transcription is dropped (a running one is cancelled) and
-//!    the live words stand. There is no deferred queue.
+//!    after the end: past it nothing starts and a running re-transcription is cancelled. A run
+//!    that still completed (and so wrote) counts as done; otherwise the live words stand. There
+//!    is no deferred queue.
 //!
-//! The deadline is about the user's time, so it is read on a clock that counts time asleep
-//! (unlike a stall rule, which reads time awake, [`earshot_proc::AwakeClock::system`]): a
-//! phone that slept an hour after the meeting has nothing left to re-transcribe. T10.4 passes
-//! such a clock (on Android `CLOCK_BOOTTIME`; Rust's `Instant` there leaves out suspend).
+//! The deadline is about the user's time, so it is read on a [`DeadlineClock`], which counts
+//! time asleep (unlike a stall rule's clock of time awake, [`earshot_proc::AwakeClock::system`]):
+//! a phone that slept an hour after the meeting has nothing left to re-transcribe.
 //!
 //! Needs the `engines` feature (the thread rule lives in [`crate::backends`]).
 
@@ -73,7 +83,8 @@ pub struct InPersonInputs<'a> {
     pub cores: usize,
     /// The backend's installed models, best first (module docs).
     pub ladder: &'a [&'a str],
-    /// The model the host would use without this rule (module docs).
+    /// The model the host would use without this rule (module docs); never an earlier answer
+    /// of this rule, so calling it again cannot step down twice.
     pub chosen: &'a str,
 }
 
@@ -110,7 +121,7 @@ pub fn falling_behind(backlog: Duration) -> bool {
     backlog >= CAUGHT_UP_BACKLOG
 }
 
-/// The in-person model and threads (module docs).
+/// The in-person model and threads (module docs): once per meeting, at its start.
 #[must_use]
 pub fn choose_in_person(inputs: &InPersonInputs<'_>) -> InPersonChoice {
     let mut reasons = Vec::new();
@@ -170,13 +181,61 @@ impl Capacity {
     }
 }
 
-/// One step of the cleanup.
+/// The clock the cleanup deadline is read on: elapsed time that counts time asleep (module
+/// docs). Its one shipped constructor is [`DeadlineClock::system`]; a scan test pins that
+/// shipped code builds a [`CleanupScheduler`] only with it.
+#[derive(Debug, Clone)]
+pub struct DeadlineClock(AwakeClock);
+
+impl DeadlineClock {
+    /// This computer's, from std only (no OS call of its own):
+    /// - on Windows `Instant` (`QueryPerformanceCounter`, which counts sleep and hibernation);
+    /// - elsewhere the larger of wall time since this clock was made and `Instant` (which on
+    ///   Linux and Android leaves out suspend), never going back: a wall clock stepped forward
+    ///   ends the wait early (the re-transcription is dropped, the conservative side), one
+    ///   stepped back is covered by `Instant`. T10.4 may replace this with `CLOCK_BOOTTIME`.
+    #[must_use]
+    pub fn system() -> Self {
+        let origin = std::time::Instant::now();
+        #[cfg(windows)]
+        {
+            Self(AwakeClock::from_fn(move || origin.elapsed()))
+        }
+        #[cfg(not(windows))]
+        {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            let wall_origin = std::time::SystemTime::now();
+            let last_ms = AtomicU64::new(0);
+            Self(AwakeClock::from_fn(move || {
+                let wall = std::time::SystemTime::now()
+                    .duration_since(wall_origin)
+                    .unwrap_or(Duration::ZERO);
+                let now = wall.max(origin.elapsed());
+                let ms = u64::try_from(now.as_millis()).unwrap_or(u64::MAX);
+                Duration::from_millis(last_ms.fetch_max(ms, Ordering::SeqCst).max(ms))
+            }))
+        }
+    }
+
+    /// A clock a test moves (`HandClock::wall`, or `HandClock::awake` as a negative control).
+    #[cfg(test)]
+    pub(crate) fn from_clock(clock: AwakeClock) -> Self {
+        Self(clock)
+    }
+}
+
+/// One re-transcription run: handed out with [`CleanupAction::RunRetranscription`] and given
+/// back with [`CleanupStep::Retranscription`]. A report naming another run is ignored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunId(u64);
+
+/// One step of the cleanup, as the caller reports it ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CleanupStep {
     /// The final pass: speakers, clustering, naming, the store write.
     Speakers,
-    /// A second decode of the recording.
-    Retranscription,
+    /// A second decode of the recording: the run that ended.
+    Retranscription(RunId),
 }
 
 /// What the caller does next ([`CleanupScheduler::next`]).
@@ -184,9 +243,12 @@ pub enum CleanupStep {
 pub enum CleanupAction {
     /// Run the final pass, then report it with [`CleanupScheduler::finished`].
     RunSpeakers,
-    /// Run the re-transcription under `cancel` (the scheduler cancels it when the device
-    /// grows hot or the deadline passes), then report it with [`CleanupScheduler::finished`].
+    /// Run the re-transcription under `cancel` (the scheduler cancels it when capacity stops
+    /// being spare or the deadline passes), then report it with
+    /// `finished(CleanupStep::Retranscription(run), ok)`, also after a cancel.
     RunRetranscription {
+        /// The run, given back in the report.
+        run: RunId,
         /// The run's cancel token.
         cancel: CancelToken,
     },
@@ -206,23 +268,38 @@ pub enum CleanupOutcome {
     },
     /// The final pass ran; the re-transcription did not, and the live words stand.
     LiveWordsStand(DropReason),
-    /// The final pass failed: nothing more runs.
+    /// The final pass failed (or was left by the after-meeting watch): nothing more runs.
     SpeakersFailed,
 }
 
 /// Why a re-transcription was dropped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DropReason {
-    /// The deadline passed before it could finish ([`CLEANUP_DEADLINE`]).
+    /// The deadline passed before one could finish ([`CLEANUP_DEADLINE`]).
     Deadline,
     /// It failed.
     Failed,
 }
 
-#[derive(Debug, Clone)]
-enum Stage {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Speakers {
     Pending,
-    Running(Option<CancelToken>),
+    Running,
+    Done,
+    Failed,
+}
+
+#[derive(Debug, Clone)]
+enum Retranscription {
+    Pending,
+    Running {
+        run: RunId,
+        cancel: CancelToken,
+    },
+    /// Cancelled; waiting for that run's own report before anything else starts or ends.
+    Stopping {
+        run: RunId,
+    },
     Over(CleanupOutcome),
 }
 
@@ -231,113 +308,123 @@ enum Stage {
 /// least every few seconds while it waits, so a cancel reaches a running re-transcription.
 #[derive(Debug)]
 pub struct CleanupScheduler {
-    clock: AwakeClock,
+    clock: DeadlineClock,
     ended: Duration,
     retranscribe: bool,
-    speakers: Stage,
-    retranscription: Stage,
+    speakers: Speakers,
+    retranscription: Retranscription,
+    next_run: u64,
 }
 
 impl CleanupScheduler {
-    /// The cleanup of a meeting that ends now on `clock` (a clock that counts time asleep,
-    /// module docs); `retranscribe`: whether a re-transcription is wanted at all.
+    /// The cleanup of a meeting that ends now on `clock`; `retranscribe`: whether a
+    /// re-transcription is wanted at all.
     #[must_use]
-    pub fn new(clock: AwakeClock, retranscribe: bool) -> Self {
-        let ended = clock.now();
+    pub fn new(clock: DeadlineClock, retranscribe: bool) -> Self {
+        let ended = clock.0.now();
         Self {
             clock,
             ended,
             retranscribe,
-            speakers: Stage::Pending,
-            retranscription: Stage::Pending,
+            speakers: Speakers::Pending,
+            retranscription: Retranscription::Pending,
+            next_run: 0,
         }
     }
 
     /// Whether the deadline has passed.
     #[must_use]
     pub fn past_deadline(&self) -> bool {
-        self.clock.since(self.ended) >= CLEANUP_DEADLINE
+        self.clock.0.since(self.ended) >= CLEANUP_DEADLINE
     }
 
     /// What to do next with the device's `capacity` now.
     pub fn next(&mut self, capacity: &Capacity) -> CleanupAction {
-        match &self.speakers {
-            Stage::Pending => {
-                self.speakers = Stage::Running(None);
+        match self.speakers {
+            Speakers::Pending => {
+                self.speakers = Speakers::Running;
                 return CleanupAction::RunSpeakers;
             }
-            Stage::Running(_) => return CleanupAction::Wait,
-            Stage::Over(CleanupOutcome::SpeakersFailed) => {
-                return CleanupAction::Done(CleanupOutcome::SpeakersFailed);
-            }
-            Stage::Over(_) => {}
+            Speakers::Running => return CleanupAction::Wait,
+            Speakers::Failed => return CleanupAction::Done(CleanupOutcome::SpeakersFailed),
+            Speakers::Done => {}
         }
         if !self.retranscribe {
             return CleanupAction::Done(CleanupOutcome::Complete {
                 retranscribed: false,
             });
         }
-        if let Stage::Over(outcome) = self.retranscription {
-            return CleanupAction::Done(outcome);
-        }
-        if self.past_deadline() {
-            self.stop_running();
-            let outcome = CleanupOutcome::LiveWordsStand(DropReason::Deadline);
-            self.retranscription = Stage::Over(outcome);
-            return CleanupAction::Done(outcome);
-        }
+        let late = self.past_deadline();
         match &self.retranscription {
-            Stage::Running(_) if capacity.thermal.is_hot() => {
-                // Never when hot: cancelled, and back to waiting for capacity.
-                self.stop_running();
-                self.retranscription = Stage::Pending;
+            Retranscription::Over(outcome) => CleanupAction::Done(*outcome),
+            Retranscription::Stopping { .. } => CleanupAction::Wait,
+            Retranscription::Running { run, cancel } => {
+                if late || !capacity.spare() {
+                    // Cancelled, and waited for: no other run starts until this one reports.
+                    cancel.cancel();
+                    self.retranscription = Retranscription::Stopping { run: *run };
+                }
                 CleanupAction::Wait
             }
-            Stage::Running(_) => CleanupAction::Wait,
-            Stage::Pending if capacity.spare() => {
-                let cancel = CancelToken::new();
-                self.retranscription = Stage::Running(Some(cancel.clone()));
-                CleanupAction::RunRetranscription { cancel }
+            Retranscription::Pending if late => {
+                let outcome = CleanupOutcome::LiveWordsStand(DropReason::Deadline);
+                self.retranscription = Retranscription::Over(outcome);
+                CleanupAction::Done(outcome)
             }
-            Stage::Pending => CleanupAction::Wait,
-            Stage::Over(outcome) => CleanupAction::Done(*outcome),
+            Retranscription::Pending if capacity.spare() => {
+                let run = RunId(self.next_run);
+                self.next_run += 1;
+                let cancel = CancelToken::new();
+                self.retranscription = Retranscription::Running {
+                    run,
+                    cancel: cancel.clone(),
+                };
+                CleanupAction::RunRetranscription { run, cancel }
+            }
+            Retranscription::Pending => CleanupAction::Wait,
         }
     }
 
-    /// Reports that `step` ended, `ok` or not. A report for a step that is not running (one
-    /// the scheduler cancelled) changes nothing.
+    /// Reports that `step` ended, `ok` (it completed and wrote) or not (it failed or stopped
+    /// on its cancel). A report for a run that is not the current one changes nothing.
     pub fn finished(&mut self, step: CleanupStep, ok: bool) {
         match step {
             CleanupStep::Speakers => {
-                if matches!(self.speakers, Stage::Running(_)) {
-                    self.speakers = Stage::Over(if ok {
-                        CleanupOutcome::Complete {
-                            retranscribed: false,
-                        }
-                    } else {
-                        CleanupOutcome::SpeakersFailed
-                    });
+                if self.speakers == Speakers::Running {
+                    self.speakers = if ok { Speakers::Done } else { Speakers::Failed };
                 }
             }
-            CleanupStep::Retranscription => {
-                if matches!(self.retranscription, Stage::Running(_)) {
-                    self.retranscription = Stage::Over(if ok {
-                        CleanupOutcome::Complete {
+            CleanupStep::Retranscription(reported) => {
+                self.retranscription = match &self.retranscription {
+                    Retranscription::Running { run, .. } if *run == reported => {
+                        Retranscription::Over(if ok {
+                            CleanupOutcome::Complete {
+                                retranscribed: true,
+                            }
+                        } else {
+                            CleanupOutcome::LiveWordsStand(DropReason::Failed)
+                        })
+                    }
+                    // A cancelled run that still completed has written: it counts.
+                    Retranscription::Stopping { run } if *run == reported && ok => {
+                        Retranscription::Over(CleanupOutcome::Complete {
                             retranscribed: true,
+                        })
+                    }
+                    // Stopped on its cancel: past the deadline the live words stand, before it
+                    // another run may start when capacity returns.
+                    Retranscription::Stopping { run } if *run == reported => {
+                        if self.past_deadline() {
+                            Retranscription::Over(CleanupOutcome::LiveWordsStand(
+                                DropReason::Deadline,
+                            ))
+                        } else {
+                            Retranscription::Pending
                         }
-                    } else {
-                        CleanupOutcome::LiveWordsStand(DropReason::Failed)
-                    });
-                }
+                    }
+                    other => other.clone(),
+                };
             }
-        }
-    }
-
-    /// Cancels a running re-transcription. Only `cancel()`: never `is_cancelled()`, which
-    /// counts as the run's own sign of life.
-    fn stop_running(&mut self) {
-        if let Stage::Running(Some(cancel)) = &self.retranscription {
-            cancel.cancel();
         }
     }
 }

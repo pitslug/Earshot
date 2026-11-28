@@ -1,4 +1,4 @@
-//! How hot the device runs, for the in-person policy (T10.4b, [`crate::in_person`]): beside
+//! How hot the device runs, for the in-person policy (T10.4b, the `in_person` module): beside
 //! [`crate::power`], which reports where the power comes from. The phone reads it from
 //! Android's `PowerManager` thermal status (T10.4 maps that status onto [`ThermalState`]);
 //! no other platform has a reading here, so [`system_thermal`] answers
@@ -15,7 +15,7 @@ use std::sync::Arc;
 pub enum ThermalState {
     /// No throttling.
     Cool,
-    /// Warm: the device is close to throttling. Optional work waits ([`crate::in_person`]).
+    /// Warm: the device is close to throttling. Optional work waits (the in-person cleanup).
     Warm,
     /// Hot: the device throttles or is about to. The in-person model steps down and no
     /// re-transcription runs.
