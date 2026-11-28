@@ -15,8 +15,9 @@ import {
   createMockIpc,
   sampleMeetings,
 } from "../ipc";
-import { NOT_ON_PHONE, PHONE_COMMANDS, type PhoneVaultIpc, phoneIpc } from "../ipc/phone";
+import { NOT_ON_PHONE, PHONE_COMMANDS, type PhoneRecordingIpc, type PhoneVaultIpc, phoneIpc } from "../ipc/phone";
 import { MOCK_PICKED_FOLDER, createMockPhoneVault } from "../ipc/mockPhoneVault";
+import { createMockPhoneRecorder } from "../ipc/mockPhoneRecorder";
 import { ReadOnlySummary } from "../detail/MeetingDetailView";
 import { DAY_CHECK_MS } from "../meeting/hooks";
 import { secondaryLine } from "../shell/meetings";
@@ -42,7 +43,10 @@ import {
   PHONE_VAULT_NONE,
   PhoneErrorBoundary,
   PhoneRoot,
-  RECORD_COMING,
+  RECORD_AGAIN,
+  RECORD_NOT_KEPT,
+  RECORD_POLL_MS,
+  RECORD_STOPPED,
   SAVE_OFF_REASON,
   vaultFolderLine,
 } from "./PhoneShell";
@@ -52,10 +56,10 @@ import {
 function renderPhone(
   base: Ipc = createMockIpc({ now: SAMPLE_NOW }),
   timer: ManualTimer = createManualTimer(SAMPLE_NOW),
-  props: { backButton?: BackButton; vault?: PhoneVaultIpc } = {},
+  props: { backButton?: BackButton; vault?: PhoneVaultIpc; recorder?: PhoneRecordingIpc } = {},
 ) {
-  const { vault = createMockPhoneVault(), ...rest } = props;
-  const { ipc, calls } = recordingIpc(phoneIpc(base, vault));
+  const { vault = createMockPhoneVault(), recorder = createMockPhoneRecorder({ now: timer.now }), ...rest } = props;
+  const { ipc, calls } = recordingIpc(phoneIpc(base, vault, recorder));
   const user = userEvent.setup();
   render(<PhoneRoot ipc={ipc} timer={timer} {...rest} />);
   return { calls, user, timer };
@@ -253,13 +257,100 @@ describe("phone shell", () => {
     expect(await screen.findByRole("heading", { level: 1, name: "Meetings" })).toBeInTheDocument();
   });
 
-  it("phone shell: Record says recording is coming and offers nothing to press", async () => {
-    const { user } = renderPhone();
+  it("phone shell: Record starts a recording and shows the time, the level, the voice dot and Stop", async () => {
+    const { user, calls, timer } = renderPhone();
     await listLoaded();
     await user.click(within(nav()).getByRole("button", { name: "Record" }));
     expect(within(nav()).getByRole("button", { name: "Record" })).toHaveAttribute("aria-current", "page");
-    expect(within(main()).getByText(RECORD_COMING)).toBeInTheDocument();
-    expect(within(main()).queryAllByRole("button")).toEqual([]);
+    expect(await within(main()).findByText("Listening")).toBeInTheDocument();
+    expect(within(main()).getByLabelText("Elapsed")).toHaveTextContent("0:00");
+    expect(within(main()).getByText(RECORD_NOT_KEPT)).toBeInTheDocument();
+    // The mock speaks for 2 s, then is quiet for 1 s; the screen asks every RECORD_POLL_MS.
+    await act(async () => timer.advance(1_000));
+    await waitFor(() => expect(within(main()).getByLabelText("Elapsed")).toHaveTextContent("0:01"));
+    expect(within(main()).getByRole("img", { name: "You speaking" })).toBeInTheDocument();
+    const level = within(main()).getByRole("progressbar", { name: "You level" });
+    expect(Number(level.getAttribute("aria-valuenow"))).toBeGreaterThan(0.5);
+    await act(async () => timer.advance(1_400));
+    await waitFor(() => expect(within(main()).getByRole("img", { name: "You quiet" })).toBeInTheDocument());
+    expect(Number(within(main()).getByRole("progressbar", { name: "You level" }).getAttribute("aria-valuenow"))).toBeLessThan(0.2);
+
+    await user.click(within(main()).getByRole("button", { name: "Stop" }));
+    await act(async () => timer.advance(RECORD_POLL_MS));
+    expect(await within(main()).findByText(RECORD_STOPPED)).toBeInTheDocument();
+    expect(within(main()).getByLabelText("Elapsed")).toHaveTextContent("0:02");
+    expect(within(main()).queryByRole("button", { name: "Stop" })).toBeNull();
+    expect(within(main()).getByRole("button", { name: RECORD_AGAIN })).toBeInTheDocument();
+    // Once it ended the screen stops asking.
+    const asked = calls.filter((c) => c === "phoneRecording").length;
+    await act(async () => timer.advance(10 * RECORD_POLL_MS));
+    expect(calls.filter((c) => c === "phoneRecording").length).toBe(asked);
+    expect(calls.filter((c) => c === "startPhoneRecording")).toHaveLength(1);
+    expect(calls.filter((c) => c === "stopPhoneRecording")).toHaveLength(1);
+
+    // Record again starts a new recording from nothing.
+    await user.click(within(main()).getByRole("button", { name: RECORD_AGAIN }));
+    expect(await within(main()).findByText("Listening")).toBeInTheDocument();
+    expect(within(main()).getByLabelText("Elapsed")).toHaveTextContent("0:00");
+    expect(calls.filter((c) => c === "startPhoneRecording")).toHaveLength(2);
+  });
+
+  it("phone shell: a recording goes on while another tab is open, and Record does not start another", async () => {
+    const { user, calls, timer } = renderPhone();
+    await listLoaded();
+    await user.click(within(nav()).getByRole("button", { name: "Record" }));
+    await within(main()).findByText("Listening");
+    await user.click(within(nav()).getByRole("button", { name: "Settings" }));
+    await act(async () => timer.advance(5_000));
+    await user.click(within(nav()).getByRole("button", { name: "Record" }));
+    await waitFor(() => expect(within(main()).getByLabelText("Elapsed")).toHaveTextContent("0:05"));
+    expect(calls.filter((c) => c === "startPhoneRecording")).toHaveLength(1);
+  });
+
+  it("phone shell: a refused start shows the app's words and offers Record again", async () => {
+    const refusal = {
+      kind: "microphone_permission",
+      message: "An invented refusal of the microphone.",
+      retryable: false,
+    };
+    const { user, calls } = renderPhone(undefined, undefined, {
+      recorder: createMockPhoneRecorder({ refuse: refusal }),
+    });
+    await listLoaded();
+    await user.click(within(nav()).getByRole("button", { name: "Record" }));
+    expect(await within(main()).findByText(refusal.message)).toBeInTheDocument();
+    expect(within(main()).queryByText("Listening")).toBeNull();
+    await user.click(within(main()).getByRole("button", { name: RECORD_AGAIN }));
+    await waitFor(() => expect(calls.filter((c) => c === "startPhoneRecording")).toHaveLength(2));
+    expect(await within(main()).findByText(refusal.message)).toBeInTheDocument();
+  });
+
+  it("phone shell: a recording that ends by itself says why", async () => {
+    const problem = "An invented reason the recording stopped.";
+    const timer = createManualTimer(SAMPLE_NOW);
+    const { user } = renderPhone(undefined, timer, {
+      recorder: createMockPhoneRecorder({ now: timer.now, failAfter: { ms: 1_500, problem } }),
+    });
+    await listLoaded();
+    await user.click(within(nav()).getByRole("button", { name: "Record" }));
+    await within(main()).findByText("Listening");
+    await act(async () => timer.advance(2_000));
+    expect(await within(main()).findByText(problem)).toBeInTheDocument();
+    expect(within(main()).getByText(RECORD_STOPPED)).toBeInTheDocument();
+    expect(within(main()).getByLabelText("Elapsed")).toHaveTextContent("0:01");
+    expect(within(main()).getByRole("button", { name: RECORD_AGAIN })).toBeInTheDocument();
+  });
+
+  it("phone shell: a recording already on when the app opens shows on Record without a new start", async () => {
+    const timer = createManualTimer(SAMPLE_NOW);
+    const recorder = createMockPhoneRecorder({ now: timer.now });
+    await recorder.startPhoneRecording();
+    timer.advance(3_000);
+    const { user, calls } = renderPhone(undefined, timer, { recorder });
+    await listLoaded();
+    await user.click(within(nav()).getByRole("button", { name: "Record" }));
+    await waitFor(() => expect(within(main()).getByLabelText("Elapsed")).toHaveTextContent("0:03"));
+    expect(calls).not.toContain("startPhoneRecording");
   });
 
   it("phone shell: Settings chooses the theme and says what this build is", async () => {
@@ -356,7 +447,7 @@ describe("phone shell", () => {
   it("phone shell: a screen that throws leaves the fixed words and Reload, calling nothing", async () => {
     const quiet = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
-      const { ipc, calls } = recordingIpc(phoneIpc(createMockIpc(), createMockPhoneVault()));
+      const { ipc, calls } = recordingIpc(phoneIpc(createMockIpc(), createMockPhoneVault(), createMockPhoneRecorder()));
       const Throws = (): never => {
         throw new Error("a screen that throws");
       };
@@ -426,7 +517,9 @@ describe("phone shell", () => {
     await user.click(await screen.findByRole("button", { name: "Not Priya Shaw" }));
     await user.click(screen.getByRole("button", { name: "Back to meetings" }));
     await listLoaded();
+    // The recording screen (T10.4h): Record starts, Stop stops.
     await user.click(within(nav()).getByRole("button", { name: "Record" }));
+    await user.click(await within(main()).findByRole("button", { name: "Stop" }));
     await user.click(within(nav()).getByRole("button", { name: "Settings" }));
     await user.click(within(main()).getByRole("radio", { name: "Dark" }));
     // The Obsidian vault folder (T10.5bc).
@@ -704,7 +797,7 @@ describe("phone shell", () => {
     expect(tabsBlock).toContain('paddingLeft: "env(safe-area-inset-left)"');
     expect(tabsBlock).toContain('paddingRight: "env(safe-area-inset-right)"');    await user.click(record);
     expect(record).toHaveAttribute("aria-current", "page");
-    expect(within(main()).getByText(RECORD_COMING)).toBeInTheDocument();
+    expect(within(main()).getByText(RECORD_NOT_KEPT)).toBeInTheDocument();
   });
 
   it("phone shell: every scrolling page keeps the circle's rise of room at its end", async () => {

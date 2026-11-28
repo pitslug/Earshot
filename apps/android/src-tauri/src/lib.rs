@@ -27,6 +27,8 @@ use tauri::{Manager, State};
 // `MainActivity` would find no native method (it logs and goes on without readings).
 extern crate earshot_device_android;
 
+/// The recording screen: Record, the mic level and voice activity, Stop (T10.4h).
+pub mod record_screen;
 /// The microphone foreground service's plugin (T10.3).
 #[cfg(target_os = "android")]
 pub mod recorder;
@@ -654,6 +656,61 @@ async fn clear_phone_vault(
     with_vault(&app, &state, Job::Change, vault_folder::clear).await
 }
 
+// ---- the recording screen (T10.4h) ----
+
+/// The recording screen over the recorder, registered by the recorder plugin on Android.
+pub struct RecordHost(pub Arc<dyn record_screen::RecordControl>);
+
+/// What a recording command answers on a build without the recorder plugin.
+pub const RECORD_NOT_HERE_COPY: &str = "Recording works only on the phone.";
+
+fn record_not_here() -> PhoneError {
+    PhoneError::new("not_on_phone", RECORD_NOT_HERE_COPY, false)
+}
+
+/// The recording screen's control, if the plugin registered it.
+fn record_host(app: &tauri::AppHandle) -> Option<Arc<dyn record_screen::RecordControl>> {
+    app.try_state::<RecordHost>().map(|h| Arc::clone(&h.0))
+}
+
+/// Starts a start on `control` off the main thread (it waits for the person's answer to the
+/// microphone prompt); a thread that panicked or was cancelled is a failed start.
+async fn start_recording_on(
+    control: Option<Arc<dyn record_screen::RecordControl>>,
+) -> Result<record_screen::PhoneRecordingView, PhoneError> {
+    let control = control.ok_or_else(record_not_here)?;
+    tauri::async_runtime::spawn_blocking(move || control.start())
+        .await
+        .map_err(|_| record_screen::start_error(recording::StartError::Failed))?
+}
+
+/// Starts recording for the recording screen; answers once the recording runs (T10.4h).
+#[tauri::command]
+async fn start_phone_recording(
+    app: tauri::AppHandle,
+) -> Result<record_screen::PhoneRecordingView, PhoneError> {
+    start_recording_on(record_host(&app)).await
+}
+
+/// Stop on the recording screen; never waits for the end.
+#[tauri::command]
+fn stop_phone_recording(
+    app: tauri::AppHandle,
+) -> Result<record_screen::PhoneRecordingView, PhoneError> {
+    record_host(&app)
+        .map(|c| c.stop())
+        .ok_or_else(record_not_here)
+}
+
+/// What the recording screen shows now: its state, the time heard, the level and voice
+/// activity.
+#[tauri::command]
+fn phone_recording(app: tauri::AppHandle) -> Result<record_screen::PhoneRecordingView, PhoneError> {
+    record_host(&app)
+        .map(|c| c.view())
+        .ok_or_else(record_not_here)
+}
+
 /// What the app is and where its data lives: the desktop's `AppInfo` (bindings.ts), field for
 /// field, so the shared `appInfo` binding reads it unchanged (T10.2d).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -715,7 +772,10 @@ pub fn run() {
             speaker_sample,
             phone_vault,
             choose_phone_vault,
-            clear_phone_vault
+            clear_phone_vault,
+            start_phone_recording,
+            stop_phone_recording,
+            phone_recording
         ])
         .run(tauri::generate_context!());
     if let Err(e) = built {

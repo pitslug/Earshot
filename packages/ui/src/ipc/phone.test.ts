@@ -13,12 +13,14 @@ import { commands } from "./bindings";
 import { EVENT_METHODS, type Ipc, IpcFailure } from "./ipc";
 import { createMockIpc, sampleMeetings } from "./mock";
 import { createMockPhoneVault } from "./mockPhoneVault";
-import { NOT_ON_PHONE, PHONE_COMMANDS, PHONE_ONLY_COMMANDS, phoneIpc } from "./phone";
+import { createMockPhoneRecorder } from "./mockPhoneRecorder";
+import { NOT_ON_PHONE, PHONE_COMMANDS, PHONE_ONLY_COMMANDS, PHONE_RECORDING_COMMANDS, phoneIpc } from "./phone";
 import { androidBackButton, createAndroidIpc } from "./tauri";
 import { recordingIpc } from "../test/recordingIpc";
 import androidLib from "../../../../apps/android/src-tauri/src/lib.rs?raw";
 import vaultViewTable from "../../../../fixtures/ui/phone_vault_view_cases.json";
-import type { PhoneVaultView } from "./phone";
+import recordingViewTable from "../../../../fixtures/ui/phone_recording_view_cases.json";
+import type { PhoneRecordingState, PhoneRecordingView, PhoneVaultView } from "./phone";
 import { PHONE_COMMAND_FAILED, phoneRefusal } from "./tauri";
 
 /** Calls method `name` of `ipc` with no arguments. */
@@ -53,7 +55,8 @@ describe("phone ipc", () => {
     // A whole mock app behind it: anything that reached it would be recorded.
     const { ipc: base, calls: seen } = recordingIpc(createMockIpc());
     const { ipc: vault, calls: vaultSeen } = recordingIpc(createMockPhoneVault());
-    const ipc = phoneIpc(base, vault);
+    const { ipc: recorder, calls: recorderSeen } = recordingIpc(createMockPhoneRecorder());
+    const ipc = phoneIpc(base, vault, recorder);
     const list = await ipc.listMeetings();
     expect(list.meetings.map((m) => m.id)).toEqual(sampleMeetings().map((m) => m.id));
     await ipc.getMeeting(list.meetings[0].id);
@@ -74,6 +77,12 @@ describe("phone ipc", () => {
     await ipc.choosePhoneVault();
     await ipc.clearPhoneVault();
     expect(vaultSeen).toEqual(["phoneVault", "choosePhoneVault", "clearPhoneVault"]);
+    // The recording screen (T10.4h) reaches the recorder, not the base.
+    await ipc.startPhoneRecording();
+    await ipc.phoneRecording();
+    await ipc.stopPhoneRecording();
+    expect(recorderSeen).toEqual(["startPhoneRecording", "phoneRecording", "stopPhoneRecording"]);
+    expect([...PHONE_RECORDING_COMMANDS].sort()).toEqual([...recorderSeen].sort());
     expect(seen).toEqual([
       "listMeetings",
       "getMeeting",
@@ -101,6 +110,7 @@ describe("phone ipc", () => {
     }
     expect(seen).toEqual([]);
     expect(vaultSeen).toEqual(["phoneVault", "choosePhoneVault", "clearPhoneVault"]);
+    expect(recorderSeen).toEqual(["startPhoneRecording", "phoneRecording", "stopPhoneRecording"]);
   });
 
   it("phone ipc: the refusal is fixed copy in the app's error shape", () => {
@@ -126,6 +136,9 @@ describe("phone ipc", () => {
     await ipc.phoneVault();
     await ipc.choosePhoneVault();
     await ipc.clearPhoneVault();
+    await ipc.startPhoneRecording();
+    await ipc.stopPhoneRecording();
+    await ipc.phoneRecording();
     for (const name of others) await expect(call(ipc, name)).rejects.toMatchObject({ error: NOT_ON_PHONE });
     for (const name of EVENT_METHODS) (await (call(ipc, name) as Promise<() => void>))();
     expect(invoked.mock.calls.map((c) => c[0])).toEqual([
@@ -142,6 +155,9 @@ describe("phone ipc", () => {
       "phone_vault",
       "choose_phone_vault",
       "clear_phone_vault",
+      "start_phone_recording",
+      "stop_phone_recording",
+      "phone_recording",
     ]);
     // The phone's own commands take no arguments.
     for (const c of invoked.mock.calls.slice(10)) expect(c).toHaveLength(1);
@@ -274,6 +290,30 @@ describe("phone ipc", () => {
     expect(await vault.phoneVault()).toEqual(cases[2]);
     expect(await vault.clearPhoneVault()).toEqual(cases[0]);
     expect(await vault.choosePhoneVault()).toEqual({ ...cases[1], name: "Obsidian" });
+  });
+
+  it("phone ipc: the recording view has the shape earshot-android serialises", async () => {
+    // The table's cases are the type (checked by tsc) and exactly its five keys.
+    const cases: PhoneRecordingView[] = recordingViewTable.cases as PhoneRecordingView[];
+    const states: PhoneRecordingState[] = recordingViewTable.states as PhoneRecordingState[];
+    expect(states).toEqual(["idle", "starting", "recording", "stopping", "ended"]);
+    for (const c of cases) {
+      expect(Object.keys(c).sort()).toEqual(["elapsed_ms", "level_dbfs", "problem", "speaking", "state"]);
+      expect(states).toContain(c.state);
+      expect(typeof c.elapsed_ms).toBe("number");
+      expect(c.level_dbfs === null || typeof c.level_dbfs === "number").toBe(true);
+      expect(typeof c.speaking).toBe("boolean");
+      expect(c.problem === null || typeof c.problem === "string").toBe(true);
+    }
+    // The mock answers in the same shape.
+    let now = 0;
+    const recorder = createMockPhoneRecorder({ now: () => now });
+    expect(await recorder.phoneRecording()).toEqual(cases[0]);
+    await recorder.startPhoneRecording();
+    now = 61_250;
+    const on = await recorder.phoneRecording();
+    expect(Object.keys(on).sort()).toEqual(Object.keys(cases[1]).sort());
+    expect(on).toMatchObject({ state: "recording", elapsed_ms: 61_250, problem: null });
   });
 
   it("phone ipc: a phone command's refusal is the phone's error, an Error as it is, else fixed copy", () => {

@@ -230,5 +230,13 @@ export type {
 export { CUDA_STEP_MS, createCudaMock } from "./mockCuda";
 export type { CudaMockData } from "./mockCuda";
 export { androidBackButton, createAndroidIpc, createTauriIpc, isTauri } from "./tauri";
-export { NOT_ON_PHONE, PHONE_COMMANDS, PHONE_ONLY_COMMANDS, phoneIpc } from "./phone";
-export type { PhoneAppIpc, PhoneIpc, PhoneVaultIpc, PhoneVaultView } from "./phone";
+export { NOT_ON_PHONE, PHONE_COMMANDS, PHONE_ONLY_COMMANDS, PHONE_RECORDING_COMMANDS, phoneIpc } from "./phone";
+export type {
+  PhoneAppIpc,
+  PhoneIpc,
+  PhoneRecordingIpc,
+  PhoneRecordingState,
+  PhoneRecordingView,
+  PhoneVaultIpc,
+  PhoneVaultView,
+} from "./phone";

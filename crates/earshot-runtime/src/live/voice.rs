@@ -171,9 +171,10 @@ impl FarEndWatch {
     }
 }
 
-/// One track's voice-activity state.
+/// One track's voice-activity state (module docs): the meeting screen's indicator, and since
+/// T10.4h the phone's recording screen, which feeds it the captured mic at the pipeline rate.
 #[derive(Debug)]
-pub(crate) struct VoiceTracker {
+pub struct VoiceTracker {
     vad: EnergyVad,
     frame: usize,
     onset_frames: u32,
@@ -197,7 +198,7 @@ impl VoiceTracker {
     ///
     /// # Errors
     /// The energy VAD refuses `config.vad`.
-    pub(crate) fn new(config: &VoiceActivityConfig) -> Result<Self, earshot_core::asr::AsrError> {
+    pub fn new(config: &VoiceActivityConfig) -> Result<Self, earshot_core::asr::AsrError> {
         let vad = EnergyVad::new(config.vad)?;
         let frame = vad.frame_len();
         let frame_time = PIPELINE_RATE.duration_of(frame);
@@ -224,7 +225,7 @@ impl VoiceTracker {
     /// changes (`speaking`, when) it causes, in order. Audio that does not continue the
     /// previous call (a gap or an overlap) starts a new frame grid at `start`; the noise
     /// floor and the state are kept.
-    pub(crate) fn push(&mut self, start: u64, samples: &[Sample]) -> Vec<(bool, MeetingTime)> {
+    pub fn push(&mut self, start: u64, samples: &[Sample]) -> Vec<(bool, MeetingTime)> {
         if start != self.next + self.pending.len() as u64 {
             self.pending.clear();
             self.next = start;
@@ -284,7 +285,7 @@ impl VoiceTracker {
     }
 
     /// At the end of the session: an "off" at `end` if the track is still speaking.
-    pub(crate) fn finish(&mut self, end: MeetingTime) -> Option<(bool, MeetingTime)> {
+    pub fn finish(&mut self, end: MeetingTime) -> Option<(bool, MeetingTime)> {
         if !self.speaking {
             return None;
         }

@@ -22,8 +22,43 @@ export interface PhoneVaultIpc {
   clearPhoneVault(): Promise<PhoneVaultView>;
 }
 
-/** The commands only the phone registers, by their names in `PhoneVaultIpc`. */
-export const PHONE_ONLY_COMMANDS = ["phoneVault", "choosePhoneVault", "clearPhoneVault"] as const;
+/** Where the phone's recording screen is (earshot-android's `ScreenState`, T10.4h). */
+export type PhoneRecordingState = "idle" | "starting" | "recording" | "stopping" | "ended";
+
+/** What the recording screen shows (earshot-android's `PhoneRecordingView`, T10.4h; the shape
+ * pinned by `fixtures/ui/phone_recording_view_cases.json`): the audio heard so far, the mic's
+ * level over the last 100 ms (dBFS, `null` before the first reading and after the end), whether
+ * the voice-activity indicator is on, and why the last recording ended by itself (fixed copy). */
+export type PhoneRecordingView = {
+  state: PhoneRecordingState;
+  elapsed_ms: number;
+  level_dbfs: number | null;
+  speaking: boolean;
+  problem: string | null;
+};
+
+/** The phone's recording commands (earshot-android's `start_phone_recording`,
+ * `stop_phone_recording`, `phone_recording`, T10.4h). Nothing they record is kept. */
+export interface PhoneRecordingIpc {
+  /** Starts recording; answers once it runs (after the person answered the microphone prompt). */
+  startPhoneRecording(): Promise<PhoneRecordingView>;
+  /** Stop; never waits for the end. */
+  stopPhoneRecording(): Promise<PhoneRecordingView>;
+  /** What the recording screen shows now. */
+  phoneRecording(): Promise<PhoneRecordingView>;
+}
+
+/** The phone's recording commands, by their names in `PhoneRecordingIpc`. */
+export const PHONE_RECORDING_COMMANDS = ["startPhoneRecording", "stopPhoneRecording", "phoneRecording"] as const;
+
+/** The commands only the phone registers, by their names in `PhoneVaultIpc` and
+ * `PhoneRecordingIpc`. */
+export const PHONE_ONLY_COMMANDS = [
+  "phoneVault",
+  "choosePhoneVault",
+  "clearPhoneVault",
+  ...PHONE_RECORDING_COMMANDS,
+] as const;
 
 /** The commands `earshot-android` registers (`apps/android/src-tauri`), by their `Ipc` (or
  * `PhoneVaultIpc`) names. A command joins this list in the same commit as its registration
@@ -40,7 +75,7 @@ export const PHONE_COMMANDS = [
   "unignoreSpeaker",
   "notThisPerson",
   "speakerSample",
-  // The Obsidian vault folder (T10.5bc).
+  // The Obsidian vault folder (T10.5bc) and the recording screen (T10.4h).
   ...PHONE_ONLY_COMMANDS,
 ] as const;
 
@@ -48,11 +83,11 @@ export const PHONE_COMMANDS = [
 type SharedCommand = Exclude<(typeof PHONE_COMMANDS)[number], (typeof PHONE_ONLY_COMMANDS)[number]>;
 
 /** What the phone can ask of Rust. */
-export type PhoneIpc = Pick<Ipc, SharedCommand> & PhoneVaultIpc;
+export type PhoneIpc = Pick<Ipc, SharedCommand> & PhoneVaultIpc & PhoneRecordingIpc;
 
 /** The whole `Ipc` the phone's app runs on: the desktop's, refused outside the phone's
  * commands, and the phone's own. */
-export type PhoneAppIpc = Ipc & PhoneVaultIpc;
+export type PhoneAppIpc = Ipc & PhoneVaultIpc & PhoneRecordingIpc;
 
 /** Every other command's answer on the phone: fixed copy in the app's error shape. */
 export const NOT_ON_PHONE: IpcError = {
@@ -61,11 +96,16 @@ export const NOT_ON_PHONE: IpcError = {
   retryable: false,
 };
 
-/** A whole `Ipc` that reaches `base` only for `PHONE_COMMANDS`, and `vault` for the phone's own:
+/** A whole `Ipc` that reaches `base` only for `PHONE_COMMANDS`, and `vault` and `recording` for
+ * the phone's own:
  * every other command rejects with `NOT_ON_PHONE` and every event subscribes to nothing. The
  * command names come from the generated bindings (only their names are read here). The browser
  * preview wraps the mock with it, so the preview reaches what the phone reaches. */
-export function phoneIpc(base: Pick<Ipc, SharedCommand>, vault: PhoneVaultIpc): PhoneAppIpc {
+export function phoneIpc(
+  base: Pick<Ipc, SharedCommand>,
+  vault: PhoneVaultIpc,
+  recording: PhoneRecordingIpc,
+): PhoneAppIpc {
   const ipc: Record<string, unknown> = {};
   for (const name of Object.keys(commands)) {
     ipc[name] = () => Promise.reject(new IpcFailure(NOT_ON_PHONE));
@@ -86,5 +126,8 @@ export function phoneIpc(base: Pick<Ipc, SharedCommand>, vault: PhoneVaultIpc): 
   ipc.phoneVault = () => vault.phoneVault();
   ipc.choosePhoneVault = () => vault.choosePhoneVault();
   ipc.clearPhoneVault = () => vault.clearPhoneVault();
+  ipc.startPhoneRecording = () => recording.startPhoneRecording();
+  ipc.stopPhoneRecording = () => recording.stopPhoneRecording();
+  ipc.phoneRecording = () => recording.phoneRecording();
   return ipc as unknown as PhoneAppIpc;
 }

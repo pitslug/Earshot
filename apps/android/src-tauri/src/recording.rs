@@ -15,7 +15,8 @@
 //! The source's stop sends a stop naming its own session: the service ignores a stop for any
 //! other session, so a late stop of one recording can never end the next.
 //!
-//! Nothing calls [`Recorder::start`] yet: T10.4 makes real meetings from it.
+//! The recording screen ([`crate::record_screen`], T10.4h) starts it and reads the audio for its
+//! meter only; T10.4 makes real meetings from it.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -120,7 +121,8 @@ pub trait Bridge: Send + Sync + 'static {
     fn stop(&self, args: StopArgs, done: Box<dyn FnOnce() + Send>);
 }
 
-/// Why a recording did not start. No user copy yet: T10.4 says what the phone shows.
+/// Why a recording did not start; the recording screen says it in fixed copy
+/// ([`crate::record_screen::start_error`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartError {
     /// Another recording is still active.

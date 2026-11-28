@@ -1,0 +1,86 @@
+// The phone's recording screen for the browser preview and the tests (T10.4h). It runs none of
+// earshot-android's rules (no microphone, no meter): the time heard is the clock since the start,
+// and the level and voice activity follow a fixed pattern of that time, so the preview moves.
+
+import type { IpcError } from "./ipc";
+import { IpcFailure } from "./ipc";
+import type { PhoneRecordingIpc, PhoneRecordingView } from "./phone";
+
+export type MockPhoneRecorderOptions = {
+  /** The clock (ms) the time heard is read from. */
+  now?: () => number;
+  /** Every start is refused with this error. */
+  refuse?: IpcError;
+  /** The recording ends by itself this long after it started, with this fixed copy. */
+  failAfter?: { ms: number; problem: string };
+};
+
+/** The mock's level while it "speaks", and between. */
+export const MOCK_SPEAKING_DBFS = -18;
+export const MOCK_QUIET_DBFS = -55;
+
+/** Whether the mock "speaks" `ms` after the start: 2 s of speech, then 1 s of quiet. */
+export function mockSpeaking(ms: number): boolean {
+  return ms % 3_000 < 2_000;
+}
+
+const IDLE: PhoneRecordingView = { state: "idle", elapsed_ms: 0, level_dbfs: null, speaking: false, problem: null };
+
+/** A recorder that records nothing. */
+export function createMockPhoneRecorder(options: MockPhoneRecorderOptions = {}): PhoneRecordingIpc {
+  const now = options.now ?? (() => Date.now());
+  let view: PhoneRecordingView = { ...IDLE };
+  let startedAt = 0;
+  let stopping = false;
+  const ended = (elapsed: number, problem: string | null): PhoneRecordingView => ({
+    state: "ended",
+    elapsed_ms: elapsed,
+    level_dbfs: null,
+    speaking: false,
+    problem,
+  });
+  const current = (): PhoneRecordingView => {
+    if (view.state !== "recording" && view.state !== "stopping") return { ...view };
+    const elapsed = Math.max(0, now() - startedAt);
+    if (stopping && view.state === "stopping") {
+      // The end arrives at the first look after Stop.
+      view = ended(view.elapsed_ms, null);
+      stopping = false;
+      return { ...view };
+    }
+    const fail = options.failAfter;
+    if (fail !== undefined && elapsed >= fail.ms) {
+      view = ended(fail.ms, fail.problem);
+      return { ...view };
+    }
+    const speaking = mockSpeaking(elapsed);
+    view = {
+      ...view,
+      elapsed_ms: elapsed,
+      level_dbfs: speaking ? MOCK_SPEAKING_DBFS : MOCK_QUIET_DBFS,
+      speaking,
+    };
+    return { ...view };
+  };
+  return {
+    startPhoneRecording: async () => {
+      if (view.state === "recording" || view.state === "stopping") return current();
+      if (options.refuse !== undefined) throw new IpcFailure(options.refuse);
+      startedAt = now();
+      stopping = false;
+      view = { state: "recording", elapsed_ms: 0, level_dbfs: null, speaking: false, problem: null };
+      return { ...view };
+    },
+    stopPhoneRecording: async () => {
+      if (view.state === "recording") {
+        current();
+        if (view.state === "recording") {
+          view = { ...view, state: "stopping" };
+          stopping = true;
+        }
+      }
+      return { ...view };
+    },
+    phoneRecording: async () => current(),
+  };
+}
