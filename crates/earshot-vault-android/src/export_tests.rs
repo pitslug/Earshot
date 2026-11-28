@@ -222,17 +222,51 @@ fn saf_export_recovers_a_replace_stopped_between_its_renames() {
 }
 
 #[test]
-fn saf_export_deletes_only_stale_aside_copies_beside_the_note() {
+fn saf_export_deletes_aside_copies_left_beside_the_note_whatever_their_age() {
+    // A crash after the second rename: the new note is in place and the old copy is a
+    // leftover. A rename keeps a document's time, so no age tells it apart; one that only
+    // looks like an aside of this note (another note's) is left alone.
     let mut w = World::new();
     let r1 = w.render("First.");
     w.export(&r1).unwrap();
     let (dir, file) = w.folder_and_file(&r1);
-    let stale = format!(".{file}.1-0{ASIDE_SUFFIX}");
-    let young = format!(".{file}.1-1{ASIDE_SUFFIX}");
+    let old = format!(".{file}.1-0{ASIDE_SUFFIX}");
+    let new = format!(".{file}.1-1{ASIDE_SUFFIX}");
+    let other = format!(".{file}.B.md.1-0{ASIDE_SUFFIX}");
     let now = w.docs().now_ms();
-    w.docs()
-        .put_file(&dir, &stale, b"old", now - 10 * 60 * 1000);
-    w.docs().put_file(&dir, &young, b"in flight", now);
-    w.export(&w.render("Second.")).unwrap();
-    assert_eq!(w.docs().names(&dir), [young, file]);
+    w.docs().put_file(&dir, &old, b"old", now - 10 * 60 * 1000);
+    w.docs().put_file(&dir, &new, b"just now", now);
+    w.docs().put_file(&dir, &other, b"another note's", now);
+    let r2 = w.render("Second.");
+    w.export(&r2).unwrap();
+    assert_eq!(w.docs().names(&dir), [other, file]);
+}
+
+#[test]
+fn saf_export_recovers_a_synced_note_with_no_record_stopped_between_its_renames() {
+    // The note arrived by sync (this device holds no record of it) and a replace of it was
+    // stopped after the old note went aside: the no-record arm reads the render's path
+    // first, so it must be recovered before that read.
+    let mut w = World::new();
+    let r1 = w.render("First.");
+    let (dir, file) = w.folder_and_file(&r1);
+    w.docs().put_file(
+        &dir,
+        &format!(".{file}.7-3{ASIDE_SUFFIX}"),
+        r1.to_file().as_bytes(),
+        w.docs().now_ms(),
+    );
+    let r2 = w.render("Second.");
+    let report = w.export(&r2).unwrap();
+    assert_eq!(
+        report.action,
+        ExportAction::Updated,
+        "this meeting's note, found"
+    );
+    assert_eq!(report.path, r1.path);
+    assert_eq!(w.docs().names(&dir), std::slice::from_ref(&file));
+    assert_eq!(
+        w.docs().content(&dir, &file).unwrap(),
+        r2.to_file().into_bytes()
+    );
 }

@@ -46,10 +46,11 @@
 //!   new content goes back to its temp name, the old note is renamed back (landing beside
 //!   the newcomer, still visible) and the answer is `AlreadyExists`; if it cannot be renamed
 //!   back it keeps its aside name. A crash leaves the old note under its aside name, which is
-//!   not a temp name, so the temp sweep never removes it; instead `stat` of the note (the
-//!   export's first look at it) recovers it: with no note there the newest aside copy is
-//!   renamed back, and beside a note an aside copy at least the export's stale limit away
-//!   from the folder's clock is deleted.
+//!   not a temp name, so the temp sweep never removes it; instead the export's
+//!   `recover_note` (under the meeting's lease, on the note's own path, before it looks at
+//!   it) puts it back: with no note there the newest aside copy is renamed back, and beside
+//!   a note every aside copy is a leftover of a crash after the second rename and is
+//!   deleted. Every other operation, `stat` and `read` included, changes nothing.
 //! - **Folder clock** (`probe`, `list`): the provider's own `COLUMN_LAST_MODIFIED` of a file
 //!   created now, against the same column of the listed temps. A provider that gives no time
 //!   (null, or 0) has no clock: `probe` fails, so `validate_vault` refuses the vault.

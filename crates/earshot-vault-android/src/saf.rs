@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
-use earshot_store::{STALE_TEMP_MS, VaultEntry, VaultFs, VaultStat};
+use earshot_store::{VaultEntry, VaultFs, VaultStat};
 
 use crate::documents::{Doc, Documents};
 
@@ -15,14 +15,14 @@ use crate::documents::{Doc, Documents};
 /// removes it.
 pub const ASIDE_SUFFIX: &str = ".earshot-old";
 
-/// The export's temp suffix (`.<name>.<pid>-<n>.earshot-tmp`), used here for the probes
-/// that read the folder's clock, so one left behind is swept like any temp.
+/// The export's temp suffix (`.<name>.<pid>-<n>.earshot-tmp`): a temp is never a note to
+/// recover.
 const TEMP_SUFFIX: &str = ".earshot-tmp";
 
-/// How many free names (aside copies, clock probes) are tried before giving up.
+/// How many aside names are tried before giving up.
 const NAME_ATTEMPTS: usize = 16;
 
-/// The `<n>` of aside and probe names, unique in this process.
+/// The `<n>` of aside names, unique in this process.
 static NEXT_NAME: AtomicU64 = AtomicU64::new(0);
 
 // Fixed words only: a document's name is a meeting's title.
@@ -65,26 +65,27 @@ fn time_of(ms: Option<i64>) -> Option<SystemTime> {
     SystemTime::UNIX_EPOCH.checked_add(Duration::from_millis(ms))
 }
 
-/// Whether `t` is at least [`STALE_TEMP_MS`] away from `now`, either way (the export's rule
-/// for temps).
-fn is_stale(t: SystemTime, now: SystemTime) -> bool {
-    let limit = Duration::from_millis(STALE_TEMP_MS);
-    match now.duration_since(t) {
-        Ok(age) => age >= limit,
-        Err(ahead) => ahead.duration() >= limit,
-    }
-}
-
 /// Whether `a` and `b` are one name on storage that ignores case.
 fn same_name(a: &str, b: &str) -> bool {
     a == b || a.to_lowercase() == b.to_lowercase()
 }
 
-/// Whether `name` is an aside copy of the note `note`.
+/// Whether `name` is an aside copy of the note `note`: exactly
+/// `.<note>.<digits>-<digits>.earshot-old`, as [`VaultFs::replace`] names one (so the aside
+/// of `A.md.B.md` is never taken for one of `A.md`).
 fn is_aside_of(name: &str, note: &str) -> bool {
-    name.strip_prefix('.')
+    let Some(stamp) = name
+        .strip_prefix('.')
         .and_then(|n| n.strip_prefix(note))
-        .is_some_and(|n| n.starts_with('.') && n.ends_with(ASIDE_SUFFIX))
+        .and_then(|n| n.strip_prefix('.'))
+        .and_then(|n| n.strip_suffix(ASIDE_SUFFIX))
+    else {
+        return false;
+    };
+    let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    stamp
+        .split_once('-')
+        .is_some_and(|(pid, n)| digits(pid) && digits(n))
 }
 
 /// What a name in a folder refers to.
@@ -312,52 +313,6 @@ impl<D: Documents> SafVaultFs<D> {
         Err(io::Error::other(ASIDE_FAILED))
     }
 
-    /// The folder's own clock: the time the provider stamps a probe created in `dir` now.
-    fn folder_clock(&self, dir: &Doc) -> Option<SystemTime> {
-        let name = self.free_name(dir, "earshot-probe", TEMP_SUFFIX).ok()?;
-        let doc = self.create_new(dir, &name, false).ok()?;
-        let _ = self.p_delete(&doc.id);
-        time_of(doc.modified_ms)
-    }
-
-    /// Recovers aside copies of the note `name` in `dir` that a replace stopped by a crash
-    /// left behind, given the folder's listing `kids`, and returns the listing to use:
-    ///
-    /// - no note: the newest aside copy is renamed back to the note's name (the old note
-    ///   comes back before the export looks at it);
-    /// - a note: aside copies at least [`STALE_TEMP_MS`] away from the folder's clock are
-    ///   deleted (younger ones may belong to a replace in flight; no clock, nothing deleted).
-    ///
-    /// The export's lease keeps two exports of one note apart, so no replace of this note is
-    /// between its two renames while the export that owns it looks.
-    fn recover(&self, dir: &Doc, name: &str, kids: Vec<Doc>) -> io::Result<Vec<Doc>> {
-        if name.ends_with(ASIDE_SUFFIX) || name.ends_with(TEMP_SUFFIX) {
-            return Ok(kids);
-        }
-        let asides: Vec<&Doc> = kids.iter().filter(|d| is_aside_of(&d.name, name)).collect();
-        if asides.is_empty() {
-            return Ok(kids);
-        }
-        if matches!(lookup(&kids, name), Found::None) {
-            if let Some(newest) = asides
-                .iter()
-                .max_by_key(|d| d.modified_ms.unwrap_or(i64::MIN))
-            {
-                self.restore(newest, name);
-            }
-        } else {
-            let Some(now) = self.folder_clock(dir) else {
-                return Ok(kids);
-            };
-            for a in &asides {
-                if time_of(a.modified_ms).is_some_and(|t| is_stale(t, now)) {
-                    let _ = self.p_delete(&a.id);
-                }
-            }
-        }
-        self.p_children(&dir.id)
-    }
-
     /// The folder of `from` and `to` (one folder) with their names.
     fn one_folder<'p>(&self, from: &'p Path, to: &'p Path) -> io::Result<(Doc, &'p str, &'p str)> {
         let (from_dir, from_name) = self.parent_and_name(from)?;
@@ -380,10 +335,8 @@ fn stat_of(doc: &Doc) -> VaultStat {
 }
 
 impl<D: Documents> VaultFs for SafVaultFs<D> {
-    /// Also recovers a crashed replace of the note at `path` first ([`SafVaultFs`]'s
-    /// `recover`): the export stats a note before anything else it does to it. A name two
-    /// documents share is something (so the export's free-name search moves on) with no
-    /// usable time, and cannot be read.
+    /// Changes nothing. A name two documents share is something (so the export's free-name
+    /// search moves on) with no usable time, and cannot be read.
     fn stat(&self, path: &Path) -> io::Result<VaultStat> {
         let names = self.names(path)?;
         let Some((name, parents)) = names.split_last() else {
@@ -393,9 +346,7 @@ impl<D: Documents> VaultFs for SafVaultFs<D> {
         if !dir.is_dir {
             return Err(error(io::ErrorKind::NotFound, NOT_A_FOLDER));
         }
-        let kids = self.p_children(&dir.id)?;
-        let kids = self.recover(&dir, name, kids)?;
-        match lookup(&kids, name) {
+        match lookup(&self.p_children(&dir.id)?, name) {
             Found::One(d) => Ok(stat_of(&d)),
             Found::None => Err(not_found()),
             Found::Many => Ok(VaultStat {
@@ -512,7 +463,7 @@ impl<D: Documents> VaultFs for SafVaultFs<D> {
         match self.p_rename(&new.id, to_name) {
             Ok(d) if d.name == to_name => {
                 // A copy a failed delete leaves keeps its aside name: hidden, never swept by
-                // the temp sweep, deleted by a later look once stale (`recover`).
+                // the temp sweep, deleted by the next export's `recover_note`.
                 let _ = self.p_delete(&aside.id);
                 Ok(())
             }
@@ -531,6 +482,50 @@ impl<D: Documents> VaultFs for SafVaultFs<D> {
 
     fn remove(&self, path: &Path) -> io::Result<()> {
         self.p_delete(&self.file(path)?.id)
+    }
+
+    /// A replace stopped by a crash left the old note at its aside name
+    /// (`.<note>.<pid>-<n>.earshot-old`). Called by the export under the meeting's lease on
+    /// the note's own path, so no replace of that note is in flight:
+    ///
+    /// - no note at the name: the newest aside copy is renamed back (if it lands exactly, any
+    ///   other aside copy is deleted as below);
+    /// - a note at the name: every aside copy is a leftover of a crash after the second
+    ///   rename (the new note is in place) and is deleted. If something else took the name
+    ///   after a crash between the renames, the old note is lost with its aside copy; the
+    ///   export then writes this meeting's note afresh at a free name.
+    ///
+    /// Nothing is created (no probe, no clock); a delete that fails leaves the copy for the
+    /// next export.
+    fn recover_note(&self, path: &Path) -> io::Result<()> {
+        let (dir, name) = match self.parent_and_name(path) {
+            Ok(found) => found,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        if name.ends_with(ASIDE_SUFFIX) || name.ends_with(TEMP_SUFFIX) {
+            return Ok(());
+        }
+        let kids = self.p_children(&dir.id)?;
+        let mut asides: Vec<&Doc> = kids.iter().filter(|d| is_aside_of(&d.name, name)).collect();
+        if asides.is_empty() {
+            return Ok(());
+        }
+        if matches!(lookup(&kids, name), Found::None) {
+            asides.sort_by_key(|d| d.modified_ms.unwrap_or(i64::MIN));
+            let Some(newest) = asides.pop() else {
+                return Ok(());
+            };
+            match self.p_rename(&newest.id, name) {
+                Ok(d) if d.name == name => {}
+                // Kept wherever it landed, and every other copy kept with it.
+                _ => return Ok(()),
+            }
+        }
+        for a in asides {
+            let _ = self.p_delete(&a.id);
+        }
+        Ok(())
     }
 
     fn sync_dir(&self, dir: &Path) -> io::Result<()> {

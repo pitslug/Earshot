@@ -42,8 +42,8 @@ pub use audio::{
 pub use db::{ReadOnlyStore, SCHEMA_VERSION, Store, StoreError, StoreTx};
 pub use delete::{MeetingDeletion, PersonRemoval, UnlinkedRow, first_free_speaker_name};
 pub use export::{
-    ExportAction, ExportDb, ExportItem, ExportReport, STALE_TEMP_MS, VaultError, export_note,
-    export_notes, validate_vault,
+    ExportAction, ExportDb, ExportItem, ExportReport, VaultError, export_note, export_notes,
+    validate_vault,
 };
 pub use flac::{
     FinishedFlac, FlacTrackWriter, PartRecovery, WriteFault, describe_flac, read_flac,
