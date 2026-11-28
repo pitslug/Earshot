@@ -602,10 +602,17 @@ thread_local! {
 /// Runs `f` and says whether it made a report with damaged rows on this thread (tests).
 #[cfg(test)]
 pub fn reports_for_test<T>(f: impl FnOnce() -> T) -> (T, bool) {
+    let (out, heard) = scopes_for_test(f);
+    (out, !heard.is_empty())
+}
+
+/// Runs `f` and returns the reports with damaged rows it made on this thread, in order (tests).
+#[cfg(test)]
+pub fn scopes_for_test<T>(f: impl FnOnce() -> T) -> (T, Vec<(Scope, usize)>) {
     HEARD.with(|h| *h.borrow_mut() = Some(Vec::new()));
     let out = f();
     let heard = HEARD.with(|h| h.borrow_mut().take()).unwrap_or_default();
-    (out, !heard.is_empty())
+    (out, heard)
 }
 
 /// Makes `scans` the gate every [`report`] reaches (the app, once at start; a test, for its

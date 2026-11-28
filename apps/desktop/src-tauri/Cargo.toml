@@ -34,6 +34,8 @@ earshot-core = { path = "../../../crates/earshot-core" }
 earshot-proc = { path = "../../../crates/earshot-proc" }
 earshot-runtime = { path = "../../../crates/earshot-runtime" }
 earshot-store = { path = "../../../crates/earshot-store" }
+# The meeting views shared with the Android app (T10.2b1).
+earshot-views = { path = "../../../crates/earshot-views" }
 # Tauri 2 with its default features (WebView2 runtime, common controls v6) and `specta` for
 # typed commands. No updater, http, shell or opener plugin: the app opens no network
 # connection of its own (PLAN.md 3.9); the ci `net` step checks it on the shipped Windows

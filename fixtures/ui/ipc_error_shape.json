@@ -1,0 +1,4 @@
+{
+  "about": "The serialised fields of an IPC error as the shared UI reads them (T10.2b1a): the desktop's `IpcError` and the phone's `PhoneError` must both serialise to exactly these names. apps/desktop/src-tauri (ipc_tests.rs) serialises a real IpcError and apps/android/src-tauri (tests.rs) a real PhoneError against this list, so a field added to either fails until both and this table change together.",
+  "fields": ["kind", "message", "retryable"]
+}

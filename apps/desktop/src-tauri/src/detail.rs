@@ -628,7 +628,7 @@ fn err(kind: &str, message: &str) -> IpcError {
 #[must_use]
 pub fn edit_error(e: &EditError) -> IpcError {
     match e {
-        EditError::MeetingNotFound(_) => err("meeting_not_found", "This meeting no longer exists."),
+        EditError::MeetingNotFound(_) => not_found(),
         EditError::SpeakerNotFound(_) => err(
             "speaker_not_found",
             "This speaker is no longer in the meeting.",
@@ -788,8 +788,12 @@ pub fn parse_id(id: &str) -> Result<EntityId, IpcError> {
         .map_err(|_| err("invalid_id", "The app sent an id it cannot read."))
 }
 
-fn not_found() -> IpcError {
-    err("meeting_not_found", "This meeting no longer exists.")
+/// An unknown or deleted meeting.
+pub(crate) fn not_found() -> IpcError {
+    err(
+        earshot_views::MEETING_NOT_FOUND_KIND,
+        earshot_views::MEETING_NOT_FOUND_COPY,
+    )
 }
 
 fn citations(ids: &[EntityId], rows: &BTreeMap<EntityId, u32>) -> Vec<Citation> {

@@ -206,6 +206,24 @@ jobs:
           done
           cargo clippy --locked -p earshot-worker --all-targets -- -D warnings
 
+      # The meeting views the desktop and the phone share (T10.2b1a), over the runtime without
+      # its engines as the worker builds it: gating build, tests and clippy.
+      - name: Build earshot-views
+        id: build_views
+        continue-on-error: true
+        working-directory: src
+        run: cargo build --locked -p earshot-views
+      - name: Test earshot-views
+        id: test_views
+        continue-on-error: true
+        working-directory: src
+        run: cargo test --locked -p earshot-views
+      - name: Clippy earshot-views
+        id: clippy_views
+        continue-on-error: true
+        working-directory: src
+        run: cargo clippy --locked -p earshot-views --all-targets -- -D warnings
+
       # Last, because core's debug echo-canceller tests run for a long time, and bounded; core
       # is already checked for wasm32 by `cargo xtask purity`. Its fixture tests fail here by
       # design (no fetched fixtures).
@@ -242,6 +260,9 @@ jobs:
           echo "build earshot-worker: ${{ steps.build_worker.outcome }}"
           echo "test earshot-worker: ${{ steps.test_worker.outcome }}"
           echo "clippy earshot-worker: ${{ steps.clippy_worker.outcome }}"
+          echo "build earshot-views: ${{ steps.build_views.outcome }}"
+          echo "test earshot-views: ${{ steps.test_views.outcome }}"
+          echo "clippy earshot-views: ${{ steps.clippy_views.outcome }}"
 
       # Every step above may fail without stopping the next, so the run's own result comes from
       # here: it fails when a build, or a test step that is not marked informational, failed.
@@ -261,7 +282,9 @@ jobs:
             "${{ steps.test_runtime_summary.outcome }}" "${{ steps.test_runtime_sync.outcome }}" \
             "${{ steps.clippy_runtime.outcome }}" "${{ steps.clippy_runtime_no_engines.outcome }}" \
             "${{ steps.build_worker.outcome }}" "${{ steps.test_worker.outcome }}" \
-            "${{ steps.clippy_worker.outcome }}"; do
+            "${{ steps.clippy_worker.outcome }}" \
+            "${{ steps.build_views.outcome }}" "${{ steps.test_views.outcome }}" \
+            "${{ steps.clippy_views.outcome }}"; do
             if [ "${outcome}" != "success" ]; then failed=1; fi
           done
           exit "${failed}"

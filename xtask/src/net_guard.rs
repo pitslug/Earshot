@@ -14,8 +14,11 @@
 //! Android and iOS, so in `earshot-android`'s graph on Android reqwest is allowed as a direct
 //! dependency of `tauri` and nowhere else; the desktop app's Windows graphs have no exception.
 //! The allowance rests on `earshot-android` turning on `tauri/custom-protocol` by default
-//! (Tauri compiles its dev-server proxy, the reqwest caller, only without it): re-read tauri's
-//! `src` for `reqwest` on every Tauri version change.
+//! (Tauri compiles its dev-server proxy, Tauri's reqwest caller, only without it): re-read
+//! tauri's `src` for `reqwest` on every Tauri version change. Since T10.2b1a the phone also
+//! links reqwest through `earshot-runtime` beneath [`NET_PACKAGE`], which the general rule
+//! allows as everywhere; the release manifest asks for no `INTERNET` permission (pinned by
+//! xtask's android tests), so the phone stays offline whatever it links.
 //!
 //! The sync relay ([`SERVER_PACKAGE`], GATE-08 item 5) serves HTTP, so it is left out of
 //! that run and checked on its own: its graph may hold [`SERVER_SERVES_WITH`] (axum's
@@ -93,6 +96,9 @@ pub const SHIPPED_TARGETS: &[(&str, &[&str])] = &[
 /// else. The one entry is PLAN D26 (the owner, 2026-11-28): Tauri 2 depends on reqwest on
 /// Android and calls it only under `cfg(all(dev, mobile))`, to proxy the dev server in
 /// development builds; a release APK (`cargo xtask android build`) never compiles that code.
+/// The APK's other reqwest, beneath [`NET_PACKAGE`] through `earshot-runtime` (T10.2b1a), is
+/// allowed by the general rule, not by this entry; the release manifest's missing `INTERNET`
+/// permission keeps the phone offline.
 pub const ALLOWED_BENEATH: &[(&str, &str, &str, &str)] = &[(
     "earshot-android",
     "aarch64-linux-android",
