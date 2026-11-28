@@ -83,6 +83,7 @@ import { keepUnchanged } from "./keepUnchanged";
 import { scrollLineIntoView } from "./scrollLine";
 import { ReexportQuestion } from "./ReexportQuestion";
 import { ResummariseControl } from "./ResummariseControl";
+import { useSamplePlayer } from "./samplePlayer";
 import { SpeakersPanel, userNamed } from "./SpeakersPanel";
 import {
   DictionaryBar,
@@ -115,7 +116,10 @@ import {
 } from "./findMatches";
 import {
   COPIED_MS,
+  choiceName as choiceNameIn,
   failureText,
+  personNameOf as personNameOfIn,
+  voiceKept,
   handoverLine,
   headerLine,
   RECORDING_GONE_TIP,
@@ -759,7 +763,6 @@ export function MeetingDetailView({
   // The meeting this page exported since its detail was read (T14.63).
   const [exportedId, setExportedId] = useState<string | null>(null);
   const restoreFocus = useRestoreFocusTarget();
-  const [noAudio, setNoAudio] = useState<Set<string>>(new Set());
   const [editingTitle, setEditingTitle] = useState(false);
   // Separate persons named after the user, offered one at a time after "This is me" (T12.44).
   const [mergeOffers, setMergeOffers] = useState<PersonItem[]>([]);
@@ -794,8 +797,6 @@ export function MeetingDetailView({
   const pinnedHeader = useRef<HTMLDivElement | null>(null);
   // 12px is the root's gap (spacingVerticalM): the panel sticks where its column starts.
   usePanelSpace(view, pinnedHeader, 12);
-  const audio = useRef<HTMLAudioElement | null>(null);
-  const audioUrl = useRef<string | null>(null);
   // Find in the transcript (T12.98): page state only, cleared when the bar closes.
   const [findOpen, setFindOpen] = useState(false);
   const [findSpeaker, setFindSpeaker] = useState<string | null>(null);
@@ -855,13 +856,6 @@ export function MeetingDetailView({
   useEffect(() => {
     void reload();
   }, [reload]);
-
-  useEffect(
-    () => () => {
-      if (audioUrl.current) URL.revokeObjectURL?.(audioUrl.current);
-    },
-    [],
-  );
 
   // A job of this meeting ended (now, or while another meeting was shown): read again.
   const ended = job !== undefined && isTerminal(job.last) ? job.seq : null;
@@ -1042,12 +1036,8 @@ export function MeetingDetailView({
     if (row !== undefined) return scrollLineIntoView(row);
   }, [findRowId, findIndex]);
 
-  /** The name of the person speaker `s` is linked to now, before an edit changes it. */
-  const personNameOf = (s: string): string | null =>
-    detail?.speakers.find((c) => c.id === s)?.person?.name ?? null;
-  /** The name `choice` links to: a new person's typed name, or the listed person's. */
-  const choiceName = (choice: LinkChoice): string =>
-    choice.kind === "New" ? choice.name.trim() : (persons.find((p) => p.id === choice.person)?.name ?? "");
+  const personNameOf = (s: string): string | null => personNameOfIn(detail, s);
+  const choiceName = (choice: LinkChoice): string => choiceNameIn(choice, persons);
 
   /** Runs an edit and reads the meeting again; false when it was refused (the notice says why),
    * so a caller can keep what the user typed. */
@@ -1082,23 +1072,11 @@ export function MeetingDetailView({
     setTab("transcript");
   };
 
-  const play = async (speaker: string) => {
-    try {
-      const wav = await ipc.speakerSample(id, speaker);
-      if (wav === null) {
-        setNoAudio((s) => new Set(s).add(speaker));
-        return;
-      }
-      const bytes = Uint8Array.from(atob(wav), (ch) => ch.charCodeAt(0));
-      if (typeof URL.createObjectURL !== "function" || audio.current === null) return;
-      if (audioUrl.current) URL.revokeObjectURL(audioUrl.current);
-      audioUrl.current = URL.createObjectURL(new Blob([bytes], { type: "audio/wav" }));
-      audio.current.src = audioUrl.current;
-      await audio.current.play();
-    } catch (e) {
-      setNotice({ key: "edit", intent: "error", title: "The sample could not be played", text: failureText(e) });
-    }
-  };
+  // The play-sample audio (`useSamplePlayer`, shared with the phone's Speakers tab).
+  const { audioRef: audio, noAudio, play } = useSamplePlayer(
+    (speaker) => ipc.speakerSample(id, speaker),
+    (e) => setNotice({ key: "edit", intent: "error", title: "The sample could not be played", text: failureText(e) }),
+  );
 
   const exportNote = async () => {
     try {
@@ -1618,10 +1596,7 @@ export function MeetingDetailView({
                       run(async () => {
                         const was = personNameOf(s);
                         const saved = await ipc.saveVoice(id, s, choice);
-                        const kept =
-                          saved.outcome === "Remembered" ||
-                          saved.outcome === "Replaced" ||
-                          saved.outcome === "AlreadyRemembered";
+                        const kept = voiceKept(saved.outcome);
                         setNotice({
                           key: "edit",
                           intent: kept ? "success" : "info",

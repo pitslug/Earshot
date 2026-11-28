@@ -3,11 +3,23 @@
 // fixed refusal instead of a Tauri error about an unknown command.
 
 import { commands } from "./bindings";
-import { EVENT_METHODS, type Ipc, type IpcError, IpcFailure } from "./ipc";
+import { EVENT_METHODS, type Ipc, type IpcError, IpcFailure, type LinkChoice } from "./ipc";
 
 /** The commands `earshot-android` registers (`apps/android/src-tauri`), by their `Ipc` names. A
  * command joins this list in the same commit as its registration there. */
-export const PHONE_COMMANDS = ["listMeetings", "getMeeting", "appInfo"] as const;
+export const PHONE_COMMANDS = [
+  "listMeetings",
+  "getMeeting",
+  "appInfo",
+  // The Speakers tab (T10.2c).
+  "listPersons",
+  "linkSpeaker",
+  "saveVoice",
+  "ignoreSpeaker",
+  "unignoreSpeaker",
+  "notThisPerson",
+  "speakerSample",
+] as const;
 
 /** What the phone can ask of Rust. */
 export type PhoneIpc = Pick<Ipc, (typeof PHONE_COMMANDS)[number]>;
@@ -34,5 +46,12 @@ export function phoneIpc(base: PhoneIpc): Ipc {
   ipc.listMeetings = () => base.listMeetings();
   ipc.getMeeting = (meeting: string) => base.getMeeting(meeting);
   ipc.appInfo = () => base.appInfo();
+  ipc.listPersons = () => base.listPersons();
+  ipc.linkSpeaker = (meeting: string, speaker: string, choice: LinkChoice) => base.linkSpeaker(meeting, speaker, choice);
+  ipc.saveVoice = (meeting: string, speaker: string, choice: LinkChoice) => base.saveVoice(meeting, speaker, choice);
+  ipc.ignoreSpeaker = (meeting: string, speaker: string) => base.ignoreSpeaker(meeting, speaker);
+  ipc.unignoreSpeaker = (meeting: string, speaker: string) => base.unignoreSpeaker(meeting, speaker);
+  ipc.notThisPerson = (meeting: string, speaker: string) => base.notThisPerson(meeting, speaker);
+  ipc.speakerSample = (meeting: string, speaker: string) => base.speakerSample(meeting, speaker);
   return ipc as unknown as Ipc;
 }

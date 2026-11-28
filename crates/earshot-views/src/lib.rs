@@ -14,6 +14,7 @@ pub mod keep_local;
 mod list;
 mod meeting;
 pub mod offload;
+pub mod speakers;
 pub mod summary_order;
 
 pub use list::{MeetingListItem, MeetingListView, MeetingState, meeting_list};
@@ -57,6 +58,8 @@ pub const DATA_FOLDER_KIND: &str = "data_folder";
 pub enum ViewError {
     /// The meeting asked for is unknown or deleted.
     NotFound,
+    /// An id the app sent is not one (a hyphenated UUID): [`INVALID_ID_KIND`].
+    InvalidId,
     /// The runtime failed (the store, a lock).
     Runtime(RuntimeError),
 }
@@ -71,6 +74,7 @@ impl std::fmt::Display for ViewError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NotFound => f.write_str("the meeting is unknown or deleted"),
+            Self::InvalidId => f.write_str("an id that is not one"),
             Self::Runtime(e) => e.fmt(f),
         }
     }
@@ -86,6 +90,8 @@ pub enum DamageScope {
     Total,
     /// Meetings and folders (the meeting list).
     MeetingsAndFolders,
+    /// The persons (the Speakers panel's name fields).
+    People,
     /// Damaged parts of one meeting (a meeting page that could not be read).
     Meeting(EntityId),
 }

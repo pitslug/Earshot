@@ -137,8 +137,9 @@ export interface SpeakersPanelProps {
   persons: PersonItem[];
   /** Speaker ids whose sample audio is no longer kept. */
   noAudio: ReadonlySet<string>;
-  /** Closes the panel. */
-  onClose(): void;
+  /** Closes the panel; absent where the panel is a page of its own (the phone's Speakers tab,
+   * T10.2c), which has no Close. */
+  onClose?(): void;
   onPlay(speaker: string): void;
   /** Links a named voice to the person its changed name means (links only, remembers nothing).
    * Resolves whether it was done; a refusal is shown by the host. */
@@ -152,13 +153,15 @@ export interface SpeakersPanelProps {
   onUnignore(speaker: string): Promise<unknown>;
   /** "Not <name>": the voice is not that person; back to an ignored "Speaker N". */
   onNotThisPerson(speaker: string): Promise<unknown>;
-  /** Says this voice is the user's, in this meeting. */
-  onMarkMe(speaker: string): Promise<unknown>;
+  /** Says this voice is the user's, in this meeting; absent: no "This is me" or "This isn't
+   * me" is offered (the phone, T10.2c). */
+  onMarkMe?(speaker: string): Promise<unknown>;
   /** Puts the user's row back as a voice that needs a name. */
-  onUnmarkMe(speaker: string): Promise<unknown>;
+  onUnmarkMe?(speaker: string): Promise<unknown>;
   /** Makes two voices one: `merge` joins `keep` (a name chosen for a voice whose person already
-   * has another card on the same track here, [`mergeTarget`]). Resolves whether it was done. */
-  onMerge(keep: string, merge: string): Promise<boolean>;
+   * has another card on the same track here, [`mergeTarget`]). Resolves whether it was done.
+   * Absent: a name always links (or saves), never merges (the phone, T10.2c). */
+  onMerge?(keep: string, merge: string): Promise<boolean>;
   /** "Manage people": opens Settings on the People page. */
   onManagePeople?(): void;
   /** Called with the name field of the first voice that needs a name (for "Name voices"). */
@@ -269,20 +272,26 @@ export function SpeakersPanel(props: SpeakersPanelProps) {
     (kept ?? heading)?.focus();
     setFocusAfterMerge(null);
   });
-  const onMerge = async (keep: string, merge: string) => {
-    const done = await props.onMerge(keep, merge);
-    if (done) setFocusAfterMerge(keep);
-    return done;
-  };
+  const merging = props.onMerge;
+  const onMerge =
+    merging === undefined
+      ? undefined
+      : async (keep: string, merge: string) => {
+          const done = await merging(keep, merge);
+          if (done) setFocusAfterMerge(keep);
+          return done;
+        };
   return (
     <aside id={props.id} ref={panel} className={styles.panel} aria-label="Speakers">
       <div className={styles.top}>
         <Subtitle2 as="h2" tabIndex={-1} className={styles.heading}>
           Speakers
         </Subtitle2>
-        <Button size="small" appearance="subtle" aria-label="Close Speakers" onClick={props.onClose}>
-          Close
-        </Button>
+        {props.onClose && (
+          <Button size="small" appearance="subtle" aria-label="Close Speakers" onClick={props.onClose}>
+            Close
+          </Button>
+        )}
       </div>
       {props.locked && (
         <MessageBar intent="info">
@@ -409,7 +418,7 @@ function PlayButton({ card, detail, onPlay }: RowProps) {
 }
 
 function MarkMeButton({ card, onMarkMe, locked }: RowProps) {
-  if (!card.can_mark_me) return null;
+  if (!card.can_mark_me || onMarkMe === undefined) return null;
   return (
     <Tooltip
       content="Shows this voice as you in this meeting. No voiceprint is made from it."
@@ -440,10 +449,10 @@ function UnnamedRow(props: RowProps & { nameRef?: (input: HTMLInputElement | nul
     if (saving || locked) return;
     const target = linkOf(pick);
     if (target === null) return;
-    const other = mergeTarget(card, pick, props.detail);
+    const other = onMerge ? mergeTarget(card, pick, props.detail) : null;
     setSaving(true);
     try {
-      if (other !== null) await onMerge(other.id, card.id);
+      if (other !== null && onMerge) await onMerge(other.id, card.id);
       else await onSave(card.id, target.choice, target.name);
     } finally {
       setSaving(false);
@@ -453,6 +462,8 @@ function UnnamedRow(props: RowProps & { nameRef?: (input: HTMLInputElement | nul
     card,
     persons,
     detail: props.detail,
+    merges: onMerge !== undefined,
+    marksMe: props.onMarkMe !== undefined,
     label: `Name of ${card.name}`,
     placeholder: `Name ${card.name.toLowerCase().startsWith("speaker") ? card.name.toLowerCase() : "this voice"}`,
     disabled: locked,
@@ -587,17 +598,17 @@ function NamedRow(props: RowProps) {
       <RowFacts {...props} />
       <div className={styles.actions}>
         <MarkMeButton {...props} />
-        {card.can_unmark_me && (
+        {card.can_unmark_me && onUnmarkMe && (
           <Button
             size="small"
             appearance="subtle"
             disabled={locked}
-            onClick={() => void onUnmarkMe(card.id)}
+            onClick={() => void onUnmarkMe?.(card.id)}
           >
             This isn&apos;t me
           </Button>
         )}
-        {card.recognised_me && (
+        {card.recognised_me && onUnmarkMe && (
           <Tooltip content={RECOGNISED_ME_COPY} relationship="description">
             <Button size="small" appearance="subtle" disabledFocusable>
               This isn&apos;t me
@@ -645,11 +656,11 @@ function NameChange(props: RowProps & { onDone(): void }) {
     }
     const target = linkOf(pick);
     if (target === null) return;
-    const other = mergeTarget(card, pick, detail);
+    const other = onMerge ? mergeTarget(card, pick, detail) : null;
     setSaving(true);
     let done = false;
     try {
-      done = other !== null ? await onMerge(other.id, card.id) : await onLink(card.id, target.choice);
+      done = other !== null && onMerge ? await onMerge(other.id, card.id) : await onLink(card.id, target.choice);
     } finally {
       setSaving(false);
     }
@@ -659,6 +670,8 @@ function NameChange(props: RowProps & { onDone(): void }) {
     card,
     persons,
     detail,
+    merges: onMerge !== undefined,
+    marksMe: props.onMarkMe !== undefined,
     initial: card.person?.name ?? card.name,
     label: `Name of ${card.name}`,
     placeholder: "Type a name",
@@ -771,6 +784,8 @@ function usePersonField({
   card,
   persons,
   detail,
+  merges,
+  marksMe,
   initial = "",
   label,
   placeholder,
@@ -783,6 +798,10 @@ function usePersonField({
   card: SpeakerCard;
   persons: PersonItem[];
   detail: MeetingDetail;
+  /** A name may make two voices one ([`mergeTarget`]); false: it only links. */
+  merges: boolean;
+  /** "This is me" is offered here, so the own-name hint may point at it. */
+  marksMe: boolean;
   initial?: string;
   label: string;
   placeholder: string;
@@ -797,7 +816,7 @@ function usePersonField({
   const [chosen, setChosen] = useState<PersonPick | null>(null);
   const typed = value.trim();
   // Beside the user's own row on this track, the user's name makes the two voices one.
-  const userHere = userRowBeside(card, detail, persons) !== null;
+  const userHere = merges && userRowBeside(card, detail, persons) !== null;
   // Persons with the whole typed name (case, accents and spaces ignored); the user only here.
   const userMatch = userHere ? userNamed(typed, persons) : null;
   const named = [...personsNamed(typed, persons), ...(userMatch ? [userMatch] : [])];
@@ -826,7 +845,7 @@ function usePersonField({
   // Elsewhere the user's own name makes a separate person (only the meeting's own row can be
   // the user, and the runtime refuses linking any other voice to them).
   const ownName = !userHere && pick.kind === "new" ? userNamed(pick.name, persons) : null;
-  const other = mergeTarget(card, pick, detail);
+  const other = merges ? mergeTarget(card, pick, detail) : null;
   const hintText =
     other !== null && pick.kind === "existing"
       ? becomeOneText(pick.person.name, other.name)
@@ -835,7 +854,7 @@ function usePersonField({
       : pick.kind === "several"
         ? `${pick.count} people are called ${pick.name}. Choose one from the list.`
         : ownName
-          ? ownNameHint(ownName, card.can_mark_me)
+          ? ownNameHint(ownName, card.can_mark_me && marksMe)
           : pick.kind === "new"
             ? `New person: ${pick.name}`
             : null;

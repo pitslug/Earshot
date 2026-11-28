@@ -46,7 +46,30 @@ describe("phone ipc", () => {
     expect(list.meetings.map((m) => m.id)).toEqual(sampleMeetings().map((m) => m.id));
     await ipc.getMeeting(list.meetings[0].id);
     expect(await ipc.appInfo()).toEqual(await createMockIpc().appInfo());
-    expect(seen).toEqual(["listMeetings", "getMeeting", "appInfo"]);
+    // The Speakers tab's commands (T10.2c), with their arguments passed on.
+    const m = list.meetings[1].id;
+    const voice = (await ipc.getMeeting(m)).speakers.find((s) => s.needs_name);
+    if (voice === undefined) throw new Error("the sample meeting has no voice that needs a name");
+    await ipc.listPersons();
+    await ipc.speakerSample(m, voice.id);
+    await ipc.ignoreSpeaker(m, voice.id);
+    await ipc.unignoreSpeaker(m, voice.id);
+    await ipc.linkSpeaker(m, voice.id, { kind: "New", name: "Dana Kowal" });
+    await ipc.saveVoice(m, voice.id, { kind: "New", name: "Dana Kowal" });
+    await ipc.notThisPerson(m, voice.id);
+    expect(seen).toEqual([
+      "listMeetings",
+      "getMeeting",
+      "appInfo",
+      "getMeeting",
+      "listPersons",
+      "speakerSample",
+      "ignoreSpeaker",
+      "unignoreSpeaker",
+      "linkSpeaker",
+      "saveVoice",
+      "notThisPerson",
+    ]);
 
     seen.length = 0;
     for (const name of others) {
@@ -67,17 +90,38 @@ describe("phone ipc", () => {
     expect(NOT_ON_PHONE.retryable).toBe(false);
   });
 
-  it("phone ipc: the Android adapter invokes only list_meetings, get_meeting and app_info", async () => {
+  it("phone ipc: the Android adapter invokes only the commands earshot-android registers", async () => {
     const invoked = vi.mocked(invoke);
     invoked.mockClear();
     const ipc = createAndroidIpc();
     await ipc.listMeetings();
     await ipc.getMeeting("0190f1a2-0000-7000-8000-000000000004");
     await ipc.appInfo();
+    const [m, s] = ["0190f1a2-0000-7000-8000-000000000004", "0190f1a2-0000-7000-8000-000000000005"];
+    await ipc.listPersons();
+    await ipc.linkSpeaker(m, s, { kind: "New", name: "Dana Kowal" });
+    await ipc.saveVoice(m, s, { kind: "Existing", person: "0190f1a2-0000-7000-8000-000000000006" });
+    await ipc.ignoreSpeaker(m, s);
+    await ipc.unignoreSpeaker(m, s);
+    await ipc.notThisPerson(m, s);
+    await ipc.speakerSample(m, s);
     for (const name of others) await expect(call(ipc, name)).rejects.toMatchObject({ error: NOT_ON_PHONE });
     for (const name of EVENT_METHODS) (await (call(ipc, name) as Promise<() => void>))();
-    expect(invoked.mock.calls.map((c) => c[0])).toEqual(["list_meetings", "get_meeting", "app_info"]);
+    expect(invoked.mock.calls.map((c) => c[0])).toEqual([
+      "list_meetings",
+      "get_meeting",
+      "app_info",
+      "list_persons",
+      "link_speaker",
+      "save_voice",
+      "ignore_speaker",
+      "unignore_speaker",
+      "not_this_person",
+      "speaker_sample",
+    ]);
     expect(invoked.mock.calls[1][1]).toEqual({ meeting: "0190f1a2-0000-7000-8000-000000000004" });
+    expect(invoked.mock.calls[4][1]).toEqual({ meeting: m, speaker: s, choice: { kind: "New", name: "Dana Kowal" } });
+    expect(invoked.mock.calls[9][1]).toEqual({ meeting: m, speaker: s });
   });
 
   it("phone ipc: the Android back button is Tauri's back-button listener, released on stop", async () => {

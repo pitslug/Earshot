@@ -4,6 +4,7 @@ import { act, cleanup, render, screen, waitFor, within } from "@testing-library/
 import userEvent from "@testing-library/user-event";
 import { webLightTheme } from "@fluentui/react-components";
 import phoneShellSource from "./PhoneShell.tsx?raw";
+import speakersPanelSource from "../detail/SpeakersPanel.tsx?raw";
 import { describe, expect, it, vi } from "vitest";
 
 import {
@@ -22,7 +23,9 @@ import { CRASH_COPY } from "../shell/RootErrorBoundary";
 import { recordingIpc } from "../test/recordingIpc";
 import { EarshotThemeProvider } from "../theme/EarshotThemeProvider";
 import { type ManualTimer, createManualTimer } from "../time";
-import { sampleDetail } from "../ipc/mockDetail";
+import { SAMPLE_SPEAKERS, sampleDetail, samplePersons } from "../ipc/mockDetail";
+import { VOICE_SAMPLE_COPY } from "../detail/voiceSampleCopy";
+import { ownNameHint } from "../detail/SpeakersPanel";
 import {
   type BackButton,
   CIRCLE_RISE,
@@ -398,6 +401,22 @@ describe("phone shell", () => {
     await user.click(screen.getByRole("tab", { name: "Summary" }));
     await user.click(screen.getByRole("tab", { name: "Transcript" }));
     await user.click(screen.getByRole("tab", { name: "Summary" }));
+    // The Speakers tab (T10.2c): play, ignore and back, save a name, Not <name>, change a name.
+    await user.click(screen.getByRole("tab", { name: "Speakers" }));
+    await user.click(await screen.findByRole("button", { name: "Play a sample of Speaker 2" }));
+    await user.click(screen.getAllByRole("button", { name: "Ignore" })[0]);
+    await user.click(await screen.findByRole("button", { name: /^Ignored/ }));
+    await user.click(await screen.findByRole("button", { name: "Stop ignoring" }));
+    await user.type(await screen.findByRole("combobox", { name: "Name of Speaker 3" }), "Dana Kowal");
+    await user.click(screen.getByRole("button", { name: "Save Speaker 3" }));
+    await user.click(await screen.findByRole("button", { name: /^Named/ }));
+    await user.click(await screen.findByRole("button", { name: "Not Priya Shah" }));
+    await user.click(await screen.findByRole("button", { name: "Change name of Dana Kowal" }));
+    const field = screen.getByRole("combobox", { name: "Name of Dana Kowal" });
+    await user.clear(field);
+    await user.type(field, "Dana K");
+    await user.click(screen.getByRole("button", { name: "Save name of Dana Kowal" }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Save name of Dana Kowal" })).toBeNull());
     await user.click(screen.getByRole("button", { name: "Back to meetings" }));
     await listLoaded();
     await user.click(within(nav()).getByRole("button", { name: "Record" }));
@@ -588,5 +607,166 @@ describe("phone shell", () => {
     });
     expect(both).toContain(PHONE_STALE_TRANSCRIPT);
     expect(both).toContain("Kept private: summarised only on your own devices.");
+  });
+
+  // ---- the Speakers tab (T10.2c) ----
+
+  /** The phone over a mock whose speaker commands are spies, opened on the second sample
+   * meeting's Speakers tab. */
+  async function openSpeakers(data: Parameters<typeof createMockIpc>[0] = {}) {
+    const base = createMockIpc({ now: SAMPLE_NOW, ...data });
+    const spies = {
+      listPersons: vi.spyOn(base, "listPersons"),
+      linkSpeaker: vi.spyOn(base, "linkSpeaker"),
+      saveVoice: vi.spyOn(base, "saveVoice"),
+      ignoreSpeaker: vi.spyOn(base, "ignoreSpeaker"),
+      unignoreSpeaker: vi.spyOn(base, "unignoreSpeaker"),
+      notThisPerson: vi.spyOn(base, "notThisPerson"),
+      speakerSample: vi.spyOn(base, "speakerSample"),
+    };
+    const rendered = renderPhone(base);
+    await listLoaded();
+    const item = sampleMeetings(SAMPLE_NOW)[1];
+    await rendered.user.click(within(main()).getByRole("button", { name: new RegExp(`^${item.title}`) }));
+    await rendered.user.click(await screen.findByRole("tab", { name: "Speakers" }));
+    await screen.findByRole("complementary", { name: "Speakers" });
+    return { ...rendered, spies, meeting: item.id };
+  }
+
+  it("phone speakers: the tab shows the voices with Play, and Play asks for the voice's clip", async () => {
+    const { user, spies, meeting } = await openSpeakers();
+    expect(spies.listPersons).toHaveBeenCalled();
+    const need = screen.getByRole("region", { name: "Need a name" });
+    expect(within(need).getByRole("listitem", { name: "Speaker 2" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Play a sample of Speaker 2" }));
+    expect(spies.speakerSample).toHaveBeenCalledWith(meeting, SAMPLE_SPEAKERS.second);
+    // The desktop's extras stay there: no Close, no Manage people, no "This is me".
+    expect(screen.queryByRole("button", { name: "Close Speakers" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Manage people" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "This is me" })).toBeNull();
+  });
+
+  it("phone speakers: a voice whose clip is not on this phone says so", async () => {
+    const base = createMockIpc({ now: SAMPLE_NOW });
+    vi.spyOn(base, "speakerSample").mockResolvedValue(null);
+    const { user } = renderPhone(base);
+    await listLoaded();
+    await user.click(within(main()).getAllByRole("button")[1]);
+    await user.click(await screen.findByRole("tab", { name: "Speakers" }));
+    await user.click(await screen.findByRole("button", { name: "Play a sample of Speaker 2" }));
+    const row = screen.getByRole("listitem", { name: "Speaker 2" });
+    expect(await within(row).findByText("Audio no longer kept")).toBeInTheDocument();
+  });
+
+  it("phone speakers: Save names and saves the voice, and choosing a person alone saves nothing", async () => {
+    const { user, spies, meeting } = await openSpeakers();
+    const field = screen.getByRole("combobox", { name: "Name of Speaker 2" });
+    await user.type(field, "Tom");
+    await user.click(await screen.findByRole("option", { name: /^Tom Reid/ }));
+    // Choosing from the list only says what Save will do: Save is the consent (T12.19).
+    expect(spies.saveVoice).not.toHaveBeenCalled();
+    expect(screen.getByText("Links to Tom Reid (2 meetings)")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Save Speaker 2" }));
+    expect(spies.saveVoice).toHaveBeenCalledWith(meeting, SAMPLE_SPEAKERS.second, {
+      kind: "Existing",
+      person: samplePersons()[2].id,
+    });
+    // A new name, saved with Enter.
+    await user.type(screen.getByRole("combobox", { name: "Name of Speaker 3" }), "Dana Kowal{Enter}");
+    await waitFor(() =>
+      expect(spies.saveVoice).toHaveBeenLastCalledWith(meeting, SAMPLE_SPEAKERS.third, { kind: "New", name: "Dana Kowal" }),
+    );
+  });
+
+  it("phone speakers: a name already on the track links instead of making the voices one", async () => {
+    const { user, spies, meeting } = await openSpeakers();
+    await user.type(screen.getByRole("combobox", { name: "Name of Speaker 2" }), "Priya Shah");
+    // Never "the two voices become one": merging stays on the desktop.
+    expect(screen.queryByText(/become one/)).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Save Speaker 2" }));
+    expect(spies.saveVoice).toHaveBeenCalledWith(meeting, SAMPLE_SPEAKERS.second, {
+      kind: "Existing",
+      person: samplePersons()[1].id,
+    });
+  });
+
+  it("phone speakers: the user's own name never points at This is me, which the phone does not offer", async () => {
+    // A voice the desktop would offer "This is me" for (an in-room meeting).
+    const item = sampleMeetings(SAMPLE_NOW)[1];
+    const detail = sampleDetail(item);
+    const speakers = detail.speakers.map((s) => (s.id === SAMPLE_SPEAKERS.second ? { ...s, can_mark_me: true } : s));
+    const { user } = await openSpeakers({ details: { [item.id]: { ...detail, speakers } } });
+    await user.type(screen.getByRole("combobox", { name: "Name of Speaker 2" }), "Casey");
+    expect(screen.getByText(ownNameHint(samplePersons()[0], false))).toBeInTheDocument();
+    expect(screen.queryByText(/This is me/)).toBeNull();
+  });
+  it("phone speakers: Ignore, then Stop ignoring", async () => {
+    const { user, spies, meeting } = await openSpeakers();
+    const row = screen.getByRole("listitem", { name: "Speaker 2" });
+    await user.click(within(row).getByRole("button", { name: "Ignore" }));
+    expect(spies.ignoreSpeaker).toHaveBeenCalledWith(meeting, SAMPLE_SPEAKERS.second);
+    await user.click(await screen.findByRole("button", { name: /^Ignored/ }));
+    await user.click(await screen.findByRole("button", { name: "Stop ignoring" }));
+    expect(spies.unignoreSpeaker).toHaveBeenCalledWith(meeting, SAMPLE_SPEAKERS.second);
+  });
+
+  it("phone speakers: a named voice offers Not <name> and a name change that links", async () => {
+    const { user, spies, meeting } = await openSpeakers();
+    await user.click(screen.getByRole("button", { name: /^Named/ }));
+    await user.click(await screen.findByRole("button", { name: "Change name of Priya Shah" }));
+    const field = screen.getByRole("combobox", { name: "Name of Priya Shah" });
+    await user.clear(field);
+    await user.type(field, "Priya Shaw");
+    await user.click(screen.getByRole("button", { name: "Save name of Priya Shah" }));
+    expect(spies.linkSpeaker).toHaveBeenCalledWith(meeting, SAMPLE_SPEAKERS.priya, { kind: "New", name: "Priya Shaw" });
+    await user.click(await screen.findByRole("button", { name: "Not Priya Shaw" }));
+    expect(spies.notThisPerson).toHaveBeenCalledWith(meeting, SAMPLE_SPEAKERS.priya);
+    // What it did, in the agreed voice sample copy.
+    expect(await screen.findByText(VOICE_SAMPLE_COPY.not_otherwise)).toBeInTheDocument();
+  });
+
+  it("phone speakers: a refused change shows the refusal and keeps what was typed", async () => {
+    const base = createMockIpc({ now: SAMPLE_NOW });
+    vi.spyOn(base, "saveVoice").mockRejectedValue(
+      new IpcFailure({ kind: "invalid_name", message: "Names can be up to 100 characters long.", retryable: false }),
+    );
+    const { user } = renderPhone(base);
+    await listLoaded();
+    await user.click(within(main()).getAllByRole("button")[1]);
+    await user.click(await screen.findByRole("tab", { name: "Speakers" }));
+    const field = await screen.findByRole("combobox", { name: "Name of Speaker 2" });
+    await user.type(field, "Dana Kowal");
+    await user.click(screen.getByRole("button", { name: "Save Speaker 2" }));
+    expect(await screen.findByText("Names can be up to 100 characters long.")).toBeInTheDocument();
+    expect(field).toHaveValue("Dana Kowal");
+  });
+
+  it("phone speakers: every control of the tab is a 48 px touch target", async () => {
+    await openSpeakers();
+    const panel = screen.getByRole("complementary", { name: "Speakers" });
+    // The phone's rules are descendant selectors (`.page button`, `.page .fui-Combobox`), which
+    // outrank Fluent's one-class rules in a browser; jsdom applies no cascade, so the rule is
+    // looked up by its form.
+    const phoneMinHeight = (el: Element) => {
+      let found = "";
+      for (const sheet of Array.from(document.styleSheets)) {
+        for (const rule of Array.from(sheet.cssRules)) {
+          if (!(rule instanceof CSSStyleRule) || !rule.selectorText.includes(" ")) continue;
+          if (rule.style.minHeight !== "" && el.matches(rule.selectorText)) found = rule.style.minHeight;
+        }
+      }
+      return found;
+    };
+    const buttons = Array.from(panel.querySelectorAll("button"));
+    expect(buttons.length).toBeGreaterThan(3);
+    for (const b of buttons) expect(phoneMinHeight(b)).toBe("48px");
+    const fields = Array.from(panel.querySelectorAll(".fui-Combobox"));
+    expect(fields.length).toBe(2);
+    for (const c of fields) expect(phoneMinHeight(c)).toBe("48px");
+  });
+  it("phone speakers: the touch rules are the phone's, the shared panel draws its own size", () => {
+    // The shared panel exposes no phone sizes (AGENTS: touch rules stay in PhoneShell.tsx).
+    expect(phoneShellSource).toContain("PhoneSpeakers");
+    expect(speakersPanelSource).not.toContain("48px");
   });
 });

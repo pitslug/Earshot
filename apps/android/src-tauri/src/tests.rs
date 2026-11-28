@@ -318,3 +318,259 @@ fn phone_app_info_is_the_crates_version_in_the_desktops_shape() {
     // No data folder known: empty, as the desktop says.
     assert_eq!(app_info_in(None).data_dir, "");
 }
+
+// ---- the Speakers panel (T10.2c) ----
+
+/// A slot over a fresh store holding the testkit's call meeting.
+fn speakers_slot(dir: &TempDir, seed: u64) -> (StoreSlot, earshot_views_testkit::Fixture) {
+    let slot = StoreSlot::default();
+    slot.fill(open_services(&dir.0.join("app-data")));
+    let services = slot.services(Duration::ZERO).unwrap();
+    let f = earshot_views_testkit::call_meeting(&services, seed);
+    (slot, f)
+}
+
+/// The name and person the detail shows for `speaker` now.
+fn card_of(slot: &StoreSlot, meeting: &str, speaker: EntityId) -> (String, Option<String>) {
+    let d = detail_from(slot, meeting, Duration::ZERO).unwrap();
+    let card = d
+        .speakers
+        .iter()
+        .find(|s| s.id == speaker.to_string())
+        .unwrap();
+    (
+        card.name.clone(),
+        card.person.as_ref().map(|p| p.id.clone()),
+    )
+}
+
+#[test]
+fn phone_list_persons_answers_the_saved_people() {
+    let dir = TempDir::new("persons");
+    let (slot, f) = speakers_slot(&dir, 21);
+    let list = persons_from(&slot, Duration::ZERO).unwrap();
+    assert!(
+        list.persons
+            .iter()
+            .any(|p| p.id == f.priya_person.to_string() && p.name == "Priya Shah")
+    );
+    // Before the store opens: busy, as every command.
+    let waiting = StoreSlot::default();
+    assert_eq!(
+        persons_from(&waiting, Duration::ZERO).unwrap_err(),
+        opening_error()
+    );
+}
+
+#[test]
+fn phone_link_speaker_names_a_voice_and_refuses_with_the_shared_words() {
+    let dir = TempDir::new("link");
+    let (slot, f) = speakers_slot(&dir, 22);
+    let m = f.meeting.to_string();
+    let done = link_from(
+        &slot,
+        &m,
+        &f.unnamed.to_string(),
+        &LinkChoice::New {
+            name: "Dana Kowal".into(),
+        },
+        Duration::ZERO,
+    )
+    .unwrap();
+    assert_eq!(
+        card_of(&slot, &m, f.unnamed),
+        ("Dana Kowal".into(), Some(done.person))
+    );
+    // An empty name: the shared refusal copy, not retryable.
+    let e = link_from(
+        &slot,
+        &m,
+        &f.unnamed.to_string(),
+        &LinkChoice::New { name: "  ".into() },
+        Duration::ZERO,
+    )
+    .unwrap_err();
+    assert_eq!(
+        (e.kind.as_str(), e.message.as_str(), e.retryable),
+        ("invalid_name", "Enter a name.", false)
+    );
+    // A person id that is not one, and a speaker id that is not one.
+    let e = link_from(
+        &slot,
+        &m,
+        &f.unnamed.to_string(),
+        &LinkChoice::Existing {
+            person: "nobody".into(),
+        },
+        Duration::ZERO,
+    )
+    .unwrap_err();
+    assert_eq!(e.kind, INVALID_ID_KIND);
+    let e = link_from(
+        &slot,
+        &m,
+        "nobody",
+        &LinkChoice::New { name: "X".into() },
+        Duration::ZERO,
+    )
+    .unwrap_err();
+    assert_eq!(e.kind, INVALID_ID_KIND);
+    // A speaker that is not in the meeting.
+    let e = link_from(
+        &slot,
+        &m,
+        &EntityId::from_bytes([4; 16]).to_string(),
+        &LinkChoice::New { name: "X".into() },
+        Duration::ZERO,
+    )
+    .unwrap_err();
+    assert_eq!(e.kind, "speaker_not_found");
+}
+
+/// Save names and links the voice; the voice is remembered only from one this phone stored
+/// for it (the meeting's final pass), so the unnamed voice of the fixture says no stored voice.
+#[test]
+fn phone_save_voice_links_and_says_what_remembering_did() {
+    let dir = TempDir::new("save");
+    let (slot, f) = speakers_slot(&dir, 23);
+    let m = f.meeting.to_string();
+    let saved = save_from(
+        &slot,
+        &m,
+        &f.unnamed.to_string(),
+        &LinkChoice::Existing {
+            person: f.priya_person.to_string(),
+        },
+        Duration::ZERO,
+    )
+    .unwrap();
+    assert_eq!(
+        saved.outcome,
+        earshot_views::speakers::RememberOutcome::NoStoredVoice
+    );
+    assert_eq!(card_of(&slot, &m, f.unnamed).0, "Priya Shah");
+    // The user's own row is never saved here.
+    let e = save_from(
+        &slot,
+        &m,
+        &f.me.to_string(),
+        &LinkChoice::New {
+            name: "Anyone".into(),
+        },
+        Duration::ZERO,
+    )
+    .unwrap_err();
+    assert!(!e.retryable);
+    assert_ne!(e.kind, "internal");
+}
+
+#[test]
+fn phone_ignore_and_unignore_a_voice() {
+    let dir = TempDir::new("ignore");
+    let (slot, f) = speakers_slot(&dir, 24);
+    let m = f.meeting.to_string();
+    let ignored = |slot: &StoreSlot| {
+        detail_from(slot, &m, Duration::ZERO)
+            .unwrap()
+            .speakers
+            .iter()
+            .find(|s| s.id == f.unnamed.to_string())
+            .unwrap()
+            .ignored
+    };
+    assert!(!ignored(&slot));
+    ignore_from(&slot, &m, &f.unnamed.to_string(), true, Duration::ZERO).unwrap();
+    assert!(ignored(&slot));
+    ignore_from(&slot, &m, &f.unnamed.to_string(), false, Duration::ZERO).unwrap();
+    assert!(!ignored(&slot));
+    // Only a voice that needs a name can be ignored.
+    let e = ignore_from(&slot, &m, &f.priya.to_string(), true, Duration::ZERO).unwrap_err();
+    assert_eq!(e.kind, "not_unnamed");
+}
+
+#[test]
+fn phone_not_this_person_unlinks_and_refuses_the_users_row() {
+    let dir = TempDir::new("not");
+    let (slot, f) = speakers_slot(&dir, 25);
+    let m = f.meeting.to_string();
+    let done = not_this_person_from(&slot, &m, &f.priya.to_string(), Duration::ZERO).unwrap();
+    assert_eq!(done.taken_back, 0);
+    assert_eq!(card_of(&slot, &m, f.priya).1, None);
+    let e = not_this_person_from(&slot, &m, &f.me.to_string(), Duration::ZERO).unwrap_err();
+    assert_eq!(e.kind, "user_row");
+}
+
+/// Busy and damaged refusals are the phone's own fixed words; other failures never show an
+/// error's text.
+#[test]
+fn phone_speaker_errors_are_fixed_copy() {
+    let id = EntityId::from_bytes([3; 16]);
+    let busy = speaker_error(
+        ViewError::Runtime(RuntimeError::MeetingBusy(id)),
+        CHANGE_FAILED_COPY,
+    );
+    assert_eq!(
+        (busy.kind.as_str(), busy.message.as_str(), busy.retryable),
+        ("meeting_busy", MEETING_BUSY_COPY, true)
+    );
+    let damaged = speaker_error(
+        ViewError::Runtime(RuntimeError::Edit(
+            earshot_runtime::edit::EditError::PersonUnreadable(id),
+        )),
+        CHANGE_FAILED_COPY,
+    );
+    assert_eq!(
+        (damaged.kind.as_str(), damaged.message.as_str()),
+        ("damaged", DAMAGED_COPY)
+    );
+    let other = speaker_error(
+        ViewError::Runtime(RuntimeError::Internal("an invented failure")),
+        CHANGE_FAILED_COPY,
+    );
+    assert_eq!(
+        (other.kind.as_str(), other.message.as_str()),
+        ("internal", CHANGE_FAILED_COPY)
+    );
+}
+
+#[test]
+fn phone_speaker_sample_is_none_without_audio_and_a_wav_with_it() {
+    let dir = TempDir::new("sample");
+    let (slot, f) = speakers_slot(&dir, 26);
+    let m = f.meeting.to_string();
+    assert_eq!(
+        sample_from(&slot, &m, &f.priya.to_string(), Duration::ZERO).unwrap(),
+        None
+    );
+    let services = slot.services(Duration::ZERO).unwrap();
+    let far = earshot_views_testkit::store_recordings(&services, f.meeting, 27);
+    let want = earshot_views::speakers::base64(
+        &earshot_views::speakers::sample_wav(16_000, &far[96_000..110_400]).unwrap(),
+    );
+    assert_eq!(
+        sample_from(&slot, &m, &f.priya.to_string(), Duration::ZERO).unwrap(),
+        Some(want)
+    );
+    let e = sample_from(
+        &slot,
+        &m,
+        &EntityId::from_bytes([4; 16]).to_string(),
+        Duration::ZERO,
+    )
+    .unwrap_err();
+    assert_eq!(e.kind, "speaker_not_found");
+}
+
+/// The sample plays from a `blob:` URL, which the phone's CSP must allow (as the desktop's), and
+/// nothing else is opened for media.
+#[test]
+fn phone_csp_allows_blob_media_for_the_sample_only() {
+    let conf: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+    let csp = conf["app"]["security"]["csp"].as_str().unwrap();
+    let media: Vec<&str> = csp
+        .split(';')
+        .map(str::trim)
+        .filter(|d| d.starts_with("media-src"))
+        .collect();
+    assert_eq!(media, ["media-src blob:"]);
+}

@@ -344,6 +344,10 @@ impl From<earshot_views::ViewError> for IpcError {
     fn from(e: earshot_views::ViewError) -> Self {
         match e {
             earshot_views::ViewError::NotFound => crate::detail::not_found(),
+            earshot_views::ViewError::InvalidId => Self::new(
+                earshot_views::INVALID_ID_KIND,
+                earshot_views::INVALID_ID_COPY,
+            ),
             earshot_views::ViewError::Runtime(e) => e.into(),
         }
     }
@@ -359,6 +363,7 @@ impl earshot_views::DamageReport for ScanReports {
             earshot_views::DamageScope::MeetingsAndFolders => {
                 crate::damage::Scope::MeetingsAndFolders
             }
+            earshot_views::DamageScope::People => crate::damage::Scope::People,
             earshot_views::DamageScope::Meeting(id) => crate::damage::Scope::Meeting(id),
         };
         crate::damage::report(scope, count);
