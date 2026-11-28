@@ -2,12 +2,14 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use earshot_core::asr::BackendKind;
+use earshot_core::asr::{BackendKind, CancelToken};
+use earshot_core::capture::TrackId;
 use earshot_proc::HandClock;
 
 use super::*;
 use crate::host::tests::recorded;
 use crate::host::{HostPost, SkipReason, SummaryResult};
+use crate::live::{LiveOutcome, RuntimeWarning};
 use crate::post::PostStage;
 use crate::testutil::{TempDir, services};
 
@@ -182,38 +184,240 @@ fn after_watch_leaves_a_load_that_never_returns_after_its_bound_of_time_awake() 
     let dir = TempDir::new("after-watch-left");
     let (svc, _) = services(&dir);
     let outcome = recorded(&svc, 42);
-    let (release, hold) = mpsc::channel::<()>();
-    let (token_tx, token_rx) = mpsc::channel();
-    let after: AfterWork = Box::new(move |_, _, cancel, _| {
-        let _ = token_tx.send(cancel.clone());
-        let _ = hold.recv();
-        skipped()
-    });
-    let bounds = AfterBounds::default();
+    let load = AfterBounds::default().load;
+    let night = Duration::from_secs(8 * 3600);
     let clock = HandClock::default();
-    let driver = clock.clone();
-    let watcher = std::thread::spawn(move || {
-        driver.read_twice_more();
-        // A night asleep is not silence.
-        driver.sleep(Duration::from_secs(8 * 3600));
-        driver.read_twice_more();
-        driver.advance(bounds.load - Duration::from_secs(1));
-        driver.read_twice_more();
-        driver.advance(Duration::from_secs(1));
-    });
-    let host = run_after_watched(
-        after,
+    let w = watch_on(
         &svc,
         &outcome,
         &MeetingCancel::new(),
-        |_: &HostStep<'_>| None::<()>,
-        (bounds, &clock.awake()),
-        &|()| {},
+        clock.awake(),
+        hung_load,
     );
-    watcher.join().unwrap();
+    clock.read_twice_more();
+    // A night asleep is not silence.
+    clock.sleep(night);
+    clock.read_twice_more();
+    clock.advance(load - Duration::from_secs(1));
+    clock.read_twice_more();
+    assert!(w.result.try_recv().is_err(), "left short of its bound");
+    clock.advance(Duration::from_secs(1));
+    let host = w.result.recv_timeout(RESULT_WAIT).expect("the watch ends");
     assert!(host.is_none(), "left once the load bound passed");
-    let token = token_rx.recv().unwrap();
+    let token = w.token.recv().unwrap();
     assert!(token.is_cancelled(), "the left work's token is cancelled");
     // The thread left behind ends on its own.
-    release.send(()).unwrap();
+    w.release.send(()).unwrap();
+
+    // The negative control: on a clock that counts the sleep, as `Instant` does on Windows, the
+    // same night leaves the work.
+    let clock = HandClock::default();
+    let w = watch_on(
+        &svc,
+        &outcome,
+        &MeetingCancel::new(),
+        clock.wall(),
+        hung_load,
+    );
+    clock.read_twice_more();
+    clock.sleep(night);
+    let host = w.result.recv_timeout(RESULT_WAIT).expect("the watch ends");
+    assert!(host.is_none(), "a clock counting sleep leaves it");
+    w.release.send(()).unwrap();
+}
+
+/// A watch running on a thread of its own: its result, the release of the blocked work, and the
+/// work's token.
+struct Watched {
+    result: mpsc::Receiver<Option<HostOutcome>>,
+    release: mpsc::Sender<()>,
+    token: mpsc::Receiver<CancelToken>,
+}
+
+/// The work of [`watch_on`]: given the work's token, its progress and a receiver to block on.
+type Body = Box<dyn FnOnce(&CancelToken, &mut dyn FnMut(HostStep<'_>), &mpsc::Receiver<()>) + Send>;
+
+/// Runs `run_after_watched` with the default bounds on `awake`, on a thread of its own, over
+/// `body`.
+fn watch_on(
+    svc: &Services,
+    outcome: &LiveOutcome,
+    meeting_cancel: &MeetingCancel,
+    awake: earshot_proc::AwakeClock,
+    body: impl FnOnce(&CancelToken, &mut dyn FnMut(HostStep<'_>), &mpsc::Receiver<()>) + Send + 'static,
+) -> Watched {
+    let body: Body = Box::new(body);
+    let (release, hold) = mpsc::channel::<()>();
+    let (token_tx, token) = mpsc::channel();
+    let after: AfterWork = Box::new(move |_, _, cancel, progress| {
+        let _ = token_tx.send(cancel.clone());
+        body(cancel, progress, &hold);
+        skipped()
+    });
+    let (tx, result) = mpsc::channel();
+    let (svc, outcome, meeting_cancel) = (svc.clone(), outcome.clone(), meeting_cancel.clone());
+    std::thread::spawn(move || {
+        let host = run_after_watched(
+            after,
+            &svc,
+            &outcome,
+            &meeting_cancel,
+            |_: &HostStep<'_>| None::<()>,
+            (AfterBounds::default(), &awake),
+            &|()| {},
+        );
+        let _ = tx.send(host);
+    });
+    Watched {
+        result,
+        release,
+        token,
+    }
+}
+
+/// How long a test waits for a watch it expects to end (a bound for a failing test only).
+const RESULT_WAIT: Duration = Duration::from_secs(60);
+
+/// A load that never returns: blocks without polling.
+fn hung_load(_: &CancelToken, _: &mut dyn FnMut(HostStep<'_>), hold: &mpsc::Receiver<()>) {
+    let _ = hold.recv();
+}
+
+/// The final pass's first step.
+fn post_starting(progress: &mut dyn FnMut(HostStep<'_>)) {
+    progress(HostStep::PostStarting {
+        fallbacks: &[],
+        work: &[],
+        asr_backend: BackendKind::Fake,
+    });
+}
+
+#[test]
+fn after_watch_gives_a_step_that_polled_after_the_cancel_the_grace() {
+    // End to end: a step polls once after the user's Cancel (so it has seen it), then hangs. It is
+    // left after the cancelled grace, not the step bound.
+    let dir = TempDir::new("after-watch-grace");
+    let (svc, _) = services(&dir);
+    let outcome = recorded(&svc, 43);
+    let bounds = AfterBounds::default();
+    let clock = HandClock::default();
+    let meeting_cancel = MeetingCancel::new();
+    let (poll_now, poll) = mpsc::channel::<()>();
+    let (polled_tx, polled) = mpsc::channel::<bool>();
+    let w = watch_on(
+        &svc,
+        &outcome,
+        &meeting_cancel,
+        clock.awake(),
+        move |cancel, progress, hold| {
+            post_starting(progress);
+            let _ = poll.recv();
+            let _ = polled_tx.send(cancel.is_cancelled());
+            let _ = hold.recv();
+        },
+    );
+    clock.read_twice_more();
+    meeting_cancel.cancel();
+    poll_now.send(()).unwrap();
+    assert!(polled.recv().unwrap(), "the step saw the cancel");
+    clock.read_twice_more();
+    clock.advance(bounds.cancelled - Duration::from_secs(1));
+    clock.read_twice_more();
+    assert!(w.result.try_recv().is_err(), "left short of the grace");
+    clock.advance(Duration::from_secs(1));
+    let host = w.result.recv_timeout(RESULT_WAIT).expect("the watch ends");
+    assert!(host.is_none(), "left after the grace");
+    w.release.send(()).unwrap();
+}
+
+#[test]
+fn after_watch_keeps_the_step_bound_for_a_step_that_has_not_polled_since_the_cancel() {
+    // End to end: a step inside one long engine call never polls after the Cancel, so it keeps
+    // the step bound (it may still be working).
+    let dir = TempDir::new("after-watch-no-grace");
+    let (svc, _) = services(&dir);
+    let outcome = recorded(&svc, 44);
+    let bounds = AfterBounds::default();
+    let clock = HandClock::default();
+    let meeting_cancel = MeetingCancel::new();
+    let (started_tx, started) = mpsc::channel::<()>();
+    let w = watch_on(
+        &svc,
+        &outcome,
+        &meeting_cancel,
+        clock.awake(),
+        move |_, progress, hold| {
+            post_starting(progress);
+            let _ = started_tx.send(());
+            let _ = hold.recv();
+        },
+    );
+    // The step is queued before this, so the watch's next reads have heard it.
+    started.recv().unwrap();
+    clock.read_twice_more();
+    meeting_cancel.cancel();
+    clock.read_twice_more();
+    clock.advance(bounds.cancelled);
+    clock.read_twice_more();
+    assert!(w.result.try_recv().is_err(), "no grace without a poll");
+    clock.advance(bounds.step - bounds.cancelled - Duration::from_secs(1));
+    clock.read_twice_more();
+    assert!(w.result.try_recv().is_err(), "left short of the step bound");
+    clock.advance(Duration::from_secs(1));
+    let host = w.result.recv_timeout(RESULT_WAIT).expect("the watch ends");
+    assert!(host.is_none(), "left at the step bound");
+    w.release.send(()).unwrap();
+}
+
+#[test]
+fn after_watch_left_unprocessed_names_the_first_stall_in_the_outcome() {
+    let dir = TempDir::new("after-watch-left-unprocessed");
+    let (svc, _) = services(&dir);
+    let mut outcome = recorded(&svc, 45);
+    let catch_up = RuntimeWarning::LiveCatchUpStalled {
+        track: TrackId::Mic,
+    };
+    let load = RuntimeWarning::LiveLoadStalled;
+    let other = RuntimeWarning::RecordingGap {
+        total: Duration::from_secs(3),
+    };
+    let cases = [
+        (vec![], None),
+        (vec![other.clone()], None),
+        (
+            vec![other.clone(), catch_up.clone()],
+            Some(LeftUnprocessed::CatchUpStalled),
+        ),
+        (
+            vec![other.clone(), load.clone()],
+            Some(LeftUnprocessed::LiveLoadStalled),
+        ),
+        // The first match decides.
+        (
+            vec![catch_up.clone(), load.clone()],
+            Some(LeftUnprocessed::CatchUpStalled),
+        ),
+        (
+            vec![load.clone(), catch_up.clone()],
+            Some(LeftUnprocessed::LiveLoadStalled),
+        ),
+    ];
+    for (problems, want) in cases {
+        outcome.problems = problems.clone();
+        assert_eq!(left_unprocessed(&outcome), want, "{problems:?}");
+    }
+}
+
+#[test]
+fn after_watch_never_polls_the_meetings_token_on_the_watching_side() {
+    // T9.22: the token's polls are the work's sign of life only if the watch never polls it
+    // itself. The watching side reads the poll count and cancels; it never asks whether the token
+    // is cancelled.
+    let needle = concat!("is_", "cancelled");
+    assert!(
+        !include_str!("after_watch.rs").contains(needle),
+        "after_watch.rs polls a cancel token"
+    );
+    // Positive control: the needle is what a poll looks like (this file polls in its fakes).
+    assert!(include_str!("after_watch_tests.rs").contains(needle));
 }

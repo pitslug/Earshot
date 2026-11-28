@@ -89,7 +89,7 @@ impl Default for AfterBounds {
 
 /// Where the work after a meeting is, for [`AfterWatch`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AfterPhase {
+pub(crate) enum AfterPhase {
     /// Before the final pass's steps: reading the recordings, loading its models.
     Loading,
     /// The final pass's steps.
@@ -101,7 +101,7 @@ pub enum AfterPhase {
 impl AfterPhase {
     /// The phase a step begins.
     #[must_use]
-    pub fn of(step: &HostStep<'_>) -> Self {
+    pub(crate) fn of(step: &HostStep<'_>) -> Self {
         match step {
             HostStep::PostLoaded { .. } => Self::Loading,
             HostStep::PostStarting { .. } | HostStep::Post(_) => Self::Steps,
@@ -115,7 +115,7 @@ impl AfterPhase {
 /// The rule of [`AfterBounds`], clock-free: fed the steps heard and the token's polls, with the
 /// time since the watch began.
 #[derive(Debug)]
-pub struct AfterWatch {
+pub(crate) struct AfterWatch {
     bounds: AfterBounds,
     sign: Option<[u64; 2]>,
     since: Duration,
@@ -124,7 +124,7 @@ pub struct AfterWatch {
 impl AfterWatch {
     /// A watch with `bounds` that has seen nothing yet.
     #[must_use]
-    pub fn new(bounds: AfterBounds) -> Self {
+    pub(crate) fn new(bounds: AfterBounds) -> Self {
         Self {
             bounds,
             sign: None,
@@ -135,7 +135,7 @@ impl AfterWatch {
     /// Whether the work in `phase` has stalled at `now`, given `steps` heard and `polls` of its
     /// token, and the token's polls right after the user's Cancel (`None`: not cancelled). Every
     /// step changes the count, so a new phase always starts its bound afresh.
-    pub fn stalled(
+    pub(crate) fn stalled(
         &mut self,
         phase: AfterPhase,
         steps: u64,
@@ -164,7 +164,7 @@ impl AfterWatch {
 }
 
 /// How often the caller's thread looks at the work after the meeting.
-pub const AFTER_WATCH_POLL: Duration = Duration::from_millis(50);
+pub(crate) const AFTER_WATCH_POLL: Duration = Duration::from_millis(50);
 
 /// What the thread of the work after the meeting tells the watching thread.
 enum FromAfter<E> {
