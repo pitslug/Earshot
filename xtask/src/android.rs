@@ -182,10 +182,13 @@ pub fn check_jni_exports(root: &Path, ndk: &Path, apk: &Path) -> Result<usize> {
     Ok(expected.len())
 }
 
-/// The manifest artefact of ONNX Runtime for Android (T10.4f) and its `fetch-models` set.
+/// xtask's own manifest of the APK's build inputs from outside `models/manifest.toml` (T10.4f:
+/// Maven Central, never a host of the manifest the app embeds), relative to the repo root.
+pub const BUILD_MANIFEST: &str = "xtask/android-build.toml";
+/// The artefact of [`BUILD_MANIFEST`] holding ONNX Runtime for Android.
 pub const ORT_ARTEFACT: &str = "onnxruntime-android";
-/// The set of [`ORT_ARTEFACT`] and of [`NOTICES_ARTEFACT`]: what the APK carries from the
-/// manifest.
+/// The set, in both manifests, of what the APK carries: [`ORT_ARTEFACT`] in [`BUILD_MANIFEST`],
+/// [`NOTICES_ARTEFACT`] in `models/manifest.toml`.
 pub const ORT_SET: &str = "android";
 /// The member of [`ORT_ARTEFACT`] the APK carries (earshot-onnx's `ORT_ANDROID_LIB` below the
 /// extraction folder, both pinned to the manifest by tests).
@@ -283,13 +286,16 @@ pub fn expected_entries() -> Vec<String> {
     out
 }
 
-/// What is wrong with the APK's entries under `lib/` and [`NOTICES_DIR`]: each one
-/// [`expected_entries`] lacks, and each expected one missing. Empty when they are exactly the
-/// expected ones.
+/// What is wrong with the APK's entries (name, zip compression method) under `lib/` and
+/// [`NOTICES_DIR`]: each one [`expected_entries`] lacks, each expected one missing, a repeat, and
+/// a library under `lib/` not deflated (legacy JNI packaging compresses them, so a stored one
+/// means Android would map it from the APK instead of extracting it). Empty when they are exactly
+/// the expected ones.
 #[must_use]
-pub fn entry_problems(names: &[String]) -> Vec<String> {
-    let ours = |n: &&String| n.starts_with("lib/") || n.starts_with(NOTICES_DIR);
-    let got: BTreeSet<&String> = names.iter().filter(ours).collect();
+pub fn entry_problems(entries: &[(String, usize)]) -> Vec<String> {
+    let names: Vec<&String> = entries.iter().map(|(n, _)| n).collect();
+    let ours = |n: &&&String| n.starts_with("lib/") || n.starts_with(NOTICES_DIR);
+    let got: BTreeSet<&String> = names.iter().filter(ours).copied().collect();
     let want = expected_entries();
     let want: BTreeSet<&String> = want.iter().collect();
     let mut out: Vec<String> = got
@@ -305,8 +311,16 @@ pub fn entry_problems(names: &[String]) -> Vec<String> {
         names
             .iter()
             .filter(ours)
-            .filter(|n| !seen.insert(*n))
+            .filter(|n| !seen.insert(**n))
             .map(|n| format!("{n} appears twice in the APK")),
+    );
+    out.extend(
+        entries
+            .iter()
+            .filter(|(n, method)| n.starts_with("lib/") && *method != crate::archive::ZIP_DEFLATED)
+            .map(|(n, method)| {
+                format!("{n} is not deflated (zip method {method}): legacy JNI packaging is off")
+            }),
     );
     out
 }
@@ -318,64 +332,71 @@ pub fn libcxx_path(ndk: &Path) -> PathBuf {
         .join(LIBCXX)
 }
 
-/// The files the APK carries from the manifest, from the verified extractions in the models
-/// folder (fetched first if missing, from the manifest only, its hosts and pins), each checked
-/// against its member pin: ONNX Runtime's library ([`ORT_ARTEFACT`]) and its notices
-/// ([`NOTICES_ARTEFACT`]).
+/// The files the APK carries from the two manifests, from the verified extractions in the models
+/// folder (fetched first if missing, each from its own manifest's hosts and pins), each checked
+/// against its member pin: ONNX Runtime's library ([`ORT_ARTEFACT`] in [`BUILD_MANIFEST`]) and
+/// its notices ([`NOTICES_ARTEFACT`] in `models/manifest.toml`). [`build`] calls it once.
 ///
 /// # Errors
-/// No such artefact or member in set [`ORT_SET`], a failed fetch or verification, or a file
-/// that does not match its pin.
-fn from_manifest(root: &Path) -> Result<Vec<Carried>> {
-    let m = crate::manifest::Manifest::load(&crate::models::manifest_path(root))?;
-    let arts: Vec<&crate::manifest::Artefact> = m
-        .select(&[ORT_SET.to_owned()])?
-        .into_iter()
-        .filter(|a| a.id == ORT_ARTEFACT || a.id == NOTICES_ARTEFACT)
-        .collect();
-    ensure!(
-        arts.len() == 2,
-        "models/manifest.toml must hold {ORT_ARTEFACT} and {NOTICES_ARTEFACT} in set {ORT_SET}"
-    );
+/// No such artefact or member in set [`ORT_SET`] of its manifest, a failed fetch or
+/// verification, or a file that does not match its pin.
+fn from_manifests(root: &Path) -> Result<Vec<Carried>> {
     let cache = crate::models::cache_dir()?;
-    let reports = crate::manifest::fetch_all(&arts, root, &cache, true, &m.policy())?;
-    crate::manifest::print_reports("xtask android: ONNX Runtime", &cache, &reports);
-    let mut wanted: Vec<(&str, &str, String)> =
-        vec![(ORT_ARTEFACT, ORT_MEMBER, apk_entry("libonnxruntime.so"))];
-    wanted.extend(
-        NOTICES
-            .iter()
-            .map(|(member, entry)| (NOTICES_ARTEFACT, *member, (*entry).to_owned())),
-    );
     let mut out = Vec::new();
-    for (id, path, entry) in wanted {
-        let art = arts
-            .iter()
-            .find(|a| a.id == id)
-            .with_context(|| format!("no {id}"))?;
+    // (manifest, artefact, [(member, APK entry)]).
+    type Source<'a> = (PathBuf, &'a str, Vec<(&'a str, String)>);
+    let sources: [Source; 2] = [
+        (
+            root.join(BUILD_MANIFEST),
+            ORT_ARTEFACT,
+            vec![(ORT_MEMBER, apk_entry("libonnxruntime.so"))],
+        ),
+        (
+            crate::models::manifest_path(root),
+            NOTICES_ARTEFACT,
+            NOTICES
+                .iter()
+                .map(|(member, entry)| (*member, (*entry).to_owned()))
+                .collect(),
+        ),
+    ];
+    for (file, id, wanted) in sources {
+        let m = crate::manifest::Manifest::load(&file)?;
+        let arts: Vec<&crate::manifest::Artefact> = m
+            .select(&[ORT_SET.to_owned()])?
+            .into_iter()
+            .filter(|a| a.id == id)
+            .collect();
+        let [art] = arts.as_slice() else {
+            bail!("{} has no {id} in set {ORT_SET}", file.display());
+        };
+        let reports = crate::manifest::fetch_all(&arts, root, &cache, true, &m.policy())?;
+        crate::manifest::print_reports(&format!("xtask android: {id}"), &cache, &reports);
         let extract = art
             .extract
             .as_ref()
             .with_context(|| format!("{id} is not extracted"))?;
-        let member = extract
-            .members
-            .iter()
-            .find(|mm| mm.path == path)
-            .with_context(|| format!("{path} is not a pinned member of {id}"))?;
         let into = crate::download::jail_join(&cache, &extract.into)?;
-        let source = crate::download::jail_join(&into, path)?;
-        crate::download::verify_file(
-            &source,
-            &crate::download::Expected {
-                sha256: &member.sha256,
-                size: member.size,
-            },
-        )?;
-        out.push(Carried {
-            entry,
-            source,
-            sha256: member.sha256.clone(),
-        });
+        for (path, entry) in wanted {
+            let member = extract
+                .members
+                .iter()
+                .find(|mm| mm.path == path)
+                .with_context(|| format!("{path} is not a pinned member of {id}"))?;
+            let source = crate::download::jail_join(&into, path)?;
+            crate::download::verify_file(
+                &source,
+                &crate::download::Expected {
+                    sha256: &member.sha256,
+                    size: member.size,
+                },
+            )?;
+            out.push(Carried {
+                entry,
+                source,
+                sha256: member.sha256.clone(),
+            });
+        }
     }
     Ok(out)
 }
@@ -488,9 +509,9 @@ pub fn carried_problems(
 pub fn apk_carried_problems(apk: &Path, carried: &[Carried]) -> Result<Vec<String>> {
     let file = std::fs::File::open(apk).with_context(|| format!("open {}", apk.display()))?;
     let mut reader = std::io::BufReader::new(file);
-    let names = crate::archive::zip_entry_names(&mut reader)
+    let entries = crate::archive::zip_entries(&mut reader)
         .with_context(|| format!("list {}", apk.display()))?;
-    let mut problems = entry_problems(&names);
+    let mut problems = entry_problems(&entries);
     problems.extend(carried_problems(carried, |entry| {
         crate::archive::read_zip_entry(&mut reader, entry, CARRIED_MAX_BYTES)
             .ok()
@@ -693,12 +714,17 @@ pub fn extracts_native_libs(manifest: &str) -> bool {
         && manifest.contains("android:extractNativeLibs=\"true\"")
 }
 
-/// Every carried file, from its source now: ONNX Runtime and its notices (fetched and verified
-/// through the manifest), llama.cpp's set of the Rust build in `profile` (`llama_dlls::
-/// android_libs`, read from the dep-info of that build), and the NDK's C++ runtime; sorted by
-/// APK entry.
-fn carried(root: &Path, ndk: &Path, profile: &Path, clean_args: &str) -> Result<Vec<Carried>> {
-    let mut out = from_manifest(root)?;
+/// Every carried file: `pinned` (ONNX Runtime and its notices, [`from_manifests`], fetched and
+/// verified once per build), the NDK's C++ runtime, and llama.cpp's set of the Rust build in
+/// `profile` (`llama_dlls::android_libs`, read from the dep-info of that build); sorted by APK
+/// entry.
+fn carried(
+    pinned: &[Carried],
+    ndk: &Path,
+    profile: &Path,
+    clean_args: &str,
+) -> Result<Vec<Carried>> {
+    let mut out = pinned.to_vec();
     out.push(as_is(libcxx_path(ndk))?);
     for lib in crate::llama_dlls::android_libs(profile, clean_args)? {
         out.push(as_is(lib)?);
@@ -707,11 +733,69 @@ fn carried(root: &Path, ndk: &Path, profile: &Path, clean_args: &str) -> Result<
     Ok(out)
 }
 
-/// Places `carried` for packing: strays removed from `jniLibs/arm64-v8a` (the app's library,
-/// linked there by the Tauri CLI, and the carried libraries stay) and the notices folder
-/// replaced whole, then every file copied.
+/// Refuses `path` unless it is a real folder: not a symbolic link, junction or other reparse
+/// point, which could send copies elsewhere or pack another folder. Creates it when missing.
+///
+/// # Errors
+/// A link, junction or file in its place, or a failed creation.
+pub fn require_real_dir(path: &Path) -> Result<()> {
+    if path.symlink_metadata().is_err() {
+        std::fs::create_dir_all(path).with_context(|| format!("create {}", path.display()))?;
+    }
+    let meta = path
+        .symlink_metadata()
+        .with_context(|| format!("read {}", path.display()))?;
+    #[cfg(windows)]
+    let reparse = {
+        use std::os::windows::fs::MetadataExt;
+        // FILE_ATTRIBUTE_REPARSE_POINT: links and junctions alike.
+        meta.file_attributes() & 0x400 != 0
+    };
+    #[cfg(not(windows))]
+    let reparse = false;
+    ensure!(
+        meta.file_type().is_dir() && !meta.file_type().is_symlink() && !reparse,
+        "{} must be a real folder, not a link, junction or file",
+        path.display()
+    );
+    Ok(())
+}
+
+/// Removes the folder `path` holding only files (refusing a link, junction or sub-folder).
+fn remove_flat_dir(path: &Path) -> Result<()> {
+    require_real_dir(path)?;
+    remove_strays(path, &[])?;
+    std::fs::remove_dir(path).with_context(|| format!("remove {}", path.display()))
+}
+
+/// Places `carried` for packing. `jniLibs`, `jniLibs/arm64-v8a`, `assets` and
+/// `assets/licences` must be real folders ([`require_real_dir`]); every other ABI folder under
+/// `jniLibs` is removed (the APK is arm64-v8a only); strays are removed from
+/// `jniLibs/arm64-v8a` (the app's library, linked there by the Tauri CLI, and the carried
+/// libraries stay); the notices folder is emptied; then every file is copied.
 fn prepare(root: &Path, carried: &[Carried]) -> Result<()> {
     let main = gradle_main_dir(root);
+    let jni_root = main.join("jniLibs");
+    let notices = placed_path(&main, NOTICES_DIR.trim_end_matches('/'));
+    for dir in [
+        jni_root.clone(),
+        jni_libs_dir(root),
+        main.join("assets"),
+        notices.clone(),
+    ] {
+        require_real_dir(&dir)?;
+    }
+    for e in std::fs::read_dir(&jni_root).with_context(|| format!("read {}", jni_root.display()))? {
+        let e = e?;
+        if e.file_name() == "arm64-v8a" {
+            continue;
+        }
+        remove_flat_dir(&e.path())?;
+        eprintln!(
+            "xtask android: removed {}, an ABI the APK does not carry",
+            e.path().display()
+        );
+    }
     let mut keep: Vec<String> = carried_names().into_iter().map(String::from).collect();
     keep.push(
         LIBRARY_ENTRY
@@ -722,11 +806,13 @@ fn prepare(root: &Path, carried: &[Carried]) -> Result<()> {
     for name in remove_strays(&jni_libs_dir(root), &keep)? {
         eprintln!("xtask android: removed {name}, which the APK must not carry, from jniLibs");
     }
-    let notices = placed_path(&main, NOTICES_DIR.trim_end_matches('/'));
-    if notices.exists() {
-        std::fs::remove_dir_all(&notices)
-            .with_context(|| format!("remove {}", notices.display()))?;
+    for e in std::fs::read_dir(&notices).with_context(|| format!("read {}", notices.display()))? {
+        let e = e?;
+        if e.file_type()?.is_dir() {
+            remove_flat_dir(&e.path())?;
+        }
     }
+    remove_strays(&notices, &[])?;
     place(&main, carried)
 }
 
@@ -735,10 +821,14 @@ fn prepare(root: &Path, carried: &[Carried]) -> Result<()> {
 /// time says nothing; only a file that exists after it was deleted is this build's.
 fn build_once(root: &Path, dir: &Path, profile: &Path) -> Result<()> {
     let dep_info = profile.join(crate::llama_dlls::ANDROID_DEP_INFO);
-    match std::fs::remove_file(&dep_info) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e).with_context(|| format!("remove {}", dep_info.display())),
+    let manifest = merged_release_manifest(root);
+    // Gradle's merged manifest too: an up-to-date task would leave an older build's file.
+    for path in [&dep_info, &manifest] {
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("remove {}", path.display())),
+        }
     }
     run_apk_build(root, dir)?;
     ensure!(
@@ -747,9 +837,12 @@ fn build_once(root: &Path, dir: &Path, profile: &Path) -> Result<()> {
          against",
         dep_info.display()
     );
-    let manifest = merged_release_manifest(root);
-    let text = std::fs::read_to_string(&manifest)
-        .with_context(|| format!("read {}", manifest.display()))?;
+    let text = std::fs::read_to_string(&manifest).with_context(|| {
+        format!(
+            "the APK build wrote no {} (it was deleted before the build)",
+            manifest.display()
+        )
+    })?;
     ensure!(
         extracts_native_libs(&text),
         "{} does not say android:extractNativeLibs=\"true\": Android would not extract \
@@ -798,7 +891,8 @@ pub fn build(root: &Path) -> Result<PathBuf> {
     let clean_args = crate::native_flags::clean_args(Some(crate::build::ANDROID_ARM64), custom_dir);
     // The previous build's llama.cpp set, read before its dep-info is deleted, when there is
     // one; the check after the build decides whether it holds.
-    let mut first = from_manifest(root)?;
+    let pinned = from_manifests(root)?;
+    let mut first = pinned.clone();
     first.push(as_is(libcxx_path(&ndk))?);
     if let Ok(libs) = crate::llama_dlls::android_libs(&profile, &clean_args) {
         for lib in libs {
@@ -807,7 +901,7 @@ pub fn build(root: &Path) -> Result<PathBuf> {
     }
     prepare(root, &first)?;
     build_once(root, &dir, &profile)?;
-    let mut files = carried(root, &ndk, &profile, &clean_args)?;
+    let mut files = carried(&pinned, &ndk, &profile, &clean_args)?;
     let problems = apk_carried_problems(&apk, &files)?;
     if !problems.is_empty() {
         eprintln!(
@@ -817,7 +911,7 @@ pub fn build(root: &Path) -> Result<PathBuf> {
         );
         prepare(root, &files)?;
         build_once(root, &dir, &profile)?;
-        files = carried(root, &ndk, &profile, &clean_args)?;
+        files = carried(&pinned, &ndk, &profile, &clean_args)?;
         let problems = apk_carried_problems(&apk, &files)?;
         if !problems.is_empty() {
             bail!(
@@ -1102,26 +1196,30 @@ Symbol table '.dynsym' contains 7 entries:
     }
 
     #[test]
-    fn android_apk_entries_must_be_exactly_the_expected_ones() {
-        let mut names = expected_entries();
-        names.extend(["classes.dex", "assets/tauri.conf.json"].map(String::from));
+    fn android_apk_entries_must_be_exactly_the_expected_ones_and_deflated() {
+        use crate::archive::{ZIP_DEFLATED, ZIP_STORED};
+        let mut entries: Vec<(String, usize)> = expected_entries()
+            .into_iter()
+            .map(|n| (n, ZIP_DEFLATED))
+            .collect();
+        entries.push(("classes.dex".to_owned(), ZIP_DEFLATED));
+        entries.push(("resources.arsc".to_owned(), ZIP_STORED));
         assert!(
-            entry_problems(&names).is_empty(),
+            entry_problems(&entries).is_empty(),
             "{:?}",
-            entry_problems(&names)
+            entry_problems(&entries)
         );
         // Another ABI, a stray library, a stray notice, a missing one and a repeat all fail.
-        let mut bad = names.clone();
-        bad.retain(|n| n != "lib/arm64-v8a/libllama.so");
-        bad.extend(
-            [
-                "lib/x86_64/libonnxruntime.so",
-                "lib/arm64-v8a/libextra.so",
-                "assets/licences/other/LICENSE",
-                "lib/arm64-v8a/libggml.so",
-            ]
-            .map(String::from),
-        );
+        let mut bad = entries.clone();
+        bad.retain(|(n, _)| n != "lib/arm64-v8a/libllama.so");
+        for n in [
+            "lib/x86_64/libonnxruntime.so",
+            "lib/arm64-v8a/libextra.so",
+            "assets/licences/other/LICENSE",
+            "lib/arm64-v8a/libggml.so",
+        ] {
+            bad.push((n.to_owned(), ZIP_DEFLATED));
+        }
         let problems = entry_problems(&bad);
         assert_eq!(problems.len(), 5, "{problems:?}");
         assert!(
@@ -1130,40 +1228,161 @@ Symbol table '.dynsym' contains 7 entries:
         );
         assert!(problems.contains(&"lib/arm64-v8a/libllama.so is missing from the APK".to_owned()));
         assert!(problems.contains(&"lib/arm64-v8a/libggml.so appears twice in the APK".to_owned()));
+        // A stored library means Android would not extract it.
+        let mut stored = entries.clone();
+        for e in &mut stored {
+            if e.0 == "lib/arm64-v8a/libonnxruntime.so" {
+                e.1 = ZIP_STORED;
+            }
+        }
+        let problems = entry_problems(&stored);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(
+            problems[0].contains("libonnxruntime.so is not deflated"),
+            "{problems:?}"
+        );
     }
 
     #[test]
     fn android_carried_files_are_the_manifests_pinned_members() {
-        let m = crate::manifest::Manifest::load(&crate::models::manifest_path(&crate::repo_root()))
-            .unwrap();
-        let arts = m.select(&[ORT_SET.to_owned()]).unwrap();
-        let ids: Vec<&str> = arts.iter().map(|a| a.id.as_str()).collect();
-        assert_eq!(ids, [NOTICES_ARTEFACT, ORT_ARTEFACT]);
-        let members = |id: &str| -> Vec<String> {
-            arts.iter()
-                .find(|a| a.id == id)
-                .unwrap()
-                .extract
-                .as_ref()
-                .unwrap()
-                .members
-                .iter()
-                .map(|mm| mm.path.clone())
-                .collect()
+        let root = crate::repo_root();
+        // ONNX Runtime's library: xtask's own manifest, never the one the app embeds.
+        let build = crate::manifest::Manifest::load(&root.join(BUILD_MANIFEST)).unwrap();
+        let arts = build.select(&[ORT_SET.to_owned()]).unwrap();
+        let [aar] = arts.as_slice() else {
+            panic!(
+                "{BUILD_MANIFEST} set {ORT_SET} holds {} artefacts",
+                arts.len()
+            )
         };
-        let libs: Vec<String> = members(ORT_ARTEFACT)
-            .into_iter()
+        assert_eq!(aar.id, ORT_ARTEFACT);
+        let libs: Vec<&str> = aar
+            .extract
+            .as_ref()
+            .unwrap()
+            .members
+            .iter()
+            .map(|mm| mm.path.as_str())
             .filter(|p| p.ends_with(".so"))
             .collect();
         assert_eq!(libs, [ORT_MEMBER]);
         assert!(ORT_MEMBER.ends_with("/libonnxruntime.so"));
+        // The notices: pinned members of models/manifest.toml's Windows zip.
+        let models = crate::manifest::Manifest::load(&crate::models::manifest_path(&root)).unwrap();
+        let arts = models.select(&[ORT_SET.to_owned()]).unwrap();
+        let [zip] = arts.as_slice() else {
+            panic!("models set {ORT_SET} holds {} artefacts", arts.len())
+        };
+        assert_eq!(zip.id, NOTICES_ARTEFACT);
+        let members: Vec<&str> = zip
+            .extract
+            .as_ref()
+            .unwrap()
+            .members
+            .iter()
+            .map(|mm| mm.path.as_str())
+            .collect();
         for (member, entry) in NOTICES {
-            assert!(
-                members(NOTICES_ARTEFACT).iter().any(|m| m == member),
-                "{member}"
-            );
+            assert!(members.contains(&member), "{member}");
             assert!(entry.starts_with(NOTICES_DIR), "{entry}");
         }
+    }
+
+    #[test]
+    fn android_onnx_runtime_is_microsofts_aar_from_maven_central() {
+        // T10.4f (PLAN D17, the owner 2026-11-29): only from Maven Central, at the desktop's
+        // version, pinned in xtask's own manifest (Maven Central its only host).
+        let m = crate::manifest::Manifest::load(&crate::repo_root().join(BUILD_MANIFEST)).unwrap();
+        assert_eq!(m.hosts, ["repo1.maven.org"]);
+        assert!(m.redirect_hosts.is_empty());
+        let a = m
+            .artefacts
+            .iter()
+            .find(|a| a.id == ORT_ARTEFACT)
+            .expect("onnxruntime-android");
+        assert_eq!(
+            a.url,
+            "https://repo1.maven.org/maven2/com/microsoft/onnxruntime/onnxruntime-android/1.31.0/onnxruntime-android-1.31.0.aar"
+        );
+        assert_eq!(a.licence, "MIT");
+        let sha1 = a
+            .publisher_checksum
+            .as_deref()
+            .and_then(|c| c.strip_prefix("maven-central-sha1:"))
+            .unwrap_or_else(|| panic!("{:?}", a.publisher_checksum));
+        assert_eq!(sha1.len(), 40, "{sha1}");
+        assert!(
+            sha1.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "{sha1}"
+        );
+        assert_eq!(a.extract.as_ref().expect("extracted").format, "zip");
+        // Its paths do not collide with the models manifest's, which shares the models folder.
+        let models =
+            crate::manifest::Manifest::load(&crate::models::manifest_path(&crate::repo_root()))
+                .unwrap();
+        let into = &a.extract.as_ref().unwrap().into;
+        for b in &models.artefacts {
+            assert_ne!(b.path, a.path, "{}", b.id);
+            assert!(
+                b.extract.as_ref().is_none_or(|x| &x.into != into),
+                "{}",
+                b.id
+            );
+        }
+    }
+
+    #[test]
+    fn android_build_needs_real_folders() {
+        let dir = std::env::temp_dir().join(format!(
+            "earshot-xtask-realdir-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let real = dir.join("real");
+        require_real_dir(&real).unwrap();
+        assert!(real.is_dir());
+        require_real_dir(&real).unwrap();
+        let file = dir.join("file");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(require_real_dir(&file).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg_attr(not(windows), ignore = "junctions are Windows folders")]
+    fn android_build_refuses_a_junction_for_a_folder() {
+        let dir = std::env::temp_dir().join(format!(
+            "earshot-xtask-junction-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let real = dir.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        // A junction (made without privileges) is refused although it resolves to a folder.
+        let link = dir.join("junction");
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&real)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        assert!(link.is_dir());
+        let e = require_real_dir(&link).unwrap_err().to_string();
+        assert!(e.contains("real folder"), "{e}");
+        std::process::Command::new("cmd")
+            .args(["/c", "rmdir"])
+            .arg(&link)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

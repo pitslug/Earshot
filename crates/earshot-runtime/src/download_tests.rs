@@ -838,12 +838,11 @@ fn download_manifest_allowlist_has_the_manifest_hosts() {
     want.sort();
     assert_eq!(got, want);
 
-    // T10.4f: a build host (Maven Central, ONNX Runtime's Android library) is never one the app
-    // may download from, on any hop.
-    let build = strings("build_hosts");
-    assert_eq!(build, ["repo1.maven.org"]);
-    for host in &build {
-        assert!(!exact.iter().chain(&got).any(|(h, _)| h == host), "{host}");
+    // T10.4f: Maven Central (ONNX Runtime's Android library, a build input pinned in
+    // `xtask/android-build.toml`) is never a host the app may download from, on any hop.
+    assert!(!MODELS_MANIFEST.contains("maven.org"));
+    for (h, _) in exact.iter().chain(&got) {
+        assert_ne!(h, "repo1.maven.org");
     }
 
     let u = |s: &str| Url::parse(s).unwrap();

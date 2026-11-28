@@ -469,12 +469,21 @@ fn copy_entry<R: Read + Seek>(r: &mut R, z: &ZipEntry, out: &mut impl Write) -> 
     Ok(())
 }
 
-/// The names of every entry of the zip archive `r` (an APK, say), in central-directory order.
+/// The zip compression method of a stored entry (APPNOTE 4.4.5).
+pub const ZIP_STORED: usize = 0;
+/// The zip compression method of a deflated entry (APPNOTE 4.4.5).
+pub const ZIP_DEFLATED: usize = 8;
+
+/// The name and compression method ([`ZIP_STORED`], [`ZIP_DEFLATED`], ...) of every entry of the
+/// zip archive `r` (an APK, say), in central-directory order.
 ///
 /// # Errors
 /// An unreadable or malformed central directory.
-pub fn zip_entry_names<R: Read + Seek>(mut r: R) -> Result<Vec<String>> {
-    Ok(zip_directory(&mut r)?.into_iter().map(|z| z.name).collect())
+pub fn zip_entries<R: Read + Seek>(mut r: R) -> Result<Vec<(String, usize)>> {
+    Ok(zip_directory(&mut r)?
+        .into_iter()
+        .map(|z| (z.name, z.method))
+        .collect())
 }
 
 /// The bytes of the one entry named exactly `name` in the zip archive `r` (an APK, say),

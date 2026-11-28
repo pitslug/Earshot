@@ -25,7 +25,7 @@ fn member_sha(manifest: &toml::Value, rel: &str) -> String {
             }
         }
     }
-    panic!("{rel} is not a pinned member of models/manifest.toml");
+    panic!("{rel} is not a pinned member of the manifest");
 }
 
 #[test]
@@ -42,7 +42,15 @@ fn runtime_dylib_pins_match_the_manifest() {
         ORT_CPU_DYLIB_ARM64_SHA256
     );
     assert_eq!(member_sha(&manifest, ORT_CUDA_DYLIB), ORT_CUDA_DYLIB_SHA256);
-    // T10.4f: the APK's library, and it is the only library the Android extraction pins.
+}
+
+#[test]
+fn runtime_android_pin_matches_the_android_build_manifest() {
+    // T10.4f: the APK's library is a build input pinned in xtask's own manifest (never in
+    // `models/manifest.toml`, which the app embeds), and the only library its extraction pins.
+    let text =
+        std::fs::read_to_string(common::repo_root().join("xtask/android-build.toml")).unwrap();
+    let manifest: toml::Value = toml::from_str(&text).unwrap();
     assert_eq!(
         member_sha(&manifest, ORT_ANDROID_LIB),
         ORT_ANDROID_LIB_SHA256

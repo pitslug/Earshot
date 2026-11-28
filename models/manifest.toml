@@ -38,10 +38,9 @@
 # stream-eval = streaming transcription models for the live-preview evaluation (T12.23), under
 # licences agreed for evaluation only; never shipped, never in any other set.
 # android = what the Android APK carries from here (T10.4f), placed in it by `cargo xtask android
-# build`: ONNX Runtime's arm64-v8a library from Microsoft's onnxruntime-android AAR on Maven
-# Central (that artefact in no other set, so ci and desktop never fetch it), and ONNX Runtime
-# 1.31.0's LICENSE and ThirdPartyNotices.txt, pinned members of onnxruntime-win-x64 (the AAR
-# holds neither).
+# build`: ONNX Runtime 1.31.0's LICENSE and ThirdPartyNotices.txt, pinned members of
+# onnxruntime-win-x64. ONNX Runtime's Android library itself is a build input from Maven Central,
+# pinned in `xtask/android-build.toml`, never here: this file is embedded in the app.
 #
 # Checksum provenance (`publisher_checksum`):
 # - whisper.cpp: sha256 equals the Hugging Face LFS oid of the file at the pinned commit.
@@ -60,21 +59,12 @@ hosts = [
     "developer.download.nvidia.com",
 ]
 
-# Hosts of build-time artefacts only (T10.4f): `cargo xtask fetch-models` fetches from them,
-# but their artefacts belong only to build-only sets (`android`), the app's download allowlist
-# never holds them and the app's catalogue leaves their artefacts out. Maven Central is the
-# source of ONNX Runtime's Android library, approved by the owner (2026-11-29) as a build input.
-build_hosts = [
-    "repo1.maven.org",
-]
-
 # Only redirect targets actually observed are listed. Observed 2026-10-18 (curl -I on every
 # manifest URL): huggingface.co/.../resolve/... -> us.aws.cdn.hf.co (the regional host varies,
 # hence the wildcard); github.com/.../releases/download/... ->
 # release-assets.githubusercontent.com. developer.download.nvidia.com answered HEAD and ranged GET
 # of both pinned zips directly, with no redirect (2026-11-06; AkamaiNetStorage, Accept-Ranges:
-# bytes, 206 on Range), so it adds no entry here. repo1.maven.org answered HEAD and GET of the
-# pinned AAR directly, with no redirect (2026-11-29), so it adds no entry either.
+# bytes, 206 on Range), so it adds no entry here.
 redirect_hosts = [
     "*.hf.co",
     "release-assets.githubusercontent.com",
@@ -254,36 +244,6 @@ size = 1094
 path = "onnxruntime-win-x64-1.31.0/ThirdPartyNotices.txt"
 sha256 = "c53a76501ef60db6f865f20599f220761201ac4057683acefdab37d861b86622"
 size = 344457
-
-# ONNX Runtime 1.31.0 for Android (T10.4f, PLAN D17, the owner 2026-11-29): Microsoft's
-# com.microsoft.onnxruntime:onnxruntime-android AAR from Maven Central, the same release as the
-# Windows builds above. Only its arm64-v8a `libonnxruntime.so` is used: `cargo xtask android
-# build` copies it into the APK, re-hashed against its member pin, and earshot-onnx loads it by
-# path with that digest (`ORT_ANDROID_LIB`). The AAR's Java classes, its manifest (which asks for
-# INTERNET and registers a telemetry initialiser) and its other ABIs are never used. Maven
-# Central publishes SHA-1 and MD5 digests for the file, no SHA-256. Licence: MIT (the POM's
-# `licenses`); the AAR holds no licence file of its own.
-
-[[artefact]]
-id = "onnxruntime-android"
-sets = ["android"]
-location = "cache"
-url = "https://repo1.maven.org/maven2/com/microsoft/onnxruntime/onnxruntime-android/1.31.0/onnxruntime-android-1.31.0.aar"
-path = "archives/onnxruntime-android-1.31.0.aar"
-sha256 = "72683787a80d0608a3121b967d8e1239aef48286826661c953211626690540a7"
-size = 55138854
-publisher_checksum = "maven-central-sha1:09e434725ac3aea8a313f74d942c1b6e0ad5091e"
-licence = "MIT"
-attribution = "ONNX Runtime 1.31.0 (Microsoft Corporation), https://github.com/microsoft/onnxruntime"
-
-[artefact.extract]
-format = "zip"
-into = "onnxruntime/android-1.31.0"
-
-[[artefact.extract.member]]
-path = "jni/arm64-v8a/libonnxruntime.so"
-sha256 = "8005a741e57117b4d7b476417706c0e9af13cf1b89db47e60f0cbc56e1af91e0"
-size = 34208680
 
 [[artefact]]
 id = "onnxruntime-win-x64-gpu-cuda13"

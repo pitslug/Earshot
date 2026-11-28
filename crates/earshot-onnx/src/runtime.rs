@@ -57,10 +57,10 @@ pub const ORT_CPU_DYLIB_ARM64: &str =
 /// SHA-256 of [`ORT_CPU_DYLIB_ARM64`], as pinned in `models/manifest.toml`.
 pub const ORT_CPU_DYLIB_ARM64_SHA256: &str =
     "b6da671624bce049c13c34a3b48b7ddfd1b521dbf07d20e83ff9af4441110641";
-/// ONNX Runtime for Android, as pinned in `models/manifest.toml` (manifest id
-/// `onnxruntime-android`, set `android`, T10.4f): the arm64-v8a library of Microsoft's
-/// `onnxruntime-android` AAR from Maven Central, relative to the models directory, where `cargo
-/// xtask android build` reads it to place it in the APK. The APK is packed with legacy JNI
+/// ONNX Runtime for Android, as pinned in `xtask/android-build.toml` (a build input, never in the
+/// app's `models/manifest.toml`; artefact `onnxruntime-android`, T10.4f): the arm64-v8a library
+/// of Microsoft's `onnxruntime-android` AAR from Maven Central, relative to the models directory,
+/// where `cargo xtask android build` reads it to place it in the APK. The APK is packed with legacy JNI
 /// packaging (`useLegacyPackaging`, `extractNativeLibs="true"`, both checked by the build), so
 /// Android extracts it into the app's native library folder at install, where a caller finds it
 /// with [`android_library`]. On Android [`init`] checks its file name and digest; which folder it
@@ -68,7 +68,7 @@ pub const ORT_CPU_DYLIB_ARM64_SHA256: &str =
 pub const ORT_ANDROID_LIB: &str = "onnxruntime/android-1.31.0/jni/arm64-v8a/libonnxruntime.so";
 /// The file name of [`ORT_ANDROID_LIB`] in the APK and in the app's native library folder.
 pub const ORT_ANDROID_LIB_NAME: &str = "libonnxruntime.so";
-/// SHA-256 of [`ORT_ANDROID_LIB`], as pinned in `models/manifest.toml`: on Android [`init`] loads
+/// SHA-256 of [`ORT_ANDROID_LIB`], as pinned in `xtask/android-build.toml`: on Android [`init`] loads
 /// no library with any other digest.
 pub const ORT_ANDROID_LIB_SHA256: &str =
     "8005a741e57117b4d7b476417706c0e9af13cf1b89db47e60f0cbc56e1af91e0";

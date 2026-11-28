@@ -1,0 +1,44 @@
+# Build inputs of the Android APK that come from outside `models/manifest.toml` (T10.4f), read
+# only by `cargo xtask android build`. Nothing here is read by the app: this file is separate from
+# `models/manifest.toml` because that one is embedded in the app and its hosts become the app's
+# download allowlist (the `xtask/bundler-tools.toml` precedent).
+#
+# ONNX Runtime 1.31.0 for Android (PLAN D17, the owner 2026-11-29: only from Maven Central, pinned
+# like every artefact): Microsoft's com.microsoft.onnxruntime:onnxruntime-android AAR, the same
+# release as the Windows builds in `models/manifest.toml`. Only its arm64-v8a `libonnxruntime.so`
+# is used: `cargo xtask android build` copies it into the APK, re-checked against its member pin,
+# and earshot-onnx loads it by path with that digest (`ORT_ANDROID_LIB`, pinned to this file by
+# `tests/runtime_pins.rs`). The AAR's Java classes, its manifest (which asks for INTERNET and
+# registers a telemetry initialiser) and its other ABIs are never used. Maven Central publishes
+# SHA-1 and MD5 digests for the file, no SHA-256. Licence: MIT (the POM's `licenses`); the AAR holds
+# no licence file, so the APK carries ONNX Runtime's LICENSE and ThirdPartyNotices.txt from
+# `models/manifest.toml`'s onnxruntime-win-x64 (set `android` there).
+#
+# Downloaded into the models folder (EARSHOT_MODELS, default %LOCALAPPDATA%\Earshot\models) like
+# the models, under paths no artefact of `models/manifest.toml` uses.
+
+sets = ["android"]
+
+# repo1.maven.org answered HEAD and GET of the pinned AAR directly, with no redirect (2026-11-29).
+hosts = ["repo1.maven.org"]
+
+[[artefact]]
+id = "onnxruntime-android"
+sets = ["android"]
+location = "cache"
+url = "https://repo1.maven.org/maven2/com/microsoft/onnxruntime/onnxruntime-android/1.31.0/onnxruntime-android-1.31.0.aar"
+path = "archives/onnxruntime-android-1.31.0.aar"
+sha256 = "72683787a80d0608a3121b967d8e1239aef48286826661c953211626690540a7"
+size = 55138854
+publisher_checksum = "maven-central-sha1:09e434725ac3aea8a313f74d942c1b6e0ad5091e"
+licence = "MIT"
+attribution = "ONNX Runtime 1.31.0 (Microsoft Corporation), https://github.com/microsoft/onnxruntime"
+
+[artefact.extract]
+format = "zip"
+into = "onnxruntime/android-1.31.0"
+
+[[artefact.extract.member]]
+path = "jni/arm64-v8a/libonnxruntime.so"
+sha256 = "8005a741e57117b4d7b476417706c0e9af13cf1b89db47e60f0cbc56e1af91e0"
+size = 34208680

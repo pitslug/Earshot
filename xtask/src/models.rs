@@ -169,25 +169,21 @@ mod tests {
                 "android"
             ]
         );
-        // What the APK carries from here (T10.4f): ONNX Runtime's Android build, in no other set
-        // so ci and desktop never fetch it, and the Windows zip whose members are the release's
-        // licence and notices.
+        // What the APK carries from here (T10.4f): only the Windows zip whose members are ONNX
+        // Runtime 1.31.0's licence and notices. Its Android library is a build input pinned in
+        // `xtask/android-build.toml` (`android::BUILD_MANIFEST`); Maven Central is never a host
+        // of this file, whose hosts become the app's download allowlist.
         assert_eq!(
             ids(&m, "android"),
-            BTreeSet::from([
-                "onnxruntime-android".to_owned(),
-                "onnxruntime-win-x64".to_owned()
-            ])
+            BTreeSet::from(["onnxruntime-win-x64".to_owned()])
         );
-        let aar = m
-            .artefacts
-            .iter()
-            .find(|a| a.id == "onnxruntime-android")
-            .unwrap();
-        assert_eq!(aar.sets, ["android"]);
-        // Its host is a build host: never in `hosts`, so never in the app's download allowlist.
-        assert_eq!(m.build_hosts, ["repo1.maven.org"]);
-        assert!(!m.hosts.iter().any(|h| h == "repo1.maven.org"));
+        assert!(
+            m.hosts
+                .iter()
+                .chain(&m.redirect_hosts)
+                .all(|h| !h.contains("maven"))
+        );
+        assert!(m.artefacts.iter().all(|a| !a.url.contains("maven")));
         // The streaming models of T12.23 are evaluation only (the owner agreed NVIDIA's Open
         // Model License for evaluation, 2026-11-12): they join no other set.
         assert!(!ids(&m, "stream-eval").is_empty());
@@ -547,7 +543,7 @@ mod tests {
         for a in m
             .artefacts
             .iter()
-            .filter(|a| a.id.starts_with("onnxruntime-") && a.id != "onnxruntime-android")
+            .filter(|a| a.id.starts_with("onnxruntime-"))
         {
             assert!(
                 a.url.starts_with(
@@ -566,43 +562,6 @@ mod tests {
                 a.id
             );
         }
-    }
-
-    #[test]
-    fn models_onnx_runtime_for_android_is_microsofts_aar_from_maven_central() {
-        // T10.4f (PLAN D17, the owner 2026-11-29): only from Maven Central, at the desktop's
-        // version, with only the arm64-v8a library pinned (the APK carries nothing else of it).
-        let m = load();
-        let a = m
-            .artefacts
-            .iter()
-            .find(|a| a.id == "onnxruntime-android")
-            .expect("onnxruntime-android");
-        assert_eq!(
-            a.url,
-            "https://repo1.maven.org/maven2/com/microsoft/onnxruntime/onnxruntime-android/1.31.0/onnxruntime-android-1.31.0.aar"
-        );
-        assert_eq!(a.licence, "MIT");
-        let sha1 = a
-            .publisher_checksum
-            .as_deref()
-            .and_then(|c| c.strip_prefix("maven-central-sha1:"))
-            .unwrap_or_else(|| panic!("{:?}", a.publisher_checksum));
-        assert_eq!(sha1.len(), 40, "{sha1}");
-        assert!(
-            sha1.bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
-            "{sha1}"
-        );
-        let x = a.extract.as_ref().expect("extracted");
-        assert_eq!(x.format, "zip");
-        let libs: Vec<&str> = x
-            .members
-            .iter()
-            .map(|mm| mm.path.as_str())
-            .filter(|p| p.ends_with(".so"))
-            .collect();
-        assert_eq!(libs, ["jni/arm64-v8a/libonnxruntime.so"]);
     }
 
     #[test]
@@ -861,9 +820,7 @@ mod tests {
         for a in m.artefacts.iter().filter(|a| a.extract.is_some()) {
             let x = a.extract.as_ref().unwrap();
             // A model archive pins its ONNX model; an ONNX Runtime archive pins the library.
-            let wanted = if a.id == "onnxruntime-android" {
-                "jni/arm64-v8a/libonnxruntime.so"
-            } else if a.id.starts_with("onnxruntime-") {
+            let wanted = if a.id.starts_with("onnxruntime-") {
                 "/lib/onnxruntime.dll"
             } else if a.id.starts_with("qnn-ep-") {
                 "onnxruntime_providers_qnn.dll"
