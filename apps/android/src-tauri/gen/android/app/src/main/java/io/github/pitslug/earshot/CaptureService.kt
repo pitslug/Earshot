@@ -103,8 +103,8 @@ class CaptureService : Service() {
     }
 
     /**
-     * Stops the recording of `session`, if it is the one asked for: a stop for any other session
-     * changes nothing. The stop goes to the service in order behind its start.
+     * Stops `session` if it is the session asked to start or the one recording: a stop for any
+     * other session changes nothing. The stop goes to the service in order behind its start.
      */
     fun stop(context: Context, session: Long) {
       dispatch(context, live, CaptureCommand.AskStop(session))

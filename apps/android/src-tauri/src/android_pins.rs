@@ -368,13 +368,12 @@ fn sealed_cases(text: &str, sealed: &str) -> Vec<String> {
         .collect()
 }
 
-/// The body of the Kotlin function whose declaration line starts (after its indentation) with
-/// `signature`: every line up to the `}` at the declaration's own indentation, trimmed, without
+/// The body of the Kotlin function whose whole declaration line (trimmed) is `signature`: every line up to the `}` at the declaration's own indentation, trimmed, without
 /// blank lines and `//` comments. Fails unless exactly one declaration matches.
 fn kotlin_body(text: &str, signature: &str) -> Vec<String> {
     let lines: Vec<&str> = text.lines().collect();
     let starts: Vec<usize> = (0..lines.len())
-        .filter(|&i| lines[i].trim_start().starts_with(signature))
+        .filter(|&i| lines[i].trim() == signature)
         .collect();
     assert_eq!(starts.len(), 1, "one declaration of `{signature}`");
     let first = lines[starts[0]];
@@ -407,7 +406,7 @@ fn pins_the_service_applies_every_lifecycle_action_and_decides_nothing_itself() 
     // Every piece of the service's glue, line by line: the order of the steps, the commands each
     // event becomes, and that each action is applied and nothing else is decided. A rule that
     // changes belongs in CaptureLifecycle; a change here is a review of the glue.
-    let glue: [(&str, &[&str]); 9] = [
+    let glue: [(&str, &[&str]); 13] = [
         (
             "fun start(context: Context, session: Long, rate: Int) {",
             &[
@@ -490,6 +489,55 @@ fn pins_the_service_applies_every_lifecycle_action_and_decides_nothing_itself() 
                 "Handler(Looper.getMainLooper()).post { dispatch(this, this, CaptureCommand.ReaderEnded(session)) }",
             ],
         ),
+        (
+            "private fun enterForeground(): Boolean {",
+            &[
+                "return try {",
+                "showChannel()",
+                "if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {",
+                "startForeground(NOTIFICATION_ID, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)",
+                "} else {",
+                "startForeground(NOTIFICATION_ID, notification())",
+                "}",
+                "true",
+                "} catch (e: Exception) {",
+                "false",
+                "}",
+            ],
+        ),
+        (
+            "private fun startReader(session: Long, rate: Int) {",
+            &[
+                "val power = getSystemService(Context.POWER_SERVICE) as PowerManager",
+                "wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG).apply {",
+                "setReferenceCounted(false)",
+                "acquire(WAKE_LOCK_TIMEOUT_MS)",
+                "}",
+                "reader = Reader(session, rate).also { it.start() }",
+            ],
+        ),
+        (
+            "private fun stopReader(session: Long) {",
+            &[
+                "val r = reader ?: return",
+                "if (r.session != session) return",
+                "r.running = false",
+                "r.join(READER_JOIN_MS)",
+                "reader = null",
+                "wakeLock?.let { if (it.isHeld) it.release() }",
+                "wakeLock = null",
+            ],
+        ),
+        (
+            "private fun report(session: Long, code: Int) {",
+            &[
+                "try {",
+                "nativeFailed(session, code)",
+                "} catch (e: LinkageError) {",
+                "Log.e(LOG_TAG, \"capture failed with code $code and the native library could not be told\")",
+                "}",
+            ],
+        ),
     ];
     for (signature, expected) in glue {
         assert_eq!(
@@ -498,6 +546,13 @@ fn pins_the_service_applies_every_lifecycle_action_and_decides_nothing_itself() 
             "the body of `{signature}`"
         );
     }
+    // The plugin's busy check reads the lifecycle's state and nothing else.
+    let lines: Vec<&str> = service.lines().map(str::trim).collect();
+    let getter = lines
+        .iter()
+        .position(|l| *l == "val requestedSession: Long")
+        .expect("the requestedSession getter");
+    assert_eq!(lines[getter + 1], "get() = state.requested");
     // The start id begins at 0 (stopSelfResult with it ends nothing queued).
     assert_eq!(
         service
@@ -541,24 +596,109 @@ fn pins_the_service_applies_every_lifecycle_action_and_decides_nothing_itself() 
 #[test]
 fn pins_a_session_is_started_at_most_once_and_a_running_one_can_always_be_stopped() {
     // Until a JVM test can drive CaptureLifecycle (no test framework yet: the owner's licence
-    // question), these rules are pinned as text. The plugin refuses any start while a session is
-    // requested, the same session included.
-    let start = kotlin_body(&plugin(), "fun startRecording(invoke: Invoke) {");
-    let busy = start
-        .iter()
-        .position(|l| l == "if (CaptureService.requestedSession != 0L) {")
-        .expect("the busy check");
+    // question), its whole transition and the plugin's start are pinned as text. The plugin
+    // refuses any start while a session is requested, the same session included, before it
+    // starts the service.
     assert_eq!(
-        start[busy + 1],
-        "invoke.reject(\"another recording is still running\", BUSY)"
+        kotlin_body(&plugin(), "fun startRecording(invoke: Invoke) {"),
+        [
+            "val args = invoke.parseArgs(StartArgs::class.java)",
+            "if (args.session <= 0L || args.sampleRate <= 0) {",
+            "invoke.reject(\"invalid start arguments\", INVALID_ARGS)",
+            "return",
+            "}",
+            "if (getPermissionState(MICROPHONE) != PermissionState.GRANTED) {",
+            "invoke.reject(\"microphone permission not granted\", PERMISSION_DENIED)",
+            "return",
+            "}",
+            "if (CaptureService.requestedSession != 0L) {",
+            "invoke.reject(\"another recording is still running\", BUSY)",
+            "return",
+            "}",
+            "try {",
+            "CaptureService.start(activity, args.session, args.sampleRate)",
+            "} catch (e: Exception) {",
+            "invoke.reject(\"the recording service could not start\", NOT_ALLOWED)",
+            "return",
+            "}",
+            "invoke.resolve()",
+        ]
     );
-    // A stop names the requested or the recording session, so a running reader can always be
-    // stopped.
-    let lifecycle = lifecycle();
-    assert!(lifecycle.lines().any(
-        |l| l.trim() == "if (session > 0L && (session == requested || session == recording)) {"
-    ));
-    // A start that did not end up recording leaves nothing requested.
-    assert!(lifecycle.lines().any(|l| l.trim()
-        == "if (session > 0L && recording != session && requested == session) requested = 0L"));
+    assert_eq!(
+        kotlin_body(
+            &lifecycle(),
+            "fun transition(state: CaptureState, command: CaptureCommand): CaptureTransition {"
+        ),
+        [
+            "val actions = mutableListOf<CaptureAction>()",
+            "var requested = state.requested",
+            "var recording = state.recording",
+            "var cancelled = state.cancelled",
+            "var finish = false",
+            "when (command) {",
+            "is CaptureCommand.Request -> requested = command.session",
+            "is CaptureCommand.AskStop -> {",
+            "val session = command.session",
+            "if (session > 0L && (session == requested || session == recording)) {",
+            "if (requested == session) requested = 0L",
+            "actions.add(CaptureAction.SendStop(session))",
+            "}",
+            "}",
+            "is CaptureCommand.StopUndelivered -> {",
+            "cancelled = cancelled + command.session",
+            "if (recording == command.session) {",
+            "actions.add(CaptureAction.StopReader(recording))",
+            "recording = 0L",
+            "cancelled = cancelled - command.session",
+            "}",
+            "finish = true",
+            "}",
+            "is CaptureCommand.Start -> {",
+            "val session = command.session",
+            "when {",
+            "session in cancelled -> cancelled = cancelled - session",
+            "session <= 0L || command.rate <= 0 -> {}",
+            "recording == session -> {} // the same start twice: already recording",
+            "!command.foreground -> {",
+            "actions.add(CaptureAction.Report(session, FAIL_FOREGROUND))",
+            "if (requested == session) requested = 0L",
+            "}",
+            "recording == 0L -> {",
+            "recording = session",
+            "actions.add(CaptureAction.StartReader(session, command.rate))",
+            "}",
+            "else -> actions.add(CaptureAction.Report(session, FAIL_BUSY))",
+            "}",
+            "if (session > 0L && recording != session && requested == session) requested = 0L",
+            "finish = true",
+            "}",
+            "is CaptureCommand.Stop -> {",
+            "if (command.session > 0L && recording == command.session) {",
+            "actions.add(CaptureAction.StopReader(recording))",
+            "if (requested == recording) requested = 0L",
+            "recording = 0L",
+            "}",
+            "finish = true",
+            "}",
+            "is CaptureCommand.ReaderEnded -> {",
+            "if (command.session > 0L && recording == command.session) {",
+            "actions.add(CaptureAction.StopReader(recording))",
+            "if (requested == recording) requested = 0L",
+            "recording = 0L",
+            "finish = true",
+            "}",
+            "}",
+            "is CaptureCommand.Destroyed -> {",
+            "if (recording != 0L) {",
+            "actions.add(CaptureAction.StopReader(recording))",
+            "actions.add(CaptureAction.Report(recording, FAIL_SERVICE_ENDED))",
+            "if (requested == recording) requested = 0L",
+            "recording = 0L",
+            "}",
+            "}",
+            "}",
+            "if (finish && recording == 0L) actions.add(CaptureAction.Finish)",
+            "return CaptureTransition(CaptureState(requested, recording, cancelled), actions)",
+        ]
+    );
 }

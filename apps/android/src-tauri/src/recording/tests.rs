@@ -367,16 +367,20 @@ fn recording_a_confirmed_start_arms_the_first_audio_deadline() {
 fn recording_a_stop_sent_during_the_wait_is_given_up_when_the_wait_ends() {
     // The timed branch, on a hand clock (no real sleep): a stop pending at the start of the wait
     // keeps it waiting; a second stop is sent meanwhile; when the clock reaches the bound both
-    // are still pending and are given up together.
+    // are still pending and are given up together. The clock counts its reads, so each step
+    // waits until the waiter has read the clock again: a loop that read the real clock instead
+    // would never read this one, and the test fails within the (real) bound.
     let base = std::time::Instant::now();
     let offset = Arc::new(AtomicU64::new(0));
-    let theirs = Arc::clone(&offset);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let (theirs, counted) = (Arc::clone(&offset), Arc::clone(&reads));
     let stops = Arc::new(Stops::with_clock(Arc::new(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
         base + Duration::from_nanos(theirs.load(Ordering::SeqCst))
     })));
     let (tx, rx) = mpsc::channel();
     stops.lock().watch = Some(tx);
-    let bound = Duration::from_secs(5);
+    let bound = Duration::from_secs(1);
     let first = stops.sent();
     let waiter = {
         let stops = Arc::clone(&stops);
@@ -384,25 +388,31 @@ fn recording_a_stop_sent_during_the_wait_is_given_up_when_the_wait_ends() {
     };
     assert_eq!(rx.recv_timeout(GUARD), Ok("waiting"));
     let second = stops.sent();
-    // Just short of the bound: the waiter re-checks and keeps waiting.
-    offset.store(
-        (bound - Duration::from_millis(1)).as_nanos() as u64,
-        Ordering::SeqCst,
-    );
-    stops.changed.notify_all();
+    // Moves the clock to `at` and waits until the waiter has read it (or has ended).
+    let step = |at: Duration| {
+        offset.store(at.as_nanos() as u64, Ordering::SeqCst);
+        let seen = reads.load(Ordering::SeqCst);
+        let guard = std::time::Instant::now() + GUARD;
+        while reads.load(Ordering::SeqCst) == seen && !waiter.is_finished() {
+            assert!(std::time::Instant::now() < guard, "the waiter never looked");
+            stops.changed.notify_all();
+            std::thread::yield_now();
+        }
+        assert!(
+            reads.load(Ordering::SeqCst) > seen,
+            "the waiter read the injected clock"
+        );
+    };
+    // Just short of the bound: the waiter has looked at the clock and keeps waiting.
+    step(bound - Duration::from_millis(1));
+    assert!(!waiter.is_finished(), "still waiting short of the bound");
     assert_eq!(
         stops.lock().given_up,
         0,
         "nothing given up before the bound"
     );
     // At the bound the waiter gives up both.
-    offset.store(bound.as_nanos() as u64, Ordering::SeqCst);
-    let guard = std::time::Instant::now() + GUARD;
-    while !waiter.is_finished() {
-        assert!(std::time::Instant::now() < guard, "the wait never ended");
-        stops.changed.notify_all();
-        std::thread::yield_now();
-    }
+    step(bound);
     assert!(!waiter.join().unwrap(), "the wait ended with stops pending");
     let s = stops.lock();
     assert_eq!(s.given_up, 2, "both given up at the end of the wait");

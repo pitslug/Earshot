@@ -56,8 +56,9 @@ object CaptureLifecycle {
       is CaptureCommand.Start -> {
         val session = command.session
         when {
-          session <= 0L || command.rate <= 0 -> {}
+          // First, so even an invalid start of a cancelled session removes its entry.
           session in cancelled -> cancelled = cancelled - session
+          session <= 0L || command.rate <= 0 -> {}
           recording == session -> {} // the same start twice: already recording
           !command.foreground -> {
             actions.add(CaptureAction.Report(session, FAIL_FOREGROUND))
@@ -107,7 +108,10 @@ object CaptureLifecycle {
 
 /** The service's sessions. 0 means none. */
 data class CaptureState(
-  /** The session last asked to start and not yet asked to stop (the plugin's busy check). */
+  /**
+   * The session last asked to start (the plugin's busy check): cleared when it is asked to stop,
+   * when its reader stops or ends, and when its start did not end up recording.
+   */
   val requested: Long = 0L,
   /** The session the reader records. */
   val recording: Long = 0L,
