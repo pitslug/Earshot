@@ -239,7 +239,17 @@ fn read_asset(
             &[JValue::Object(&jname)],
         )?
         .l()?;
-    let buf = env.new_byte_array(ASSET_CHUNK)?;
+    let buf = match env.new_byte_array(ASSET_CHUNK) {
+        Ok(buf) => buf,
+        Err(e) => {
+            // The stream is open: clear the failure's exception, close it, then report.
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+            let _ = env.call_method(&stream, "close", "()V", &[]);
+            return Err(e);
+        }
+    };
     let mut piece = vec![0i8; ASSET_CHUNK as usize];
     let bytes = crate::read_to_end(
         || {

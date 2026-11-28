@@ -802,6 +802,27 @@ fn cached_dirs(home: &Path, coordinate: &str, version: &str) -> Result<Vec<PathB
     Ok(dirs)
 }
 
+/// Whether a licence or notice file names a GNU licence (GPL, LGPL, AGPL) after any copy of the
+/// MPL-2.0 text in it is taken out: that text names the GNU licences as secondary ones, so it
+/// alone is let through, never a file that holds a GNU text beside it. Compared with letter case
+/// and white space folded.
+#[must_use]
+pub fn gnu_licence(name: &str, text: &str) -> bool {
+    let fold = |t: &str| {
+        t.to_lowercase()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let mut rest = fold(text);
+    if let Some(mpl) = notices::canonical("MPL-2.0") {
+        rest = rest.replace(&fold(mpl), " ");
+    }
+    notices::identify(name, &rest)
+        .iter()
+        .any(|id| matches!(*id, "GPL" | "LGPL" | "AGPL"))
+}
+
 /// The entry of `lib`: its licence (checked against the allow-lists), its licence and notice
 /// files `files` ([`archive_licence_files`]), and the standard text of its licence when none of
 /// them holds it.
@@ -815,14 +836,13 @@ pub fn gradle_entry(
 ) -> Result<Entry> {
     let who = format!("{} {}", lib.coordinate, lib.version);
     let (expr, chosen) = notices::checked_licence(&who, Some(lib.licence))?;
-    // A file carried inside the library under the GPL family stops the build, whatever its POM
-    // says (the MPL-2.0 text names those licences as secondary ones, so it alone is let through).
+    // A file carried inside the library under a GNU licence stops the build, whatever its POM
+    // says ([`gnu_licence`]).
     for (name, text) in &files {
-        let ids = notices::identify(name, text);
-        let gpl = ids.iter().any(|id| *id == "GPL" || *id == "LGPL");
         ensure!(
-            !gpl || ids.contains(&"MPL-2.0"),
-            "{who} carries {name}, which is under a GNU licence: nothing copyleft may ship              (AGENTS.md ground rule 11); ask the owner"
+            !gnu_licence(name, text),
+            "{who} carries {name}, which is under a GNU licence: nothing copyleft may ship \
+             (AGENTS.md ground rule 11); ask the owner"
         );
     }
     let mut notes = vec!["Its licence is the one its POM declares.".to_owned()];

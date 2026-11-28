@@ -571,7 +571,11 @@ pub fn identify(name: &str, text: &str) -> Vec<&'static str> {
     );
     add("MPL-2.0", has("mozilla public license"));
     add("GPL", has("gnu general public license"));
-    add("LGPL", has("gnu lesser general public license"));
+    add(
+        "LGPL",
+        has("gnu lesser general public license") || has("gnu library general public license"),
+    );
+    add("AGPL", has("gnu affero general public license"));
     let upper = name.to_ascii_uppercase().replace('_', "-");
     for (part, id) in [
         ("-MIT", "MIT"),

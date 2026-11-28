@@ -525,6 +525,8 @@ fn android_notices_refuse_a_gnu_file_inside_a_gradle_library_and_list_mpl_as_cop
         )
         .unwrap_err();
         assert!(format!("{err:#}").contains(name), "{err:#}");
+        // One sentence, no run of spaces from a lost line continuation.
+        assert!(!format!("{err:#}").contains("  "), "{err:#}");
     }
     // The MPL-2.0 text names the GNU licences as secondary ones: let through, and listed.
     let mpl = GradleLibrary {
@@ -542,6 +544,31 @@ fn android_notices_refuse_a_gnu_file_inside_a_gradle_library_and_list_mpl_as_cop
     );
     let plain = gradle_entry(&lib, vec![("LICENSE".into(), APACHE_WORDS.into())], true).unwrap();
     assert!(plain.copyleft.is_empty());
+}
+
+#[test]
+fn android_notices_gnu_detection_is_not_fooled_by_the_mpl_text_or_short_headers() {
+    let mpl = crate::bundle::notices::canonical("MPL-2.0").unwrap();
+    // The MPL-2.0 text alone, even re-wrapped with other line endings and case: let through.
+    assert!(!gnu_licence("LICENSE", mpl));
+    assert!(!gnu_licence("LICENSE", &mpl.replace('\n', "\r\n  ")));
+    // A GNU text beside the MPL words, or beside the whole MPL text: refused.
+    let gpl = "GNU GENERAL PUBLIC LICENSE\nVersion 3 (invented copy)";
+    assert!(gnu_licence(
+        "NOTICE",
+        &format!("{gpl}\nSee also the Mozilla Public License.")
+    ));
+    assert!(gnu_licence("LICENSE", &format!("{mpl}\n\n{gpl}")));
+    // Short headers of every GNU licence.
+    for header in [
+        "Licensed under the GNU General Public License v2.",
+        "This library is under the GNU Lesser General Public License.",
+        "This library is under the GNU Library General Public License, version 2.",
+        "Released under the GNU Affero General Public License v3.",
+    ] {
+        assert!(gnu_licence("x-NOTICE", header), "{header}");
+    }
+    assert!(!gnu_licence("LICENSE", APACHE_WORDS));
 }
 
 #[test]
