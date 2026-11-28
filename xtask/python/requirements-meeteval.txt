@@ -1,0 +1,6 @@
+# meeteval's source archive (PyPI publishes no wheel of any release), pinned by SHA-256 and
+# built by `cargo xtask meeteval-cases` (T10.6a) with `pip install --require-hashes --no-deps
+# --no-build-isolation --no-binary meeteval` after requirements-meeteval-build.txt, so pip
+# fetches nothing unpinned. The owner's exception of 2026-11-29: developer tooling only, never
+# in shipped code or at run time.
+meeteval==0.4.3 --hash=sha256:02d3a359f375d39c67dfb8fe1c061e7dac19d6fc1fb89ee72d793a5813dafeb2

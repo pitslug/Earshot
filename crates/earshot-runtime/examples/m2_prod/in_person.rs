@@ -34,31 +34,37 @@
 //!
 //! Scoring:
 //!
-//! - `asr.wer_ami_sdm` (%, the gated value; the owner's scoring of 2026-11-29): the stored Final
-//!   segments' words (production already dropped non-speech) against the oracle segments and
-//!   references of `asr.wer_ami_ihm` and `ami_sdm` (`refs::AmiHeadset::score`, unchanged; a
-//!   speaker's reference in a segment is their words starting in `[segment start, segment end)`).
-//!   Each hypothesis word is counted exactly once, and membership is by where it starts. A word
-//!   whose start lies in a segment of some speaker is scored in one segment only ([`place_word_by`],
-//!   rule [`GATED`]): among the segments that hold its start, the one its `[start, end)`
-//!   overlaps most; equal overlaps go to the segment that started earlier, then to the earlier
-//!   speaker in load order (the tie-break, this harness's, fixed before measuring). The other
-//!   segments do not get it, so their speakers' words count as deletions as normal. A word whose
-//!   start lies in no segment of any speaker is an insertion, scored through the same normaliser
-//!   as the segments (`word_errors_normalized` against an empty reference, each run of
-//!   consecutive such words joined as one text), so a filler the normaliser drops is no error.
-//!   The speakers' words outside every segment are deletions in their own bucket. Hypotheses are
-//!   joined by `refs::hypothesis_text`; corpus WER over summed `WerCounts`.
-//! - Reported beside it (counts only): `placed_words` and `unsegmented_words` (which sum to
-//!   `hypothesis_words`), `unsegmented_insertions` (the gated insertions those words give),
-//!   `multi_segment_words` (words whose start lay in two or more segments), `extra_placements`
-//!   (the segments that did not get them), `tie_decided_words` (words the tie-break placed),
-//!   and the readings the owner did not choose (`alternatives`, informational, never the gated
-//!   value): every word in every segment its start lies in with words in no segment unscored
-//!   (the T10.6c reading); every placement with words in no segment as insertions; each word
-//!   once with words in no segment unscored; the gated rule with ties to the segment that
-//!   started later ([`TIES_TO_LATER_START`]); and membership by any overlap of the word's
-//!   `[start, end)` with the gated tie-break, a word overlapping no segment an insertion
+//! - `asr.wer_ami_sdm` (%, the gated value): meeteval's time-constrained ORC-WER (tcORC-WER),
+//!   the owner's choice of 2026-11-29, made after the per-segment readings below had been
+//!   measured. It is an exact port ([`tcorc`], whose docs cite meeteval's files) with meeteval's
+//!   defaults: reference word times estimated from each segment's span (`character_based`),
+//!   hypothesis word times as points (`character_based_points`), both sides sorted by segment
+//!   start, and a collar of [`tcorc::COLLAR_S`] on the hypothesis (meeteval has no default
+//!   collar; 5 s is its README's). The reference is every speaker's oracle segments with the
+//!   spans, words and UEM clipping of `asr.wer_ami_ihm` and `ami_sdm` (`refs`; a speaker's
+//!   words in a segment are those starting in `[segment start, segment end)`), its text
+//!   through the Whisper normaliser segment by segment; the speakers' words outside every
+//!   segment are deletions added to the counts, as `refs` scores them. The hypothesis is the
+//!   stored Final segments' words (production already dropped non-speech) as one stream, as
+//!   meeteval segments ([`hypothesis_segments`]): each word its own segment with its own span,
+//!   except words the normaliser joins (spoken numbers), which form one segment spanning them.
+//!   On both sides the normaliser runs over a segment's text and meeteval's default estimator
+//!   times the tokens within that segment's span, so normalised tokens keep times the same way
+//!   on both sides. S, D, I and N are summed over meetings.
+//! - Reported beside it (counts only): `hypothesis_segments`, `joined_segments` and
+//!   `hypothesis_tokens` (what tcORC-WER scored), then, for the per-segment readings (T10.6a's
+//!   first rule, informational since the choice): `placed_words` and `unsegmented_words` (which
+//!   sum to `hypothesis_words`), `unsegmented_insertions` (the insertions those words give
+//!   through the normaliser, each run of consecutive such words joined as one text),
+//!   `multi_segment_words`, `extra_placements` and `tie_decided_words`, and the readings the
+//!   owner did not choose (`alternatives`, never the gated value): the per-segment reading
+//!   (membership by where a word starts; a word starting in two or more segments goes to the
+//!   one it overlaps most, ties to the segment that started earlier, then the earlier speaker
+//!   in load order, [`GATED`]; a word starting in no segment a normalised insertion); every word
+//!   in every segment its start lies in with words in no segment unscored (the T10.6c reading);
+//!   every placement with words in no segment as insertions; each word once with words in no
+//!   segment unscored; the per-segment rule with ties to the segment that started later
+//!   ([`TIES_TO_LATER_START`]); and membership by any overlap of the word's `[start, end)`
 //!   ([`ANY_OVERLAP`]).
 //! - `informational.der_ami_sdm_from_lines` (`accept m10` reports it as a Check): the stored
 //!   Final segments' spans with their speaker rows (what the pipeline keeps; its diarisation
@@ -79,6 +85,7 @@ use earshot_core::audio::{MonoBuffer, PIPELINE_RATE};
 use earshot_core::capture::{DeviceTime, EndReason, ReplayBuilder, TrackId};
 use earshot_core::identity::EntityId;
 use earshot_core::metrics::der::{AMI_COLLAR_PER_SIDE_S, DerConfig, DerResult, Turn, der};
+use earshot_core::metrics::normalize::normalize_english;
 use earshot_core::metrics::wer::{WerCounts, word_errors_normalized};
 use earshot_core::model::{ClockDomain, TranscriptPass, live_segments};
 use earshot_runtime::backends::{Accelerator, ModelDir, init_onnx, load_diarisation, onnx_library};
@@ -93,7 +100,7 @@ use earshot_runtime::thermal::ThermalState;
 use earshot_runtime::{Services, SystemClock, model_check, os_seeded_rng};
 use serde_json::{Value, json};
 
-use super::{Score, backend_name, fail, refs, rttm};
+use super::{Score, backend_name, fail, refs, rttm, tcorc};
 
 /// The PLAN.md 4.2 id this mode measures (milestone m10).
 pub const WER_ID: &str = "asr.wer_ami_sdm";
@@ -359,12 +366,112 @@ fn score_once(speakers: &[&refs::AmiHeadset], words: &[Word], rule: Rule) -> Onc
     out
 }
 
+/// `text` through the Whisper normaliser, split on white space.
+fn normalised_tokens(text: &str) -> Vec<String> {
+    normalize_english(text)
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The hypothesis as tcORC-WER segments (module docs, "Scoring"): the stored words in order,
+/// each its own segment with its own span, except that a word whose normalised text depends
+/// on the words before it (the normaliser joins them, as it does spoken numbers) joins their
+/// segment. A boundary falls between two words exactly when normalising the group so far plus
+/// the next word gives the group's tokens followed by the word's own; a joined segment spans
+/// from its earliest start to its latest end. A word the normaliser removes (a filler) leaves
+/// a segment with no tokens, which tcORC-WER drops.
+pub fn hypothesis_segments(words: &[Word]) -> Vec<tcorc::Segment> {
+    hypothesis_groups(words)
+        .iter()
+        .map(|g| {
+            let start = g
+                .iter()
+                .map(|w| seconds(w.start))
+                .fold(f64::INFINITY, f64::min);
+            let end = g.iter().map(|w| seconds(w.end)).fold(start, f64::max);
+            tcorc::Segment {
+                start,
+                end,
+                words: normalised_tokens(&group_text(g)),
+            }
+        })
+        .collect()
+}
+
+/// The words of each hypothesis segment (the grouping rule of [`hypothesis_segments`]).
+fn hypothesis_groups(words: &[Word]) -> Vec<Vec<&Word>> {
+    let mut groups: Vec<Vec<&Word>> = Vec::new();
+    for w in words {
+        if let Some(g) = groups.last_mut() {
+            let mut together = g.clone();
+            together.push(w);
+            let mut apart = normalised_tokens(&group_text(g));
+            apart.extend(normalised_tokens(&w.text));
+            if normalised_tokens(&group_text(&together)) != apart {
+                g.push(w);
+                continue;
+            }
+        }
+        groups.push(vec![w]);
+    }
+    groups
+}
+
+fn group_text(g: &[&Word]) -> String {
+    g.iter()
+        .map(|w| w.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Every speaker's oracle segments (in load order, each speaker's in start order) as
+/// tcORC-WER segments: the span `refs` clipped to the UEM and the normalised reference words
+/// starting in it.
+pub fn reference_segments(speakers: &[&refs::AmiHeadset]) -> Vec<tcorc::Segment> {
+    speakers
+        .iter()
+        .flat_map(|h| {
+            h.plan
+                .spans
+                .iter()
+                .zip(&h.plan.references)
+                .map(|(&(start, end), text)| tcorc::Segment {
+                    start,
+                    end,
+                    words: normalised_tokens(text),
+                })
+        })
+        .collect()
+}
+
+/// The gated tcORC-WER of one meeting (module docs): the reference segments against the
+/// hypothesis as one stream with [`tcorc::COLLAR_S`], plus the speakers' words outside every
+/// segment as deletions (`outside`).
+fn tcorc_meeting(
+    speakers: &[&refs::AmiHeadset],
+    hypothesis: &[tcorc::Segment],
+    outside: WerCounts,
+) -> WerCounts {
+    let mut c = tcorc::tcorc_counts(&reference_segments(speakers), hypothesis, tcorc::COLLAR_S);
+    c += outside;
+    c
+}
+
 /// One meeting scored (module docs, "Scoring").
 #[derive(Default)]
 struct MeetingScore {
-    /// The gated reading: each word in the one segment [`place_word_by`] gives it under [`GATED`], words in no
-    /// segment as (normalised) insertions, the speakers' words outside every segment as
-    /// deletions.
+    /// The gated reading: tcORC-WER ([`tcorc_meeting`]).
+    tcorc: WerCounts,
+    /// The hypothesis segments tcORC-WER scored ([`hypothesis_segments`]).
+    hypothesis_segments: usize,
+    /// Of them, segments of two or more words the normaliser joined.
+    joined_segments: usize,
+    /// Hypothesis tokens after normalising.
+    hypothesis_tokens: usize,
+    /// Not chosen: the per-segment reading (each word in the one segment [`place_word_by`]
+    /// gives it under [`GATED`], words in no segment as normalised insertions, the speakers'
+    /// words outside every segment as deletions), T10.6a's first rule.
     score: Score,
     /// Not chosen: every word in every segment its start lies in, words in no segment
     /// unscored (the T10.6c reading).
@@ -411,8 +518,16 @@ fn score_meeting(speakers: &[&refs::AmiHeadset], words: &[Word]) -> MeetingScore
     for &(c, samples) in &gated.items {
         out.score.add(c, samples, Duration::ZERO);
     }
-    // Words in no segment of any speaker: insertions in the gated reading.
+    // Words in no segment of any speaker: insertions in the per-segment reading.
     out.score.counts.insertions += gated.unsegmented_insertions;
+    let hyp = hypothesis_segments(words);
+    out.hypothesis_segments = hyp.len();
+    out.joined_segments = hypothesis_groups(words)
+        .iter()
+        .filter(|g| g.len() > 1)
+        .count();
+    out.hypothesis_tokens = hyp.iter().map(|s| s.words.len()).sum();
+    out.tcorc = tcorc_meeting(speakers, &hyp, gated.outside);
     for h in speakers {
         let every: Vec<String> = h
             .plan
@@ -748,6 +863,8 @@ pub fn run(
     let speaker_models = speaker_placement(models);
     let set = refs::load_ami_sdm(fixtures, &refs::AMI_MEETINGS).unwrap_or_else(|e| fail(e));
     let mut score = Score::default();
+    let mut tcorc_total = WerCounts::default();
+    let (mut hyp_segments, mut joined_segments, mut hyp_tokens) = (0usize, 0usize, 0usize);
     let mut every_placement = WerCounts::default();
     let mut unsegmented_unscored = WerCounts::default();
     let mut ties_to_later_start = WerCounts::default();
@@ -783,6 +900,10 @@ pub fn run(
         score.counts += s.score.counts;
         score.items += s.score.items;
         score.audio_s += s.score.audio_s;
+        tcorc_total += s.tcorc;
+        hyp_segments += s.hypothesis_segments;
+        joined_segments += s.joined_segments;
+        hyp_tokens += s.hypothesis_tokens;
         every_placement += s.every_placement;
         unsegmented_unscored += s.unsegmented_unscored;
         ties_to_later_start += s.ties_to_later_start;
@@ -804,9 +925,13 @@ pub fn run(
         let cfg = DerConfig::nist(AMI_COLLAR_PER_SIDE_S).with_uem(vec![first.uem]);
         let r = der(&reference, &turns, &cfg);
         let mut report = ran.report;
-        report["score"] = counts_json(s.score.counts);
+        report["score"] = counts_json(s.tcorc);
+        report["per_segment_score"] = counts_json(s.score.counts);
         report["outside_segments"] = counts_json(s.outside);
         report["hypothesis_words"] = json!(ran.words.len());
+        report["hypothesis_segments"] = json!(s.hypothesis_segments);
+        report["joined_segments"] = json!(s.joined_segments);
+        report["hypothesis_tokens"] = json!(s.hypothesis_tokens);
         report["placed_words"] = json!(s.placed);
         report["unsegmented_words"] = json!(s.unsegmented);
         report["unsegmented_insertions"] = json!(s.unsegmented_insertions);
@@ -817,8 +942,11 @@ pub fn run(
         report["lines_without_speaker"] = json!(without);
         report["uem"] = json!([first.uem.0, first.uem.1]);
         eprintln!(
-            "m2_prod: in-person: {meeting} WER {:.3}%, DER from lines {:.3}%",
-            s.score.percent(),
+            "m2_prod: in-person: {meeting} tcORC-WER {:.3}%, DER from lines {:.3}%",
+            100.0
+                * s.tcorc
+                    .wer()
+                    .unwrap_or_else(|| fail("no reference words scored")),
             100.0 * r.der()
         );
         meetings.push(report);
@@ -843,7 +971,11 @@ pub fn run(
             )
         });
     let der_percent = 100.0 * (missed + false_alarm + confusion) / total;
-    let gated = score.counts;
+    let per_segment = score.counts;
+    let tcorc_value = 100.0
+        * tcorc_total
+            .wer()
+            .unwrap_or_else(|| fail("no reference words scored"));
     json!({
         "mode": "in_person",
         "selected_backend": backend_name(backend),
@@ -862,13 +994,17 @@ pub fn run(
         "meetings": meetings,
         "metrics": [{
             "id": WER_ID,
-            "value": score.percent(),
+            "value": tcorc_value,
+            "collar_s": tcorc::COLLAR_S,
             "unit": "%",
             "backend": name,
             "model": model,
-            "score": counts_json(gated),
+            "score": counts_json(tcorc_total),
             "outside_segments": counts_json(outside),
             "hypothesis_words": placed + unsegmented,
+            "hypothesis_segments": hyp_segments,
+            "joined_segments": joined_segments,
+            "hypothesis_tokens": hyp_tokens,
             "placed_words": placed,
             "unsegmented_words": unsegmented,
             "unsegmented_insertions": unsegmented_ins,
@@ -877,6 +1013,7 @@ pub fn run(
             "tie_decided_words": tie_decided,
             "alternatives": {
                 "note": "informational readings the owner did not choose, never the gated value",
+                "per_segment_earlier_tie": counts_json(per_segment),
                 "every_placement_unsegmented_unscored": counts_json(every_placement),
                 "every_placement": counts_json(with_insertions(every_placement, unsegmented_ins)),
                 "unsegmented_unscored": counts_json(unsegmented_unscored),
@@ -1064,7 +1201,7 @@ mod tests {
         (c.ref_words, c.substitutions, c.deletions, c.insertions)
     }
 
-    fn gated(s: &MeetingScore) -> (usize, usize, usize, usize) {
+    fn per_segment(s: &MeetingScore) -> (usize, usize, usize, usize) {
         sdin(s.score.counts)
     }
 
@@ -1090,7 +1227,7 @@ mod tests {
         assert_eq!(sdin(s.outside), (1, 0, 1, 0));
         // Gated: 5 reference words (4 in segments + 1 outside); errors: the outside deletion
         // and the word in no segment as an insertion.
-        assert_eq!(gated(&s), (5, 0, 1, 1));
+        assert_eq!(per_segment(&s), (5, 0, 1, 1));
         // Not chosen: each word once with the word in no segment unscored.
         assert_eq!(sdin(s.unsegmented_unscored), (5, 0, 1, 0));
         // Not chosen (T10.6c): "beta" is also an insertion in B's segment, "stray" unscored.
@@ -1140,16 +1277,16 @@ mod tests {
         let s = score_meeting(&[&p, &q], &words);
         assert_eq!((s.placed, s.unsegmented), (2, 0));
         assert_eq!((s.multi_segment, s.extra_placements), (1, 1));
-        assert_eq!(gated(&s), (2, 0, 0, 0));
+        assert_eq!(per_segment(&s), (2, 0, 0, 0));
         // Negative control: the old double count gives P's segment an insertion as well.
         assert_eq!(sdin(s.every_placement), (2, 0, 0, 1));
-        assert_ne!(gated(&s), sdin(s.every_placement));
+        assert_ne!(per_segment(&s), sdin(s.every_placement));
         // The same word, shorter (2.3-2.5 s), overlaps both by 0.2 s: the tie goes to P's
         // segment (started earlier), so P has an insertion and Q's reference word is a
         // deletion, as normal; it is still scored once.
         let words = [timed("orange", 1_200, 1_400), timed("violet", 2_300, 2_500)];
         let s = score_meeting(&[&p, &q], &words);
-        assert_eq!(gated(&s), (2, 0, 1, 1));
+        assert_eq!(per_segment(&s), (2, 0, 1, 1));
         assert_eq!(sdin(s.every_placement), (2, 0, 0, 1));
     }
 
@@ -1237,13 +1374,13 @@ mod tests {
         words.push(timed("um", 4_000, 4_200));
         let s = score_meeting(&[&p, &q], &words);
         assert_eq!((s.unsegmented, s.unsegmented_insertions), (1, 0));
-        assert_eq!(gated(&s), (2, 0, 0, 0));
+        assert_eq!(per_segment(&s), (2, 0, 0, 0));
         // A real word in no segment is one insertion.
         let mut words = scored.to_vec();
         words.push(timed("stray", 4_000, 4_200));
         let s = score_meeting(&[&p, &q], &words);
         assert_eq!((s.unsegmented, s.unsegmented_insertions), (1, 1));
-        assert_eq!(gated(&s), (2, 0, 0, 1));
+        assert_eq!(per_segment(&s), (2, 0, 0, 1));
         // A consecutive run is joined as a segment's words are: a spoken number the
         // normaliser joins is one insertion, as it would be inside a segment.
         let mut words = scored.to_vec();
@@ -1270,21 +1407,21 @@ mod tests {
         let words = [timed("orange", 1_200, 1_400), timed("violet", 2_300, 2_500)];
         let s = score_meeting(&[&p, &q], &words);
         assert_eq!(s.tie_decided, 1);
-        assert_eq!(gated(&s), (2, 0, 1, 1));
+        assert_eq!(per_segment(&s), (2, 0, 1, 1));
         // (a) Ties to the segment that started later: Q's, where it is the reference.
         assert_eq!(sdin(s.ties_to_later_start), (2, 0, 0, 0));
         // A larger overlap is not a tie.
         let words = [timed("orange", 1_200, 1_400), timed("violet", 2_300, 2_900)];
         let s = score_meeting(&[&p, &q], &words);
         assert_eq!(s.tie_decided, 0);
-        assert_eq!(sdin(s.ties_to_later_start), gated(&s));
+        assert_eq!(sdin(s.ties_to_later_start), per_segment(&s));
         // (b) Membership by any overlap: "orange" (0.9-1.4 s) starts before P's segment, so
         // the gated rule counts it as an insertion and P's reference as a deletion; any
         // overlap gives it to P's segment.
         let words = [timed("orange", 900, 1_400), timed("violet", 2_300, 2_900)];
         let s = score_meeting(&[&p, &q], &words);
         assert_eq!((s.unsegmented, s.unsegmented_insertions), (1, 1));
-        assert_eq!(gated(&s), (2, 0, 1, 1));
+        assert_eq!(per_segment(&s), (2, 0, 1, 1));
         assert_eq!(sdin(s.any_overlap), (2, 0, 0, 0));
         // Every reading scores the same reference words.
         assert_eq!(s.any_overlap.ref_words, s.score.counts.ref_words);
@@ -1324,5 +1461,77 @@ mod tests {
             place_word_by(&tie, &[b, a], TIES_TO_LATER_START).chosen,
             Some((0, 0))
         );
+    }
+
+    #[test]
+    fn m2_prod_in_person_hypothesis_segments_join_only_what_the_normaliser_joins() {
+        let words = [
+            timed("red", 1_000, 1_200),
+            timed("twenty", 2_000, 2_200),
+            timed("five", 2_300, 2_500),
+            timed("um", 3_000, 3_100),
+            timed("green", 4_000, 4_200),
+        ];
+        let segs = hypothesis_segments(&words);
+        let shown: Vec<(f64, f64, Vec<&str>)> = segs
+            .iter()
+            .map(|s| (s.start, s.end, s.words.iter().map(String::as_str).collect()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (1.0, 1.2, vec!["red"]),
+                // Joined by the normaliser: one segment spanning both words.
+                (2.0, 2.5, vec!["25"]),
+                // A filler: a segment with no tokens, which tcORC-WER drops.
+                (3.0, 3.1, vec![]),
+                (4.0, 4.2, vec!["green"]),
+            ]
+        );
+        assert_eq!(
+            hypothesis_groups(&words)
+                .iter()
+                .filter(|g| g.len() > 1)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn m2_prod_in_person_tcorc_scores_the_meeting_and_adds_outside_words() {
+        let set = speakers();
+        let refs: Vec<&refs::AmiHeadset> = set.iter().collect();
+        // A's segments 1.0-2.0 and 3.0-3.5 (and "gap" outside them), B's 1.5-2.5, in load
+        // order; tcORC-WER sorts them by start (A's first, B's, A's second).
+        let segs = reference_segments(&refs);
+        let words: Vec<Vec<&str>> = segs
+            .iter()
+            .map(|s| s.words.iter().map(String::as_str).collect())
+            .collect();
+        assert_eq!(words, [vec!["alpha", "beta"], vec!["gamma"], vec!["delta"]]);
+        let hyp = [
+            named("alpha", 1_100),
+            named("beta", 1_600),
+            named("delta", 2_100),
+            named("gamma", 3_100),
+            named("stray", 5_000),
+        ];
+        let s = score_meeting(&refs, &hyp);
+        // Every word matched within the collar, "stray" an insertion, "gap" a deletion.
+        assert_eq!(sdin(s.tcorc), (5, 0, 1, 1));
+        assert_eq!(
+            (
+                s.hypothesis_segments,
+                s.joined_segments,
+                s.hypothesis_tokens
+            ),
+            (5, 0, 5)
+        );
+        // The same reference words as every per-segment reading.
+        assert_eq!(s.tcorc.ref_words, s.score.counts.ref_words);
+        assert_eq!(s.tcorc.ref_words, s.any_overlap.ref_words);
+        // With no hypothesis, every reference word is a deletion.
+        let none = score_meeting(&refs, &[]);
+        assert_eq!(sdin(none.tcorc), (5, 0, 5, 0));
     }
 }

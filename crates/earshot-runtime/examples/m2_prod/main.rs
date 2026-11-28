@@ -111,6 +111,7 @@
 
 mod ami;
 mod in_person;
+mod tcorc;
 
 /// The AMI RTTM reader, shared by path with `diar_eval`.
 #[path = "../diar_eval/rttm.rs"]

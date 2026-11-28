@@ -1,9 +1,9 @@
 {
   "milestone": "m10",
   "requested_backend": null,
-  "timestamp": "2026-11-28T21:48:48Z",
+  "timestamp": "2026-11-28T22:11:23Z",
   "host": "x86_64-pc-windows-msvc",
-  "commit": "76cd8a7-dirty",
+  "commit": "6b14f38-dirty",
   "backends": [
     "cpu"
   ],
@@ -14,11 +14,11 @@
       "op": "<=",
       "threshold": 40.0,
       "unit": "%",
-      "value": 34.85714285714286,
+      "value": 29.560439560439562,
       "passed": null,
       "backend": "cpu",
       "pass": true,
-      "reason": "34.85714285714286 <= 40"
+      "reason": "29.560439560439562 <= 40"
     }
   ],
   "checks": [
@@ -30,12 +30,12 @@
     {
       "name": "WER scoring",
       "pass": true,
-      "detail": "each hypothesis word counted once, membership by where the word starts: a word starting in two or more segments goes to the one it overlaps most (ties to the segment that started earlier, then the earlier speaker in load order); a word starting in no segment is an insertion, normalised as the segments are; IS1009a: WER 31.61% (S 108, D 392, I 106, N 1917); outside segments 0 words (0 deletions); 1638 hypothesis words: 1593 in one segment, 45 in no segment (46 insertions after normalising); 270 in two or more segments, scored once (296 segments not given them, 200 placed by the tie-break); post warnings 0 (none); ES2004a: WER 37.22% (S 140, D 745, I 95, N 2633); outside segments 0 words (0 deletions); 1917 hypothesis words: 1892 in one segment, 25 in no segment (25 insertions after normalising); 375 in two or more segments, scored once (451 segments not given them, 299 placed by the tie-break); post warnings 1 (VoiceWithoutWords 1); total: WER 34.86% (S 248, D 1137, I 201, N 4550); outside segments 0 words; 3555 hypothesis words: 3485 in one segment, 70 in no segment (71 insertions after normalising); 645 in two or more segments, scored once (747 segments not given them, 499 placed by the tie-break)"
+      "detail": "tcORC-WER (meeteval 0.4.3 time-constrained ORC-WER, an exact port checked against meeteval), chosen by the owner after measuring: the AMI oracle segments of every speaker as the reference, the pipeline's words as one hypothesis stream, collar 5 s, meeteval's defaults for word timing (reference character_based, hypothesis character_based_points) and sorting; text through the Whisper normaliser segment by segment; speakers' words outside every segment as deletions; IS1009a: tcORC-WER 25.56% (S 72, D 352, I 66, N 1917); outside segments 0 words (0 deletions); 1638 hypothesis words in 1629 segments (5 joined by the normaliser), 1631 tokens; per-segment readings: 1593 in one segment, 45 in no segment (46 insertions after normalising), 270 in two or more segments (296 segments not given them, 200 placed by the tie-break); post warnings 0 (none); ES2004a: tcORC-WER 32.47% (S 116, D 694, I 45, N 2633); outside segments 0 words (0 deletions); 1917 hypothesis words in 1902 segments (12 joined by the normaliser), 1984 tokens; per-segment readings: 1892 in one segment, 25 in no segment (25 insertions after normalising), 375 in two or more segments (451 segments not given them, 299 placed by the tie-break); post warnings 1 (VoiceWithoutWords 1); total: tcORC-WER 29.56% (S 188, D 1046, I 111, N 4550); outside segments 0 words; 3555 hypothesis words in 3531 segments (17 joined by the normaliser), 3615 tokens; per-segment readings: 3485 in one segment, 70 in no segment (71 insertions after normalising), 645 in two or more segments (747 segments not given them, 499 placed by the tie-break)"
     },
     {
       "name": "informational: alternative WER readings",
       "pass": true,
-      "detail": "informational readings not chosen, never the gated value (34.86%): every word in every segment its start lies in, words in no segment unscored (T10.6c) 37.85% (S 482, D 738, I 502, N 4550); every placement, words in no segment as insertions 39.41% (S 482, D 738, I 573, N 4550); each word once, words in no segment unscored 33.30% (S 248, D 1137, I 130, N 4550); ties to the segment that started later 42.04% (S 361, D 1244, I 308, N 4550); membership by any overlap, words overlapping no segment as insertions 34.35% (S 253, D 1123, I 187, N 4550)"
+      "detail": "informational readings not chosen, never the gated value (29.56%): per-segment, membership by where a word starts, ties to the segment that started earlier, words in no segment as insertions (T10.6a's first rule) 34.86% (S 248, D 1137, I 201, N 4550); ties to the segment that started later 42.04% (S 361, D 1244, I 308, N 4550); membership by any overlap, words overlapping no segment as insertions 34.35% (S 253, D 1123, I 187, N 4550); every word in every segment its start lies in, words in no segment unscored (T10.6c) 37.85% (S 482, D 738, I 502, N 4550); every placement, words in no segment as insertions 39.41% (S 482, D 738, I 573, N 4550); each word once, words in no segment unscored 33.30% (S 248, D 1137, I 130, N 4550)"
     },
     {
       "name": "in-person pipeline",

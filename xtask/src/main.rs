@@ -349,6 +349,12 @@ enum Cmd {
         #[arg(long)]
         out: Option<std::path::PathBuf>,
     },
+    /// Run meeteval's own tcORC-WER on the invented cases of fixtures/meeteval/tcorc_inputs.json
+    /// and write fixtures/meeteval/tcorc_expected.json (T10.6a), which the Rust port in
+    /// earshot-runtime's m2_prod example is tested against. Needs CPython 3.14 on PATH and the
+    /// host's MSVC (a hash-pinned venv in target/meeteval; meeteval built from its pinned
+    /// source archive).
+    MeetevalCases,
     /// Pack the NPU conversions of <models>/parakeet-qnn into one deterministic zip each with
     /// a CC-BY-4.0 NOTICE.md (T8.4g), check them by extracting them again, and print their size,
     /// SHA-256 and manifest entries. Uploads nothing.
@@ -670,6 +676,7 @@ fn main() -> ExitCode {
         Cmd::QnnConvert { model, recipe, out } => {
             xtask::qnn_convert::run(&root, &model, &recipe, out.as_deref()).map(|()| true)
         }
+        Cmd::MeetevalCases => xtask::meeteval::run(&root).map(|()| true),
         Cmd::QnnPack { out, models, model } => {
             xtask::qnn_pack::run(&root, models.as_deref(), &out, &model).map(|()| true)
         }
@@ -1068,6 +1075,7 @@ mod tests {
                 "bench",
                 "sum-eval",
                 "qnn-convert",
+                "meeteval-cases",
                 "qnn-pack",
                 "qnn-etw",
                 "echo-nl",
