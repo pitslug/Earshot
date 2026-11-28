@@ -177,23 +177,21 @@ const useStyles = makeStyles({
   touch: {
     minHeight: TOUCH,
   },
-  // Citations ("[3]") keep the desktop's look and place and get a 48 px touch target: at least 48 px
-  // wide (the space after the label), so neighbours do not share one, and 48 px tall through a hit
-  // area that adds no line height.
+  // Citations ("[3]") lay out exactly as the desktop's (their own inline width) and get a 48 px
+  // touch target from a 48 x 48 `::after` centred on the link, which adds no width or line height.
+  // Neighbours' areas overlap; where they do, the later citation takes the tap (accepted).
   meetingBody: {
     "& [data-citation]": {
       position: "relative",
-      display: "inline-block",
-      minWidth: TOUCH,
     },
     "& [data-citation]::after": {
       content: '""',
       position: "absolute",
-      left: 0,
-      right: 0,
+      left: "50%",
       top: "50%",
+      width: TOUCH,
       height: TOUCH,
-      transform: "translateY(-50%)",
+      transform: "translate(-50%, -50%)",
     },
     display: "flex",
     flexDirection: "column",

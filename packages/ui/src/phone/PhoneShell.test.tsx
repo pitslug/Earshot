@@ -50,10 +50,16 @@ function failingOnce(base: Ipc): Ipc {
 /** Local midnight-based times, so the expected lines do not depend on the time zone. */
 const at = (month: number, day: number, h: number, m: number) => new Date(2026, month, day, h, m).getTime();
 
-/** The min-width, min-height and `::after` height the page's style sheets give `el`. */
-function hitArea(el: Element): { minWidth: string; afterHeight: string } {
-  let minWidth = "";
-  let afterHeight = "";
+/** What the page's style sheets give `el` and its `::after`: the link's min-width and display,
+ * the pseudo-element's position and size. */
+function hitArea(el: Element): {
+  minWidth: string;
+  display: string;
+  afterPosition: string;
+  afterWidth: string;
+  afterHeight: string;
+} {
+  const out = { minWidth: "", display: "", afterPosition: "", afterWidth: "", afterHeight: "" };
   for (const sheet of Array.from(document.styleSheets)) {
     for (const rule of Array.from(sheet.cssRules)) {
       if (!(rule instanceof CSSStyleRule)) continue;
@@ -67,12 +73,19 @@ function hitArea(el: Element): { minWidth: string; afterHeight: string } {
           continue;
         }
         if (!matches) continue;
-        if (after && rule.style.height !== "") afterHeight = rule.style.height;
-        if (!after && rule.style.minWidth !== "") minWidth = rule.style.minWidth;
+        const s = rule.style;
+        if (after) {
+          if (s.position !== "") out.afterPosition = s.position;
+          if (s.width !== "") out.afterWidth = s.width;
+          if (s.height !== "") out.afterHeight = s.height;
+        } else {
+          if (s.minWidth !== "") out.minWidth = s.minWidth;
+          if (s.display !== "") out.display = s.display;
+        }
       }
     }
   }
-  return { minWidth, afterHeight };
+  return out;
 }
 
 const nav = () => screen.getByRole("navigation", { name: "Sections" });
@@ -240,7 +253,17 @@ describe("phone shell", () => {
     await user.click(within(main()).getAllByRole("button")[1]);
     await screen.findByRole("heading", { name: "TL;DR" });
     const cite = screen.getAllByRole("button", { name: /^Show line \d+ in the transcript$/ })[0];
-    expect(hitArea(cite)).toEqual({ minWidth: "48px", afterHeight: "48px" });
+    // A 48 x 48 area that takes no room: the link itself keeps its inline width (Fluent's own
+    // `display: inline`, no min-width).
+    const area = hitArea(cite);
+    expect(area).toEqual({
+      minWidth: "",
+      display: area.display,
+      afterPosition: "absolute",
+      afterWidth: "48px",
+      afterHeight: "48px",
+    });
+    expect(["", "inline"]).toContain(area.display);
     // The same summary outside the phone keeps the desktop's citation.
     const d = await createMockIpc({ now: SAMPLE_NOW }).getMeeting(sampleMeetings(SAMPLE_NOW)[1].id);
     const { container } = render(
@@ -249,7 +272,7 @@ describe("phone shell", () => {
       </EarshotThemeProvider>,
     );
     const desktop = within(container).getAllByRole("button", { name: /^Show line \d+ in the transcript$/ })[0];
-    expect(hitArea(desktop)).toEqual({ minWidth: "", afterHeight: "" });
+    expect(hitArea(desktop)).toMatchObject({ minWidth: "", afterPosition: "", afterWidth: "", afterHeight: "" });
   });
 
   it("phone shell: a screen that throws leaves the fixed words and Reload, calling nothing", async () => {
