@@ -294,7 +294,7 @@ fn scheduler(clock: &HandClock, retranscribe: bool) -> CleanupScheduler {
 fn speakers_done(s: &mut CleanupScheduler, capacity: &Capacity) {
     assert!(matches!(s.next(capacity), CleanupAction::RunSpeakers));
     assert!(matches!(s.next(&cool()), CleanupAction::Wait));
-    s.finished(CleanupStep::Speakers, true);
+    s.finished(CleanupStep::Speakers, RunReport::Completed);
 }
 
 fn started(action: CleanupAction) -> (RunId, CancelToken) {
@@ -333,7 +333,7 @@ fn in_person_cleanup_runs_speakers_first_even_when_hot() {
     // Cool again: the re-transcription starts.
     let (run, token) = started(s.next(&cool()));
     assert!(is_wait(&s.next(&cool())));
-    s.finished(CleanupStep::Retranscription(run), true);
+    s.finished(CleanupStep::Retranscription(run), RunReport::Completed);
     assert!(is_done(&s.next(&hot()), RETRANSCRIBED));
     assert_eq!(
         token.polls(),
@@ -421,12 +421,12 @@ fn in_person_cleanup_cancels_a_run_when_capacity_stops_being_spare() {
         for _ in 0..3 {
             assert!(is_wait(&s.next(&cool())), "{capacity:?}");
         }
-        s.finished(CleanupStep::Retranscription(first), false);
+        s.finished(CleanupStep::Retranscription(first), RunReport::Cancelled);
         let (second, fresh) = started(s.next(&cool()));
         assert_ne!(first, second, "{capacity:?}");
         assert_eq!(fresh.polls(), 0);
         assert!(!fresh.is_cancelled(), "a fresh token for the new run");
-        s.finished(CleanupStep::Retranscription(second), true);
+        s.finished(CleanupStep::Retranscription(second), RunReport::Completed);
         assert!(is_done(&s.next(&cool()), RETRANSCRIBED), "{capacity:?}");
     }
 }
@@ -444,10 +444,10 @@ fn in_person_cleanup_a_cancelled_runs_late_failure_is_not_the_next_runs() {
         clock.advance(Duration::from_secs(30));
         assert!(is_wait(&s.next(&cool())), "no run while one is stopping");
     }
-    s.finished(CleanupStep::Retranscription(first), false);
+    s.finished(CleanupStep::Retranscription(first), RunReport::Cancelled);
     let (second, _) = started(s.next(&cool()));
     // The second run's own result decides: its failure is a failure, not ignored.
-    s.finished(CleanupStep::Retranscription(second), false);
+    s.finished(CleanupStep::Retranscription(second), RunReport::Failed);
     assert!(is_done(
         &s.next(&cool()),
         CleanupOutcome::LiveWordsStand(DropReason::Failed)
@@ -462,7 +462,7 @@ fn in_person_cleanup_a_cancelled_run_that_still_completed_counts() {
     let (run, _token) = started(s.next(&cool()));
     assert!(is_wait(&s.next(&hot())));
     // It finished its write before it saw the cancel.
-    s.finished(CleanupStep::Retranscription(run), true);
+    s.finished(CleanupStep::Retranscription(run), RunReport::Completed);
     assert!(is_done(&s.next(&hot()), RETRANSCRIBED));
 }
 
@@ -473,25 +473,25 @@ fn in_person_cleanup_ignores_a_report_of_another_run() {
     speakers_done(&mut s, &cool());
     let (first, _) = started(s.next(&cool()));
     assert!(is_wait(&s.next(&hot())));
-    s.finished(CleanupStep::Retranscription(first), false);
+    s.finished(CleanupStep::Retranscription(first), RunReport::Cancelled);
     let (second, second_token) = started(s.next(&cool()));
     // A stale report of the first run, success or failure, changes nothing for the second.
-    s.finished(CleanupStep::Retranscription(first), true);
-    s.finished(CleanupStep::Retranscription(first), false);
+    s.finished(CleanupStep::Retranscription(first), RunReport::Completed);
+    s.finished(CleanupStep::Retranscription(first), RunReport::Failed);
     assert!(is_wait(&s.next(&cool())));
     assert_eq!(second_token.polls(), 0);
     assert!(!second_token.is_cancelled());
     // Nor does a stale report while the second is stopping.
     assert!(is_wait(&s.next(&hot())));
-    s.finished(CleanupStep::Retranscription(first), true);
+    s.finished(CleanupStep::Retranscription(first), RunReport::Completed);
     assert!(
         is_wait(&s.next(&cool())),
         "still waiting for the second's own report"
     );
-    s.finished(CleanupStep::Retranscription(second), true);
+    s.finished(CleanupStep::Retranscription(second), RunReport::Completed);
     assert!(is_done(&s.next(&cool()), RETRANSCRIBED));
     // And nothing after the end.
-    s.finished(CleanupStep::Retranscription(first), false);
+    s.finished(CleanupStep::Retranscription(first), RunReport::Failed);
     assert!(is_done(&s.next(&cool()), RETRANSCRIBED));
 }
 
@@ -522,7 +522,7 @@ fn in_person_cleanup_a_run_stopped_by_the_deadline_leaves_the_live_words() {
     assert!(is_wait(&s.next(&cool())));
     assert!(token.is_cancelled());
     assert!(is_wait(&s.next(&cool())));
-    s.finished(CleanupStep::Retranscription(run), false);
+    s.finished(CleanupStep::Retranscription(run), RunReport::Cancelled);
     assert!(is_done(&s.next(&cool()), DEADLINE_DROP));
 }
 
@@ -537,7 +537,7 @@ fn in_person_cleanup_a_run_that_completes_at_the_deadline_counts() {
     assert!(is_wait(&s.next(&cool())));
     assert!(token.is_cancelled());
     // It had written before it saw the cancel: retranscribed.
-    s.finished(CleanupStep::Retranscription(run), true);
+    s.finished(CleanupStep::Retranscription(run), RunReport::Completed);
     assert!(is_done(&s.next(&cool()), RETRANSCRIBED));
 }
 
@@ -550,7 +550,7 @@ fn in_person_cleanup_a_run_stopped_for_heat_reporting_after_the_deadline_is_drop
     assert!(is_wait(&s.next(&hot())));
     clock.advance(CLEANUP_DEADLINE);
     assert!(is_wait(&s.next(&cool())), "still waiting for its report");
-    s.finished(CleanupStep::Retranscription(run), false);
+    s.finished(CleanupStep::Retranscription(run), RunReport::Cancelled);
     assert!(is_done(&s.next(&cool()), DEADLINE_DROP));
 }
 
@@ -598,7 +598,7 @@ fn in_person_cleanup_speakers_run_whatever_the_deadline() {
     assert!(matches!(s.next(&hot()), CleanupAction::RunSpeakers));
     clock.advance(CLEANUP_DEADLINE + Duration::from_secs(60));
     assert!(is_wait(&s.next(&cool())));
-    s.finished(CleanupStep::Speakers, true);
+    s.finished(CleanupStep::Speakers, RunReport::Completed);
     assert!(is_done(&s.next(&cool()), DEADLINE_DROP));
 }
 
@@ -609,8 +609,8 @@ fn in_person_cleanup_a_failed_or_left_final_pass_ends_it() {
     let clock = HandClock::default();
     let mut s = scheduler(&clock, true);
     assert!(matches!(s.next(&cool()), CleanupAction::RunSpeakers));
-    s.finished(CleanupStep::Speakers, false);
-    s.finished(CleanupStep::Speakers, true);
+    s.finished(CleanupStep::Speakers, RunReport::Failed);
+    s.finished(CleanupStep::Speakers, RunReport::Completed);
     for _ in 0..2 {
         assert!(is_done(&s.next(&cool()), CleanupOutcome::SpeakersFailed));
     }
@@ -621,7 +621,7 @@ fn in_person_cleanup_a_failed_retranscription_is_not_retried() {
     let mut s = scheduler(&HandClock::default(), true);
     speakers_done(&mut s, &cool());
     let (run, _) = started(s.next(&cool()));
-    s.finished(CleanupStep::Retranscription(run), false);
+    s.finished(CleanupStep::Retranscription(run), RunReport::Failed);
     for _ in 0..2 {
         assert!(is_done(
             &s.next(&cool()),
@@ -642,12 +642,86 @@ fn in_person_cleanup_without_a_retranscription_ends_after_the_speakers() {
     ));
 }
 
-/// Shipped code builds a cleanup scheduler only on the system's deadline clock (time asleep
-/// counted), never on a clock it made itself.
+#[test]
+fn in_person_cleanup_deadline_clock_combines_wall_and_monotonic_time() {
+    let s = Duration::from_secs;
+    // Awake: wall and monotonic time agree.
+    assert_eq!(combine(s(10), s(10), s(9)), s(10));
+    // A 10-minute sleep: the wall clock counts it, the monotonic clock does not.
+    assert_eq!(combine(s(610), s(10), s(10)), s(610));
+    // The wall clock stepped forward an hour: the reading jumps (the deadline ends early).
+    assert_eq!(combine(s(3_610), s(10), s(10)), s(3_610));
+    // Stepped back past the origin: wall time since it reads zero, the reading holds.
+    assert_eq!(combine(Duration::ZERO, s(20), s(600)), s(600));
+    // Stepped back 300 s at 600 s, then a 100 s sleep: wall reads 400, so the sleep is not
+    // counted (the documented gap) ...
+    assert_eq!(combine(s(400), s(30), s(600)), s(600));
+    // ... until the wall clock has made up the step.
+    assert_eq!(combine(s(700), s(40), s(600)), s(700));
+    // Never below any input.
+    for wall in [0, 5, 600, 3_600] {
+        for mono in [0, 5, 600, 3_600] {
+            for last in [0, 5, 600, 3_600] {
+                let got = combine(s(wall), s(mono), s(last));
+                assert!(got >= s(wall) && got >= s(mono) && got >= s(last));
+                assert_eq!(got, s(wall.max(mono).max(last)));
+            }
+        }
+    }
+}
+
+#[test]
+fn in_person_cleanup_a_failure_while_stopping_is_not_retried() {
+    let clock = HandClock::default();
+    let mut s = scheduler(&clock, true);
+    speakers_done(&mut s, &cool());
+    let (run, _) = started(s.next(&cool()));
+    assert!(is_wait(&s.next(&hot())));
+    // It failed for a reason of its own before it saw the cancel: no new run.
+    s.finished(CleanupStep::Retranscription(run), RunReport::Failed);
+    for _ in 0..2 {
+        assert!(is_done(
+            &s.next(&cool()),
+            CleanupOutcome::LiveWordsStand(DropReason::Failed)
+        ));
+    }
+
+    // Negative control: the same run stopping on its cancel lets another start.
+    let mut s = scheduler(&clock, true);
+    speakers_done(&mut s, &cool());
+    let (run, _) = started(s.next(&cool()));
+    assert!(is_wait(&s.next(&hot())));
+    s.finished(CleanupStep::Retranscription(run), RunReport::Cancelled);
+    let (again, _) = started(s.next(&cool()));
+    assert_ne!(again, run);
+}
+
+#[test]
+fn in_person_cleanup_a_cancel_the_scheduler_did_not_make_counts_as_failed() {
+    // A running run that reports a cancel (the app closed it) is not retried either.
+    let mut s = scheduler(&HandClock::default(), true);
+    speakers_done(&mut s, &cool());
+    let (run, _) = started(s.next(&cool()));
+    s.finished(CleanupStep::Retranscription(run), RunReport::Cancelled);
+    assert!(is_done(
+        &s.next(&cool()),
+        CleanupOutcome::LiveWordsStand(DropReason::Failed)
+    ));
+    // A final pass that reports a cancel ends the cleanup like a failed one.
+    let mut s = scheduler(&HandClock::default(), true);
+    assert!(matches!(s.next(&cool()), CleanupAction::RunSpeakers));
+    s.finished(CleanupStep::Speakers, RunReport::Cancelled);
+    assert!(is_done(&s.next(&cool()), CleanupOutcome::SpeakersFailed));
+}
+
+/// Shipped code never names the test-only deadline clock constructor (the compiler already
+/// keeps it out: it exists only in test builds and the field is private; this pins that no one
+/// widens it). Any shipped construction through `DeadlineClock::system()` passes, however it
+/// is written or wrapped.
 #[test]
 fn in_person_cleanup_shipped_code_uses_only_the_system_deadline_clock() {
     use std::path::{Path, PathBuf};
-    fn scan(dir: &Path, found: &mut Vec<(PathBuf, String)>) {
+    fn scan(repo: &Path, dir: &Path, found: &mut Vec<PathBuf>, files: &mut usize) {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };
@@ -655,61 +729,59 @@ fn in_person_cleanup_shipped_code_uses_only_the_system_deadline_clock() {
             let path = entry.path();
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if path.is_dir() {
-                // Test-only trees and build output.
-                if !matches!(name, "tests" | "target" | "node_modules" | "gen") {
-                    scan(&path, found);
+                // Test-only trees, build output and the generated Android project.
+                let skipped = matches!(name, "tests" | "target" | "node_modules")
+                    || path == repo.join("apps/android/src-tauri/gen");
+                if !skipped {
+                    scan(repo, &path, found, files);
                 }
             } else if path.extension().is_some_and(|e| e == "rs")
                 && !name.ends_with("_tests.rs")
                 && name != "in_person.rs"
             {
-                let text = std::fs::read_to_string(&path).unwrap_or_default();
-                for line in text.lines() {
-                    if line.contains(concat!("CleanupScheduler", "::new("))
-                        || line.contains(concat!("DeadlineClock", "::from_clock"))
-                    {
-                        found.push((path.clone(), line.trim().to_owned()));
-                    }
+                *files += 1;
+                if names_test_clock(&std::fs::read_to_string(&path).unwrap_or_default()) {
+                    found.push(path);
                 }
             }
         }
     }
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let mut found = Vec::new();
+    let (mut found, mut files) = (Vec::new(), 0);
     for top in ["crates", "apps"] {
         let dir = repo.join(top);
         assert!(dir.is_dir(), "{} is not a folder", dir.display());
-        scan(&dir, &mut found);
+        scan(&repo, &dir, &mut found, &mut files);
     }
-    let wrong: Vec<_> = found.iter().filter(|(_, line)| wrong_use(line)).collect();
-    assert!(wrong.is_empty(), "{wrong:?}");
-    // Controls of the line rule: what it refuses and what it lets through.
-    let new = concat!("CleanupScheduler", "::new(");
-    assert!(wrong_use(&format!("{new}clock, true)")));
-    assert!(wrong_use(&format!(
-        "{new}{}(c), true)",
-        concat!("DeadlineClock", "::from_clock")
+    assert!(
+        found.is_empty(),
+        "shipped code names the test clock: {found:?}"
+    );
+    assert!(
+        files > 100,
+        "the scan read the shipped sources ({files} files)"
+    );
+    // Controls of the rule: the test constructor however written, and what it lets through.
+    let from = concat!("from_", "clock");
+    assert!(names_test_clock(&format!("DeadlineClock::{from}(c)")));
+    assert!(names_test_clock(&format!(
+        "CleanupScheduler::new(\n    DeadlineClock::{from}(\n        c,\n    ),\n    true,\n)"
     )));
-    assert!(!wrong_use(&format!(
-        "{new}{}, true)",
-        concat!("DeadlineClock", "::system()")
+    assert!(names_test_clock(&format!(
+        "use crate::in_person::DeadlineClock as D; D::{from}(c)"
     )));
-    // And the scan reads real sources: this crate's test helper calls the constructor through
-    // the refused form, in a file the scan leaves out only for its `_tests.rs` name.
-    let mut all = Vec::new();
-    for entry in std::fs::read_dir(repo.join("crates/earshot-runtime/src")).unwrap() {
-        let path = entry.unwrap().path();
-        if path.file_name().and_then(|n| n.to_str()) == Some("in_person_tests.rs") {
-            let text = std::fs::read_to_string(&path).unwrap();
-            all.extend(text.lines().filter(|l| wrong_use(l)).map(str::to_owned));
-        }
-    }
-    assert!(!all.is_empty(), "the rule finds the test helper's calls");
+    let system = "let clock = DeadlineClock::system();\nCleanupScheduler::new(clock, true)";
+    assert!(!names_test_clock(system));
+    assert!(!names_test_clock(
+        "CleanupScheduler::new(\n    DeadlineClock::system(),\n    true,\n)"
+    ));
+    // And this file, left out only for its name, is caught by the rule.
+    let here = std::fs::read_to_string(repo.join("crates/earshot-runtime/src/in_person_tests.rs"))
+        .unwrap();
+    assert!(names_test_clock(&here));
 }
 
-/// Whether a source line builds a scheduler other than on [`DeadlineClock::system`].
-fn wrong_use(line: &str) -> bool {
-    line.contains(concat!("DeadlineClock", "::from_clock"))
-        || (line.contains(concat!("CleanupScheduler", "::new("))
-            && !line.contains(concat!("DeadlineClock", "::system()")))
+/// Whether source text names the test-only deadline clock constructor.
+fn names_test_clock(text: &str) -> bool {
+    text.contains(concat!("::from_", "clock"))
 }

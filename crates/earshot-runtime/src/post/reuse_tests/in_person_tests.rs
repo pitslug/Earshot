@@ -12,7 +12,7 @@ use earshot_proc::HandClock;
 use super::*;
 use crate::in_person::{
     CLEANUP_DEADLINE, Capacity, CleanupAction, CleanupOutcome, CleanupScheduler, CleanupStep,
-    DeadlineClock, DropReason,
+    DeadlineClock, DropReason, RunReport,
 };
 use crate::power::PowerSupply;
 use crate::thermal::{FakeThermal, ThermalProbe, ThermalState};
@@ -76,6 +76,9 @@ fn post_in_person_meeting_hot_after_the_end_keeps_the_live_words() {
     let probe = ThermalProbe::new(thermal.clone());
     let clock = HandClock::default();
     let mut cleanup = CleanupScheduler::new(DeadlineClock::from_clock(clock.wall()), true);
+    // The live words as the meeting stored them, read before the scheduler ran.
+    let live = live_words(&rec);
+    assert!(final_view(&rec.svc).is_empty(), "no final transcript yet");
 
     // Speakers first, though the phone is hot.
     assert!(matches!(
@@ -83,7 +86,13 @@ fn post_in_person_meeting_hot_after_the_end_keeps_the_live_words() {
         CleanupAction::RunSpeakers
     ));
     run_speakers_step(&rec, &audio, &w);
-    cleanup.finished(CleanupStep::Speakers, true);
+    cleanup.finished(CleanupStep::Speakers, RunReport::Completed);
+    let stored = final_view(&rec.svc);
+    assert_eq!(
+        words_of(&stored),
+        live,
+        "the final transcript is the live words"
+    );
 
     // Hot for the whole half hour: no re-transcription starts.
     for _ in 0..30 {
@@ -100,6 +109,20 @@ fn post_in_person_meeting_hot_after_the_end_keeps_the_live_words() {
         cleanup.next(&capacity(&probe)),
         CleanupAction::Done(CleanupOutcome::LiveWordsStand(DropReason::Deadline))
     ));
+    assert_eq!(final_view(&rec.svc), stored);
+    assert_eq!(words_of(&final_view(&rec.svc)), live);
+}
+
+/// The words of the meeting's live draft rows, in stored order.
+fn live_words(rec: &Recorded) -> Vec<String> {
+    let store = rec.svc.store();
+    let words: Vec<String> = live_segments(&**store, rec.outcome.meeting, TranscriptPass::Live)
+        .unwrap()
+        .into_iter()
+        .flat_map(|r| r.segment.words.into_iter().map(|w| w.text))
+        .collect();
+    assert!(!words.is_empty(), "the meeting stored live words");
+    words
 }
 
 #[test]
@@ -115,7 +138,7 @@ fn post_in_person_meeting_with_spare_capacity_is_retranscribed_in_time() {
         CleanupAction::RunSpeakers
     ));
     run_speakers_step(&rec, &audio, &w);
-    cleanup.finished(CleanupStep::Speakers, true);
+    cleanup.finished(CleanupStep::Speakers, RunReport::Completed);
     let stored = final_view(&rec.svc);
 
     // Warm: not spare. Cool after ten minutes: the re-transcription starts.
@@ -144,7 +167,7 @@ fn post_in_person_meeting_with_spare_capacity_is_retranscribed_in_time() {
     assert!(!calls.lock().unwrap().is_empty(), "decoded again");
     assert!(windows.load(SeqCst) > 0, "diarised again");
     assert_eq!(outcome.speakers.len(), 2);
-    cleanup.finished(CleanupStep::Retranscription(run), true);
+    cleanup.finished(CleanupStep::Retranscription(run), RunReport::Completed);
     assert!(matches!(
         cleanup.next(&capacity(&probe)),
         CleanupAction::Done(CleanupOutcome::Complete {

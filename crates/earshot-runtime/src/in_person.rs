@@ -36,11 +36,18 @@
 //!    windows, the store write) runs at once, whatever the thermal state: it is what makes the
 //!    meeting's transcript final. The scheduler sets it no bound of its own: the caller runs it
 //!    under the after-meeting watch (`run_after_watched`, `left_unprocessed`, T9.22) and reports a
-//!    left or failed pass as `finished(CleanupStep::Speakers, false)`, which ends the cleanup.
+//!    left or failed pass as [`RunReport::Failed`], which ends the cleanup.
 //! 2. Re-transcription only with spare capacity ([`Capacity::spare`]): a run is cancelled when
 //!    capacity stops being spare (hot, warm, on battery, a live backlog behind). A cancelled run
 //!    is waited for ([`CleanupAction::Wait`] until it reports) before another may start, and
-//!    each run carries its own [`RunId`], so a late report is never taken as another run's.
+//!    each run carries its own [`RunId`], so a late report is never taken as another run's. The
+//!    caller watches each run the same way as the final pass and reports a left run as
+//!    [`RunReport::Failed`]: a run that never reports would leave the cleanup waiting for good.
+//!    Only a run that stopped on its cancel ([`RunReport::Cancelled`]) may be followed by
+//!    another; a failure is never retried.
+//!
+//! T10.4's driver needs a "never blocks the next" test (T9.22): a cleanup left waiting on a
+//! stuck step must not hold back the next meeting.
 //! 3. Never more than [`CLEANUP_DEADLINE`] (30 minutes, D20's rule, [`STRETCH_MAX_BACKLOG`])
 //!    after the end: past it nothing starts and a running re-transcription is cancelled. A run
 //!    that still completed (and so wrote) counts as done; otherwise the live words stand. There
@@ -182,18 +189,19 @@ impl Capacity {
 }
 
 /// The clock the cleanup deadline is read on: elapsed time that counts time asleep (module
-/// docs). Its one shipped constructor is [`DeadlineClock::system`]; a scan test pins that
-/// shipped code builds a [`CleanupScheduler`] only with it.
+/// docs). Its one shipped constructor is [`DeadlineClock::system`] (the field is private and the
+/// other constructor exists only in test builds).
 #[derive(Debug, Clone)]
 pub struct DeadlineClock(AwakeClock);
 
 impl DeadlineClock {
     /// This computer's, from std only (no OS call of its own):
     /// - on Windows `Instant` (`QueryPerformanceCounter`, which counts sleep and hibernation);
-    /// - elsewhere the larger of wall time since this clock was made and `Instant` (which on
-    ///   Linux and Android leaves out suspend), never going back: a wall clock stepped forward
-    ///   ends the wait early (the re-transcription is dropped, the conservative side), one
-    ///   stepped back is covered by `Instant`. T10.4 may replace this with `CLOCK_BOOTTIME`.
+    /// - elsewhere [`combine`] of wall time since this clock was made and `Instant` (which on
+    ///   Linux and Android leaves out suspend). A wall clock stepped forward ends the deadline
+    ///   early (the conservative side: the re-transcription is dropped). After one stepped back,
+    ///   time asleep is not counted until the wall clock has made up the step: sleep shorter than
+    ///   the step is missed, until T10.4 reads `CLOCK_BOOTTIME` instead.
     #[must_use]
     pub fn system() -> Self {
         let origin = std::time::Instant::now();
@@ -210,7 +218,8 @@ impl DeadlineClock {
                 let wall = std::time::SystemTime::now()
                     .duration_since(wall_origin)
                     .unwrap_or(Duration::ZERO);
-                let now = wall.max(origin.elapsed());
+                let last = Duration::from_millis(last_ms.load(Ordering::SeqCst));
+                let now = combine(wall, origin.elapsed(), last);
                 let ms = u64::try_from(now.as_millis()).unwrap_or(u64::MAX);
                 Duration::from_millis(last_ms.fetch_max(ms, Ordering::SeqCst).max(ms))
             }))
@@ -222,6 +231,15 @@ impl DeadlineClock {
     pub(crate) fn from_clock(clock: AwakeClock) -> Self {
         Self(clock)
     }
+}
+
+/// The off-Windows deadline reading ([`DeadlineClock::system`]): the largest of the wall time
+/// since the clock was made (`wall_since`, which counts sleep but can step), the monotonic time
+/// since then (`mono_since`, which never steps but may leave out sleep) and the last reading
+/// (`last`), so the clock never goes back.
+#[must_use]
+pub fn combine(wall_since: Duration, mono_since: Duration, last: Duration) -> Duration {
+    wall_since.max(mono_since).max(last)
 }
 
 /// One re-transcription run: handed out with [`CleanupAction::RunRetranscription`] and given
@@ -238,6 +256,17 @@ pub enum CleanupStep {
     Retranscription(RunId),
 }
 
+/// How a step ended, as the caller reports it ([`CleanupScheduler::finished`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunReport {
+    /// It ran to the end and wrote its result.
+    Completed,
+    /// It failed, or the after-meeting watch left it (module docs). Never retried.
+    Failed,
+    /// It stopped on its cancel token without writing.
+    Cancelled,
+}
+
 /// What the caller does next ([`CleanupScheduler::next`]).
 #[derive(Debug, Clone)]
 pub enum CleanupAction {
@@ -245,7 +274,9 @@ pub enum CleanupAction {
     RunSpeakers,
     /// Run the re-transcription under `cancel` (the scheduler cancels it when capacity stops
     /// being spare or the deadline passes), then report it with
-    /// `finished(CleanupStep::Retranscription(run), ok)`, also after a cancel.
+    /// `finished(CleanupStep::Retranscription(run), report)`, also after a cancel. The caller
+    /// watches the run as it watches the final pass and reports a left run as
+    /// [`RunReport::Failed`]: an unreported run keeps the cleanup waiting.
     RunRetranscription {
         /// The run, given back in the report.
         run: RunId,
@@ -385,35 +416,40 @@ impl CleanupScheduler {
         }
     }
 
-    /// Reports that `step` ended, `ok` (it completed and wrote) or not (it failed or stopped
-    /// on its cancel). A report for a run that is not the current one changes nothing.
-    pub fn finished(&mut self, step: CleanupStep, ok: bool) {
+    /// Reports how `step` ended. A report for a run that is not the current one changes nothing.
+    pub fn finished(&mut self, step: CleanupStep, report: RunReport) {
         match step {
             CleanupStep::Speakers => {
                 if self.speakers == Speakers::Running {
-                    self.speakers = if ok { Speakers::Done } else { Speakers::Failed };
+                    self.speakers = if report == RunReport::Completed {
+                        Speakers::Done
+                    } else {
+                        Speakers::Failed
+                    };
                 }
             }
             CleanupStep::Retranscription(reported) => {
-                self.retranscription = match &self.retranscription {
-                    Retranscription::Running { run, .. } if *run == reported => {
-                        Retranscription::Over(if ok {
-                            CleanupOutcome::Complete {
-                                retranscribed: true,
-                            }
-                        } else {
-                            CleanupOutcome::LiveWordsStand(DropReason::Failed)
-                        })
+                self.retranscription = match (&self.retranscription, report) {
+                    (
+                        Retranscription::Running { run, .. } | Retranscription::Stopping { run },
+                        _,
+                    ) if *run != reported => self.retranscription.clone(),
+                    // Completed, cancelled or not: it has written, so it counts.
+                    (
+                        Retranscription::Running { .. } | Retranscription::Stopping { .. },
+                        RunReport::Completed,
+                    ) => Retranscription::Over(CleanupOutcome::Complete {
+                        retranscribed: true,
+                    }),
+                    // A failure is never retried. A run that reports a cancel the scheduler did
+                    // not make (the app closing it) counts as failed too.
+                    (Retranscription::Running { .. }, _)
+                    | (Retranscription::Stopping { .. }, RunReport::Failed) => {
+                        Retranscription::Over(CleanupOutcome::LiveWordsStand(DropReason::Failed))
                     }
-                    // A cancelled run that still completed has written: it counts.
-                    Retranscription::Stopping { run } if *run == reported && ok => {
-                        Retranscription::Over(CleanupOutcome::Complete {
-                            retranscribed: true,
-                        })
-                    }
-                    // Stopped on its cancel: past the deadline the live words stand, before it
-                    // another run may start when capacity returns.
-                    Retranscription::Stopping { run } if *run == reported => {
+                    // Stopped on the scheduler's cancel: past the deadline the live words stand,
+                    // before it another run may start when capacity returns.
+                    (Retranscription::Stopping { .. }, RunReport::Cancelled) => {
                         if self.past_deadline() {
                             Retranscription::Over(CleanupOutcome::LiveWordsStand(
                                 DropReason::Deadline,
@@ -422,7 +458,7 @@ impl CleanupScheduler {
                             Retranscription::Pending
                         }
                     }
-                    other => other.clone(),
+                    (other, _) => other.clone(),
                 };
             }
         }
