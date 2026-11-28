@@ -1,5 +1,7 @@
 //! An exact port of meeteval's time-constrained ORC-WER (tcORC-WER) for one hypothesis stream
-//! (T10.6a, `asr.wer_ami_sdm`; the owner's choice of 2026-11-29, made after measuring).
+//! (T10.6a, `asr.wer_ami_sdm`): the metric is the owner's choice and its collar ([`COLLAR_S`])
+//! the coordinator's under the owner's delegation, both of 2026-11-29 and both made after
+//! measuring.
 //!
 //! Source: meeteval 0.4.3, the PyPI source archive with SHA-256
 //! `02d3a359f375d39c67dfb8fe1c061e7dac19d6fc1fb89ee72d793a5813dafeb2` (pinned in
@@ -10,8 +12,8 @@
 //!   here are `reference_pseudo_word_level_timing='character_based'`,
 //!   `hypothesis_pseudo_word_level_timing='character_based_points'`,
 //!   `reference_sort='segment'`, `hypothesis_sort='segment'`. `collar` has no default there
-//!   (and `--collar` is `required=True` in `meeteval/wer/__main__.py`); [`COLLAR_S`] is the
-//!   value of every example in meeteval's README.
+//!   (and `--collar` is `required=True` in `meeteval/wer/__main__.py`); [`COLLAR_S`] (its
+//!   sources there) is 5 s, chosen after measuring.
 //! - `meeteval/wer/preprocess.py`, `_preprocess_single`: segments sorted by `start_time` with
 //!   Python's stable `sorted` (equal starts keep input order); words split on white space; an
 //!   empty segment becomes one empty word; pseudo-word-level times from the segment span; the
@@ -40,9 +42,32 @@
 
 use earshot_core::metrics::wer::WerCounts;
 
-/// The collar (seconds) applied to hypothesis words: meeteval has no default; 5 s is the
-/// value in every example of its README.
+/// The collar (seconds) applied to hypothesis words for the gated `asr.wer_ami_sdm`: 5 s,
+/// chosen after measuring (by the coordinator under the owner's delegation, 2026-11-29; the
+/// readings at [`INFORMATIONAL_COLLARS_S`] are reported beside it). meeteval itself has no
+/// default (`--collar` is `required=True` in `meeteval/wer/__main__.py`). Sources for 5 s:
+/// every time-constrained example in meeteval 0.4.3's README.md (the source archive above:
+/// `meeteval-wer tcpwer|tcorcwer|tcmimower|greedy_tcorcwer ... --collar 5`); and CHiME-8 DASR,
+/// whose official scoring scores its ranking metric, tcpWER, with `collar=5`
+/// (`chime_utils/scoring/meeteval.py` line 175 in github.com/chimechallenge/chime-utils at
+/// commit 152882404f572d40769ef02bf91c5a9a9cfc9c78; its README calls these the scripts the
+/// organisers use for ranking). CHiME-7 DASR used no time-constrained WER: it ranked by
+/// DA-WER (speaker-attributed WER), with no collar
+/// (https://www.chimechallenge.org/challenges/chime7/task1/index). CHiME-8 scored tcpWER,
+/// not tcORC-WER; the same collar is used here for tcORC-WER.
 pub const COLLAR_S: f64 = 5.0;
+
+/// The other collars (seconds) reported beside the gated one as informational readings.
+pub const INFORMATIONAL_COLLARS_S: [f64; 2] = [0.0, 1.0];
+
+/// The meeteval version this file ports (reported, and pinned by `accept m10`).
+pub const MEETEVAL_VERSION: &str = "0.4.3";
+/// meeteval's name for the reference's pseudo-word-level timing this port implements.
+pub const REFERENCE_WORD_TIMING: &str = "character_based";
+/// meeteval's name for the hypothesis's pseudo-word-level timing this port implements.
+pub const HYPOTHESIS_WORD_TIMING: &str = "character_based_points";
+/// meeteval's name for the segment sorting this port implements, on both sides.
+pub const SORT: &str = "segment";
 
 /// One segment given to the metric: its span (seconds) and its words (already normalised,
 /// split on white space; may be empty).
@@ -309,10 +334,21 @@ mod tests {
             .collect()
     }
 
+    /// SHA-256 of `fixtures/meeteval/tcorc_expected.json` as `cargo xtask meeteval-cases`
+    /// wrote it: a hand edit of the file fails the test until this pin is moved, visibly.
+    const EXPECTED_SHA256: &str =
+        "39e82b100229b1eb1bab34768e11084894061c500e50fd47e320b822d9f51015";
+
     #[test]
     fn m2_prod_tcorc_matches_meeteval_on_every_committed_case() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../fixtures/meeteval/tcorc_expected.json");
+        assert_eq!(
+            earshot_onnx::file_sha256(&path).unwrap(),
+            EXPECTED_SHA256,
+            "{} differs from what `cargo xtask meeteval-cases` wrote",
+            path.display()
+        );
         let text = std::fs::read_to_string(&path).unwrap_or_else(|e| {
             panic!(
                 "{}: {e}; regenerate it with `cargo xtask meeteval-cases`",
@@ -353,6 +389,25 @@ mod tests {
         }
         // The cases exercise errors of every kind, not only perfect matches.
         assert!(errors_seen > 1000, "{errors_seen}");
+        // One meeting-sized case, with pruning off (overlapping speakers), and every collar
+        // the harness reports (0, 1 and 5 s) among the cases.
+        let scale = cases
+            .iter()
+            .find(|c| c["name"].as_str().unwrap().starts_with("scale_"))
+            .expect("a scale case");
+        let (r_words, r_times) = timed_words(&segments(&scale["reference"]), character_based, 0.0);
+        assert!(r_words.len() >= 2000, "{}", r_words.len());
+        assert!(scale["hypothesis"].as_array().unwrap().len() >= 1800);
+        assert!(
+            !timings_sorted(&r_times),
+            "the scale case must run unpruned"
+        );
+        for collar in [0.0, 1.0, COLLAR_S] {
+            assert!(
+                cases.iter().any(|c| c["collar"].as_f64() == Some(collar)),
+                "no case at collar {collar}"
+            );
+        }
     }
 
     #[test]

@@ -1,6 +1,7 @@
 {
-  "note": "Invented tcORC-WER cases for `cargo xtask meeteval-cases` (T10.6a): invented words only, times on a 1/8 s grid so every value is exact in binary. The tool also adds `random.count` cases drawn from `random.seed`.",
+  "note": "Invented tcORC-WER cases for `cargo xtask meeteval-cases` (T10.6a): invented words only, times on a 1/8 s grid so every value is exact in binary. The tool also adds `random.count` cases drawn from `random.seed`, then the `scale` cases (meeting-sized, overlapping speakers, pruning off) from the same generator.",
   "random": {"seed": 20261129, "count": 300},
+  "scale": [{"reference_words": 2000, "hypothesis_words": 1800, "collar": 5.0}],
   "cases": [
     {"name": "single_speaker_all_correct", "collar": 5.0,
      "reference": [{"speaker": "A", "start": 1.0, "end": 3.0, "words": "red green blue"}],

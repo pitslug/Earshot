@@ -8,12 +8,14 @@
 //! The model comes only from [`M10_MODEL`]: Parakeet TDT 0.6B v2 on the CPU, a PLAN D22
 //! default (the owner, 2026-11-29). The runner never chooses a model itself.
 //!
-//! Scoring (the owner, 2026-11-29, chosen after the per-segment readings had been measured;
+//! Scoring (the metric chosen by the owner, the 5 s collar by the coordinator under the
+//! owner's delegation, both 2026-11-29 and both after measuring;
 //! `m2_prod`'s `in_person.rs` and `tcorc.rs` docs): meeteval's time-constrained ORC-WER
 //! (tcORC-WER), an exact port of meeteval 0.4.3 checked against meeteval's own output
 //! (`cargo xtask meeteval-cases`), with the AMI oracle segments as the reference, the pipeline's
-//! words as one hypothesis stream, a 5 s collar and meeteval's defaults otherwise. The
-//! per-segment readings (T10.6a's first rule and its variants) stay informational. What was
+//! words as one hypothesis stream, a 5 s collar and meeteval's defaults otherwise. tcORC-WER
+//! at 0 s and 1 s and the per-segment readings (T10.6a's first rule and its variants) stay
+//! informational. What was
 //! scored and the readings the owner did not choose reach the committed summary as Checks,
 //! because a measurement's detail does not; the alternatives never replace the gated value.
 //!
@@ -270,20 +272,86 @@ fn only_entry<'a>(json: &'a Value, list: &str, id: &str, model: &str) -> Result<
     Ok(entry)
 }
 
-/// What the scoring rule says, at the head of the scoring Check.
-pub const SCORING_RULE: &str = "tcORC-WER (meeteval 0.4.3 time-constrained ORC-WER, an exact \
-     port checked against meeteval), chosen by the owner after measuring: the AMI oracle \
-     segments of every speaker as the reference, the pipeline's words as one hypothesis stream, \
-     collar 5 s, meeteval's defaults for word timing (reference character_based, hypothesis \
-     character_based_points) and sorting; text through the Whisper normaliser segment by \
-     segment; speakers' words outside every segment as deletions";
+/// The gated collar (seconds): 5 s, chosen after measuring by the coordinator under the
+/// owner's delegation (2026-11-29). `m2_prod` reports the collar it scored with
+/// (`collar_s`), and any other value fails.
+pub const COLLAR_S: f64 = 5.0;
+/// The informational collars (seconds) `m2_prod` must report beside the gated one, as
+/// `alternatives.tcorc_collar_0` and `alternatives.tcorc_collar_1`.
+pub const INFORMATIONAL_COLLARS_S: [f64; 2] = [0.0, 1.0];
+/// Every other fixed scoring parameter `m2_prod` reports, with the only accepted value:
+/// the meeteval version ported and meeteval's defaults for word timing and sorting.
+pub const SCORING_PARAMETERS: [(&str, &str); 5] = [
+    ("meeteval", "0.4.3"),
+    ("reference_word_timing", "character_based"),
+    ("hypothesis_word_timing", "character_based_points"),
+    ("reference_sort", "segment"),
+    ("hypothesis_sort", "segment"),
+];
+
+/// The scoring parameters as reported, each checked against its pin.
+///
+/// # Errors
+/// A missing parameter or any value but the pinned one.
+fn check_parameters(wer: &Value) -> Result<()> {
+    let collar = num(wer, "collar_s", WER_ID)?;
+    if collar != COLLAR_S {
+        bail!("m2_prod --in-person: {WER_ID} scored with collar {collar} s, not {COLLAR_S} s");
+    }
+    let others = wer["informational_collars_s"]
+        .as_array()
+        .with_context(|| format!("m2_prod --in-person: {WER_ID} has no informational_collars_s"))?
+        .iter()
+        .map(Value::as_f64)
+        .collect::<Option<Vec<f64>>>()
+        .with_context(|| format!("m2_prod --in-person: {WER_ID} informational_collars_s"))?;
+    if others != INFORMATIONAL_COLLARS_S {
+        bail!(
+            "m2_prod --in-person: {WER_ID} informational collars {others:?}, not \
+             {INFORMATIONAL_COLLARS_S:?}"
+        );
+    }
+    for (key, want) in SCORING_PARAMETERS {
+        let got = wer[key]
+            .as_str()
+            .with_context(|| format!("m2_prod --in-person: {WER_ID} has no {key}"))?;
+        if got != want {
+            bail!("m2_prod --in-person: {WER_ID} {key} is {got}, not {want}");
+        }
+    }
+    Ok(())
+}
+
+/// The head of the scoring Check: the rule, with every parameter as `m2_prod` reported it.
+fn scoring_rule(wer: &Value) -> Result<String> {
+    let text = |key: &str| {
+        wer[key]
+            .as_str()
+            .with_context(|| format!("m2_prod --in-person: {WER_ID} has no {key}"))
+    };
+    Ok(format!(
+        "tcORC-WER (meeteval {} time-constrained ORC-WER, an exact port checked against \
+         meeteval); the metric chosen by the owner and its collar by the coordinator under the \
+         owner's delegation, both after measuring: the AMI oracle segments of every speaker as \
+         the reference, the pipeline's words as one hypothesis stream, collar {} s, word timing \
+         reference {} and hypothesis {}, sorting reference {} and hypothesis {} (meeteval's \
+         defaults); text through the Whisper normaliser segment by segment; speakers' words \
+         outside every segment as deletions",
+        text("meeteval")?,
+        num(wer, "collar_s", WER_ID)?,
+        text("reference_word_timing")?,
+        text("hypothesis_word_timing")?,
+        text("reference_sort")?,
+        text("hypothesis_sort")?,
+    ))
+}
 
 /// The WER scoring Check (counts only, never text): the rule, then per meeting and in total
 /// the gated tcORC-WER with S/D/I, the speakers' words outside every segment, what the
 /// hypothesis became (words, segments, joined segments, tokens) and, for the per-segment
 /// readings, how the words were placed, and per meeting the final pass's warnings by kind.
 fn scoring_check(json: &Value, wer: &Value) -> Result<Check> {
-    let mut parts = vec![SCORING_RULE.to_owned()];
+    let mut parts = vec![scoring_rule(wer)?];
     for m in meetings(json)? {
         let name = name_of(m)?;
         let what = format!("meeting {name}");
@@ -333,6 +401,13 @@ fn scoring_check(json: &Value, wer: &Value) -> Result<Check> {
     Ok(Check::new(SCORING_CHECK, true, parts.join("; ")))
 }
 
+/// The `i`th informational collar as `m2_prod` reported it.
+fn collar_at(wer: &Value, i: usize) -> Result<f64> {
+    wer["informational_collars_s"][i]
+        .as_f64()
+        .with_context(|| format!("m2_prod --in-person: {WER_ID} informational collar {i}"))
+}
+
 /// The readings the owner did not choose, beside the gated value (informational, always
 /// passes).
 fn alternatives_check(wer: &Value, gated: f64) -> Result<Check> {
@@ -342,13 +417,19 @@ fn alternatives_check(wer: &Value, gated: f64) -> Result<Check> {
         ALTERNATIVES_CHECK,
         true,
         format!(
-            "informational readings not chosen, never the gated value ({gated:.2}%): \
-             per-segment, membership by where a word starts, ties to the segment that started \
+            "informational readings not chosen, never the gated value ({gated:.2}%, tcORC-WER \
+             at the {} s collar chosen after measuring): tcORC-WER at collar {} s {}; tcORC-WER \
+             at collar {} s {}; per-segment, membership by where a word starts, ties to the segment that started \
              earlier, words in no segment as insertions (T10.6a's first rule) {}; ties to the \
              segment that started later {}; membership by any overlap, words overlapping no \
              segment as insertions {}; every word in every segment its start lies in, words in \
              no segment unscored (T10.6c) {}; every placement, words in no segment as \
              insertions {}; each word once, words in no segment unscored {}",
+            num(wer, "collar_s", WER_ID)?,
+            collar_at(wer, 0)?,
+            counts(&alt["tcorc_collar_0"], &what)?,
+            collar_at(wer, 1)?,
+            counts(&alt["tcorc_collar_1"], &what)?,
             counts(&alt["per_segment_earlier_tie"], &what)?,
             counts(&alt["ties_to_later_start"], &what)?,
             counts(&alt["any_overlap"], &what)?,
@@ -428,7 +509,9 @@ fn check_each_word_once(v: &Value, what: &str) -> Result<()> {
 }
 
 /// The readings the owner did not choose, as `m2_prod` names them.
-const ALTERNATIVE_KEYS: [&str; 6] = [
+const ALTERNATIVE_KEYS: [&str; 8] = [
+    "tcorc_collar_0",
+    "tcorc_collar_1",
     "per_segment_earlier_tie",
     "every_placement_unsegmented_unscored",
     "every_placement",
@@ -638,6 +721,7 @@ pub fn evaluate(json: &Value, model: &str) -> Result<RunOutput> {
     }
     let wer = only_entry(json, "metrics", WER_ID, model)?;
     let value = num(wer, "value", WER_ID)?;
+    check_parameters(wer)?;
     check_totals(json, wer, value)?;
     let der = only_entry(json, "informational", DER_ID, model)?;
     let der_value = num(der, "value", DER_ID)?;
@@ -724,6 +808,10 @@ mod tests {
             "meetings": [meeting("IS1009a"), meeting("ES2004a")],
             "metrics": [{
                 "id": WER_ID, "value": 30.0, "unit": "%", "backend": "cpu", "model": model,
+                "collar_s": 5.0, "informational_collars_s": [0.0, 1.0], "meeteval": "0.4.3",
+                "reference_word_timing": "character_based",
+                "hypothesis_word_timing": "character_based_points",
+                "reference_sort": "segment", "hypothesis_sort": "segment",
                 "score": wer_counts(30.0, 20, 20, 20, 200),
                 "outside_segments": {"ref_words": 6, "deletions": 6},
                 "hypothesis_words": 190,
@@ -737,6 +825,8 @@ mod tests {
                 "extra_placements": 8,
                 "tie_decided_words": 6,
                 "alternatives": {
+                    "tcorc_collar_0": wer_counts(45.0, 30, 40, 20, 200),
+                    "tcorc_collar_1": wer_counts(33.0, 22, 24, 20, 200),
                     "per_segment_earlier_tie": wer_counts(31.0, 20, 22, 20, 200),
                     "every_placement_unsegmented_unscored": wer_counts(27.5, 20, 20, 15, 200),
                     "every_placement": wer_counts(32.5, 20, 20, 25, 200),
@@ -891,13 +981,15 @@ mod tests {
         let out = evaluate(&sample("a-model"), "a-model").unwrap();
         let scoring = check(&out, SCORING_CHECK);
         let d = scoring.detail.as_deref().unwrap();
-        assert!(d.starts_with(SCORING_RULE), "{d}");
+        assert!(d.starts_with("tcORC-WER (meeteval 0.4.3"), "{d}");
         for want in [
-            "tcORC-WER",
-            "chosen by the owner after measuring",
+            "the metric chosen by the owner and its collar by the coordinator under the \
+             owner's delegation, both after measuring",
             "collar 5 s",
+            "word timing reference character_based and hypothesis character_based_points",
+            "sorting reference segment and hypothesis segment",
         ] {
-            assert!(SCORING_RULE.contains(want), "{want}");
+            assert!(d.contains(want), "{want} missing from {d}");
         }
         for want in [
             "IS1009a: tcORC-WER 30.00% (S 10, D 10, I 10, N 100)",
@@ -918,12 +1010,15 @@ mod tests {
         assert!(alt.pass);
         let d = alt.detail.as_deref().unwrap();
         assert!(
-            d.starts_with("informational readings not chosen, never the gated value (30.00%)"),
+            d.starts_with("informational readings not chosen, never the gated value (30.00%,"),
             "{d}"
         );
         for want in [
             "(T10.6c) 27.50% (S 20, D 20, I 15, N 200)",
             "insertions (T10.6a's first rule) 31.00% (S 20, D 22, I 20, N 200)",
+            "5 s collar chosen after measuring",
+            "tcORC-WER at collar 0 s 45.00% (S 30, D 40, I 20, N 200)",
+            "tcORC-WER at collar 1 s 33.00% (S 22, D 24, I 20, N 200)",
             "every placement, words in no segment as insertions 32.50%",
             "each word once, words in no segment unscored 26.00%",
             "ties to the segment that started later 31.00% (S 21, D 21, I 20, N 200)",
@@ -1003,6 +1098,8 @@ mod tests {
             assert!(evaluate(&j, "a-model").is_err(), "meeting without {key}");
         }
         for key in [
+            "tcorc_collar_0",
+            "tcorc_collar_1",
             "per_segment_earlier_tie",
             "every_placement_unsegmented_unscored",
             "every_placement",
@@ -1130,6 +1227,59 @@ mod tests {
     }
 
     #[test]
+    fn m10_evaluate_requires_every_scoring_parameter_at_its_pin() {
+        let good = sample("a-model");
+        assert!(evaluate(&good, "a-model").is_ok());
+        let fails = |f: &dyn Fn(&mut Value)| {
+            let mut j = good.clone();
+            f(&mut j);
+            evaluate(&j, "a-model").is_err()
+        };
+        // A wrong or missing collar.
+        assert!(fails(&|j| j["metrics"][0]["collar_s"] = json!(1.0)));
+        assert!(fails(&|j| j["metrics"][0]["collar_s"] = json!("5")));
+        assert!(fails(&|j| {
+            j["metrics"][0].as_object_mut().unwrap().remove("collar_s");
+        }));
+        // Wrong or missing informational collars.
+        assert!(fails(
+            &|j| j["metrics"][0]["informational_collars_s"] = json!([0.0, 2.0])
+        ));
+        assert!(fails(
+            &|j| j["metrics"][0]["informational_collars_s"] = json!([0.0])
+        ));
+        assert!(fails(&|j| {
+            j["metrics"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("informational_collars_s");
+        }));
+        // Every other parameter: wrong, and missing.
+        for (key, _) in SCORING_PARAMETERS {
+            assert!(
+                fails(&|j| j["metrics"][0][key] = json!("other")),
+                "{key} wrong"
+            );
+            assert!(
+                fails(&|j| {
+                    j["metrics"][0].as_object_mut().unwrap().remove(key);
+                }),
+                "{key} missing"
+            );
+        }
+        // The Check text prints the reported collars, never a literal.
+        let out = evaluate(&good, "a-model").unwrap();
+        let alt = check(&out, ALTERNATIVES_CHECK).detail.clone().unwrap();
+        assert!(alt.contains("at the 5 s collar"), "{alt}");
+        assert!(
+            alt.contains("collar 0 s") && alt.contains("collar 1 s"),
+            "{alt}"
+        );
+        assert_eq!(COLLAR_S, 5.0);
+        assert_eq!(INFORMATIONAL_COLLARS_S, [0.0, 1.0]);
+    }
+
+    #[test]
     fn m10_evaluate_counts_each_hypothesis_word_exactly_once() {
         let good = sample("a-model");
         let fails = |f: &dyn Fn(&mut Value)| {
@@ -1176,6 +1326,8 @@ mod tests {
             j["meetings"][0]["per_segment_score"] = wer_counts(32.0, 11, 11, 10, 100);
         }));
         for key in [
+            "tcorc_collar_0",
+            "tcorc_collar_1",
             "per_segment_earlier_tie",
             "ties_to_later_start",
             "any_overlap",

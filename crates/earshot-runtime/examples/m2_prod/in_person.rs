@@ -34,13 +34,15 @@
 //!
 //! Scoring:
 //!
-//! - `asr.wer_ami_sdm` (%, the gated value): meeteval's time-constrained ORC-WER (tcORC-WER),
-//!   the owner's choice of 2026-11-29, made after the per-segment readings below had been
-//!   measured. It is an exact port ([`tcorc`], whose docs cite meeteval's files) with meeteval's
+//! - `asr.wer_ami_sdm` (%, the gated value): meeteval's time-constrained ORC-WER (tcORC-WER).
+//!   Both the metric (the owner, 2026-11-29) and its 5 s collar (the coordinator under the
+//!   owner's delegation, 2026-11-29) were chosen after measuring: the metric after the
+//!   per-segment readings below, the collar beside the readings at 0 s and 1 s, which stay
+//!   reported (`tcorc_collar_0`, `tcorc_collar_1`). It is an exact port ([`tcorc`], whose docs cite meeteval's files) with meeteval's
 //!   defaults: reference word times estimated from each segment's span (`character_based`),
 //!   hypothesis word times as points (`character_based_points`), both sides sorted by segment
 //!   start, and a collar of [`tcorc::COLLAR_S`] on the hypothesis (meeteval has no default
-//!   collar; 5 s is its README's). The reference is every speaker's oracle segments with the
+//!   collar; the constant's docs give the sources for 5 s). The reference is every speaker's oracle segments with the
 //!   spans, words and UEM clipping of `asr.wer_ami_ihm` and `ami_sdm` (`refs`; a speaker's
 //!   words in a segment are those starting in `[segment start, segment end)`), its text
 //!   through the Whisper normaliser segment by segment; the speakers' words outside every
@@ -375,12 +377,10 @@ fn normalised_tokens(text: &str) -> Vec<String> {
 }
 
 /// The hypothesis as tcORC-WER segments (module docs, "Scoring"): the stored words in order,
-/// each its own segment with its own span, except that a word whose normalised text depends
-/// on the words before it (the normaliser joins them, as it does spoken numbers) joins their
-/// segment. A boundary falls between two words exactly when normalising the group so far plus
-/// the next word gives the group's tokens followed by the word's own; a joined segment spans
-/// from its earliest start to its latest end. A word the normaliser removes (a filler) leaves
-/// a segment with no tokens, which tcORC-WER drops.
+/// each its own segment with its own span, except runs the Whisper normaliser treats as one
+/// (spoken numbers such as "two point five" or "one hundred and five"), which form one segment
+/// spanning from their earliest start to their latest end ([`hypothesis_groups`]). A word the
+/// normaliser removes (a filler) leaves a segment with no tokens, which tcORC-WER drops.
 pub fn hypothesis_segments(words: &[Word]) -> Vec<tcorc::Segment> {
     hypothesis_groups(words)
         .iter()
@@ -399,21 +399,39 @@ pub fn hypothesis_segments(words: &[Word]) -> Vec<tcorc::Segment> {
         .collect()
 }
 
-/// The words of each hypothesis segment (the grouping rule of [`hypothesis_segments`]).
+/// How many following words the grouping looks ahead (a judgement: the longest spoken-number
+/// joins in the test cases need two).
+pub const JOIN_WINDOW: usize = 4;
+
+/// The words of each hypothesis segment: a group grows by the next `k` words (`k` from 1 to
+/// [`JOIN_WINDOW`], smallest first) whenever normalising the group together with them gives
+/// other tokens than the group's tokens followed by theirs (normalised together); it closes
+/// when no `k` does. So a run the normaliser joins within `JOIN_WINDOW` words of the group's
+/// end is never split, and every boundary is one where, looking that far ahead, normalising
+/// apart equals normalising together. A join that needs more than `JOIN_WINDOW` words of
+/// look-ahead is not seen.
 fn hypothesis_groups(words: &[Word]) -> Vec<Vec<&Word>> {
     let mut groups: Vec<Vec<&Word>> = Vec::new();
-    for w in words {
-        if let Some(g) = groups.last_mut() {
-            let mut together = g.clone();
-            together.push(w);
-            let mut apart = normalised_tokens(&group_text(g));
-            apart.extend(normalised_tokens(&w.text));
-            if normalised_tokens(&group_text(&together)) != apart {
-                g.push(w);
-                continue;
+    let mut i = 0;
+    while i < words.len() {
+        let mut group = vec![&words[i]];
+        i += 1;
+        'grow: loop {
+            for k in 1..=JOIN_WINDOW.min(words.len() - i) {
+                let next: Vec<&Word> = words[i..i + k].iter().collect();
+                let mut together = group.clone();
+                together.extend(&next);
+                let mut apart = normalised_tokens(&group_text(&group));
+                apart.extend(normalised_tokens(&group_text(&next)));
+                if normalised_tokens(&group_text(&together)) != apart {
+                    group = together;
+                    i += k;
+                    continue 'grow;
+                }
             }
+            break;
         }
-        groups.push(vec![w]);
+        groups.push(group);
     }
     groups
 }
@@ -445,15 +463,16 @@ pub fn reference_segments(speakers: &[&refs::AmiHeadset]) -> Vec<tcorc::Segment>
         .collect()
 }
 
-/// The gated tcORC-WER of one meeting (module docs): the reference segments against the
-/// hypothesis as one stream with [`tcorc::COLLAR_S`], plus the speakers' words outside every
-/// segment as deletions (`outside`).
+/// tcORC-WER of one meeting (module docs) with `collar` seconds: the reference segments
+/// against the hypothesis as one stream, plus the speakers' words outside every segment as
+/// deletions (`outside`). The gated reading uses [`tcorc::COLLAR_S`].
 fn tcorc_meeting(
     speakers: &[&refs::AmiHeadset],
     hypothesis: &[tcorc::Segment],
     outside: WerCounts,
+    collar: f64,
 ) -> WerCounts {
-    let mut c = tcorc::tcorc_counts(&reference_segments(speakers), hypothesis, tcorc::COLLAR_S);
+    let mut c = tcorc::tcorc_counts(&reference_segments(speakers), hypothesis, collar);
     c += outside;
     c
 }
@@ -461,8 +480,10 @@ fn tcorc_meeting(
 /// One meeting scored (module docs, "Scoring").
 #[derive(Default)]
 struct MeetingScore {
-    /// The gated reading: tcORC-WER ([`tcorc_meeting`]).
+    /// The gated reading: tcORC-WER ([`tcorc_meeting`]) at [`tcorc::COLLAR_S`].
     tcorc: WerCounts,
+    /// Not chosen: tcORC-WER at each of [`tcorc::INFORMATIONAL_COLLARS_S`].
+    tcorc_other_collars: [WerCounts; 2],
     /// The hypothesis segments tcORC-WER scored ([`hypothesis_segments`]).
     hypothesis_segments: usize,
     /// Of them, segments of two or more words the normaliser joined.
@@ -527,7 +548,9 @@ fn score_meeting(speakers: &[&refs::AmiHeadset], words: &[Word]) -> MeetingScore
         .filter(|g| g.len() > 1)
         .count();
     out.hypothesis_tokens = hyp.iter().map(|s| s.words.len()).sum();
-    out.tcorc = tcorc_meeting(speakers, &hyp, gated.outside);
+    out.tcorc = tcorc_meeting(speakers, &hyp, gated.outside, tcorc::COLLAR_S);
+    out.tcorc_other_collars = tcorc::INFORMATIONAL_COLLARS_S
+        .map(|collar| tcorc_meeting(speakers, &hyp, gated.outside, collar));
     for h in speakers {
         let every: Vec<String> = h
             .plan
@@ -864,6 +887,7 @@ pub fn run(
     let set = refs::load_ami_sdm(fixtures, &refs::AMI_MEETINGS).unwrap_or_else(|e| fail(e));
     let mut score = Score::default();
     let mut tcorc_total = WerCounts::default();
+    let mut tcorc_other_collars = [WerCounts::default(); 2];
     let (mut hyp_segments, mut joined_segments, mut hyp_tokens) = (0usize, 0usize, 0usize);
     let mut every_placement = WerCounts::default();
     let mut unsegmented_unscored = WerCounts::default();
@@ -901,6 +925,9 @@ pub fn run(
         score.items += s.score.items;
         score.audio_s += s.score.audio_s;
         tcorc_total += s.tcorc;
+        for (t, c) in tcorc_other_collars.iter_mut().zip(s.tcorc_other_collars) {
+            *t += c;
+        }
         hyp_segments += s.hypothesis_segments;
         joined_segments += s.joined_segments;
         hyp_tokens += s.hypothesis_tokens;
@@ -976,7 +1003,7 @@ pub fn run(
         * tcorc_total
             .wer()
             .unwrap_or_else(|| fail("no reference words scored"));
-    json!({
+    let mut report = json!({
         "mode": "in_person",
         "selected_backend": backend_name(backend),
         "model": {
@@ -995,7 +1022,6 @@ pub fn run(
         "metrics": [{
             "id": WER_ID,
             "value": tcorc_value,
-            "collar_s": tcorc::COLLAR_S,
             "unit": "%",
             "backend": name,
             "model": model,
@@ -1013,6 +1039,8 @@ pub fn run(
             "tie_decided_words": tie_decided,
             "alternatives": {
                 "note": "informational readings the owner did not choose, never the gated value",
+                "tcorc_collar_0": counts_json(tcorc_other_collars[0]),
+                "tcorc_collar_1": counts_json(tcorc_other_collars[1]),
                 "per_segment_earlier_tie": counts_json(per_segment),
                 "every_placement_unsegmented_unscored": counts_json(every_placement),
                 "every_placement": counts_json(with_insertions(every_placement, unsegmented_ins)),
@@ -1035,7 +1063,18 @@ pub fn run(
             "lines_without_speaker": without_speaker,
             "collar_per_side_s": AMI_COLLAR_PER_SIDE_S,
         }],
-    })
+    });
+    // Every fixed scoring parameter, reported for `accept m10` to pin (outside `json!`, whose
+    // recursion limit the report above already nears).
+    let metric = &mut report["metrics"][0];
+    metric["collar_s"] = json!(tcorc::COLLAR_S);
+    metric["informational_collars_s"] = json!(tcorc::INFORMATIONAL_COLLARS_S);
+    metric["meeteval"] = json!(tcorc::MEETEVAL_VERSION);
+    metric["reference_word_timing"] = json!(tcorc::REFERENCE_WORD_TIMING);
+    metric["hypothesis_word_timing"] = json!(tcorc::HYPOTHESIS_WORD_TIMING);
+    metric["reference_sort"] = json!(tcorc::SORT);
+    metric["hypothesis_sort"] = json!(tcorc::SORT);
+    report
 }
 
 fn der_json(r: &DerResult) -> Value {
@@ -1495,6 +1534,43 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn m2_prod_in_person_hypothesis_segments_look_ahead_for_joins_the_next_word_alone_misses() {
+        let tokens = |texts: &[&str]| {
+            let words: Vec<Word> = texts
+                .iter()
+                .enumerate()
+                .map(|(i, t)| timed(t, 1_000 + 300 * i as u64, 1_200 + 300 * i as u64))
+                .collect();
+            hypothesis_segments(&words)
+                .into_iter()
+                .map(|s| (s.start, s.end, s.words))
+                .collect::<Vec<_>>()
+        };
+        // As the reference side normalises them within one segment.
+        assert_eq!(normalised_tokens("two point five"), ["2.5"]);
+        assert_eq!(normalised_tokens("one hundred and five"), ["105"]);
+        // "point" alone does not join "two", but "point five" does.
+        assert_eq!(
+            tokens(&["red", "two", "point", "five", "green"]),
+            [
+                (1.0, 1.2, vec!["red".to_owned()]),
+                (1.3, 2.1, vec!["2.5".to_owned()]),
+                (2.2, 2.4, vec!["green".to_owned()]),
+            ]
+        );
+        // "and" alone does not join "one hundred", but "and five" does.
+        assert_eq!(
+            tokens(&["one", "hundred", "and", "five", "red"]),
+            [
+                (1.0, 2.1, vec!["105".to_owned()]),
+                (2.2, 2.4, vec!["red".to_owned()]),
+            ]
+        );
+        // Words the normaliser keeps apart stay apart.
+        assert_eq!(tokens(&["red", "and", "green"]).len(), 3);
     }
 
     #[test]

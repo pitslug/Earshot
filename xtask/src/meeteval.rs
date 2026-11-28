@@ -17,8 +17,10 @@
 //!    the wheels-only rule, for this tool only.
 //! 4. `xtask/python/meeteval_cases.py` (run with `python -I`) writes the expected counts.
 //!
-//! pip runs with [`crate::qnn_convert::PIP_ENV`] (no version check, no prompt) and reaches only
-//! PyPI.
+//! Every pip call is `python -I -m pip install --isolated --disable-pip-version-check
+//! --no-input --index-url https://pypi.org/simple ...` ([`crate::qnn_convert::pip_install_prefix`],
+//! shared with `qnn-convert`), run from inside the venv folder, so PyPI is the only index and no
+//! pip configuration, environment variable or current-folder module can change what is fetched.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -27,7 +29,9 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::proc::run_with_timeout;
-use crate::qnn_convert::{PIP_ENV, PYTHON, needs_install, pip_args, python_matches, venv_python};
+use crate::qnn_convert::{
+    PIP_ENV, PYTHON, needs_install, pip_args, pip_install_prefix, python_matches, venv_python,
+};
 
 /// Deadline for creating the virtual environment.
 const VENV_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -66,21 +70,59 @@ pub fn venv_dir(root: &Path) -> PathBuf {
 /// unpinned build requirements), no dependencies, and the archive only for meeteval.
 #[must_use]
 pub fn source_pip_args(requirements: &Path) -> Vec<String> {
-    [
-        "-m",
-        "pip",
-        "install",
-        "--require-hashes",
-        "--no-deps",
-        "--no-build-isolation",
-        "--no-binary",
-        "meeteval",
-        "-r",
-    ]
-    .iter()
-    .map(|s| (*s).to_owned())
-    .chain(std::iter::once(requirements.display().to_string()))
-    .collect()
+    pip_install_prefix()
+        .into_iter()
+        .chain(
+            [
+                "--require-hashes",
+                "--no-deps",
+                "--no-build-isolation",
+                "--no-binary",
+                "meeteval",
+                "-r",
+            ]
+            .iter()
+            .map(|s| (*s).to_owned()),
+        )
+        .chain(std::iter::once(requirements.display().to_string()))
+        .collect()
+}
+
+/// The command installing the hash-pinned wheels into the venv (`venv`, its interpreter
+/// `python`), run from inside the venv folder.
+#[must_use]
+pub fn wheels_command(python: &Path, venv: &Path, requirements: &Path) -> Command {
+    let mut cmd = Command::new(python);
+    cmd.args(pip_args(requirements))
+        .envs(PIP_ENV)
+        .current_dir(venv);
+    cmd
+}
+
+/// The command building meeteval from its pinned source archive, run from inside the venv
+/// folder; the only command that sets [`MSVC_BUILD_ENV`].
+#[must_use]
+pub fn source_command(python: &Path, venv: &Path, requirements: &Path) -> Command {
+    let mut cmd = Command::new(python);
+    cmd.args(source_pip_args(requirements))
+        .envs(PIP_ENV)
+        .envs(MSVC_BUILD_ENV)
+        .current_dir(venv);
+    cmd
+}
+
+/// The command running the cases: the venv's interpreter in isolated mode (`-I`) on
+/// [`SCRIPT`], from the repo root.
+#[must_use]
+pub fn cases_command(python: &Path, root: &Path) -> Command {
+    let mut cmd = Command::new(python);
+    cmd.arg("-I")
+        .arg(root.join(SCRIPT))
+        .arg(root.join(INPUTS))
+        .arg(root.join(EXPECTED))
+        .current_dir(root)
+        .envs(PIP_ENV);
+    cmd
 }
 
 fn run_step(cmd: &mut Command, what: &str, timeout: Duration) -> Result<()> {
@@ -136,15 +178,12 @@ pub fn ensure_venv(root: &Path) -> Result<PathBuf> {
     if needs_install(std::fs::read_to_string(&marker).ok().as_deref(), &wanted) {
         let _ = std::fs::remove_file(&marker);
         run_step(
-            Command::new(&python).args(pip_args(&build)).envs(PIP_ENV),
+            &mut wheels_command(&python, &venv, &build),
             "pip install (hash-pinned wheels)",
             PIP_TIMEOUT,
         )?;
         run_step(
-            Command::new(&python)
-                .args(source_pip_args(&source))
-                .envs(PIP_ENV)
-                .envs(MSVC_BUILD_ENV),
+            &mut source_command(&python, &venv, &source),
             "pip install meeteval (hash-pinned source archive)",
             PIP_TIMEOUT,
         )?;
@@ -161,13 +200,7 @@ pub fn ensure_venv(root: &Path) -> Result<PathBuf> {
 pub fn run(root: &Path) -> Result<()> {
     let python = ensure_venv(root)?;
     run_step(
-        Command::new(&python)
-            .arg("-I")
-            .arg(root.join(SCRIPT))
-            .arg(root.join(INPUTS))
-            .arg(root.join(EXPECTED))
-            .current_dir(root)
-            .envs(PIP_ENV),
+        &mut cases_command(&python, root),
         "meeteval_cases.py",
         RUN_TIMEOUT,
     )?;
@@ -178,6 +211,36 @@ pub fn run(root: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn envs(cmd: &Command) -> Vec<(String, Option<String>)> {
+        cmd.get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn meeteval_cl_is_set_only_on_the_source_build_and_the_cases_run_isolated() {
+        let (python, venv, req) = (Path::new("py.exe"), Path::new("venv"), Path::new("r.txt"));
+        let has_cl = |cmd: &Command| envs(cmd).iter().any(|(k, _)| k.eq_ignore_ascii_case("CL"));
+        let source = source_command(python, venv, req);
+        assert!(envs(&source).contains(&("CL".to_owned(), Some("/std:c++20".to_owned()))));
+        assert!(!has_cl(&wheels_command(python, venv, req)));
+        let cases = cases_command(python, Path::new("root"));
+        assert!(!has_cl(&cases));
+        // The case script runs in isolated mode, first argument.
+        assert_eq!(cases.get_args().next().unwrap(), "-I");
+        // Both pip calls run from inside the venv folder.
+        assert_eq!(source.get_current_dir(), Some(venv));
+        assert_eq!(
+            wheels_command(python, venv, req).get_current_dir(),
+            Some(venv)
+        );
+    }
 
     fn requirement_lines(text: &str) -> Vec<&str> {
         text.lines()
@@ -226,11 +289,14 @@ mod tests {
         }
         let at = source.iter().position(|a| a == "--no-binary").unwrap();
         assert_eq!(source[at + 1], "meeteval");
-        assert!(
-            !source
-                .iter()
-                .any(|a| a == "--index-url" || a == "--extra-index-url")
-        );
+        // Isolated Python and pip, PyPI as the only index, on both installs.
+        for args in [&wheels, &source] {
+            assert_eq!(args[..4], ["-I", "-m", "pip", "install"]);
+            assert!(args.iter().any(|a| a == "--isolated"));
+            let at = args.iter().position(|a| a == "--index-url").unwrap();
+            assert_eq!(args[at + 1], crate::qnn_convert::PYPI_INDEX);
+            assert!(!args.iter().any(|a| a == "--extra-index-url" || a == "-i"));
+        }
         assert_eq!(
             venv_dir(Path::new("r")),
             Path::new("r").join("target").join("meeteval").join("venv")
