@@ -91,6 +91,23 @@ These need the phone and a build that can start a recording (T10.4). None has ru
 - **No permission:** neither read needs one; the manifest is unchanged.
 - **Release builds:** R8 keeps `DeviceReadings`'s class name, `nativeInit`, `thermalStatus` and `plugged`; `cargo xtask android build` reads `lib/arm64-v8a/libearshot_android_lib.so` out of the APK it just built and fails unless it exports every `pub extern "system" fn Java_*` of the Android adapter crates (`xtask::android::JNI_SOURCES`, checked with the NDK's `llvm-readelf --dyn-symbols`).
 
+## Vault documents (T10.5bb)
+
+- **Path:** the Obsidian vault on the phone is a folder the person grants with the system folder picker (T10.5bc). `earshot-vault-android`'s `SafVaultFs` writes notes there through `Documents`; the real one is `TreeDocuments` over `android::JniCalls`, whose every call is one static function of the Kotlin `SafDocuments` object (`gen/android/app/src/main/java/io/github/pitslug/earshot/SafDocuments.kt`): one `DocumentsContract` or `ContentResolver` call each, rows back as plain string arrays. Every rule (what a row means, looking for a created document's row in the folder's listing and deleting it when it cannot be read back, putting a rename back under its new id, null or 0 times as no time, a delete succeeding when the listing no longer holds the document) is Rust, in `provider.rs`, tested on the host. Absence is read from a folder's listing, never from an exception: through a tree URI `ExternalStorageProvider` probably raises `IllegalArgumentException` for a missing document, not `FileNotFoundException`.
+- **Init:** Rust needs the Java VM, the `SafDocuments` class and the application context, from `SafDocuments.nativeInit(context)`, which answers whether Rust is ready. Its caller is the vault plugin's `load` (T10.5bc); until then nothing calls it and every call answers "not ready".
+- **Threads:** every call is a blocking binder call into the provider, so an export never runs on Android's main thread. A call attaches its thread to the Java VM for its own duration; a caller running a whole export holds one `android::Attachment` (`android::attach`) instead.
+- **Errors:** a Java exception is cleared and only its class is read (`EXCEPTION_KINDS`: `FileNotFoundException` -> not found, `SecurityException` -> permission denied, `UnsupportedOperationException` -> unsupported, `IllegalArgumentException` -> invalid input, `OutOfMemoryError` -> out of memory, any other `IOException` or anything else -> other). Messages, which can hold a note's name, are never read.
+- **Permissions:** none. A SAF grant is per tree URI, taken by the picker (T10.5bc). Still no `INTERNET` in release builds.
+- **Release builds:** R8 keeps `SafDocuments` and its static functions (`proguard-rules.pro`); `llvm-readelf --dyn-symbols` on `libearshot_android_lib.so` lists `Java_io_github_pitslug_earshot_SafDocuments_nativeInit`.
+
+### Phone checks for the vault
+
+None has run yet; they need T10.5bc's folder setting and T10.5's export.
+
+1. **Hidden names.** Confirm the provider lists dot-prefixed documents in a child query: the export's temps and aside copies are named `.<note>.<pid>-<n>.earshot-tmp` / `.earshot-old`, and a name check that cannot see them would miss them. Export one meeting twice (the second is a replace); both must succeed, and a file manager showing hidden files must find no `.earshot-tmp` or `.earshot-old` file left in the folder.
+2. **No time.** Confirm the chosen folder's provider gives `COLUMN_LAST_MODIFIED` for a new file; a provider that gives none is refused as a vault (no folder clock).
+3. **What a missing document raises.** In a throwaway debug build, on a document of the chosen tree: delete it, delete the same id again, then query the deleted id, catching each exception and logging only `e.javaClass.name` (never the message, which can hold the name). Record the classes here. Whatever they are, the export must still work, because absence comes from the folder's listing.
+
 ## Not covered
 
 - The store, the network crate and the runtime were not built for Android. T10.1's scope is the core and the two recogniser engines; T10.4d added llama.cpp's build only (not run on the phone, not in the APK).

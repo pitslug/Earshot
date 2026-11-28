@@ -31,6 +31,10 @@ extern crate earshot_device_android;
 pub mod recorder;
 /// Starting and stopping recordings through that plugin (T10.3).
 pub mod recording;
+/// The Obsidian vault over the Storage Access Framework (T10.5b). Named here so the crate, and
+/// with it the JNI native init `SafDocuments.nativeInit`, is linked into this library before
+/// the vault plugin (T10.5bc) uses it.
+pub use earshot_vault_android as vault;
 
 /// An IPC failure as the phone's UI sees it: the shape of the desktop's `IpcError` (`kind`,
 /// `message`, `retryable`), so the shared UI reads it the same way. Its messages are coarse

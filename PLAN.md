@@ -3022,11 +3022,11 @@ Held from the review, with the reason (not done in this batch):
   - deps: T10.5a, T10.2b2
   - do: split from T10.5b (too large for one task). The SAF `VaultFs` over a `Documents` trait (one DocumentsContract or ContentResolver call per method, no JNI) in a new adapter crate `earshot-vault-android`, with a fake provider that behaves like Android's `FileSystemProvider` (a taken name lands at `name (n)`, names compared ignoring case, a rename gives a new id). DocumentsContract renames and creates rename on a clash instead of failing, so each export invariant SAF cannot keep (no-replace rename, atomic replace, the folder clock, `write_new`/`probe` answering AlreadyExists only when nothing was created) is named in the crate docs and handled, never assumed. No new permission.
   - accept: `cargo test -p earshot-vault-android`; `cargo test -p earshot-store export`
-- [~] T10.5bb SAF provider over JNI
+- [x] T10.5bb SAF provider over JNI
   - deps: T10.5ba, T10.3
   - do: the real `Documents`: a Kotlin `SafDocuments` object of static DocumentsContract calls and a native init that hands Rust the application context; `src/android.rs` the crate's only `unsafe` file (`jni` at T10.3's pin), Java exceptions mapped to fixed-word io errors; the keep rule and the JNI names pinned in `android_pins`; the crate a dependency of earshot-android.
   - accept: `cargo ndk -t arm64-v8a -P 26 clippy -p earshot-vault-android -- -D warnings`; `cargo test -p earshot-android`; `cargo xtask android build` produces an APK
-- [ ] T10.5bc Vault folder setting and share sheet
+- [~] T10.5bc Vault folder setting and share sheet
   - deps: T10.5bb
   - do: a Kotlin `VaultPlugin`: the system folder picker (ACTION_OPEN_DOCUMENT_TREE plus takePersistableUriPermission) and an ACTION_SEND text/markdown share for one note; the tree URI and its display name in a device-local record through `earshot_runtime::local`; phone commands to read, choose and clear it (joining `PHONE_COMMANDS` and `generate_handler!` together) and a small "Obsidian vault" part in the phone's Settings. No new permission; release manifest still without INTERNET.
   - accept: `cargo test -p earshot-android`; `cmd /c pnpm -r test`; `cargo xtask android build` produces an APK

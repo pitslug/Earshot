@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime};
 
 use earshot_store::{VaultEntry, VaultFs, VaultStat};
 
-use crate::documents::{Doc, Documents};
+use crate::documents::{Doc, Documents, is_left_behind, left_behind};
 
 /// The suffix of the name an old note is renamed aside to during [`VaultFs::replace`]
 /// (`.<note>.<pid>-<n>.earshot-old`): not the export's temp suffix, so the temp sweep never
@@ -53,8 +53,12 @@ fn not_found() -> io::Error {
     error(io::ErrorKind::NotFound, NO_DOCUMENT)
 }
 
-/// A provider's error with its text replaced by fixed words (its kind kept).
+/// A provider's error with its text replaced by fixed words (its kind kept, and whether it
+/// may have left something behind).
 fn fixed(e: io::Error) -> io::Error {
+    if is_left_behind(&e) {
+        return left_behind();
+    }
     error(e.kind(), PROVIDER)
 }
 
@@ -164,8 +168,8 @@ impl<D: Documents> SafVaultFs<D> {
         self.docs.rename(doc, name).map_err(fixed)
     }
 
-    fn p_delete(&self, doc: &str) -> io::Result<()> {
-        self.docs.delete(doc).map_err(fixed)
+    fn p_delete(&self, dir: &str, doc: &str) -> io::Result<()> {
+        self.docs.delete(dir, doc).map_err(fixed)
     }
 
     fn p_read(&self, doc: &str, max: Option<u64>) -> io::Result<Vec<u8>> {
@@ -265,6 +269,8 @@ impl<D: Documents> SafVaultFs<D> {
         }
         let doc = match self.p_create(&dir.id, name, folder) {
             Ok(d) => d,
+            // Something may have been made: never `AlreadyExists`.
+            Err(e) if is_left_behind(&e) => return Err(e),
             // An error means nothing was created (`Documents` contract); a provider that
             // refuses a taken name says so with an error.
             Err(e) => return Err(if self.taken(dir, name)? { exists() } else { e }),
@@ -273,7 +279,7 @@ impl<D: Documents> SafVaultFs<D> {
             return Ok(doc);
         }
         // Made at another name: ours, so removed before answering.
-        if self.p_delete(&doc.id).is_err() {
+        if self.p_delete(&dir.id, &doc.id).is_err() {
             return Err(io::Error::other(NOT_REMOVED));
         }
         Err(self.not_landed(dir, name))
@@ -282,14 +288,14 @@ impl<D: Documents> SafVaultFs<D> {
     /// Renames the export's own `doc` back to `name` after a rename that did not land; if it
     /// cannot go back exactly it is deleted (it is the export's own temp, never a note). If
     /// that delete fails too, the copy stays at the name it landed at (crate docs).
-    fn put_back(&self, doc: &Doc, name: &str) {
+    fn put_back(&self, dir: &Doc, doc: &Doc, name: &str) {
         match self.p_rename(&doc.id, name) {
             Ok(d) if d.name == name => {}
             Ok(d) => {
-                let _ = self.p_delete(&d.id);
+                let _ = self.p_delete(&dir.id, &d.id);
             }
             Err(_) => {
-                let _ = self.p_delete(&doc.id);
+                let _ = self.p_delete(&dir.id, &doc.id);
             }
         }
     }
@@ -411,7 +417,7 @@ impl<D: Documents> VaultFs for SafVaultFs<D> {
         let (dir, name) = self.parent_and_name(path)?;
         let doc = self.create_new(&dir, name, false)?;
         if let Err(e) = self.p_write(&doc.id, content) {
-            let _ = self.p_delete(&doc.id);
+            let _ = self.p_delete(&dir.id, &doc.id);
             return Err(e);
         }
         Ok(())
@@ -421,7 +427,7 @@ impl<D: Documents> VaultFs for SafVaultFs<D> {
         let (dir, name) = self.parent_and_name(path)?;
         let doc = self.create_new(&dir, name, false)?;
         // Removed whatever happens next (a probe left behind is named like a temp: swept).
-        let _ = self.p_delete(&doc.id);
+        let _ = self.p_delete(&dir.id, &doc.id);
         time_of(doc.modified_ms).ok_or_else(|| error(io::ErrorKind::Unsupported, NO_TIME))
     }
 
@@ -436,9 +442,11 @@ impl<D: Documents> VaultFs for SafVaultFs<D> {
         match self.p_rename(&doc.id, to_name) {
             Ok(d) if d.name == to_name => Ok(()),
             Ok(d) => {
-                self.put_back(&d, from_name);
+                self.put_back(&dir, &d, from_name);
                 Err(self.not_landed(&dir, to_name))
             }
+            // Something may have moved: never `AlreadyExists`.
+            Err(e) if is_left_behind(&e) => Err(e),
             // An error means nothing moved (`Documents` contract).
             Err(e) => Err(if self.taken(&dir, to_name)? {
                 exists()
@@ -464,14 +472,18 @@ impl<D: Documents> VaultFs for SafVaultFs<D> {
             Ok(d) if d.name == to_name => {
                 // A copy a failed delete leaves keeps its aside name: hidden, never swept by
                 // the temp sweep, deleted by the next export's `recover_note`.
-                let _ = self.p_delete(&aside.id);
+                let _ = self.p_delete(&dir.id, &aside.id);
                 Ok(())
             }
             Ok(d) => {
-                self.put_back(&d, from_name);
+                self.put_back(&dir, &d, from_name);
                 self.restore(&aside, to_name);
                 Err(self.not_landed(&dir, to_name))
             }
+            // The new note may sit at the name: the old one stays aside (hidden), where the
+            // next export's `recover_note` deletes it beside this meeting's note or puts it
+            // back when the name is free. Never `AlreadyExists`.
+            Err(e) if is_left_behind(&e) => Err(e),
             Err(e) => {
                 let taken = self.taken(&dir, to_name).unwrap_or(false);
                 self.restore(&aside, to_name);
@@ -481,7 +493,12 @@ impl<D: Documents> VaultFs for SafVaultFs<D> {
     }
 
     fn remove(&self, path: &Path) -> io::Result<()> {
-        self.p_delete(&self.file(path)?.id)
+        let (dir, name) = self.parent_and_name(path)?;
+        let doc = self.child(&dir, name)?;
+        if doc.is_dir {
+            return Err(io::Error::other(IS_A_FOLDER));
+        }
+        self.p_delete(&dir.id, &doc.id)
     }
 
     /// The old note of a replace that did not finish sits at its aside name
@@ -528,7 +545,7 @@ impl<D: Documents> VaultFs for SafVaultFs<D> {
             .collect();
         if note_here {
             for a in asides {
-                let _ = self.p_delete(&a.id);
+                let _ = self.p_delete(&dir.id, &a.id);
             }
             return Ok(());
         }
@@ -556,7 +573,7 @@ impl<D: Documents> VaultFs for SafVaultFs<D> {
         }
         if clearly_newest {
             for a in asides.iter().filter(|d| d.id != pick.id) {
-                let _ = self.p_delete(&a.id);
+                let _ = self.p_delete(&dir.id, &a.id);
             }
         }
         Ok(())

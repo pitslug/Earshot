@@ -82,6 +82,12 @@ pub(crate) struct FakeDocs {
     pub(crate) fail_write: Cell<bool>,
     /// Whether deletes fail.
     pub(crate) fail_delete: Cell<bool>,
+    /// A create makes its document, then answers `left_behind` (its follow-up failed and the
+    /// document could not be removed).
+    pub(crate) leave_on_create: Cell<bool>,
+    /// The rename with this count (`calls("rename")`, this one included) moves its document,
+    /// then answers `left_behind`.
+    pub(crate) leave_on_rename: Cell<Option<usize>>,
 }
 
 /// An error that names a document, as a provider's exception text does.
@@ -136,6 +142,8 @@ impl FakeDocs {
             times: Cell::new(true),
             fail_write: Cell::new(false),
             fail_delete: Cell::new(false),
+            leave_on_create: Cell::new(false),
+            leave_on_rename: Cell::new(None),
         }
     }
 
@@ -412,6 +420,9 @@ impl Documents for FakeDocs {
         }
         let t = self.tick();
         let id = self.insert(dir, &landed, folder, &[], t);
+        if self.leave_on_create.get() {
+            return Err(crate::documents::left_behind());
+        }
         self.row(&id)
     }
 
@@ -459,11 +470,21 @@ impl Documents for FakeDocs {
         }
         entries.insert(id.clone(), entry);
         drop(entries);
+        if self.leave_on_rename.get() == Some(self.calls("rename")) {
+            return Err(crate::documents::left_behind());
+        }
         self.row(&id)
     }
 
-    fn delete(&self, doc: &str) -> io::Result<()> {
+    fn delete(&self, dir: &str, doc: &str) -> io::Result<()> {
         self.count("delete");
+        if let Some(e) = self.entries.borrow().get(doc) {
+            assert_eq!(
+                e.parent.as_deref(),
+                Some(dir),
+                "a delete names the folder that holds the document"
+            );
+        }
         let name = self.name_of(doc);
         if self.fail_delete.get() {
             return Err(leak(io::ErrorKind::Other, &name));

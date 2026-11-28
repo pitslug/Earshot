@@ -23,7 +23,8 @@
 //!   `AlreadyExists` when the name is now taken (or the folder cannot be listed to tell) and
 //!   `InvalidInput` when it is not (the provider does not accept the name). If that delete
 //!   fails the answer is an error other than `AlreadyExists`, so the export never retries past
-//!   a file it made. A failed write deletes the document. A create the provider refuses
+//!   a file it made; so is a create the provider answers with [`left_behind`] (its follow-up
+//!   and the removal both failed). A failed write deletes the document. A create the provider refuses
 //!   created nothing (the [`Documents`] contract).
 //! - **No-replace rename** (`rename_noreplace`): the target is looked at first (taken:
 //!   `AlreadyExists`, nothing moved). Two windows are named and accepted, as the trait accepts
@@ -70,18 +71,43 @@
 //!
 //! Errors carry fixed words only, never a document name or URI (a note's name is a meeting's
 //! title): every provider error's text is replaced, keeping its kind.
+//!
+//! # On the phone (T10.5bb)
+//!
+//! [`TreeDocuments`] is the real [`Documents`]: every rule of the contract (a create whose row
+//! cannot be read back is deleted, a rename answers with the new id and name or is put back,
+//! null or 0 times are no time, a missing document deletes fine) is plain Rust over [`Calls`],
+//! the raw calls, and tested on the host. On Android, `android::tree_documents` gives the
+//! [`Calls`] over JNI: one static function of the Kotlin `SafDocuments` object each
+//! ([`bridge`]), Java exceptions mapped to kinds by class ([`EXCEPTION_KINDS`]), never by
+//! message. Rust needs the application context first, from `SafDocuments.nativeInit`, which
+//! the vault plugin's `load` calls (T10.5bc); nothing calls it before then.
+//!
+//! Every call is a blocking binder call into the provider: an export never runs on Android's
+//! main thread. Each call attaches its thread to the Java VM for its own duration; a caller
+//! that runs a whole export holds one `android::Attachment` for it instead.
 
 #![deny(unsafe_code)]
 
+pub mod bridge;
 mod documents;
+mod provider;
 mod saf;
 
-pub use documents::{Doc, Documents};
+// All `unsafe` of the crate: the exported JNI symbol of the native init.
+#[cfg(target_os = "android")]
+#[allow(unsafe_code)]
+pub mod android;
+
+pub use documents::{Doc, Documents, is_left_behind, left_behind};
+pub use provider::{Calls, EXCEPTION_KINDS, TreeDocuments, exception_kind};
 pub use saf::{ASIDE_SUFFIX, SafVaultFs};
 
 #[cfg(test)]
 mod export_tests;
 #[cfg(test)]
 mod fake;
+#[cfg(test)]
+mod provider_tests;
 #[cfg(test)]
 mod tests;

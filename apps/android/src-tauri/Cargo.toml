@@ -42,6 +42,9 @@ earshot-capture-android = { path = "../../../crates/earshot-capture-android" }
 # The phone's thermal state and power supply (T10.4e) over JNI, for the in-person policy. Its JNI
 # entry point is compiled into this cdylib on Android only; T10.4 reads it.
 earshot-device-android = { path = "../../../crates/earshot-device-android" }
+# The Obsidian vault (T10.5b): the export's VaultFs over the Storage Access Framework. Its JNI
+# native init (SafDocuments.nativeInit, T10.5bb) is compiled into this cdylib on Android only.
+earshot-vault-android = { path = "../../../crates/earshot-vault-android" }
 
 [dev-dependencies]
 # The meeting written the way the runtime writes it, shared by the views' tests (T10.2b1b); a

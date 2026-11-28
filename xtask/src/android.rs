@@ -36,9 +36,10 @@ const READELF_TIMEOUT: Duration = Duration::from_secs(120);
 /// The Rust sources (repo-relative) holding every JNI entry point the phone's library must
 /// export: each `pub extern "system" fn Java_*` in them. A new Android adapter with JNI entry
 /// points joins this list (`android_jni_sources_list_every_file_with_a_jni_entry_point`).
-pub const JNI_SOURCES: [&str; 2] = [
+pub const JNI_SOURCES: [&str; 3] = [
     "crates/earshot-capture-android/src/android.rs",
     "crates/earshot-device-android/src/android.rs",
+    "crates/earshot-vault-android/src/android.rs",
 ];
 
 /// The APK entry of the app's Rust library.
@@ -439,12 +440,12 @@ Symbol table '.dynsym' contains 7 entries:
         let mut listed = JNI_SOURCES.map(str::to_owned).to_vec();
         listed.sort();
         assert_eq!(found, listed);
-        // T10.3's two entry points and T10.4e's one.
+        // T10.3's two entry points, T10.4e's one and T10.5bb's one.
         let count: usize = JNI_SOURCES
             .iter()
             .map(|rel| jni_exports(&std::fs::read_to_string(root.join(rel)).unwrap()).len())
             .sum();
-        assert_eq!(count, 3);
+        assert_eq!(count, 4);
     }
 
     #[test]

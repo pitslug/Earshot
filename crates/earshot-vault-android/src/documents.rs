@@ -16,17 +16,50 @@
 //! # What an implementation must give
 //!
 //! - **An `Err` from [`Documents::create`] or [`Documents::rename`] means nothing was created
-//!   or moved.** A call that made the document but cannot return its row (the follow-up query
-//!   for the name failed) deletes the document it made before answering; the Android
-//!   implementation (T10.5bb) must do that, because [`crate::SafVaultFs`] cannot remove what
-//!   it never heard of.
+//!   or moved**, unless [`is_left_behind`] holds for it. A call that made the document but
+//!   cannot return its row (the follow-up query for the name failed) deletes the document it
+//!   made before answering, and a rename whose new row cannot be read is put back, because
+//!   [`crate::SafVaultFs`] cannot undo what it never heard of. When that delete or put-back
+//!   fails too, the error is [`left_behind`]: something may be made or moved, and
+//!   [`crate::SafVaultFs`] never answers `AlreadyExists` for it.
+//! - **Absence comes from a folder listing**, never from an error's kind alone: a provider
+//!   reached through a tree URI may raise `IllegalArgumentException` (`InvalidInput`) rather
+//!   than `FileNotFoundException` for a document that is gone (`ExternalStorageProvider`'s
+//!   tree checks), so [`Documents::delete`] takes the document's folder and a delete that
+//!   fails succeeds only when the folder's listing no longer holds the document.
 //! - **Error text is fixed words**, never a document name, id or URI: a note's name is a
 //!   meeting's title. [`crate::SafVaultFs`] also replaces every provider error's text with its
 //!   own words (keeping the kind), so a provider that breaks this leaks nothing through it.
-//! - Kinds where they are known: `NotFound` for a missing document, `PermissionDenied` for a
-//!   grant that is gone.
+//! - Kinds where they are known: `PermissionDenied` for a grant that is gone; `NotFound` may
+//!   or may not mean a missing document (above).
 
+use std::fmt;
 use std::io;
+
+/// The marker of an error after which a document may be left made or moved ([`left_behind`]).
+#[derive(Debug)]
+struct LeftBehind;
+
+impl fmt::Display for LeftBehind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the document provider may have left a document made or moved")
+    }
+}
+
+impl std::error::Error for LeftBehind {}
+
+/// The error of a create or rename that could not be undone after its follow-up failed: a
+/// document may be left made or moved (kind `Other`, fixed words).
+#[must_use]
+pub fn left_behind() -> io::Error {
+    io::Error::other(LeftBehind)
+}
+
+/// Whether `e` is [`left_behind`]: an `Err` after which something may be left made or moved.
+#[must_use]
+pub fn is_left_behind(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|inner| inner.is::<LeftBehind>())
+}
 
 /// A document as the provider lists it (`DocumentsContract.Document` columns).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,11 +108,12 @@ pub trait Documents {
     /// was moved.
     fn rename(&self, doc: &str, name: &str) -> io::Result<Doc>;
 
-    /// Deletes `doc` (`deleteDocument`). A document that is already gone counts as deleted.
+    /// Deletes `doc`, a document of the folder `dir` (`deleteDocument`). A document that is
+    /// already gone counts as deleted: one the folder's listing no longer holds.
     ///
     /// # Errors
     /// The provider refused.
-    fn delete(&self, doc: &str) -> io::Result<()>;
+    fn delete(&self, dir: &str, doc: &str) -> io::Result<()>;
 
     /// The content of the file `doc` (`openInputStream`), at most `max` bytes when given.
     ///
