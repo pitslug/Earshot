@@ -269,9 +269,10 @@ fn only_entry<'a>(json: &'a Value, list: &str, id: &str, model: &str) -> Result<
 }
 
 /// What the scoring rule says, at the head of the scoring Check.
-pub const SCORING_RULE: &str = "each hypothesis word counted once: a word in two or more \
-     overlapping segments in the one it overlaps most (ties to the segment that started \
-     earlier, then the earlier speaker), a word in no segment as an insertion";
+pub const SCORING_RULE: &str = "each hypothesis word counted once, membership by where the \
+     word starts: a word starting in two or more segments goes to the one it overlaps most \
+     (ties to the segment that started earlier, then the earlier speaker in load order); a \
+     word starting in no segment is an insertion, normalised as the segments are";
 
 /// The WER scoring Check (counts only, never text): the rule, then per meeting and in total
 /// the gated WER with S/D/I, the speakers' words outside every segment, hypothesis words and
@@ -284,16 +285,19 @@ fn scoring_check(json: &Value, wer: &Value) -> Result<Check> {
         let outside = &m["outside_segments"];
         parts.push(format!(
             "{name}: WER {}; outside segments {} words ({} deletions); {} hypothesis words: \
-             {} in one segment, {} in no segment (insertions); {} in two or more segments, \
-             scored once ({} segments not given them); post warnings {} ({})",
+             {} in one segment, {} in no segment ({} insertions after normalising); {} in two \
+             or more segments, scored once ({} segments not given them, {} placed by the \
+             tie-break); post warnings {} ({})",
             counts(&m["score"], &what)?,
             uint(outside, "ref_words", &what)?,
             uint(outside, "deletions", &what)?,
             uint(m, "hypothesis_words", &what)?,
             uint(m, "placed_words", &what)?,
             uint(m, "unsegmented_words", &what)?,
+            uint(m, "unsegmented_insertions", &what)?,
             uint(m, "multi_segment_words", &what)?,
             uint(m, "extra_placements", &what)?,
+            uint(m, "tie_decided_words", &what)?,
             uint(&m["post_warnings"], "count", &what)?,
             kinds(&m["post_warnings"]["kinds"], &what)?,
         ));
@@ -301,15 +305,17 @@ fn scoring_check(json: &Value, wer: &Value) -> Result<Check> {
     let outside = &wer["outside_segments"];
     parts.push(format!(
         "total: WER {}; outside segments {} words; {} hypothesis words: {} in one segment, {} \
-         in no segment (insertions); {} in two or more segments, scored once ({} segments not \
-         given them)",
+         in no segment ({} insertions after normalising); {} in two or more segments, scored \
+         once ({} segments not given them, {} placed by the tie-break)",
         counts(&wer["score"], WER_ID)?,
         uint(outside, "ref_words", WER_ID)?,
         uint(wer, "hypothesis_words", WER_ID)?,
         uint(wer, "placed_words", WER_ID)?,
         uint(wer, "unsegmented_words", WER_ID)?,
+        uint(wer, "unsegmented_insertions", WER_ID)?,
         uint(wer, "multi_segment_words", WER_ID)?,
         uint(wer, "extra_placements", WER_ID)?,
+        uint(wer, "tie_decided_words", WER_ID)?,
     ));
     Ok(Check::new(SCORING_CHECK, true, parts.join("; ")))
 }
@@ -326,10 +332,13 @@ fn alternatives_check(wer: &Value, gated: f64) -> Result<Check> {
             "informational readings not chosen, never the gated value ({gated:.2}%): every \
              word in every segment its start lies in, words in no segment unscored (T10.6c) \
              {}; every placement, words in no segment as insertions {}; each word once, words \
-             in no segment unscored {}",
+             in no segment unscored {}; ties to the segment that started later {}; membership \
+             by any overlap, words overlapping no segment as insertions {}",
             counts(&alt["every_placement_unsegmented_unscored"], &what)?,
             counts(&alt["every_placement"], &what)?,
             counts(&alt["unsegmented_unscored"], &what)?,
+            counts(&alt["ties_to_later_start"], &what)?,
+            counts(&alt["any_overlap"], &what)?,
         ),
     ))
 }
@@ -374,12 +383,14 @@ fn wer_of([s, d, i, n]: [u64; 4], what: &str) -> Result<f64> {
 }
 
 /// The per-meeting word counts whose totals must be the meetings' sums.
-const WORD_KEYS: [&str; 5] = [
+const WORD_KEYS: [&str; 7] = [
     "hypothesis_words",
     "placed_words",
     "unsegmented_words",
+    "unsegmented_insertions",
     "multi_segment_words",
     "extra_placements",
+    "tie_decided_words",
 ];
 
 /// Each hypothesis word counted exactly once: `hypothesis_words` is the words scored in one
@@ -397,14 +408,26 @@ fn check_each_word_once(v: &Value, what: &str) -> Result<()> {
     Ok(())
 }
 
+/// The readings the owner did not choose, as `m2_prod` names them.
+const ALTERNATIVE_KEYS: [&str; 5] = [
+    "every_placement_unsegmented_unscored",
+    "every_placement",
+    "unsegmented_unscored",
+    "ties_to_later_start",
+    "any_overlap",
+];
+
 /// The readings not chosen agree with the gated counts: each word once with words in no
-/// segment unscored is the gated reading less those insertions; every placement differs from
-/// its unscored form by the same insertions; every reading scores the same reference words;
-/// each WER matches its own counts.
+/// segment unscored is the gated reading less their (normalised) insertions; every placement
+/// differs from its unscored form by the same insertions; every reading, the later-start
+/// tie-break and membership by any overlap included, scores the same reference words; each
+/// WER matches its own counts.
 fn check_alternatives(wer: &Value, gated: [u64; 4]) -> Result<()> {
     let alt = &wer["alternatives"];
     let what = format!("{WER_ID} alternatives");
-    let unsegmented = uint(wer, "unsegmented_words", WER_ID)?;
+    // The insertions the words in no segment gave, through the normaliser (a filler gives
+    // none), not the raw word count.
+    let unsegmented = uint(wer, "unsegmented_insertions", WER_ID)?;
     let once = sdin(&alt["unsegmented_unscored"], &what)?;
     let every = sdin(&alt["every_placement"], &what)?;
     let every_unscored = sdin(&alt["every_placement_unsegmented_unscored"], &what)?;
@@ -421,14 +444,12 @@ fn check_alternatives(wer: &Value, gated: [u64; 4]) -> Result<()> {
              plus {unsegmented} insertions"
         );
     }
-    if every[3] != gated[3] {
-        bail!("m2_prod --in-person: {what}: every placement scores other reference words");
+    for key in ALTERNATIVE_KEYS {
+        if sdin(&alt[key], &what)?[3] != gated[3] {
+            bail!("m2_prod --in-person: {what}: {key} scores other reference words");
+        }
     }
-    for key in [
-        "unsegmented_unscored",
-        "every_placement",
-        "every_placement_unsegmented_unscored",
-    ] {
+    for key in ALTERNATIVE_KEYS {
         let c = sdin(&alt[key], &what)?;
         let own = wer_of(c, &what)?;
         if (own - num(&alt[key], "wer_percent", &what)?).abs() > RECOMPUTE_EPSILON {
@@ -587,11 +608,12 @@ pub fn evaluate(json: &Value, model: &str) -> Result<RunOutput> {
     let der = only_entry(json, "informational", DER_ID, model)?;
     let der_value = num(der, "value", DER_ID)?;
     let unsegmented = uint(wer, "unsegmented_words", WER_ID)?;
+    let insertions = uint(wer, "unsegmented_insertions", WER_ID)?;
     let mut m = Measurement::value(WER_ID, value, "%");
     m.backend = Some(BACKEND.into());
     m.detail = Some(format!(
-        "model {model}; each word scored once; {unsegmented} words in no oracle segment \
-         counted as insertions (see the {SCORING_CHECK} check)"
+        "model {model}; each word scored once; {unsegmented} words starting in no oracle \
+         segment, {insertions} insertions after normalising (see the {SCORING_CHECK} check)"
     ));
     let der_detail = format!(
         "informational, not a threshold; {DER_SOURCE}: {der_value:.2}% over {:.0} s (missed \
@@ -646,8 +668,10 @@ mod tests {
                 "hypothesis_words": 95,
                 "placed_words": 89,
                 "unsegmented_words": 6,
+                "unsegmented_insertions": 5,
                 "multi_segment_words": 4,
                 "extra_placements": 4,
+                "tie_decided_words": 3,
             })
         };
         json!({
@@ -666,12 +690,16 @@ mod tests {
                 "hypothesis_words": 190,
                 "placed_words": 178,
                 "unsegmented_words": 12,
+                "unsegmented_insertions": 10,
                 "multi_segment_words": 8,
                 "extra_placements": 8,
+                "tie_decided_words": 6,
                 "alternatives": {
                     "every_placement_unsegmented_unscored": wer_counts(27.5, 20, 20, 15, 200),
-                    "every_placement": wer_counts(33.5, 20, 20, 27, 200),
-                    "unsegmented_unscored": wer_counts(24.0, 20, 20, 8, 200),
+                    "every_placement": wer_counts(32.5, 20, 20, 25, 200),
+                    "unsegmented_unscored": wer_counts(25.0, 20, 20, 10, 200),
+                    "ties_to_later_start": wer_counts(31.0, 21, 21, 20, 200),
+                    "any_overlap": wer_counts(29.0, 20, 18, 20, 200),
                 },
             }],
             "informational": [{
@@ -821,14 +849,21 @@ mod tests {
         let scoring = check(&out, SCORING_CHECK);
         let d = scoring.detail.as_deref().unwrap();
         assert!(d.starts_with(SCORING_RULE), "{d}");
+        assert!(SCORING_RULE.contains("membership by where the word starts"));
+        assert!(SCORING_RULE.contains("started earlier, then the earlier speaker in load order"));
         for want in [
             "IS1009a: WER 30.00% (S 10, D 10, I 10, N 100)",
             "outside segments 3 words (3 deletions)",
-            "95 hypothesis words: 89 in one segment, 6 in no segment (insertions)",
-            "4 in two or more segments, scored once (4 segments not given them)",
+            "95 hypothesis words: 89 in one segment, 6 in no segment (5 insertions after \
+             normalising)",
+            "4 in two or more segments, scored once (4 segments not given them, 3 placed by \
+             the tie-break)",
             "post warnings 2 (RepetitionDropped 2)",
             "total: WER 30.00% (S 20, D 20, I 20, N 200)",
-            "190 hypothesis words: 178 in one segment, 12 in no segment (insertions)",
+            "190 hypothesis words: 178 in one segment, 12 in no segment (10 insertions after \
+             normalising)",
+            "8 in two or more segments, scored once (8 segments not given them, 6 placed by \
+             the tie-break)",
         ] {
             assert!(d.contains(want), "{want} missing from {d}");
         }
@@ -841,8 +876,11 @@ mod tests {
         );
         for want in [
             "(T10.6c) 27.50% (S 20, D 20, I 15, N 200)",
-            "as insertions 33.50%",
-            "unscored 24.00%",
+            "every placement, words in no segment as insertions 32.50%",
+            "each word once, words in no segment unscored 25.00%",
+            "ties to the segment that started later 31.00% (S 21, D 21, I 20, N 200)",
+            "membership by any overlap, words overlapping no segment as insertions 29.00% \
+             (S 20, D 18, I 20, N 200)",
         ] {
             assert!(d.contains(want), "{want} missing from {d}");
         }
@@ -859,8 +897,12 @@ mod tests {
             out.checks.clone(),
         );
         let short = serde_json::to_string(&super::super::summary(&report)).unwrap();
-        assert!(short.contains("6 in no segment (insertions)"), "{short}");
-        assert!(short.contains("33.50%"), "{short}");
+        assert!(
+            short.contains("6 in no segment (5 insertions after normalising)"),
+            "{short}"
+        );
+        assert!(short.contains("3 placed by the tie-break"), "{short}");
+        assert!(short.contains("29.00%"), "{short}");
     }
 
     #[test]
@@ -871,8 +913,10 @@ mod tests {
             "hypothesis_words",
             "placed_words",
             "unsegmented_words",
+            "unsegmented_insertions",
             "multi_segment_words",
             "extra_placements",
+            "tie_decided_words",
             "score",
             "outside_segments",
             "alternatives",
@@ -887,8 +931,10 @@ mod tests {
             "hypothesis_words",
             "placed_words",
             "unsegmented_words",
+            "unsegmented_insertions",
             "multi_segment_words",
             "extra_placements",
+            "tie_decided_words",
             "post_warnings",
             "runtime_events",
             "problems",
@@ -905,6 +951,8 @@ mod tests {
             "every_placement_unsegmented_unscored",
             "every_placement",
             "unsegmented_unscored",
+            "ties_to_later_start",
+            "any_overlap",
         ] {
             let mut j = good.clone();
             j["metrics"][0]["alternatives"]
@@ -1049,20 +1097,40 @@ mod tests {
             j["metrics"][0]["alternatives"]["unsegmented_unscored"] =
                 wer_counts(30.0, 20, 20, 20, 200);
         }));
+        // The insertions are the reported normalised count (10), not the raw words in no
+        // segment (12): claiming every raw word as an insertion breaks the agreement.
+        assert!(fails(&|j| {
+            j["metrics"][0]["unsegmented_insertions"] = json!(12);
+            j["meetings"][0]["unsegmented_insertions"] = json!(6);
+            j["meetings"][1]["unsegmented_insertions"] = json!(6);
+        }));
         // Every placement must differ from its unscored form by the same insertions.
         assert!(fails(&|j| {
-            j["metrics"][0]["alternatives"]["every_placement"] = wer_counts(32.5, 20, 20, 25, 200);
+            j["metrics"][0]["alternatives"]["every_placement"] = wer_counts(33.5, 20, 20, 27, 200);
         }));
         // Every reading scores the same reference words.
         assert!(fails(&|j| {
             j["metrics"][0]["alternatives"]["every_placement_unsegmented_unscored"] =
                 wer_counts(100.0 * 55.0 / 210.0, 20, 20, 15, 210);
             j["metrics"][0]["alternatives"]["every_placement"] =
-                wer_counts(100.0 * 67.0 / 210.0, 20, 20, 27, 210);
+                wer_counts(100.0 * 65.0 / 210.0, 20, 20, 25, 210);
         }));
-        // An alternative whose WER is not its counts'.
+        for key in ["ties_to_later_start", "any_overlap"] {
+            assert!(
+                fails(&|j| {
+                    j["metrics"][0]["alternatives"][key] =
+                        wer_counts(100.0 * 60.0 / 210.0, 20, 20, 20, 210);
+                }),
+                "{key} with another N"
+            );
+            // An alternative whose WER is not its counts'.
+            assert!(
+                fails(&|j| j["metrics"][0]["alternatives"][key]["wer_percent"] = json!(99.0)),
+                "{key} WER"
+            );
+        }
         assert!(fails(&|j| {
-            j["metrics"][0]["alternatives"]["unsegmented_unscored"]["wer_percent"] = json!(25.0);
+            j["metrics"][0]["alternatives"]["unsegmented_unscored"]["wer_percent"] = json!(24.0);
         }));
         assert!(fails(
             &|j| j["metrics"][0]["outside_segments"]["ref_words"] = json!(7)

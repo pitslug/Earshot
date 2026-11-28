@@ -38,21 +38,28 @@
 //!   segments' words (production already dropped non-speech) against the oracle segments and
 //!   references of `asr.wer_ami_ihm` and `ami_sdm` (`refs::AmiHeadset::score`, unchanged; a
 //!   speaker's reference in a segment is their words starting in `[segment start, segment end)`).
-//!   Each hypothesis word is counted exactly once. A word whose start lies in a segment of some
-//!   speaker is scored in one segment only ([`place_word`]): among the segments that hold its
-//!   start, the one its `[start, end)` overlaps most; equal overlaps go to the segment that
-//!   started earlier, then to the earlier speaker in load order (the tie-break, this harness's,
-//!   fixed before measuring). The other segments do not get it, so their speakers' words count
-//!   as deletions as normal. A word whose start lies in no segment of any speaker is an
-//!   insertion. The speakers' words outside every segment are deletions in their own bucket.
-//!   Hypotheses are joined by `refs::hypothesis_text`; corpus WER over summed `WerCounts`.
+//!   Each hypothesis word is counted exactly once, and membership is by where it starts. A word
+//!   whose start lies in a segment of some speaker is scored in one segment only ([`place_word_by`],
+//!   rule [`GATED`]): among the segments that hold its start, the one its `[start, end)`
+//!   overlaps most; equal overlaps go to the segment that started earlier, then to the earlier
+//!   speaker in load order (the tie-break, this harness's, fixed before measuring). The other
+//!   segments do not get it, so their speakers' words count as deletions as normal. A word whose
+//!   start lies in no segment of any speaker is an insertion, scored through the same normaliser
+//!   as the segments (`word_errors_normalized` against an empty reference, each run of
+//!   consecutive such words joined as one text), so a filler the normaliser drops is no error.
+//!   The speakers' words outside every segment are deletions in their own bucket. Hypotheses are
+//!   joined by `refs::hypothesis_text`; corpus WER over summed `WerCounts`.
 //! - Reported beside it (counts only): `placed_words` and `unsegmented_words` (which sum to
-//!   `hypothesis_words`), `multi_segment_words` (words whose start lay in two or more segments)
-//!   and `extra_placements` (the segments that did not get them), and the readings the owner did
-//!   not choose (`alternatives`, informational, never the gated value): every word in every
-//!   segment its start lies in with words in no segment unscored (the T10.6c reading); every
-//!   placement with words in no segment as insertions; and each word once with words in no
-//!   segment unscored.
+//!   `hypothesis_words`), `unsegmented_insertions` (the gated insertions those words give),
+//!   `multi_segment_words` (words whose start lay in two or more segments), `extra_placements`
+//!   (the segments that did not get them), `tie_decided_words` (words the tie-break placed),
+//!   and the readings the owner did not choose (`alternatives`, informational, never the gated
+//!   value): every word in every segment its start lies in with words in no segment unscored
+//!   (the T10.6c reading); every placement with words in no segment as insertions; each word
+//!   once with words in no segment unscored; the gated rule with ties to the segment that
+//!   started later ([`TIES_TO_LATER_START`]); and membership by any overlap of the word's
+//!   `[start, end)` with the gated tie-break, a word overlapping no segment an insertion
+//!   ([`ANY_OVERLAP`]).
 //! - `informational.der_ami_sdm_from_lines` (`accept m10` reports it as a Check): the stored
 //!   Final segments' spans with their speaker rows (what the pipeline keeps; its diarisation
 //!   turns are not stored) against the pinned AMI `only_words` RTTMs (`rttm::parse_rttm`, as
@@ -72,7 +79,7 @@ use earshot_core::audio::{MonoBuffer, PIPELINE_RATE};
 use earshot_core::capture::{DeviceTime, EndReason, ReplayBuilder, TrackId};
 use earshot_core::identity::EntityId;
 use earshot_core::metrics::der::{AMI_COLLAR_PER_SIDE_S, DerConfig, DerResult, Turn, der};
-use earshot_core::metrics::wer::WerCounts;
+use earshot_core::metrics::wer::{WerCounts, word_errors_normalized};
 use earshot_core::model::{ClockDomain, TranscriptPass, live_segments};
 use earshot_runtime::backends::{Accelerator, ModelDir, init_onnx, load_diarisation, onnx_library};
 use earshot_runtime::benchmark::Scratch;
@@ -139,38 +146,103 @@ fn with_insertions(mut counts: WerCounts, extra: usize) -> WerCounts {
     counts
 }
 
+/// Which segments may take a word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Membership {
+    /// The segments whose `[start, end)` holds the word's start (the gated rule, and how the
+    /// references are built).
+    Start,
+    /// Not chosen (informational): every segment the word's `[start, end)` overlaps by more
+    /// than 0; a word with no duration falls back to the segments holding its start.
+    AnyOverlap,
+}
+
+/// Where equal overlaps go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tie {
+    /// To the segment that started earlier (the gated rule).
+    EarlierStart,
+    /// Not chosen (informational): to the segment that started later.
+    LaterStart,
+}
+
+/// A placement rule: membership and tie-break. Among the candidate segments the one the word's
+/// `[start, end)` overlaps most wins; equal overlaps go by [`Tie`], then to the earlier speaker
+/// in load order, then to the earlier segment of that speaker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rule {
+    pub membership: Membership,
+    pub tie: Tie,
+}
+
+/// The gated rule (the owner's scoring of 2026-11-29; the tie-break is this harness's, fixed
+/// before measuring).
+pub const GATED: Rule = Rule {
+    membership: Membership::Start,
+    tie: Tie::EarlierStart,
+};
+/// Not chosen: the gated rule with ties to the segment that started later.
+pub const TIES_TO_LATER_START: Rule = Rule {
+    membership: Membership::Start,
+    tie: Tie::LaterStart,
+};
+/// Not chosen: membership by any overlap, the gated tie-break.
+pub const ANY_OVERLAP: Rule = Rule {
+    membership: Membership::AnyOverlap,
+    tie: Tie::EarlierStart,
+};
+
 /// Where one hypothesis word is scored (module docs, "Scoring").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Placement {
-    /// The (speaker, segment) the word is scored in; `None` when its start lies in no segment
-    /// of any speaker (it is then an insertion).
+    /// The (speaker, segment) the word is scored in; `None` when no segment of any speaker is a
+    /// candidate (it is then an insertion).
     pub chosen: Option<(usize, usize)>,
-    /// How many segments, over every speaker, hold the word's start.
+    /// How many candidate segments the word had, over every speaker.
     pub containing: usize,
+    /// Whether two or more candidates shared the largest overlap, so the tie-break chose.
+    pub tie_decided: bool,
 }
 
-/// The segment `w` is scored in: among the segments (of every speaker, `spans` in load order)
-/// whose `[start, end)` holds the word's start, the one its `[start, end)` overlaps most;
-/// equal overlaps go to the segment that started earlier, then to the earlier speaker in load
-/// order, then to the earlier segment of that speaker. A word with no duration overlaps every
-/// containing segment by 0, so the tie-break decides. Fixed before measuring (the owner's rule
-/// of 2026-11-29; the tie-break is this harness's).
-pub fn place_word(w: &Word, spans: &[&[(f64, f64)]]) -> Placement {
+/// The segment `w` is scored in under `rule`, `spans` being every speaker's segments in load
+/// order. A word with no duration overlaps every candidate by 0, so the tie-break decides.
+pub fn place_word_by(w: &Word, spans: &[&[(f64, f64)]], rule: Rule) -> Placement {
     let start = seconds(w.start);
     let end = seconds(w.end).max(start);
+    // (place, overlap, segment start) of the best candidate so far.
     let mut chosen: Option<((usize, usize), f64, f64)> = None;
     let mut containing = 0;
+    let mut best_count = 0;
     for (i, speaker) in spans.iter().enumerate() {
         for (j, &span) in speaker.iter().enumerate() {
-            if !(start >= span.0 && start < span.1) {
+            let holds_start = start >= span.0 && start < span.1;
+            let overlap = end.min(span.1) - start.max(span.0);
+            let candidate = match rule.membership {
+                Membership::Start => holds_start,
+                Membership::AnyOverlap => overlap > 0.0 || (end == start && holds_start),
+            };
+            if !candidate {
                 continue;
             }
+            let overlap = overlap.max(0.0);
             containing += 1;
-            let overlap = end.min(span.1) - start;
             let better = match chosen {
                 None => true,
-                Some((_, o, s)) => overlap > o || (overlap == o && span.0 < s),
+                Some((_, o, s)) => {
+                    overlap > o
+                        || (overlap == o
+                            && match rule.tie {
+                                Tie::EarlierStart => span.0 < s,
+                                Tie::LaterStart => span.0 > s,
+                            })
+                }
             };
+            match chosen {
+                Some((_, o, _)) if overlap > o => best_count = 1,
+                Some((_, o, _)) if overlap == o => best_count += 1,
+                None => best_count = 1,
+                Some(_) => {}
+            }
             if better {
                 chosen = Some(((i, j), overlap, span.0));
             }
@@ -179,43 +251,79 @@ pub fn place_word(w: &Word, spans: &[&[(f64, f64)]]) -> Placement {
     Placement {
         chosen: chosen.map(|(at, _, _)| at),
         containing,
+        tie_decided: best_count > 1,
     }
 }
 
-/// One meeting scored (module docs, "Scoring").
-#[derive(Default)]
-struct MeetingScore {
-    /// The gated reading: each word in the one segment [`place_word`] gives it, words in no
-    /// segment as insertions, the speakers' words outside every segment as deletions.
-    score: Score,
-    /// Not chosen: every word in every segment its start lies in, words in no segment
-    /// unscored (the T10.6c reading).
-    every_placement: WerCounts,
-    /// Not chosen: each word once, words in no segment unscored.
-    unsegmented_unscored: WerCounts,
-    /// The speakers' words outside every segment (deletions in every reading).
-    outside: WerCounts,
-    /// Hypothesis words scored in exactly one segment.
-    placed: usize,
-    /// Hypothesis words starting in no segment (insertions in the gated reading).
-    unsegmented: usize,
-    /// Hypothesis words whose start lies in two or more segments (each scored once).
-    multi_segment: usize,
-    /// Segments holding a word's start that were not given it, summed over those words.
-    extra_placements: usize,
+/// [`place_word_by`] under the gated rule (tests).
+#[cfg(test)]
+pub fn place_word(w: &Word, spans: &[&[(f64, f64)]]) -> Placement {
+    place_word_by(w, spans, GATED)
 }
 
-/// Scores the meeting's `words` against its `speakers` (one `AmiHeadset` each, sharing one
-/// recording).
-fn score_meeting(speakers: &[&refs::AmiHeadset], words: &[Word]) -> MeetingScore {
-    let mut out = MeetingScore::default();
+/// The insertions of the words in no segment, scored through the same normaliser as the
+/// segments' hypotheses (`word_errors_normalized` against an empty reference). Each maximal
+/// run of consecutive unsegmented words (in the stored order, with no placed word between) is
+/// joined as one text, as a segment's words are, so a phrase the normaliser joins (spoken
+/// numbers) or drops (fillers) counts as it would inside a segment.
+fn unsegmented_insertions(words: &[Word], placements: &[Placement]) -> usize {
+    let mut total = 0;
+    let mut run: Vec<Word> = Vec::new();
+    let mut flush = |run: &mut Vec<Word>| {
+        if !run.is_empty() {
+            total += word_errors_normalized("", &refs::hypothesis_text(run)).insertions;
+            run.clear();
+        }
+    };
+    for (w, p) in words.iter().zip(placements) {
+        if p.chosen.is_none() {
+            run.push(w.clone());
+        } else {
+            flush(&mut run);
+        }
+    }
+    flush(&mut run);
+    total
+}
+
+/// One placement rule's reading of a meeting.
+#[derive(Default)]
+struct Once {
+    /// Each segment's counts with its sample length, then the outside bucket (when a speaker
+    /// has outside words) with length 0.
+    items: Vec<(WerCounts, usize)>,
+    /// Every segment and outside bucket summed, with no insertions for unsegmented words.
+    counts: WerCounts,
+    /// The speakers' words outside every segment.
+    outside: WerCounts,
+    placed: usize,
+    unsegmented: usize,
+    unsegmented_insertions: usize,
+    multi_segment: usize,
+    extra_placements: usize,
+    tie_decided: usize,
+}
+
+impl Once {
+    /// Counts with the unsegmented words as (normalised) insertions.
+    fn with_unsegmented(&self) -> WerCounts {
+        with_insertions(self.counts, self.unsegmented_insertions)
+    }
+}
+
+/// Scores each word once under `rule`.
+fn score_once(speakers: &[&refs::AmiHeadset], words: &[Word], rule: Rule) -> Once {
+    let mut out = Once::default();
     let spans: Vec<&[(f64, f64)]> = speakers.iter().map(|h| h.plan.spans.as_slice()).collect();
     let mut hyps: Vec<Vec<Vec<Word>>> = speakers
         .iter()
         .map(|h| vec![Vec::new(); h.plan.spans.len()])
         .collect();
-    for w in words {
-        let p = place_word(w, &spans);
+    let placements: Vec<Placement> = words
+        .iter()
+        .map(|w| place_word_by(w, &spans, rule))
+        .collect();
+    for (w, p) in words.iter().zip(&placements) {
         match p.chosen {
             None => out.unsegmented += 1,
             Some((i, j)) => {
@@ -227,16 +335,85 @@ fn score_meeting(speakers: &[&refs::AmiHeadset], words: &[Word]) -> MeetingScore
             out.multi_segment += 1;
             out.extra_placements += p.containing - 1;
         }
-    }
-    // Each hypothesis word is counted exactly once: in one segment or as an insertion.
-    assert_eq!(out.placed + out.unsegmented, words.len());
-    for (i, h) in speakers.iter().enumerate() {
-        let once: Vec<String> = hyps[i].iter().map(|ws| refs::hypothesis_text(ws)).collect();
-        let once = h.score(&once).unwrap_or_else(|e| fail(e));
-        for (&c, r) in once.segments.iter().zip(&h.ranges) {
-            out.score.add(c, r.len(), Duration::ZERO);
-            out.unsegmented_unscored += c;
+        if p.tie_decided {
+            out.tie_decided += 1;
         }
+    }
+    // Each hypothesis word is counted exactly once: in one segment or in no segment.
+    assert_eq!(out.placed + out.unsegmented, words.len());
+    out.unsegmented_insertions = unsegmented_insertions(words, &placements);
+    for (i, h) in speakers.iter().enumerate() {
+        let texts: Vec<String> = hyps[i].iter().map(|ws| refs::hypothesis_text(ws)).collect();
+        let scored = h.score(&texts).unwrap_or_else(|e| fail(e));
+        for (&c, r) in scored.segments.iter().zip(&h.ranges) {
+            out.items.push((c, r.len()));
+            out.counts += c;
+        }
+        // Speaker words outside every segment: deletions, in their own bucket (as ami.rs).
+        if !h.plan.outside.is_empty() {
+            out.items.push((scored.outside, 0));
+            out.counts += scored.outside;
+            out.outside += scored.outside;
+        }
+    }
+    out
+}
+
+/// One meeting scored (module docs, "Scoring").
+#[derive(Default)]
+struct MeetingScore {
+    /// The gated reading: each word in the one segment [`place_word_by`] gives it under [`GATED`], words in no
+    /// segment as (normalised) insertions, the speakers' words outside every segment as
+    /// deletions.
+    score: Score,
+    /// Not chosen: every word in every segment its start lies in, words in no segment
+    /// unscored (the T10.6c reading).
+    every_placement: WerCounts,
+    /// Not chosen: each word once, words in no segment unscored.
+    unsegmented_unscored: WerCounts,
+    /// Not chosen: the gated rule with ties to the segment that started later.
+    ties_to_later_start: WerCounts,
+    /// Not chosen: membership by any overlap, words overlapping no segment as insertions.
+    any_overlap: WerCounts,
+    /// The speakers' words outside every segment (deletions in every reading).
+    outside: WerCounts,
+    /// Hypothesis words scored in exactly one segment.
+    placed: usize,
+    /// Hypothesis words starting in no segment.
+    unsegmented: usize,
+    /// Their insertions, through the normaliser (in the gated reading).
+    unsegmented_insertions: usize,
+    /// Hypothesis words whose start lies in two or more segments (each scored once).
+    multi_segment: usize,
+    /// Segments holding a word's start that were not given it, summed over those words.
+    extra_placements: usize,
+    /// Words the tie-break placed (two or more segments shared the largest overlap).
+    tie_decided: usize,
+}
+
+/// Scores the meeting's `words` against its `speakers` (one `AmiHeadset` each, sharing one
+/// recording).
+fn score_meeting(speakers: &[&refs::AmiHeadset], words: &[Word]) -> MeetingScore {
+    let gated = score_once(speakers, words, GATED);
+    let mut out = MeetingScore {
+        unsegmented_unscored: gated.counts,
+        outside: gated.outside,
+        placed: gated.placed,
+        unsegmented: gated.unsegmented,
+        unsegmented_insertions: gated.unsegmented_insertions,
+        multi_segment: gated.multi_segment,
+        extra_placements: gated.extra_placements,
+        tie_decided: gated.tie_decided,
+        ties_to_later_start: score_once(speakers, words, TIES_TO_LATER_START).with_unsegmented(),
+        any_overlap: score_once(speakers, words, ANY_OVERLAP).with_unsegmented(),
+        ..MeetingScore::default()
+    };
+    for &(c, samples) in &gated.items {
+        out.score.add(c, samples, Duration::ZERO);
+    }
+    // Words in no segment of any speaker: insertions in the gated reading.
+    out.score.counts.insertions += gated.unsegmented_insertions;
+    for h in speakers {
         let every: Vec<String> = h
             .plan
             .spans
@@ -247,16 +424,10 @@ fn score_meeting(speakers: &[&refs::AmiHeadset], words: &[Word]) -> MeetingScore
         for &c in &every.segments {
             out.every_placement += c;
         }
-        // Speaker words outside every segment: deletions, in their own bucket (as ami.rs).
         if !h.plan.outside.is_empty() {
-            out.score.add(once.outside, 0, Duration::ZERO);
-            out.unsegmented_unscored += once.outside;
             out.every_placement += every.outside;
-            out.outside += once.outside;
         }
     }
-    // Words in no segment of any speaker: insertions in the gated reading.
-    out.score.counts.insertions += out.unsegmented;
     out
 }
 
@@ -579,9 +750,11 @@ pub fn run(
     let mut score = Score::default();
     let mut every_placement = WerCounts::default();
     let mut unsegmented_unscored = WerCounts::default();
+    let mut ties_to_later_start = WerCounts::default();
+    let mut any_overlap = WerCounts::default();
     let mut outside = WerCounts::default();
-    let (mut placed, mut unsegmented) = (0usize, 0usize);
-    let (mut multi_segment, mut extra_placements) = (0usize, 0usize);
+    let (mut placed, mut unsegmented, mut unsegmented_ins) = (0usize, 0usize, 0usize);
+    let (mut multi_segment, mut extra_placements, mut tie_decided) = (0usize, 0usize, 0usize);
     let mut der_results = Vec::new();
     let mut meetings = Vec::new();
     let mut without_speaker = 0usize;
@@ -612,11 +785,15 @@ pub fn run(
         score.audio_s += s.score.audio_s;
         every_placement += s.every_placement;
         unsegmented_unscored += s.unsegmented_unscored;
+        ties_to_later_start += s.ties_to_later_start;
+        any_overlap += s.any_overlap;
         outside += s.outside;
         placed += s.placed;
         unsegmented += s.unsegmented;
+        unsegmented_ins += s.unsegmented_insertions;
         multi_segment += s.multi_segment;
         extra_placements += s.extra_placements;
+        tie_decided += s.tie_decided;
         let rttm_path = fixtures.join(format!("ami/rttm/{meeting}.rttm"));
         let rttm_text = std::fs::read(&rttm_path)
             .map(|b| refs::latin1(&b))
@@ -632,8 +809,10 @@ pub fn run(
         report["hypothesis_words"] = json!(ran.words.len());
         report["placed_words"] = json!(s.placed);
         report["unsegmented_words"] = json!(s.unsegmented);
+        report["unsegmented_insertions"] = json!(s.unsegmented_insertions);
         report["multi_segment_words"] = json!(s.multi_segment);
         report["extra_placements"] = json!(s.extra_placements);
+        report["tie_decided_words"] = json!(s.tie_decided);
         report["der"] = der_json(&r);
         report["lines_without_speaker"] = json!(without);
         report["uem"] = json!([first.uem.0, first.uem.1]);
@@ -692,13 +871,17 @@ pub fn run(
             "hypothesis_words": placed + unsegmented,
             "placed_words": placed,
             "unsegmented_words": unsegmented,
+            "unsegmented_insertions": unsegmented_ins,
             "multi_segment_words": multi_segment,
             "extra_placements": extra_placements,
+            "tie_decided_words": tie_decided,
             "alternatives": {
                 "note": "informational readings the owner did not choose, never the gated value",
                 "every_placement_unsegmented_unscored": counts_json(every_placement),
-                "every_placement": counts_json(with_insertions(every_placement, unsegmented)),
+                "every_placement": counts_json(with_insertions(every_placement, unsegmented_ins)),
                 "unsegmented_unscored": counts_json(unsegmented_unscored),
+                "ties_to_later_start": counts_json(ties_to_later_start),
+                "any_overlap": counts_json(any_overlap),
             },
         }],
         "informational": [{
@@ -1042,5 +1225,104 @@ mod tests {
         );
         // The every-placement reading does not depend on the order.
         assert_eq!(first.every_placement, second.every_placement);
+    }
+
+    #[test]
+    fn m2_prod_in_person_unsegmented_words_go_through_the_normaliser_in_runs() {
+        let p = headset(1, "P", P_WORDS, P_SEGMENTS);
+        let q = headset(2, "Q", Q_WORDS, Q_SEGMENTS);
+        let scored = [timed("orange", 1_200, 1_400), timed("violet", 2_300, 2_900)];
+        // A filler the normaliser removes, in no segment: a word counted, no insertion.
+        let mut words = scored.to_vec();
+        words.push(timed("um", 4_000, 4_200));
+        let s = score_meeting(&[&p, &q], &words);
+        assert_eq!((s.unsegmented, s.unsegmented_insertions), (1, 0));
+        assert_eq!(gated(&s), (2, 0, 0, 0));
+        // A real word in no segment is one insertion.
+        let mut words = scored.to_vec();
+        words.push(timed("stray", 4_000, 4_200));
+        let s = score_meeting(&[&p, &q], &words);
+        assert_eq!((s.unsegmented, s.unsegmented_insertions), (1, 1));
+        assert_eq!(gated(&s), (2, 0, 0, 1));
+        // A consecutive run is joined as a segment's words are: a spoken number the
+        // normaliser joins is one insertion, as it would be inside a segment.
+        let mut words = scored.to_vec();
+        words.push(timed("twenty", 4_000, 4_200));
+        words.push(timed("five", 4_200, 4_400));
+        let s = score_meeting(&[&p, &q], &words);
+        assert_eq!((s.unsegmented, s.unsegmented_insertions), (2, 1));
+        // Split by a placed word, the two are separate runs.
+        let words = [
+            timed("twenty", 1_000 - 300, 1_000 - 200),
+            timed("orange", 1_200, 1_400),
+            timed("five", 4_000, 4_200),
+            timed("violet", 2_300, 2_900),
+        ];
+        let s = score_meeting(&[&p, &q], &words);
+        assert_eq!((s.unsegmented, s.unsegmented_insertions), (2, 2));
+    }
+
+    #[test]
+    fn m2_prod_in_person_counts_tie_decided_words_and_the_readings_not_chosen() {
+        let p = headset(1, "P", P_WORDS, P_SEGMENTS);
+        let q = headset(2, "Q", Q_WORDS, Q_SEGMENTS);
+        // "violet" overlaps P's and Q's segments by 0.2 s: the tie-break places it.
+        let words = [timed("orange", 1_200, 1_400), timed("violet", 2_300, 2_500)];
+        let s = score_meeting(&[&p, &q], &words);
+        assert_eq!(s.tie_decided, 1);
+        assert_eq!(gated(&s), (2, 0, 1, 1));
+        // (a) Ties to the segment that started later: Q's, where it is the reference.
+        assert_eq!(sdin(s.ties_to_later_start), (2, 0, 0, 0));
+        // A larger overlap is not a tie.
+        let words = [timed("orange", 1_200, 1_400), timed("violet", 2_300, 2_900)];
+        let s = score_meeting(&[&p, &q], &words);
+        assert_eq!(s.tie_decided, 0);
+        assert_eq!(sdin(s.ties_to_later_start), gated(&s));
+        // (b) Membership by any overlap: "orange" (0.9-1.4 s) starts before P's segment, so
+        // the gated rule counts it as an insertion and P's reference as a deletion; any
+        // overlap gives it to P's segment.
+        let words = [timed("orange", 900, 1_400), timed("violet", 2_300, 2_900)];
+        let s = score_meeting(&[&p, &q], &words);
+        assert_eq!((s.unsegmented, s.unsegmented_insertions), (1, 1));
+        assert_eq!(gated(&s), (2, 0, 1, 1));
+        assert_eq!(sdin(s.any_overlap), (2, 0, 0, 0));
+        // Every reading scores the same reference words.
+        assert_eq!(s.any_overlap.ref_words, s.score.counts.ref_words);
+        assert_eq!(s.ties_to_later_start.ref_words, s.score.counts.ref_words);
+    }
+
+    #[test]
+    fn m2_prod_in_person_any_overlap_and_later_start_placements() {
+        let a: &[(f64, f64)] = &[(1.0, 2.0)];
+        let b: &[(f64, f64)] = &[(1.5, 2.6)];
+        // Starts before every segment but overlaps A's: a candidate only by any overlap.
+        let w = timed("x", 900, 1_300);
+        assert_eq!(place_word_by(&w, &[a, b], GATED).chosen, None);
+        let p = place_word_by(&w, &[a, b], ANY_OVERLAP);
+        assert_eq!(
+            (p.chosen, p.containing, p.tie_decided),
+            (Some((0, 0)), 1, false)
+        );
+        // A word touching a segment only at its end does not overlap it.
+        let w = timed("x", 600, 1_000);
+        assert_eq!(place_word_by(&w, &[a, b], ANY_OVERLAP).chosen, None);
+        // A word with no duration falls back to the segments holding its start.
+        let w = timed("x", 1_600, 1_600);
+        let p = place_word_by(&w, &[a, b], ANY_OVERLAP);
+        assert_eq!(
+            (p.chosen, p.containing, p.tie_decided),
+            (Some((0, 0)), 2, true)
+        );
+        // Ties to the later start.
+        let tie = timed("x", 1_600, 1_700);
+        assert!(place_word(&tie, &[a, b]).tie_decided);
+        assert_eq!(
+            place_word_by(&tie, &[a, b], TIES_TO_LATER_START).chosen,
+            Some((1, 0))
+        );
+        assert_eq!(
+            place_word_by(&tie, &[b, a], TIES_TO_LATER_START).chosen,
+            Some((0, 0))
+        );
     }
 }
