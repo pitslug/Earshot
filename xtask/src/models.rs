@@ -165,9 +165,25 @@ mod tests {
                 "helpers-arm64",
                 "cuda-libraries",
                 "qnn-models",
-                "stream-eval"
+                "stream-eval",
+                "android"
             ]
         );
+        // What the APK carries from here (T10.4f): only the Windows zip whose members are ONNX
+        // Runtime 1.31.0's licence and notices. Its Android library is a build input pinned in
+        // `xtask/android-build.toml` (`android::BUILD_MANIFEST`); Maven Central is never a host
+        // of this file, whose hosts become the app's download allowlist.
+        assert_eq!(
+            ids(&m, "android"),
+            BTreeSet::from(["onnxruntime-win-x64".to_owned()])
+        );
+        assert!(
+            m.hosts
+                .iter()
+                .chain(&m.redirect_hosts)
+                .all(|h| !h.contains("maven"))
+        );
+        assert!(m.artefacts.iter().all(|a| !a.url.contains("maven")));
         // The streaming models of T12.23 are evaluation only (the owner agreed NVIDIA's Open
         // Model License for evaluation, 2026-11-12): they join no other set.
         assert!(!ids(&m, "stream-eval").is_empty());

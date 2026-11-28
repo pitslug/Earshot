@@ -28,8 +28,8 @@ tauri-build = { version = "=2.7.3", features = [] }
 # No features beyond Tauri's defaults. On Android Tauri depends on reqwest, which it calls only
 # to proxy the dev server in development builds (PLAN D26; the net guard allows it only here).
 tauri = { version = "=2.12.4", features = [] }
-# The meeting views shared with the desktop (T10.2b1) over the runtime without its engines (the
-# phone has no whisper.cpp, ONNX Runtime or llama.cpp build yet) and the store they read.
+# The meeting views shared with the desktop (T10.2b1) and the store they read. The runtime's
+# engines are on only on Android (below): host builds and tests of this crate stay without them.
 earshot-views = { path = "../../../crates/earshot-views" }
 # Meeting ids (`get_meeting`).
 earshot-core = { path = "../../../crates/earshot-core" }
@@ -45,6 +45,12 @@ earshot-device-android = { path = "../../../crates/earshot-device-android" }
 # The Obsidian vault (T10.5b): the export's VaultFs over the Storage Access Framework. Its JNI
 # native init (SafDocuments.nativeInit, T10.5bb) is compiled into this cdylib on Android only.
 earshot-vault-android = { path = "../../../crates/earshot-vault-android" }
+
+[target.'cfg(target_os = "android")'.dependencies]
+# The engines on the phone (T10.4f): whisper.cpp, ONNX Runtime (loaded at run time from the APK's
+# own `libonnxruntime.so`, `earshot_onnx::android_library`) and llama.cpp (its `.so` set beside
+# this library in the APK). `cargo xtask android build` places those libraries.
+earshot-runtime = { path = "../../../crates/earshot-runtime", default-features = false, features = ["engines"] }
 
 [dev-dependencies]
 # The meeting written the way the runtime writes it, shared by the views' tests (T10.2b1b); a

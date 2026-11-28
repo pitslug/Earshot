@@ -879,3 +879,140 @@ fn pins_r8_keeps_the_device_readings_native_and_called_methods() {
         ]
     );
 }
+
+/// A Kotlin script without its comments: `//` to the end of the line and `/* ... */` (Kotlin's
+/// block comments nest), outside string literals. Line breaks are kept, so a commented-out block
+/// leaves only blank lines.
+fn without_kotlin_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut depth = 0usize;
+    let mut in_string = false;
+    while let Some(c) = chars.next() {
+        if depth > 0 {
+            match (c, chars.peek()) {
+                ('/', Some('*')) => {
+                    chars.next();
+                    depth += 1;
+                }
+                ('*', Some('/')) => {
+                    chars.next();
+                    depth -= 1;
+                }
+                ('\n', _) => out.push('\n'),
+                _ => {}
+            }
+        } else if in_string {
+            out.push(c);
+            match c {
+                '\\' => {
+                    if let Some(n) = chars.next() {
+                        out.push(n);
+                    }
+                }
+                '"' => in_string = false,
+                _ => {}
+            }
+        } else {
+            match (c, chars.peek()) {
+                ('/', Some('/')) => {
+                    while chars.peek().is_some_and(|n| *n != '\n') {
+                        chars.next();
+                    }
+                }
+                ('/', Some('*')) => {
+                    chars.next();
+                    depth = 1;
+                }
+                ('"', _) => {
+                    in_string = true;
+                    out.push(c);
+                }
+                _ => out.push(c),
+            }
+        }
+    }
+    assert_eq!(depth, 0, "an unclosed block comment");
+    out
+}
+
+/// Every statement of a Gradle Kotlin script with the blocks it sits in (`android`,
+/// `packaging`, ...), one statement or block opening per line as the committed scripts are
+/// written; comments ([`without_kotlin_comments`]) and blank lines are skipped.
+fn gradle_statements(text: &str) -> Vec<(Vec<String>, String)> {
+    let mut path: Vec<String> = Vec::new();
+    let mut out = Vec::new();
+    for line in without_kotlin_comments(text).lines().map(str::trim) {
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('}') {
+            // `}` or `}.files.toTypedArray()`: the block closes either way.
+            path.pop().expect("a `}` closes an open block");
+        } else if let Some(name) = line.strip_suffix('{') {
+            path.push(name.trim().to_owned());
+        } else {
+            out.push((path.clone(), line.to_owned()));
+        }
+    }
+    assert!(path.is_empty(), "unclosed blocks {path:?}");
+    out
+}
+
+#[test]
+fn pins_gradle_extracts_native_libraries_at_install() {
+    // T10.4f: ONNX Runtime must be a file in the app's native library folder, which Android
+    // writes only with legacy JNI packaging; `cargo xtask android build` checks the merged
+    // manifest's `extractNativeLibs="true"` too.
+    let statements = gradle_statements(&read("gen/android/app/build.gradle.kts"));
+    let legacy: Vec<&(Vec<String>, String)> = statements
+        .iter()
+        .filter(|(_, s)| s.contains("useLegacyPackaging"))
+        .collect();
+    assert_eq!(
+        legacy,
+        [&(
+            ["android", "packaging", "jniLibs"]
+                .map(String::from)
+                .to_vec(),
+            "useLegacyPackaging = true".to_owned()
+        )]
+    );
+    // Nothing turns extraction off another way.
+    assert!(
+        !statements
+            .iter()
+            .any(|(_, s)| s.contains("extractNativeLibs"))
+    );
+}
+
+#[test]
+fn pins_gradle_statements_skip_commented_out_blocks() {
+    let text = "android {\n\
+        /* packaging {\n\
+            jniLibs {\n\
+                useLegacyPackaging = true /* nested */\n\
+            }\n\
+        } */\n\
+        // packaging { jniLibs { useLegacyPackaging = true } }\n\
+        namespace = \"a//b\" // trailing\n\
+    }\n";
+    let statements = gradle_statements(text);
+    assert_eq!(
+        statements,
+        [(
+            vec!["android".to_owned()],
+            "namespace = \"a//b\"".to_owned()
+        )]
+    );
+    // With the comment markers removed, the same text pins the setting.
+    let live = text
+        .replace("/* packaging", "packaging")
+        .replace("} */", "}");
+    assert!(
+        gradle_statements(&live)
+            .iter()
+            .any(|(p, l)| p == &["android", "packaging", "jniLibs"]
+                && l.starts_with("useLegacyPackaging = true"))
+    );
+}

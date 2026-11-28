@@ -62,17 +62,19 @@ pub const ANDROID_ARM64: &str = "aarch64-linux-android";
 pub const ANDROID_ABI: &str = "arm64-v8a";
 /// Minimum Android API level of the native build (Android 8.0): above Tauri 2's default
 /// `minSdkVersion` 24; whisper.cpp and the core build, link and run at it (docs/android-build.md).
-/// ONNX Runtime's own floor is read from its AAR in T10.2.
+/// ONNX Runtime's own floor is 24 (the `onnxruntime-android` 1.31.0 AAR's manifest, T10.4f).
 pub const ANDROID_API: u32 = 26;
-/// The packages an Android build compiles: the core, the two recogniser engines (T10.1) and
+/// The packages an Android build compiles: the core, the two recogniser engines (T10.1),
 /// llama.cpp for D19's on-device fallback (T10.4d, its ggml as `.so` files beside whisper.cpp's
-/// static copy). The workspace also holds Windows-only crates (WASAPI capture, the desktop
-/// app), so an Android build never builds all of it.
-pub const ANDROID_PACKAGES: [&str; 4] = [
+/// static copy) and the runtime with its engines, as the phone's app links it (T10.4f). The
+/// workspace also holds Windows-only crates (WASAPI capture, the desktop app), so an Android
+/// build never builds all of it.
+pub const ANDROID_PACKAGES: [&str; 5] = [
     "earshot-core",
     "earshot-asr-whisper",
     "earshot-onnx",
     "earshot-llm-local",
+    "earshot-runtime",
 ];
 /// Features the CLI can be built with.
 pub const FEATURES: [&str; 5] = ["cuda", "onnx-cuda", "vulkan", "vulkan-summaries", "qnn"];
@@ -933,6 +935,51 @@ pub fn find_android_ndk(named: Option<OsString>, sdk: Option<OsString>) -> Optio
     crate::doctor::latest_version(names).map(|v| ndk.join(v))
 }
 
+/// The Android NDK as `cargo xtask build` finds it: `ANDROID_NDK_HOME`, `ANDROID_NDK_ROOT` or
+/// `NDK_HOME` when it names a folder, else the newest NDK under `ANDROID_HOME` /
+/// `ANDROID_SDK_ROOT`.
+///
+/// # Errors
+/// No NDK.
+pub fn android_ndk() -> Result<PathBuf> {
+    ["ANDROID_NDK_HOME", "ANDROID_NDK_ROOT", "NDK_HOME"]
+        .into_iter()
+        .find_map(|v| find_android_ndk(std::env::var_os(v), None))
+        .or_else(|| {
+            let sdk =
+                std::env::var_os("ANDROID_HOME").or_else(|| std::env::var_os("ANDROID_SDK_ROOT"));
+            find_android_ndk(None, sdk)
+        })
+        .context(
+            "no Android NDK: set ANDROID_NDK_HOME, or install one under <ANDROID_HOME>\\ndk \
+             (`cargo xtask doctor` checks it)",
+        )
+}
+
+/// Gives `cmd` the environment of the native (whisper.cpp, llama.cpp) part of an Android build
+/// and returns the NDK: the CMake settings it must not inherit cleared, the NDK for cargo-ndk,
+/// the Tauri CLI, CMake and bindgen ([`android_env`]). Both `cargo xtask build --target
+/// aarch64-linux-android` and `cargo xtask android build` (T10.4f, whose Rust build Gradle runs
+/// through the Tauri CLI) use it, so the app's engines build as the libraries do. The C/C++
+/// release flags are the caller's (`native_flags::release_flags_env`).
+///
+/// # Errors
+/// No NDK, no ninja on PATH, or an unreadable NDK clang folder.
+pub fn apply_android_native_env(cmd: &mut std::process::Command) -> Result<PathBuf> {
+    for k in inherited_env_to_clear(Some(ANDROID_ARM64)) {
+        cmd.env_remove(k);
+    }
+    let ndk = android_ndk()?;
+    let ninja = which("ninja.exe")
+        .context("the Android build needs ninja on PATH (`cargo xtask doctor` checks it)")?;
+    // cargo-ndk and the Tauri CLI read the NDK from here; the same folder for CMake and bindgen.
+    cmd.env("ANDROID_NDK_HOME", &ndk).env("NDK_HOME", &ndk);
+    for (k, v) in android_env(&ndk, &ninja, &ndk_clang_version(&ndk)?) {
+        cmd.env(k, v);
+    }
+    Ok(ndk)
+}
+
 /// The first `PATH` folder holding `exe`.
 fn which(exe: &str) -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH")?)
@@ -1123,25 +1170,7 @@ fn built(
         apply_msvc_x64_env(&mut cmd)?;
     }
     if is_android(target) {
-        let ndk = ["ANDROID_NDK_HOME", "ANDROID_NDK_ROOT", "NDK_HOME"]
-            .into_iter()
-            .find_map(|v| find_android_ndk(std::env::var_os(v), None))
-            .or_else(|| {
-                let sdk = std::env::var_os("ANDROID_HOME")
-                    .or_else(|| std::env::var_os("ANDROID_SDK_ROOT"));
-                find_android_ndk(None, sdk)
-            })
-            .context(
-                "no Android NDK: set ANDROID_NDK_HOME, or install one under <ANDROID_HOME>\\ndk \
-                 (`cargo xtask doctor` checks it)",
-            )?;
-        let ninja = which("ninja.exe")
-            .context("the Android build needs ninja on PATH (`cargo xtask doctor` checks it)")?;
-        // cargo-ndk reads the NDK from here; the same folder for CMake and bindgen.
-        cmd.env("ANDROID_NDK_HOME", &ndk);
-        for (k, v) in android_env(&ndk, &ninja, &ndk_clang_version(&ndk)?) {
-            cmd.env(k, v);
-        }
+        let ndk = apply_android_native_env(&mut cmd)?;
         eprintln!("xtask build: Android NDK {}", ndk.display());
     }
     if target == Some(ARM64_WINDOWS) {
@@ -1820,6 +1849,9 @@ mod tests {
         // llama.cpp for D19's on-device fallback (T10.4d), its sys crate a root of the build
         // so cargo writes its dep-info beside the profile.
         assert!(ANDROID_PACKAGES.contains(&"earshot-llm-local"));
+        // The runtime with its engines (its default features), as the phone's app links it
+        // (T10.4f).
+        assert!(ANDROID_PACKAGES.contains(&"earshot-runtime"));
         assert!(args.windows(2).any(|w| w == ["-p", "llama-cpp-sys-2"]));
         assert!(build_args(Some(ANDROID_ARM64), &["vulkan".into()]).is_err());
         assert!(is_android(Some(ANDROID_ARM64)));

@@ -22,9 +22,8 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 
-use crate::build::find_android_ndk;
 use crate::proc::{run_in_job_with_timeout, run_with_timeout};
 
 /// Deadline of one APK build: a cold one downloads Gradle and its plugins and compiles Tauri.
@@ -183,6 +182,448 @@ pub fn check_jni_exports(root: &Path, ndk: &Path, apk: &Path) -> Result<usize> {
     Ok(expected.len())
 }
 
+/// xtask's own manifest of the APK's build inputs from outside `models/manifest.toml` (T10.4f:
+/// Maven Central, never a host of the manifest the app embeds), relative to the repo root.
+pub const BUILD_MANIFEST: &str = "xtask/android-build.toml";
+/// The artefact of [`BUILD_MANIFEST`] holding ONNX Runtime for Android.
+pub const ORT_ARTEFACT: &str = "onnxruntime-android";
+/// The set, in both manifests, of what the APK carries: [`ORT_ARTEFACT`] in [`BUILD_MANIFEST`],
+/// [`NOTICES_ARTEFACT`] in `models/manifest.toml`.
+pub const ORT_SET: &str = "android";
+/// The member of [`ORT_ARTEFACT`] the APK carries (earshot-onnx's `ORT_ANDROID_LIB` below the
+/// extraction folder, both pinned to the manifest by tests).
+pub const ORT_MEMBER: &str = "jni/arm64-v8a/libonnxruntime.so";
+/// The artefact whose members are ONNX Runtime 1.31.0's licence and third-party notices, as
+/// Microsoft's GitHub release of that version ships them (the AAR holds neither).
+pub const NOTICES_ARTEFACT: &str = "onnxruntime-win-x64";
+/// The members of [`NOTICES_ARTEFACT`] the APK carries, with their APK entries
+/// ([`NOTICES_DIR`]).
+pub const NOTICES: [(&str, &str); 2] = [
+    (
+        "onnxruntime-win-x64-1.31.0/LICENSE",
+        "assets/licences/onnxruntime/LICENSE",
+    ),
+    (
+        "onnxruntime-win-x64-1.31.0/ThirdPartyNotices.txt",
+        "assets/licences/onnxruntime/ThirdPartyNotices.txt",
+    ),
+];
+/// The APK folder of carried notices: everything under it is ours, and exactly [`NOTICES`].
+pub const NOTICES_DIR: &str = "assets/licences/";
+/// The APK folder of the arm64-v8a libraries.
+pub const LIB_DIR: &str = "lib/arm64-v8a/";
+/// The NDK's C++ runtime, which whisper.cpp and llama.cpp link (`c++_shared`).
+pub const LIBCXX: &str = "libc++_shared.so";
+
+/// The most bytes one carried file may hold before the check refuses to read it out of the APK
+/// (ONNX Runtime's library is about 34 MB).
+const CARRIED_MAX_BYTES: u64 = 256 << 20;
+
+/// Deadline of one `llvm-nm` listing.
+const NM_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The Gradle project's `src/main` folder: `jniLibs/<abi>` and `assets` below it are packed
+/// into the APK as `lib/<abi>` and `assets`.
+#[must_use]
+pub fn gradle_main_dir(root: &Path) -> PathBuf {
+    root.join(r"apps\android\src-tauri\gen\android\app\src\main")
+}
+
+/// The Gradle project's folder of prebuilt arm64-v8a libraries, packed into the APK beside the
+/// app's own library (which the Tauri CLI links there). Its `.so` files are ignored by git.
+#[must_use]
+pub fn jni_libs_dir(root: &Path) -> PathBuf {
+    gradle_main_dir(root).join(r"jniLibs\arm64-v8a")
+}
+
+/// Where the APK entry `entry` is placed below `main` ([`gradle_main_dir`]): `lib/<abi>/<n>`
+/// in `jniLibs/<abi>/<n>`, anything else (`assets/...`) at its own path.
+#[must_use]
+pub fn placed_path(main: &Path, entry: &str) -> PathBuf {
+    let rel = entry
+        .strip_prefix("lib/")
+        .map_or_else(|| entry.to_owned(), |rest| format!("jniLibs/{rest}"));
+    rel.split('/')
+        .fold(main.to_path_buf(), |p, part| p.join(part))
+}
+
+/// The APK entry of the arm64-v8a library `name`.
+#[must_use]
+pub fn apk_entry(name: &str) -> String {
+    format!("{LIB_DIR}{name}")
+}
+
+/// One file the APK carries beside the app's own library: its APK entry, where it is copied
+/// from and the SHA-256 it must have.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Carried {
+    /// Its entry in the APK (`lib/arm64-v8a/<name>` or `assets/licences/...`).
+    pub entry: String,
+    /// The file it is copied from.
+    pub source: PathBuf,
+    /// Lower-case hex SHA-256 of its bytes.
+    pub sha256: String,
+}
+
+/// The names of the libraries every APK carries beside the app's own (T10.4f), sorted: ONNX
+/// Runtime, llama.cpp's `.so` set and the NDK's C++ runtime.
+#[must_use]
+pub fn carried_names() -> Vec<&'static str> {
+    let mut names = vec!["libonnxruntime.so", LIBCXX];
+    names.extend(crate::llama_dlls::ANDROID_REQUIRED);
+    names.sort_unstable();
+    names
+}
+
+/// Every APK entry under `lib/` and [`NOTICES_DIR`] an APK must hold, and nothing else there,
+/// sorted: the app's library, [`carried_names`] in arm64-v8a only, and [`NOTICES`].
+#[must_use]
+pub fn expected_entries() -> Vec<String> {
+    let mut out = vec![LIBRARY_ENTRY.to_owned()];
+    out.extend(carried_names().into_iter().map(apk_entry));
+    out.extend(NOTICES.iter().map(|(_, e)| (*e).to_owned()));
+    out.sort();
+    out
+}
+
+/// What is wrong with the APK's entries (name, zip compression method) under `lib/` and
+/// [`NOTICES_DIR`]: each one [`expected_entries`] lacks, each expected one missing, a repeat, and
+/// a library under `lib/` not deflated (legacy JNI packaging compresses them, so a stored one
+/// means Android would map it from the APK instead of extracting it). Empty when they are exactly
+/// the expected ones.
+#[must_use]
+pub fn entry_problems(entries: &[(String, usize)]) -> Vec<String> {
+    let names: Vec<&String> = entries.iter().map(|(n, _)| n).collect();
+    let ours = |n: &&&String| n.starts_with("lib/") || n.starts_with(NOTICES_DIR);
+    let got: BTreeSet<&String> = names.iter().filter(ours).copied().collect();
+    let want = expected_entries();
+    let want: BTreeSet<&String> = want.iter().collect();
+    let mut out: Vec<String> = got
+        .difference(&want)
+        .map(|n| format!("{n} is not expected in the APK"))
+        .collect();
+    out.extend(
+        want.difference(&got)
+            .map(|n| format!("{n} is missing from the APK")),
+    );
+    let mut seen = BTreeSet::new();
+    out.extend(
+        names
+            .iter()
+            .filter(ours)
+            .filter(|n| !seen.insert(**n))
+            .map(|n| format!("{n} appears twice in the APK")),
+    );
+    out.extend(
+        entries
+            .iter()
+            .filter(|(n, method)| n.starts_with("lib/") && *method != crate::archive::ZIP_DEFLATED)
+            .map(|(n, method)| {
+                format!("{n} is not deflated (zip method {method}): legacy JNI packaging is off")
+            }),
+    );
+    out
+}
+
+/// The NDK's `libc++_shared.so` for arm64-v8a.
+#[must_use]
+pub fn libcxx_path(ndk: &Path) -> PathBuf {
+    ndk.join(r"toolchains\llvm\prebuilt\windows-x86_64\sysroot\usr\lib\aarch64-linux-android")
+        .join(LIBCXX)
+}
+
+/// The files the APK carries from the two manifests, from the verified extractions in the models
+/// folder (fetched first if missing, each from its own manifest's hosts and pins), each checked
+/// against its member pin: ONNX Runtime's library ([`ORT_ARTEFACT`] in [`BUILD_MANIFEST`]) and
+/// its notices ([`NOTICES_ARTEFACT`] in `models/manifest.toml`). [`build`] calls it once.
+///
+/// # Errors
+/// No such artefact or member in set [`ORT_SET`] of its manifest, a failed fetch or
+/// verification, or a file that does not match its pin.
+fn from_manifests(root: &Path) -> Result<Vec<Carried>> {
+    let cache = crate::models::cache_dir()?;
+    let mut out = Vec::new();
+    // (manifest, artefact, [(member, APK entry)]).
+    type Source<'a> = (PathBuf, &'a str, Vec<(&'a str, String)>);
+    let sources: [Source; 2] = [
+        (
+            root.join(BUILD_MANIFEST),
+            ORT_ARTEFACT,
+            vec![(ORT_MEMBER, apk_entry("libonnxruntime.so"))],
+        ),
+        (
+            crate::models::manifest_path(root),
+            NOTICES_ARTEFACT,
+            NOTICES
+                .iter()
+                .map(|(member, entry)| (*member, (*entry).to_owned()))
+                .collect(),
+        ),
+    ];
+    for (file, id, wanted) in sources {
+        let m = crate::manifest::Manifest::load(&file)?;
+        let arts: Vec<&crate::manifest::Artefact> = m
+            .select(&[ORT_SET.to_owned()])?
+            .into_iter()
+            .filter(|a| a.id == id)
+            .collect();
+        let [art] = arts.as_slice() else {
+            bail!("{} has no {id} in set {ORT_SET}", file.display());
+        };
+        let reports = crate::manifest::fetch_all(&arts, root, &cache, true, &m.policy())?;
+        crate::manifest::print_reports(&format!("xtask android: {id}"), &cache, &reports);
+        let extract = art
+            .extract
+            .as_ref()
+            .with_context(|| format!("{id} is not extracted"))?;
+        let into = crate::download::jail_join(&cache, &extract.into)?;
+        for (path, entry) in wanted {
+            let member = extract
+                .members
+                .iter()
+                .find(|mm| mm.path == path)
+                .with_context(|| format!("{path} is not a pinned member of {id}"))?;
+            let source = crate::download::jail_join(&into, path)?;
+            crate::download::verify_file(
+                &source,
+                &crate::download::Expected {
+                    sha256: &member.sha256,
+                    size: member.size,
+                },
+            )?;
+            out.push(Carried {
+                entry,
+                source,
+                sha256: member.sha256.clone(),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// A library copied as it is (the NDK's C++ runtime, llama.cpp's set), with its digest now.
+fn as_is(source: PathBuf) -> Result<Carried> {
+    let name = source
+        .file_name()
+        .and_then(|n| n.to_str())
+        .with_context(|| format!("{} has no file name", source.display()))?
+        .to_owned();
+    let sha256 = crate::download::sha256_file(&source)?;
+    Ok(Carried {
+        entry: apk_entry(&name),
+        source,
+        sha256,
+    })
+}
+
+/// Removes from `dir` every file or link whose name `keep` does not hold (nothing else may be
+/// packed from there), and returns their names. A missing folder holds nothing.
+///
+/// # Errors
+/// An unreadable folder, a sub-folder (refused: nothing of ours puts one there), or a failed
+/// removal.
+pub fn remove_strays(dir: &Path, keep: &[String]) -> Result<Vec<String>> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Ok(Vec::new());
+    };
+    let mut removed = Vec::new();
+    for e in entries {
+        let e = e.with_context(|| format!("read {}", dir.display()))?;
+        let name = e.file_name().to_string_lossy().into_owned();
+        if keep.contains(&name) {
+            continue;
+        }
+        let path = e.path();
+        ensure!(
+            !e.file_type()?.is_dir(),
+            "{} is a folder; refusing to pack it",
+            path.display()
+        );
+        std::fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
+        removed.push(name);
+    }
+    removed.sort();
+    Ok(removed)
+}
+
+/// Copies every carried file to its place below `main` ([`placed_path`]), replacing a file or
+/// link whose bytes differ, and checks each copy against its digest.
+///
+/// # Errors
+/// A failed copy, or a copy whose bytes are not the expected ones.
+pub fn place(main: &Path, carried: &[Carried]) -> Result<()> {
+    for c in carried {
+        let dest = placed_path(main, &c.entry);
+        if let Some(dir) = dest.parent() {
+            std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+        }
+        let same = dest.is_file()
+            && !dest.is_symlink()
+            && crate::download::sha256_file(&dest).is_ok_and(|s| s == c.sha256);
+        if same {
+            continue;
+        }
+        if dest.symlink_metadata().is_ok() {
+            std::fs::remove_file(&dest).with_context(|| format!("remove {}", dest.display()))?;
+        }
+        std::fs::copy(&c.source, &dest)
+            .with_context(|| format!("copy {} to {}", c.source.display(), dest.display()))?;
+        let got = crate::download::sha256_file(&dest)?;
+        ensure!(
+            got == c.sha256,
+            "{} has SHA-256 {got} after the copy, expected {}",
+            dest.display(),
+            c.sha256
+        );
+    }
+    Ok(())
+}
+
+/// What is wrong with the files an APK carries: for each expected file, `read` gives the SHA-256
+/// of its APK entry or `None` when the APK lacks it. Empty when every one is present with its
+/// bytes.
+#[must_use]
+pub fn carried_problems(
+    carried: &[Carried],
+    mut read: impl FnMut(&str) -> Option<String>,
+) -> Vec<String> {
+    carried
+        .iter()
+        .filter_map(|c| match read(&c.entry) {
+            None => Some(format!("{} is missing", c.entry)),
+            Some(got) if got != c.sha256 => Some(format!(
+                "{} has SHA-256 {got}, expected {} ({})",
+                c.entry,
+                c.sha256,
+                c.source.display()
+            )),
+            Some(_) => None,
+        })
+        .collect()
+}
+
+/// [`entry_problems`] then [`carried_problems`] over the APK at `apk`.
+///
+/// # Errors
+/// An APK that cannot be opened or whose central directory cannot be read.
+pub fn apk_carried_problems(apk: &Path, carried: &[Carried]) -> Result<Vec<String>> {
+    let file = std::fs::File::open(apk).with_context(|| format!("open {}", apk.display()))?;
+    let mut reader = std::io::BufReader::new(file);
+    let entries = crate::archive::zip_entries(&mut reader)
+        .with_context(|| format!("list {}", apk.display()))?;
+    let mut problems = entry_problems(&entries);
+    problems.extend(carried_problems(carried, |entry| {
+        crate::archive::read_zip_entry(&mut reader, entry, CARRIED_MAX_BYTES)
+            .ok()
+            .map(|bytes| crate::bench_meeting::sha256_hex(&bytes))
+    }));
+    Ok(problems)
+}
+
+/// The symbols an ELF library defines and exports, from `llvm-nm -D --defined-only` output
+/// (`<address> <type> <name>` rows), each name without its `@version`.
+#[must_use]
+pub fn nm_exports(nm: &str) -> BTreeSet<String> {
+    nm.lines()
+        .filter_map(|line| {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            match f.as_slice() {
+                [_, kind, name] if kind.len() == 1 => {
+                    Some(name.split('@').next().unwrap_or_default().to_owned())
+                }
+                _ => None,
+            }
+        })
+        .filter(|n| !n.is_empty())
+        .collect()
+}
+
+/// The exports of a library holding whisper.cpp that would bind to llama.cpp's ggml or the other
+/// way round (AGENTS: no `ggml_*` or `gguf_*` export beside llama.cpp's set).
+#[must_use]
+pub fn ggml_exports(exports: &BTreeSet<String>) -> Vec<String> {
+    exports
+        .iter()
+        .filter(|n| n.starts_with("ggml_") || n.starts_with("gguf_"))
+        .cloned()
+        .collect()
+}
+
+/// The exports of `lib` that the C++ runtime also exports: a second copy of libc++ inside it
+/// (AGENTS: one libc++ per app, judged this way, not by counting `std::` names).
+#[must_use]
+pub fn shared_with_libcxx(lib: &BTreeSet<String>, libcxx: &BTreeSet<String>) -> Vec<String> {
+    lib.intersection(libcxx).cloned().collect()
+}
+
+/// `llvm-nm -D --defined-only` of `lib`, read as [`nm_exports`].
+fn exports_of(ndk: &Path, lib: &Path) -> Result<BTreeSet<String>> {
+    let nm = ndk.join(r"toolchains\llvm\prebuilt\windows-x86_64\bin\llvm-nm.exe");
+    let mut cmd = std::process::Command::new(&nm);
+    cmd.args(["-D", "--defined-only"]).arg(lib);
+    let out = run_with_timeout(&mut cmd, NM_TIMEOUT)
+        .with_context(|| format!("{} could not run", nm.display()))?;
+    out.require_complete("llvm-nm")?;
+    if !out.success {
+        bail!("llvm-nm failed on {}: {}", lib.display(), out.describe());
+    }
+    let names = nm_exports(&out.stdout);
+    ensure!(
+        !names.is_empty(),
+        "llvm-nm listed no exports of {}",
+        lib.display()
+    );
+    Ok(names)
+}
+
+/// Checks the app's own library (read out of the APK, at `app_lib`) and every carried library:
+/// none but llama.cpp's own exports a `ggml_*` or `gguf_*` symbol, and none exports a symbol the
+/// C++ runtime exports.
+///
+/// # Errors
+/// A failed listing, or either rule broken.
+fn check_symbols(ndk: &Path, app_lib: &Path, carried: &[Carried]) -> Result<()> {
+    let libcxx = carried
+        .iter()
+        .find(|c| c.entry == apk_entry(LIBCXX))
+        .context("no C++ runtime among the carried libraries")?;
+    let cxx = exports_of(ndk, &libcxx.source)?;
+    let mut libs: Vec<(String, &Path)> = vec![(LIBRARY_ENTRY.to_owned(), app_lib)];
+    libs.extend(
+        carried
+            .iter()
+            .filter(|c| c.entry.starts_with(LIB_DIR) && c.entry != apk_entry(LIBCXX))
+            .map(|c| (c.entry.clone(), c.source.as_path())),
+    );
+    let mut problems = Vec::new();
+    for (entry, path) in libs {
+        let exports = exports_of(ndk, path)?;
+        let llama = crate::llama_dlls::ANDROID_REQUIRED
+            .iter()
+            .any(|n| entry == apk_entry(n));
+        let ggml = ggml_exports(&exports);
+        if !llama && !ggml.is_empty() {
+            problems.push(format!(
+                "{entry} exports {} ggml/gguf symbols (first {})",
+                ggml.len(),
+                ggml[0]
+            ));
+        }
+        let twice = shared_with_libcxx(&exports, &cxx);
+        if !twice.is_empty() {
+            problems.push(format!(
+                "{entry} exports {} symbols {LIBCXX} also exports (first {}): a second libc++",
+                twice.len(),
+                twice[0]
+            ));
+        }
+    }
+    if !problems.is_empty() {
+        bail!("{}", problems.join("\n"));
+    }
+    Ok(())
+}
+
 /// The pnpm arguments of the release APK build.
 #[must_use]
 pub fn apk_build_args() -> Vec<&'static str> {
@@ -196,6 +637,13 @@ pub fn apk_build_args() -> Vec<&'static str> {
         "--target",
         "aarch64",
         "--ci",
+        // Passed on to cargo: llama-cpp-sys-2 a root of the app's Rust build too, so cargo keeps
+        // its dep-info beside the profile (written again after `build_once` deletes it) and
+        // `llama_dlls::android_libs` names the llama.cpp build the app was linked against
+        // (T10.4f).
+        "--",
+        "-p",
+        "llama-cpp-sys-2",
     ]
 }
 
@@ -207,42 +655,29 @@ pub fn apk_path(root: &Path) -> PathBuf {
     )
 }
 
-/// The folder `ANDROID_NDK_HOME`, `ANDROID_NDK_ROOT` or `NDK_HOME` names, else the newest NDK
-/// in the SDK.
-fn ndk() -> Option<PathBuf> {
-    ["ANDROID_NDK_HOME", "ANDROID_NDK_ROOT", "NDK_HOME"]
-        .into_iter()
-        .find_map(|v| find_android_ndk(std::env::var_os(v), None))
-        .or_else(|| {
-            let sdk =
-                std::env::var_os("ANDROID_HOME").or_else(|| std::env::var_os("ANDROID_SDK_ROOT"));
-            find_android_ndk(None, sdk)
-        })
+/// The target folder of the APK's Rust build: `cargo xtask build`'s Android rule
+/// (`CARGO_TARGET_DIR` when set, else the short folder), so both share one warm build.
+fn target_dir(root: &Path) -> PathBuf {
+    crate::build::build_target_dir(
+        root,
+        Some(crate::build::ANDROID_ARM64),
+        None,
+        std::env::var_os("CARGO_TARGET_DIR"),
+        std::env::var_os("SystemDrive"),
+    )
 }
 
-/// Builds the release APK and returns its path.
-///
-/// # Errors
-/// A missing SDK, NDK or Java, a failed build, or no APK where Gradle writes it.
-pub fn build(root: &Path) -> Result<PathBuf> {
-    if std::env::var_os("ANDROID_HOME").is_none() && std::env::var_os("ANDROID_SDK_ROOT").is_none()
-    {
-        bail!("ANDROID_HOME is not set (GATE-05; `cargo xtask doctor` checks it)");
-    }
-    if std::env::var_os("JAVA_HOME").is_none() {
-        bail!(
-            r"JAVA_HOME is not set: Android Studio's runtime is C:\Program Files\Android\Android Studio\jbr"
-        );
-    }
-    let ndk = ndk().context("no Android NDK (GATE-05; `cargo xtask doctor` checks it)")?;
-    let apk = apk_path(root);
-    if apk.exists() {
-        std::fs::remove_file(&apk).with_context(|| format!("remove the old {}", apk.display()))?;
-    }
+/// Runs the Tauri CLI's APK build once.
+fn run_apk_build(root: &Path, dir: &Path) -> Result<()> {
     let args = apk_build_args();
     let mut cmd = crate::ui::pnpm_command(root, &args);
-    // The Tauri CLI and cargo-ndk read either name.
-    cmd.env("NDK_HOME", &ndk).env("ANDROID_NDK_HOME", &ndk);
+    // whisper.cpp and llama.cpp build in Gradle's Rust task exactly as `cargo xtask build
+    // --target aarch64-linux-android` builds them (T10.4f).
+    crate::build::apply_android_native_env(&mut cmd)?;
+    for (k, v) in crate::native_flags::release_flags_env(false, false) {
+        cmd.env(k, v);
+    }
+    cmd.env("CARGO_TARGET_DIR", dir);
     eprintln!("xtask android: pnpm {}", args.join(" "));
     let out = run_in_job_with_timeout(&mut cmd, APK_TIMEOUT)
         .context("the APK build could not start or did not finish within the deadline")?;
@@ -255,11 +690,255 @@ pub fn build(root: &Path) -> Result<PathBuf> {
         };
         bail!("the APK build failed: {hint}{}", out.describe());
     }
+    let apk = apk_path(root);
     if !apk.is_file() {
         bail!("the build passed but left no APK at {}", apk.display());
     }
+    Ok(())
+}
+
+/// Gradle's merged manifest of the release APK (the manifest the APK carries, in text).
+#[must_use]
+pub fn merged_release_manifest(root: &Path) -> PathBuf {
+    root.join(
+        r"apps\android\src-tauri\gen\android\app\build\intermediates\merged_manifests\universalRelease\processUniversalReleaseManifest\AndroidManifest.xml",
+    )
+}
+
+/// Whether a merged manifest tells Android to extract the native libraries at install: exactly
+/// one `android:extractNativeLibs` attribute, and it is `"true"` (T10.4f: ONNX Runtime must be a
+/// file in the app's native library folder, hashed before it is loaded).
+#[must_use]
+pub fn extracts_native_libs(manifest: &str) -> bool {
+    manifest.matches("android:extractNativeLibs=").count() == 1
+        && manifest.contains("android:extractNativeLibs=\"true\"")
+}
+
+/// Every carried file: `pinned` (ONNX Runtime and its notices, [`from_manifests`], fetched and
+/// verified once per build), the NDK's C++ runtime, and llama.cpp's set of the Rust build in
+/// `profile` (`llama_dlls::android_libs`, read from the dep-info of that build); sorted by APK
+/// entry.
+fn carried(
+    pinned: &[Carried],
+    ndk: &Path,
+    profile: &Path,
+    clean_args: &str,
+) -> Result<Vec<Carried>> {
+    let mut out = pinned.to_vec();
+    out.push(as_is(libcxx_path(ndk))?);
+    for lib in crate::llama_dlls::android_libs(profile, clean_args)? {
+        out.push(as_is(lib)?);
+    }
+    out.sort_by(|a, b| a.entry.cmp(&b.entry));
+    Ok(out)
+}
+
+/// Refuses `path` unless it is a real folder: not a symbolic link, junction or other reparse
+/// point, which could send copies elsewhere or pack another folder. Creates it when missing.
+///
+/// # Errors
+/// A link, junction or file in its place, or a failed creation.
+pub fn require_real_dir(path: &Path) -> Result<()> {
+    if path.symlink_metadata().is_err() {
+        std::fs::create_dir_all(path).with_context(|| format!("create {}", path.display()))?;
+    }
+    let meta = path
+        .symlink_metadata()
+        .with_context(|| format!("read {}", path.display()))?;
+    #[cfg(windows)]
+    let reparse = {
+        use std::os::windows::fs::MetadataExt;
+        // FILE_ATTRIBUTE_REPARSE_POINT: links and junctions alike.
+        meta.file_attributes() & 0x400 != 0
+    };
+    #[cfg(not(windows))]
+    let reparse = false;
+    ensure!(
+        meta.file_type().is_dir() && !meta.file_type().is_symlink() && !reparse,
+        "{} must be a real folder, not a link, junction or file",
+        path.display()
+    );
+    Ok(())
+}
+
+/// Removes the folder `path` holding only files (refusing a link, junction or sub-folder).
+fn remove_flat_dir(path: &Path) -> Result<()> {
+    require_real_dir(path)?;
+    remove_strays(path, &[])?;
+    std::fs::remove_dir(path).with_context(|| format!("remove {}", path.display()))
+}
+
+/// Places `carried` for packing. `jniLibs`, `jniLibs/arm64-v8a`, `assets` and
+/// `assets/licences` must be real folders ([`require_real_dir`]); every other ABI folder under
+/// `jniLibs` is removed (the APK is arm64-v8a only); strays are removed from
+/// `jniLibs/arm64-v8a` (the app's library, linked there by the Tauri CLI, and the carried
+/// libraries stay); the notices folder is emptied; then every file is copied.
+fn prepare(root: &Path, carried: &[Carried]) -> Result<()> {
+    let main = gradle_main_dir(root);
+    let jni_root = main.join("jniLibs");
+    let notices = placed_path(&main, NOTICES_DIR.trim_end_matches('/'));
+    for dir in [
+        jni_root.clone(),
+        jni_libs_dir(root),
+        main.join("assets"),
+        notices.clone(),
+    ] {
+        require_real_dir(&dir)?;
+    }
+    for e in std::fs::read_dir(&jni_root).with_context(|| format!("read {}", jni_root.display()))? {
+        let e = e?;
+        if e.file_name() == "arm64-v8a" {
+            continue;
+        }
+        remove_flat_dir(&e.path())?;
+        eprintln!(
+            "xtask android: removed {}, an ABI the APK does not carry",
+            e.path().display()
+        );
+    }
+    let mut keep: Vec<String> = carried_names().into_iter().map(String::from).collect();
+    keep.push(
+        LIBRARY_ENTRY
+            .strip_prefix(LIB_DIR)
+            .context("the app's library is an arm64-v8a entry")?
+            .to_owned(),
+    );
+    for name in remove_strays(&jni_libs_dir(root), &keep)? {
+        eprintln!("xtask android: removed {name}, which the APK must not carry, from jniLibs");
+    }
+    for e in std::fs::read_dir(&notices).with_context(|| format!("read {}", notices.display()))? {
+        let e = e?;
+        if e.file_type()?.is_dir() {
+            remove_flat_dir(&e.path())?;
+        }
+    }
+    remove_strays(&notices, &[])?;
+    place(&main, carried)
+}
+
+/// Runs one APK build with the llama-cpp-sys-2 dep-info deleted first, and requires the build to
+/// write it again. Cargo leaves that file alone when what it would write is unchanged, so its
+/// time says nothing; only a file that exists after it was deleted is this build's.
+fn build_once(root: &Path, dir: &Path, profile: &Path) -> Result<()> {
+    let dep_info = profile.join(crate::llama_dlls::ANDROID_DEP_INFO);
+    let manifest = merged_release_manifest(root);
+    // Gradle's merged manifest too: an up-to-date task would leave an older build's file.
+    for path in [&dep_info, &manifest] {
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("remove {}", path.display())),
+        }
+    }
+    run_apk_build(root, dir)?;
+    ensure!(
+        dep_info.is_file(),
+        "the APK build wrote no {}, so nothing names the llama.cpp build the app was linked \
+         against",
+        dep_info.display()
+    );
+    let text = std::fs::read_to_string(&manifest).with_context(|| {
+        format!(
+            "the APK build wrote no {} (it was deleted before the build)",
+            manifest.display()
+        )
+    })?;
+    ensure!(
+        extracts_native_libs(&text),
+        "{} does not say android:extractNativeLibs=\"true\": Android would not extract \
+         libonnxruntime.so into the app's native library folder (`useLegacyPackaging` in \
+         app/build.gradle.kts)",
+        manifest.display()
+    );
+    Ok(())
+}
+
+/// Builds the release APK and returns its path.
+///
+/// The APK carries ONNX Runtime, llama.cpp's `.so` set and the NDK's C++ runtime beside the
+/// app's library, and ONNX Runtime's licence and notices under [`NOTICES_DIR`] (T10.4f), placed
+/// in the Gradle project ([`prepare`]) before Gradle packs it. llama.cpp's set is known only once
+/// the Rust build inside Gradle has run, so the set of the previous build is placed first; when
+/// the APK then holds other bytes than the build's own set (a first build, or llama.cpp
+/// rebuilt), the files are placed again and the APK built once more (its Rust build is then up
+/// to date). The APK must end up holding under `lib/` and [`NOTICES_DIR`] exactly
+/// [`expected_entries`], each carried file with exactly its bytes ([`apk_carried_problems`]),
+/// the merged manifest must extract native libraries at install ([`extracts_native_libs`]), the
+/// app's library must export every JNI entry point ([`check_jni_exports`]), and no library may
+/// hold a second libc++ or a stray ggml export ([`check_symbols`]).
+///
+/// # Errors
+/// A missing SDK, NDK or Java, a failed build or fetch, no APK where Gradle writes it, or any
+/// check failing.
+pub fn build(root: &Path) -> Result<PathBuf> {
+    if std::env::var_os("ANDROID_HOME").is_none() && std::env::var_os("ANDROID_SDK_ROOT").is_none()
+    {
+        bail!("ANDROID_HOME is not set (GATE-05; `cargo xtask doctor` checks it)");
+    }
+    if std::env::var_os("JAVA_HOME").is_none() {
+        bail!(
+            r"JAVA_HOME is not set: Android Studio's runtime is C:\Program Files\Android\Android Studio\jbr"
+        );
+    }
+    let ndk = crate::build::android_ndk()?;
+    let apk = apk_path(root);
+    if apk.exists() {
+        std::fs::remove_file(&apk).with_context(|| format!("remove the old {}", apk.display()))?;
+    }
+    let dir = target_dir(root);
+    let profile = dir.join(crate::build::ANDROID_ARM64).join("release");
+    let custom_dir = (dir != root.join("target")).then_some(dir.as_path());
+    let clean_args = crate::native_flags::clean_args(Some(crate::build::ANDROID_ARM64), custom_dir);
+    // The previous build's llama.cpp set, read before its dep-info is deleted, when there is
+    // one; the check after the build decides whether it holds.
+    let pinned = from_manifests(root)?;
+    let mut first = pinned.clone();
+    first.push(as_is(libcxx_path(&ndk))?);
+    if let Ok(libs) = crate::llama_dlls::android_libs(&profile, &clean_args) {
+        for lib in libs {
+            first.push(as_is(lib)?);
+        }
+    }
+    prepare(root, &first)?;
+    build_once(root, &dir, &profile)?;
+    let mut files = carried(&pinned, &ndk, &profile, &clean_args)?;
+    let problems = apk_carried_problems(&apk, &files)?;
+    if !problems.is_empty() {
+        eprintln!(
+            "xtask android: the APK does not hold this build's files yet ({}); placing them \
+             and building again",
+            problems.join("; ")
+        );
+        prepare(root, &files)?;
+        build_once(root, &dir, &profile)?;
+        files = carried(&pinned, &ndk, &profile, &clean_args)?;
+        let problems = apk_carried_problems(&apk, &files)?;
+        if !problems.is_empty() {
+            bail!(
+                "{} does not carry the expected files:\n{}",
+                apk.display(),
+                problems.join("\n")
+            );
+        }
+    }
+    let entries: Vec<&str> = files.iter().map(|c| c.entry.as_str()).collect();
+    let mut want: Vec<String> = expected_entries();
+    want.retain(|e| e != LIBRARY_ENTRY);
+    ensure!(
+        entries == want,
+        "carried files {entries:?}, expected {want:?}"
+    );
+    eprintln!(
+        "xtask android: the APK holds exactly {} under lib/ and {NOTICES_DIR}, each carried file \
+         with the expected bytes, and extracts native libraries at install",
+        expected_entries().join(", ")
+    );
     let checked = check_jni_exports(root, &ndk, &apk)?;
     eprintln!("xtask android: the library exports all {checked} JNI entry points");
+    check_symbols(&ndk, &extracted_library_path(root), &files)?;
+    eprintln!(
+        "xtask android: one libc++ ({LIBCXX}) and no ggml or gguf export outside llama.cpp's set"
+    );
     eprintln!("xtask android: ok, {}", apk.display());
     Ok(apk)
 }
@@ -277,6 +956,9 @@ mod tests {
         );
         assert!(args.windows(2).any(|w| w == ["--target", "aarch64"]));
         assert!(args.contains(&"--apk"));
+        // llama-cpp-sys-2 is a root of the app's cargo build (after `--`), so its dep-info names
+        // the llama.cpp build the app links (T10.4f).
+        assert!(args.ends_with(&["--", "-p", "llama-cpp-sys-2"]));
         // A release APK; whether Tauri's dev proxy is compiled is the crate's default feature
         // (`android_crate_builds_without_tauris_dev_proxy_by_default`), not the profile.
         assert!(!args.iter().any(|a| *a == "--debug" || *a == "-d"));
@@ -463,5 +1145,378 @@ Symbol table '.dynsym' contains 7 entries:
             text.contains("distributionUrl=https\\://services.gradle.org/distributions/"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn android_apk_carries_onnx_runtime_llamas_set_one_libcxx_and_the_notices() {
+        // T10.4f: exactly these beside the app's own library, in arm64-v8a only, and ONNX
+        // Runtime's licence and notices under one fixed folder.
+        assert_eq!(
+            carried_names(),
+            [
+                "libc++_shared.so",
+                "libggml-base.so",
+                "libggml-cpu.so",
+                "libggml.so",
+                "libllama.so",
+                "libonnxruntime.so",
+            ]
+        );
+        assert_eq!(
+            expected_entries(),
+            [
+                "assets/licences/onnxruntime/LICENSE",
+                "assets/licences/onnxruntime/ThirdPartyNotices.txt",
+                "lib/arm64-v8a/libc++_shared.so",
+                "lib/arm64-v8a/libearshot_android_lib.so",
+                "lib/arm64-v8a/libggml-base.so",
+                "lib/arm64-v8a/libggml-cpu.so",
+                "lib/arm64-v8a/libggml.so",
+                "lib/arm64-v8a/libllama.so",
+                "lib/arm64-v8a/libonnxruntime.so",
+            ]
+        );
+        assert_eq!(apk_entry(LIBCXX), "lib/arm64-v8a/libc++_shared.so");
+        assert!(LIBRARY_ENTRY.starts_with(LIB_DIR));
+        assert!(
+            libcxx_path(Path::new(r"C:\ndk"))
+                .ends_with(r"sysroot\usr\lib\aarch64-linux-android\libc++_shared.so")
+        );
+        let root = Path::new(r"C:\repo");
+        assert!(jni_libs_dir(root).ends_with(r"app\src\main\jniLibs\arm64-v8a"));
+        let main = gradle_main_dir(root);
+        assert_eq!(
+            placed_path(&main, "lib/arm64-v8a/libllama.so"),
+            jni_libs_dir(root).join("libllama.so")
+        );
+        assert_eq!(
+            placed_path(&main, "assets/licences/onnxruntime/LICENSE"),
+            main.join(r"assets\licences\onnxruntime\LICENSE")
+        );
+    }
+
+    #[test]
+    fn android_apk_entries_must_be_exactly_the_expected_ones_and_deflated() {
+        use crate::archive::{ZIP_DEFLATED, ZIP_STORED};
+        let mut entries: Vec<(String, usize)> = expected_entries()
+            .into_iter()
+            .map(|n| (n, ZIP_DEFLATED))
+            .collect();
+        entries.push(("classes.dex".to_owned(), ZIP_DEFLATED));
+        entries.push(("resources.arsc".to_owned(), ZIP_STORED));
+        assert!(
+            entry_problems(&entries).is_empty(),
+            "{:?}",
+            entry_problems(&entries)
+        );
+        // Another ABI, a stray library, a stray notice, a missing one and a repeat all fail.
+        let mut bad = entries.clone();
+        bad.retain(|(n, _)| n != "lib/arm64-v8a/libllama.so");
+        for n in [
+            "lib/x86_64/libonnxruntime.so",
+            "lib/arm64-v8a/libextra.so",
+            "assets/licences/other/LICENSE",
+            "lib/arm64-v8a/libggml.so",
+        ] {
+            bad.push((n.to_owned(), ZIP_DEFLATED));
+        }
+        let problems = entry_problems(&bad);
+        assert_eq!(problems.len(), 5, "{problems:?}");
+        assert!(
+            problems
+                .contains(&"lib/x86_64/libonnxruntime.so is not expected in the APK".to_owned())
+        );
+        assert!(problems.contains(&"lib/arm64-v8a/libllama.so is missing from the APK".to_owned()));
+        assert!(problems.contains(&"lib/arm64-v8a/libggml.so appears twice in the APK".to_owned()));
+        // A stored library means Android would not extract it.
+        let mut stored = entries.clone();
+        for e in &mut stored {
+            if e.0 == "lib/arm64-v8a/libonnxruntime.so" {
+                e.1 = ZIP_STORED;
+            }
+        }
+        let problems = entry_problems(&stored);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(
+            problems[0].contains("libonnxruntime.so is not deflated"),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
+    fn android_carried_files_are_the_manifests_pinned_members() {
+        let root = crate::repo_root();
+        // ONNX Runtime's library: xtask's own manifest, never the one the app embeds.
+        let build = crate::manifest::Manifest::load(&root.join(BUILD_MANIFEST)).unwrap();
+        let arts = build.select(&[ORT_SET.to_owned()]).unwrap();
+        let [aar] = arts.as_slice() else {
+            panic!(
+                "{BUILD_MANIFEST} set {ORT_SET} holds {} artefacts",
+                arts.len()
+            )
+        };
+        assert_eq!(aar.id, ORT_ARTEFACT);
+        let libs: Vec<&str> = aar
+            .extract
+            .as_ref()
+            .unwrap()
+            .members
+            .iter()
+            .map(|mm| mm.path.as_str())
+            .filter(|p| p.ends_with(".so"))
+            .collect();
+        assert_eq!(libs, [ORT_MEMBER]);
+        assert!(ORT_MEMBER.ends_with("/libonnxruntime.so"));
+        // The notices: pinned members of models/manifest.toml's Windows zip.
+        let models = crate::manifest::Manifest::load(&crate::models::manifest_path(&root)).unwrap();
+        let arts = models.select(&[ORT_SET.to_owned()]).unwrap();
+        let [zip] = arts.as_slice() else {
+            panic!("models set {ORT_SET} holds {} artefacts", arts.len())
+        };
+        assert_eq!(zip.id, NOTICES_ARTEFACT);
+        let members: Vec<&str> = zip
+            .extract
+            .as_ref()
+            .unwrap()
+            .members
+            .iter()
+            .map(|mm| mm.path.as_str())
+            .collect();
+        for (member, entry) in NOTICES {
+            assert!(members.contains(&member), "{member}");
+            assert!(entry.starts_with(NOTICES_DIR), "{entry}");
+        }
+    }
+
+    #[test]
+    fn android_onnx_runtime_is_microsofts_aar_from_maven_central() {
+        // T10.4f (PLAN D17, the owner 2026-11-29): only from Maven Central, at the desktop's
+        // version, pinned in xtask's own manifest (Maven Central its only host).
+        let m = crate::manifest::Manifest::load(&crate::repo_root().join(BUILD_MANIFEST)).unwrap();
+        assert_eq!(m.hosts, ["repo1.maven.org"]);
+        assert!(m.redirect_hosts.is_empty());
+        let a = m
+            .artefacts
+            .iter()
+            .find(|a| a.id == ORT_ARTEFACT)
+            .expect("onnxruntime-android");
+        assert_eq!(
+            a.url,
+            "https://repo1.maven.org/maven2/com/microsoft/onnxruntime/onnxruntime-android/1.31.0/onnxruntime-android-1.31.0.aar"
+        );
+        assert_eq!(a.licence, "MIT");
+        let sha1 = a
+            .publisher_checksum
+            .as_deref()
+            .and_then(|c| c.strip_prefix("maven-central-sha1:"))
+            .unwrap_or_else(|| panic!("{:?}", a.publisher_checksum));
+        assert_eq!(sha1.len(), 40, "{sha1}");
+        assert!(
+            sha1.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "{sha1}"
+        );
+        assert_eq!(a.extract.as_ref().expect("extracted").format, "zip");
+        // Its paths do not collide with the models manifest's, which shares the models folder.
+        let models =
+            crate::manifest::Manifest::load(&crate::models::manifest_path(&crate::repo_root()))
+                .unwrap();
+        let into = &a.extract.as_ref().unwrap().into;
+        for b in &models.artefacts {
+            assert_ne!(b.path, a.path, "{}", b.id);
+            assert!(
+                b.extract.as_ref().is_none_or(|x| &x.into != into),
+                "{}",
+                b.id
+            );
+        }
+    }
+
+    #[test]
+    fn android_build_needs_real_folders() {
+        let dir = std::env::temp_dir().join(format!(
+            "earshot-xtask-realdir-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let real = dir.join("real");
+        require_real_dir(&real).unwrap();
+        assert!(real.is_dir());
+        require_real_dir(&real).unwrap();
+        let file = dir.join("file");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(require_real_dir(&file).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg_attr(not(windows), ignore = "junctions are Windows folders")]
+    fn android_build_refuses_a_junction_for_a_folder() {
+        let dir = std::env::temp_dir().join(format!(
+            "earshot-xtask-junction-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let real = dir.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        // A junction (made without privileges) is refused although it resolves to a folder.
+        let link = dir.join("junction");
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&real)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        assert!(link.is_dir());
+        let e = require_real_dir(&link).unwrap_err().to_string();
+        assert!(e.contains("real folder"), "{e}");
+        std::process::Command::new("cmd")
+            .args(["/c", "rmdir"])
+            .arg(&link)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn android_placed_files_are_ignored_by_git() {
+        // The placed libraries and notices are build output: never committed (ground rule 9).
+        let ignore = std::fs::read_to_string(
+            crate::repo_root().join(r"apps\android\src-tauri\gen\android\app\.gitignore"),
+        )
+        .unwrap();
+        assert!(ignore.lines().any(|l| l == "/src/main/jniLibs/**/*.so"));
+        assert!(ignore.lines().any(|l| l == "/src/main/assets/licences/"));
+    }
+
+    #[test]
+    fn android_merged_manifest_must_extract_native_libraries() {
+        assert!(extracts_native_libs(
+            "<application android:extractNativeLibs=\"true\" android:label=\"x\">"
+        ));
+        assert!(!extracts_native_libs(
+            "<application android:extractNativeLibs=\"false\">"
+        ));
+        assert!(!extracts_native_libs("<application android:label=\"x\">"));
+        assert!(!extracts_native_libs(
+            "<a android:extractNativeLibs=\"true\"/><b android:extractNativeLibs=\"false\"/>"
+        ));
+        assert!(
+            merged_release_manifest(Path::new(r"C:\repo"))
+                .ends_with(r"universalRelease\processUniversalReleaseManifest\AndroidManifest.xml")
+        );
+    }
+
+    fn file(entry: &str, sha: &str) -> Carried {
+        Carried {
+            entry: entry.to_owned(),
+            source: PathBuf::from(r"C:\src\x"),
+            sha256: sha.to_owned(),
+        }
+    }
+
+    #[test]
+    fn android_carried_problems_names_missing_and_changed_files() {
+        let want = [
+            file("lib/arm64-v8a/libllama.so", "aa"),
+            file("lib/arm64-v8a/libonnxruntime.so", "bb"),
+        ];
+        let all_there = |e: &str| match e {
+            "lib/arm64-v8a/libllama.so" => Some("aa".to_owned()),
+            "lib/arm64-v8a/libonnxruntime.so" => Some("bb".to_owned()),
+            _ => None,
+        };
+        assert!(carried_problems(&want, all_there).is_empty());
+        let problems = carried_problems(&want, |e| {
+            (e == "lib/arm64-v8a/libllama.so").then(|| "cc".to_owned())
+        });
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(problems[0].contains("libllama.so has SHA-256 cc, expected aa"));
+        assert_eq!(problems[1], "lib/arm64-v8a/libonnxruntime.so is missing");
+    }
+
+    #[test]
+    fn android_place_copies_replaces_and_checks_and_strays_go() {
+        let dir = std::env::temp_dir().join(format!(
+            "earshot-xtask-place-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let src = dir.join("src");
+        let main = dir.join("main");
+        std::fs::create_dir_all(&src).unwrap();
+        let a = src.join("liba.so");
+        std::fs::write(&a, b"first").unwrap();
+        let carried = Carried {
+            entry: "lib/arm64-v8a/liba.so".to_owned(),
+            source: a.clone(),
+            sha256: crate::bench_meeting::sha256_hex(b"first"),
+        };
+        let placed = main.join(r"jniLibs\arm64-v8a\liba.so");
+        place(&main, std::slice::from_ref(&carried)).unwrap();
+        assert_eq!(std::fs::read(&placed).unwrap(), b"first");
+        // A stale copy is replaced.
+        std::fs::write(&placed, b"stale").unwrap();
+        place(&main, std::slice::from_ref(&carried)).unwrap();
+        assert_eq!(std::fs::read(&placed).unwrap(), b"first");
+        // A source whose bytes are not the expected ones is refused after the copy.
+        let wrong = Carried {
+            sha256: crate::bench_meeting::sha256_hex(b"other"),
+            ..carried
+        };
+        let e = place(&main, &[wrong]).unwrap_err().to_string();
+        assert!(e.contains("after the copy"), "{e}");
+        // Strays go; what is kept stays; a folder is refused.
+        let jni = main.join(r"jniLibs\arm64-v8a");
+        std::fs::write(jni.join("libstray.so"), b"x").unwrap();
+        assert_eq!(
+            remove_strays(&jni, &["liba.so".to_owned()]).unwrap(),
+            ["libstray.so"]
+        );
+        assert!(placed.is_file() && !jni.join("libstray.so").exists());
+        std::fs::create_dir(jni.join("sub")).unwrap();
+        assert!(remove_strays(&jni, &["liba.so".to_owned()]).is_err());
+        assert!(remove_strays(&dir.join("absent"), &[]).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const NM: &str = "
+0000000000012340 T Java_a_B_kept
+0000000000012400 W weak_fn@@V1
+0000000000012500 D some_data
+0000000000012600 T ggml_init
+0000000000012700 T gguf_get_val
+0000000000012800 T _ZNSt6__ndk112basic_stringIcEC2Ev
+                 U imported
+";
+
+    #[test]
+    fn android_symbols_find_ggml_exports_and_a_second_libcxx() {
+        let exports = nm_exports(NM);
+        assert!(exports.contains("weak_fn"));
+        assert!(exports.contains("some_data"));
+        assert!(
+            !exports.contains("imported"),
+            "undefined rows are not exports"
+        );
+        assert_eq!(ggml_exports(&exports), ["ggml_init", "gguf_get_val"]);
+        let libcxx = nm_exports("0000000000001000 T _ZNSt6__ndk112basic_stringIcEC2Ev\n");
+        assert_eq!(
+            shared_with_libcxx(&exports, &libcxx),
+            ["_ZNSt6__ndk112basic_stringIcEC2Ev"]
+        );
+        let clean = nm_exports("0000000000012340 T Java_a_B_kept\n");
+        assert!(ggml_exports(&clean).is_empty());
+        assert!(shared_with_libcxx(&clean, &libcxx).is_empty());
     }
 }
