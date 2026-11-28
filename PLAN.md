@@ -362,7 +362,7 @@ A gate is a hard stop that waits for the human. The protocol (how gates are open
 - Installers (T9.1c, T9.1p): NSIS carries CPL-1.0 on its LZMA stub (clear, not permissive; OK it before an installer leaves the owner's machines); the Visual C++ runtime's four DLLs are bundled beside the exe (T9.1w, the owner), because downloading Microsoft's installer would need an admin prompt and a new network destination; WebView2 is `skip` because every other mode contacts Microsoft (Windows 11 ships it); the default per-user NSIS folder is the data folder, `%LOCALAPPDATA%\Earshot`, and the owner chose to keep it per-user.
 - (Resolved at GATE-08, the owner, 2026-11-14: sync payloads are end-to-end encrypted, D25.)
 - (Resolved 2026-11-29, the owner: the phone's ONNX Runtime is Microsoft's `onnxruntime-android` AAR from Maven Central (T10.4). It is fetched only through `models/manifest.toml` with its licence and a SHA-256 pin, like every other artefact; nothing is fetched outside the manifest. D17.)
-- (Resolved 2026-11-29, the owner: `asr.wer_ami_sdm` measures Parakeet TDT 0.6B v2 on the CPU, a D22 default, in place of whisper small.en q5; the 40% target is unchanged. How it is scored (words in no segment, words in two overlapping segments, warnings) is still open, and T10.6a waits for it.)
+- (Resolved 2026-11-29, the owner: `asr.wer_ami_sdm` measures Parakeet TDT 0.6B v2 on the CPU, a D22 default, in place of whisper small.en q5; the 40% target is unchanged. Scoring (the owner, 2026-11-29): words in no oracle segment count as insertions; a word inside two overlapping segments is scored once, in the segment it overlaps most, and the other segment's words count as deletions; the strict warnings check of T10.6c stays.)
 
 ---
 
@@ -3043,9 +3043,9 @@ Held from the review, with the reason (not done in this batch):
   - deps: T10.4b
   - do: split from T10.6a so the runner can be built while the owner decides which model `asr.wer_ami_sdm` measures (the row's small.en q5 against D22). The harness only: `m2_prod --in-person` (the in-person pipeline of T10.4b on one AMI SDM track: no reference, no canceller, single-track diarisation, production constructors only) and xtask `accept/m10.rs` registered in `REGISTRY`, emitting `asr.wer_ami_sdm` and the SDM DER as an informational Check, with the model taken from one named place that T10.6a sets; scoring through `asr_eval/refs.rs` (`load_ami(.., AmiMic::Sdm)`) unchanged. It never chooses the model and never edits PLAN 4.2 or `acceptance/thresholds.toml`.
   - accept: `cargo test -p xtask accept`; `cargo build --release -p earshot-runtime --example m2_prod`
-- [ ] T10.6a m10 host runner
+- [~] T10.6a m10 host runner
   - deps: T10.4b, T10.6c
-  - do: split from T10.6. `accept m10`'s runner (xtask/src/accept registers m10 with no runner): `asr.wer_ami_sdm` (PLAN 4.2, M10) measured through the in-person pipeline on the AMI SDM fixture with the model the metric names, and the SDM DER of that pipeline as an informational check (the only `dia.der_ami_sdm` row is M3's; an m10 threshold row is the owner's decision). Stop if the named model is not in `models/manifest.toml` (a new download source is the owner's).
+  - do: split from T10.6. `accept m10`'s runner (xtask/src/accept registers m10 with no runner): `asr.wer_ami_sdm` (PLAN 4.2, M10) measured through the in-person pipeline on the AMI SDM fixture with the model the metric names, and the SDM DER of that pipeline as an informational check (the only `dia.der_ami_sdm` row is M3's; an m10 threshold row is the owner's decision). Stop if the named model is not in `models/manifest.toml` (a new download source is the owner's). Model: Parakeet TDT 0.6B v2 on the CPU (`M10_MODEL`); scoring as section 7 records (the owner, 2026-11-29). A miss of 40% is reported as measured, never met by changing scoring or threshold.
   - accept: `cargo xtask accept m10` (host part)
 - [ ] T10.6 M10 acceptance
   - deps: T10.5, T10.6a
