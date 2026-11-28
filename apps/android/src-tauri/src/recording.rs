@@ -17,6 +17,7 @@
 //!
 //! Nothing calls [`Recorder::start`] yet: T10.4 makes real meetings from it.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -50,7 +51,9 @@ pub const INVALID_ARGS: &str = "invalid_args";
 
 /// How long a start waits for earlier stops to reach the plugin (a judgement: a stop is one
 /// main-thread message). Past it the start goes on, and a service still recording the old
-/// session refuses the new one loudly (`busy`, or `FAIL_BUSY` from the service).
+/// session refuses the new one loudly (`busy`, or `FAIL_BUSY` from the service). A stop whose
+/// answer never comes is given up after this long and counted ([`Recorder::stops_given_up`]),
+/// so it delays at most one start.
 pub const STOP_WAIT: Duration = Duration::from_secs(5);
 
 /// What the service is started with (`RecorderPlugin.kt`'s `StartArgs`).
@@ -150,9 +153,27 @@ struct Stops {
 
 #[derive(Debug, Default)]
 struct StopsState {
-    pending: usize,
-    /// Starts waiting for them now (the tests' witness).
-    waiting: usize,
+    /// Stops sent and not yet answered, by id, with when each was sent.
+    pending: BTreeMap<u64, Instant>,
+    next: u64,
+    /// Stops whose answer never came within the wait: no later start waits for them.
+    given_up: usize,
+    /// Told when a start begins to wait (tests only: the witness that the wait ran).
+    #[cfg(test)]
+    watch: Option<std::sync::mpsc::Sender<&'static str>>,
+}
+
+/// Answers one stop when dropped: whether the bridge runs the `done` it was given or drops it
+/// unrun, the stop stops counting.
+struct Answer {
+    stops: Arc<Stops>,
+    id: u64,
+}
+
+impl Drop for Answer {
+    fn drop(&mut self) {
+        self.stops.answered(self.id);
+    }
 }
 
 impl Stops {
@@ -160,42 +181,56 @@ impl Stops {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn sent(&self) {
-        self.lock().pending += 1;
+    /// A stop is being sent; the guard answers it.
+    fn sent(self: &Arc<Self>) -> Answer {
+        let mut s = self.lock();
+        let id = s.next;
+        s.next += 1;
+        s.pending.insert(id, Instant::now());
+        Answer {
+            stops: Arc::clone(self),
+            id,
+        }
     }
 
-    fn answered(&self) {
-        let mut s = self.lock();
-        s.pending = s.pending.saturating_sub(1);
-        drop(s);
+    fn answered(&self, id: u64) {
+        self.lock().pending.remove(&id);
         self.changed.notify_all();
     }
 
-    /// Waits at most `bound` until no stop is pending; whether none is.
+    /// Waits at most `bound` until no stop sent in the last `bound` is pending; whether none
+    /// was. A stop older than `bound`, or still pending when the wait ends, is given up
+    /// ([`Recorder::stops_given_up`]), so a stop that never answers delays one start at most.
     fn wait(&self, bound: Duration) -> bool {
         let deadline = Instant::now() + bound;
         let mut s = self.lock();
-        s.waiting += 1;
-        self.changed.notify_all();
-        let clear = loop {
-            if s.pending == 0 {
-                break true;
+        #[cfg(test)]
+        if let Some(watch) = &s.watch {
+            let _ = watch.send("waiting");
+        }
+        loop {
+            let now = Instant::now();
+            let before = s.pending.len();
+            s.pending
+                .retain(|_, sent| now.duration_since(*sent) < bound);
+            s.given_up += before - s.pending.len();
+            if s.pending.is_empty() {
+                return true;
             }
-            let left = deadline.saturating_duration_since(Instant::now());
+            let left = deadline.saturating_duration_since(now);
             if left.is_zero() {
-                break false;
+                s.given_up += s.pending.len();
+                s.pending.clear();
+                return false;
             }
             s = self
                 .changed
                 .wait_timeout(s, left)
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
-        };
-        s.waiting -= 1;
-        clear
+        }
     }
 }
-
 /// Reads the monotonic clock (`earshot_capture_android::android::monotonic_now` on the phone).
 pub type Clock = Arc<dyn Fn() -> Option<DeviceTime> + Send + Sync>;
 
@@ -245,17 +280,22 @@ impl<B: Bridge> Recorder<B> {
         let bridge = Arc::clone(&self.bridge);
         let stops = Arc::clone(&self.stops);
         let source = source.with_stopper(move || {
-            stops.sent();
+            let answer = stops.sent();
             bridge.stop(
                 StopArgs { session: id.raw() },
-                Box::new(move || stops.answered()),
+                Box::new(move || drop(answer)),
             );
         });
         match self.bridge.start(StartArgs {
             session: id.raw(),
             sample_rate: DEFAULT_RATE,
         }) {
-            Ok(()) => Ok(source),
+            Ok(()) => {
+                // The start is confirmed: no audio within FIRST_AUDIO_DEADLINE is a failure.
+                let mut source = source;
+                source.arm_first_audio();
+                Ok(source)
+            }
             Err(refusal) => {
                 // Dropping the source ends the session and sends a stop naming this session
                 // only: the service ignores it unless this start did reach it after all.
@@ -265,26 +305,17 @@ impl<B: Bridge> Recorder<B> {
         }
     }
 
-    /// Waits at most `limit` until `n` starts wait for earlier stops; whether they did (tests).
+    /// How many stops were given up because their answer never came in time.
+    #[must_use]
+    pub fn stops_given_up(&self) -> usize {
+        self.stops.lock().given_up
+    }
+
+    /// Tells `watch` "waiting" whenever a start begins to wait for earlier stops (tests).
     #[cfg(test)]
-    fn wait_for_start_waiting(&self, n: usize, limit: Duration) -> bool {
-        let deadline = Instant::now() + limit;
-        let mut s = self.stops.lock();
-        while s.waiting < n {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return false;
-            }
-            s = self
-                .stops
-                .changed
-                .wait_timeout(s, left)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
-        }
-        true
+    fn watch_waits(&self, watch: std::sync::mpsc::Sender<&'static str>) {
+        self.stops.lock().watch = Some(watch);
     }
 }
-
 #[cfg(test)]
 mod tests;

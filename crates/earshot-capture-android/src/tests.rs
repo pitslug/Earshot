@@ -1,5 +1,9 @@
 //! Host-side tests of the capture queue, the source and the session registry (no JNI).
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
 use earshot_core::audio::{SampleRate, i16_to_f32};
 use earshot_core::capture::{
     AudioSource, CaptureEvent, DeviceTime, Discontinuity, DiscontinuityKind, EndOfStream,
@@ -572,4 +576,111 @@ fn capture_copy_length_is_clamped_to_the_array_and_the_bound() {
     assert_eq!(copy_len(0, 960), 0, "zero");
     assert_eq!(copy_len(i32::MAX, i32::MAX), MAX_CHUNK_FRAMES, "oversize");
     assert_eq!(copy_len(i32::MIN, i32::MAX), 0);
+}
+
+#[test]
+fn capture_first_audio_deadline_rule_is_clock_free() {
+    let at = |s: u64| Duration::from_secs(s);
+    let d = FIRST_AUDIO_DEADLINE;
+    assert!(
+        !first_audio_overdue(None, at(3600), false),
+        "not armed: no deadline"
+    );
+    assert!(!first_audio_overdue(
+        Some(at(10)),
+        at(10) + d - Duration::from_nanos(1),
+        false
+    ));
+    assert!(
+        first_audio_overdue(Some(at(10)), at(10) + d, false),
+        "at the deadline"
+    );
+    assert!(
+        !first_audio_overdue(Some(at(10)), at(10) + d * 10, true),
+        "heard"
+    );
+    // A clock reading before the arming (never on a monotonic clock) is not overdue.
+    assert!(!first_audio_overdue(Some(at(10)), at(5), false));
+}
+
+/// A hand clock: the time it reads, set by the test.
+fn hand_clock() -> (Arc<AtomicU64>, Clock) {
+    let nanos = Arc::new(AtomicU64::new(0));
+    let theirs = Arc::clone(&nanos);
+    (
+        nanos,
+        Arc::new(move || Duration::from_nanos(theirs.load(Ordering::SeqCst))),
+    )
+}
+
+fn set(clock: &AtomicU64, d: Duration) {
+    clock.store(d.as_nanos() as u64, Ordering::SeqCst);
+}
+
+#[test]
+fn capture_no_audio_after_the_deadline_ends_the_session_with_an_error() {
+    let reg = Registry::new();
+    let (source, _id) = reg.begin(rate(), origin()).unwrap();
+    let (now, clock) = hand_clock();
+    let mut source = source.with_clock(clock);
+    // Not armed yet (the start is not confirmed): no deadline however long.
+    set(&now, Duration::from_secs(3600));
+    let (events, errors, status) = drain(&mut source);
+    assert!(events.is_empty() && errors.is_empty());
+    assert_eq!(status, SourceStatus::Idle);
+    source.arm_first_audio();
+    set(
+        &now,
+        Duration::from_secs(3600) + FIRST_AUDIO_DEADLINE - Duration::from_millis(1),
+    );
+    let (_, errors, status) = drain(&mut source);
+    assert!(errors.is_empty());
+    assert_eq!(status, SourceStatus::Idle, "just inside the deadline");
+    set(&now, Duration::from_secs(3600) + FIRST_AUDIO_DEADLINE);
+    let (events, errors, status) = drain(&mut source);
+    assert_eq!(errors, vec![CaptureError::NoAudio]);
+    assert_eq!(status, SourceStatus::Ended);
+    assert_eq!(
+        ends(&events),
+        vec![EndOfStream {
+            at: origin(),
+            reason: EndReason::Failed,
+        }]
+    );
+    assert!(
+        reg.begin(rate(), origin()).is_ok(),
+        "the session left the registry"
+    );
+}
+
+#[test]
+fn capture_audio_in_time_meets_the_deadline_for_good() {
+    let (reg, source, p) = fresh();
+    let (now, clock) = hand_clock();
+    let mut source = source.with_clock(clock);
+    source.arm_first_audio();
+    assert!(send(&p, &pcm(0, PF), T0));
+    set(&now, FIRST_AUDIO_DEADLINE * 100);
+    let (events, errors, status) = drain(&mut source);
+    assert!(errors.is_empty());
+    assert_eq!(
+        status,
+        SourceStatus::Idle,
+        "a later silence is a gap, not a failure"
+    );
+    assert_eq!(frames(&events).len(), 1);
+    drop(reg);
+}
+
+#[test]
+fn capture_a_stop_before_the_deadline_is_a_stop_not_a_failure() {
+    let (_reg, source, _p) = fresh();
+    let (now, clock) = hand_clock();
+    let mut source = source.with_clock(clock);
+    source.arm_first_audio();
+    source.stop();
+    set(&now, FIRST_AUDIO_DEADLINE * 2);
+    let (events, errors, _) = drain(&mut source);
+    assert!(errors.is_empty());
+    assert_eq!(ends(&events)[0].reason, EndReason::Stopped);
 }

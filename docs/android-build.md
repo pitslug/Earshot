@@ -69,6 +69,15 @@ It runs `tauri android build --apk --target aarch64` in `apps/android` (the `@ea
 - **Release builds:** R8 keeps `CaptureService`'s class name and native methods (`proguard-rules.pro`); the JNI symbols must be in the library's dynamic symbol table (`llvm-readelf --dyn-symbols` on `libearshot_android_lib.so` lists `Java_io_github_pitslug_earshot_CaptureService_nativeChunk` and `_nativeFailed`).
 - **Timestamps** are the monotonic clock: `AudioRecord.getTimestamp(TIMEBASE_MONOTONIC)` or `System.nanoTime()` on the Kotlin side, `CLOCK_MONOTONIC` for the session origin in Rust.
 
+### Phone checks for recording
+
+These need the phone and a build that can start a recording (T10.4). None has run yet. For each, `adb logcat -s earshot-capture` should stay quiet, the app must not close, and the notification "Earshot is recording" must be shown exactly while a recording runs.
+
+1. **Stop, then start at once.** Stop a recording and start the next within a second. The new recording must hear audio, and the old one's stop must not end it (the service ignores a stop for another session, and `stopSelfResult` keeps a start that is still queued).
+2. **Start while recording.** Ask for a second start while one records. It must be refused (`busy` from the plugin, or `FAIL_BUSY` from the service, which ends that session with an error). The first recording goes on.
+3. **Stop with the app in the background.** Start a recording, switch to another app, then stop it. The recording must end and the notification go. If the app was put in the background before the service became a foreground service, the stop is kept for the start (`cancelledSession`) and that start ends without recording; the app must not close.
+4. **No audio.** A service that cannot reach Rust (for example a missing native method) must end the session within `FIRST_AUDIO_DEADLINE` (5 s) with `CaptureError::NoAudio`, not leave it open and silent.
+
 ## Not covered
 
 - llama.cpp (local summaries), the store, the network crate and the runtime were not built for Android. T10.1's scope is the core and the two recogniser engines. Summaries on Android are not in v2's scope.

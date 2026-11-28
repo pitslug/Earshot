@@ -3,6 +3,7 @@
 
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use earshot_core::audio::{Sample, i16_to_f32};
 use earshot_core::capture::{
@@ -11,8 +12,8 @@ use earshot_core::capture::{
     TrackId,
 };
 
-use crate::CaptureError;
 use crate::registry::{Registry, SessionId};
+use crate::{CaptureError, first_audio_overdue};
 
 /// One chunk as the service sent it, converted to samples.
 #[derive(Debug)]
@@ -37,6 +38,8 @@ struct Inner {
     closed: bool,
     /// What the service reported, the first time.
     failure: Option<CaptureError>,
+    /// A chunk arrived while the session was open (the first-audio deadline is met).
+    heard: bool,
 }
 
 /// The state one session's two sides share. The lock is held only to push or take chunks.
@@ -108,6 +111,7 @@ impl Producer {
         if inner.closed {
             return false;
         }
+        inner.heard = true;
         let queued = inner.queued;
         let after_loss = match inner.cap.admit(queued, n, limit) {
             Admission::Drop => return false,
@@ -139,6 +143,9 @@ impl Producer {
 
 type Stopper = Box<dyn FnOnce() + Send>;
 
+/// Readings of a monotonic clock, for the first-audio deadline (a seam: tests pass a hand clock).
+pub type Clock = Arc<dyn Fn() -> Duration + Send + Sync>;
+
 /// The consumer's side of a session: an [`AudioSource`] with one mono mic track (crate docs).
 ///
 /// [`stop`](AudioSource::stop) closes the queue at once (a chunk the service sends afterwards is
@@ -157,6 +164,9 @@ pub struct AndroidSource {
     /// The failure was returned by a pump.
     reported: bool,
     ended: bool,
+    clock: Clock,
+    /// When the start was confirmed ([AndroidSource::arm_first_audio]); no deadline before.
+    armed_at: Option<Duration>,
 }
 
 impl fmt::Debug for AndroidSource {
@@ -181,7 +191,22 @@ impl AndroidSource {
             pending_loss: false,
             reported: false,
             ended: false,
+            clock: system_clock(),
+            armed_at: None,
         }
+    }
+
+    /// The same source reading clock for its first-audio deadline.
+    #[must_use]
+    pub fn with_clock(mut self, clock: Clock) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// The service's start was confirmed: from now on a pump that finds no chunk heard after
+    /// [crate::FIRST_AUDIO_DEADLINE] ends the session with [CaptureError::NoAudio].
+    pub fn arm_first_audio(&mut self) {
+        self.armed_at = Some((self.clock)());
     }
 
     /// The same source calling `stopper` once, on the first [`stop`](AudioSource::stop) or on
@@ -218,15 +243,26 @@ impl AudioSource for AndroidSource {
             return Ok(SourceStatus::Ended);
         }
         // Take everything queued and the state it was queued under in one short lock.
-        let (chunks, closed, failure) = {
+        let (chunks, mut closed, mut failure, heard) = {
             let mut inner = self.shared.lock();
             inner.queued = 0;
             (
                 std::mem::take(&mut inner.queue),
                 inner.closed,
                 inner.failure,
+                inner.heard,
             )
         };
+        if !closed && first_audio_overdue(self.armed_at, (self.clock)(), heard) {
+            // Closed as a failure under the lock, unless a stop or a failure got there first.
+            let mut inner = self.shared.lock();
+            if !inner.closed {
+                inner.closed = true;
+                inner.failure = Some(CaptureError::NoAudio);
+            }
+            closed = true;
+            failure = inner.failure;
+        }
         let mut delivered = false;
         for chunk in chunks {
             let lost = self.pending_loss || chunk.after_loss;
@@ -288,4 +324,10 @@ impl Drop for AndroidSource {
         self.registry.release(self.shared.id);
         self.run_stopper();
     }
+}
+
+/// The process's monotonic clock as elapsed time since its first reading.
+fn system_clock() -> Clock {
+    let epoch = Instant::now();
+    Arc::new(move || epoch.elapsed())
 }

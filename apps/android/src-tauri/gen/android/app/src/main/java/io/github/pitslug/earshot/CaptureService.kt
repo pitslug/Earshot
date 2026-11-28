@@ -20,6 +20,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
 import android.os.Process
+import android.util.Log
 
 /**
  * The microphone foreground service (T10.3, PLAN D7): reads PCM16 mono from [AudioRecord] on
@@ -47,6 +48,7 @@ class CaptureService : Service() {
     private const val CHANNEL_ID = "earshot-recording"
     private const val NOTIFICATION_ID = 1
     private const val WAKE_LOCK_TAG = "earshot:recording"
+    private const val LOG_TAG = "earshot-capture"
 
     /**
      * The wake lock's safety timeout: 4 hours, a judgement (longer than any meeting we expect,
@@ -86,6 +88,12 @@ class CaptureService : Service() {
     var requestedSession = 0L
       private set
 
+    /**
+     * A session stopped before its start reached the service (0: none): its start, when it
+     * arrives, answers `startForegroundService` and then ends without recording. Main thread only.
+     */
+    private var cancelledSession = 0L
+
     init {
       // Already loaded by the activity in this process; loading again is a no-op.
       System.loadLibrary(LIBRARY)
@@ -114,8 +122,10 @@ class CaptureService : Service() {
       try {
         context.startService(intent)
       } catch (e: IllegalStateException) {
-        // The app is in the background and the service is not yet a foreground service: end it.
-        context.stopService(Intent(context, CaptureService::class.java))
+        // The app is in the background and the service is not a foreground service yet, so its
+        // start is still on its way. Never stopService here: a service stopped before it calls
+        // startForeground can end the app. Its start ends itself when it arrives.
+        cancelledSession = session
       }
     }
   }
@@ -129,30 +139,38 @@ class CaptureService : Service() {
   private var reader: Reader? = null
   private var wakeLock: PowerManager.WakeLock? = null
 
+  /** The newest start id delivered: `stopSelfResult` with it never ends a start still queued. */
+  private var lastStartId = 0
+
   override fun onBind(intent: Intent?): IBinder? = null
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+    lastStartId = startId
     val action = intent?.action
     val session = intent?.getLongExtra(EXTRA_SESSION, 0L) ?: 0L
-    // First, before any return or stop: answer the startForegroundService.
-    if (!enterForeground()) {
-      if (action == ACTION_START && session > 0L) report(session, FAIL_FOREGROUND)
-      if (action == ACTION_START && session == requestedSession) requestedSession = 0L
-      finishIfIdle()
-      return START_NOT_STICKY
-    }
+    // First, before any return or stop: answer the startForegroundService. If Android refuses
+    // (it should not: the plugin starts only from the foreground with the microphone granted),
+    // nothing better can be done than to report it and end; whether a refused startForeground
+    // still counts as answered is not something these sources show.
+    val foreground = enterForeground()
     when (action) {
       ACTION_START -> {
         val rate = intent?.getIntExtra(EXTRA_RATE, 0) ?: 0
         val current = reader
         when {
           session <= 0L || rate <= 0 -> {}
+          session == cancelledSession -> cancelledSession = 0L // stopped before it arrived
+          !foreground -> {
+            report(session, FAIL_FOREGROUND)
+            if (session == requestedSession) requestedSession = 0L
+          }
           current == null -> startReader(session, rate)
           current.session == session -> {} // the same start twice
           else -> report(session, FAIL_BUSY)
         }
       }
       ACTION_STOP -> {
+        // Stopping needs no foreground: handled whatever enterForeground said.
         val current = reader
         if (current != null && current.session == session) stopReader(current)
       }
@@ -185,11 +203,13 @@ class CaptureService : Service() {
     }
   }
 
-  /** With nothing recording, leaves the foreground and stops. */
+  /**
+   * With nothing recording, leaves the foreground and stops, but only if no newer start has been
+   * delivered since ([lastStartId]): a late stop never ends a start still queued behind it.
+   */
   private fun finishIfIdle() {
     if (reader != null) return
-    stopForeground(STOP_FOREGROUND_REMOVE)
-    stopSelf()
+    if (stopSelfResult(lastStartId)) stopForeground(STOP_FOREGROUND_REMOVE)
   }
 
   private fun startReader(session: Long, rate: Int) {
@@ -211,12 +231,16 @@ class CaptureService : Service() {
     wakeLock = null
   }
 
-  /** Tells Rust; never throws (a missing native method must not end the process). */
+  /**
+   * Tells Rust; never throws (a missing native method must not end the process). If the native
+   * method cannot be reached the failure is logged with fixed words, and Rust ends the session
+   * itself when no audio arrives in time (earshot-capture-android's `FIRST_AUDIO_DEADLINE`).
+   */
   private fun report(session: Long, code: Int) {
     try {
       nativeFailed(session, code)
     } catch (e: LinkageError) {
-      // The library is not there: nothing can hear it.
+      Log.e(LOG_TAG, "capture failed with code $code and the native library could not be told")
     }
   }
 

@@ -55,7 +55,7 @@ use earshot_core::audio::SampleRate;
 use earshot_core::capture::{AudioSource, DeviceTime};
 
 pub use registry::{Busy, Registry, SessionId, begin};
-pub use source::{AndroidSource, Producer};
+pub use source::{AndroidSource, Clock, Producer};
 
 /// The rate the service asks `AudioRecord` for (Hz). 48 kHz is the phone's native capture rate;
 /// the pipeline resamples to 16 kHz itself.
@@ -87,6 +87,20 @@ pub const FAIL_FOREGROUND: i32 = 4;
 /// service's `FAIL_BUSY`).
 pub const FAIL_BUSY: i32 = 5;
 
+/// How long after the service's start was confirmed the first chunk may take before the session
+/// ends with [`CaptureError::NoAudio`] (a judgement: `AudioRecord` normally delivers within a
+/// fraction of a second; this catches a service that cannot reach Rust at all, such as a native
+/// method that is not linked, which can tell nobody).
+pub const FIRST_AUDIO_DEADLINE: Duration = Duration::from_secs(5);
+
+/// Whether a session armed at `armed_at` (no deadline while `None`) has waited past
+/// [`FIRST_AUDIO_DEADLINE`] at `now` without hearing a chunk. Both times are readings of one
+/// monotonic clock.
+#[must_use]
+pub fn first_audio_overdue(armed_at: Option<Duration>, now: Duration, heard: bool) -> bool {
+    !heard && armed_at.is_some_and(|armed| now.saturating_sub(armed) >= FIRST_AUDIO_DEADLINE)
+}
+
 /// Most frames one chunk may carry: 10 s at 48 kHz, far above the service's 20 ms reads.
 pub const MAX_CHUNK_FRAMES: usize = 480_000;
 
@@ -114,6 +128,9 @@ pub enum CaptureError {
     ForegroundRefused,
     /// [`FAIL_BUSY`]: the service was still recording another session.
     ServiceBusy,
+    /// No chunk arrived within [`FIRST_AUDIO_DEADLINE`] of the confirmed start (not a service
+    /// code: the source decides it).
+    NoAudio,
     /// A code this build does not know.
     Unknown(i32),
 }
@@ -141,6 +158,7 @@ impl fmt::Display for CaptureError {
             Self::ServiceEnded => f.write_str("the recording service was ended by the system"),
             Self::ForegroundRefused => f.write_str("the recording service was not allowed"),
             Self::ServiceBusy => f.write_str("the recording service was busy with another session"),
+            Self::NoAudio => f.write_str("the recording service sent no audio"),
             Self::Unknown(code) => write!(f, "capture failed (code {code})"),
         }
     }

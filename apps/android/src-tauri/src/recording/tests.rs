@@ -2,7 +2,7 @@
 //! for earlier stops.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use earshot_capture_android::{AndroidSource, Registry};
@@ -30,6 +30,10 @@ struct Inner {
     /// Stops' answers are held back until `release` (else answered at once).
     hold_stops: AtomicBool,
     held: Mutex<Vec<Done>>,
+    /// Stops' answers are dropped unrun (a bridge that loses its task).
+    drop_stops: AtomicBool,
+    /// Told "permissions" when a start asks for them (the witness that the wait ended).
+    watch: Mutex<Option<mpsc::Sender<&'static str>>>,
 }
 
 #[derive(Clone)]
@@ -43,6 +47,8 @@ impl Fake {
             start: Mutex::new(Ok(())),
             hold_stops: AtomicBool::new(false),
             held: Mutex::new(Vec::new()),
+            drop_stops: AtomicBool::new(false),
+            watch: Mutex::new(None),
         }))
     }
 
@@ -65,6 +71,9 @@ impl Fake {
 impl Bridge for Fake {
     fn ensure_permissions(&self) -> Result<(), Refusal> {
         self.push(Step::Permissions);
+        if let Some(watch) = &*self.0.watch.lock().unwrap() {
+            let _ = watch.send("permissions");
+        }
         *self.0.permissions.lock().unwrap()
     }
 
@@ -75,7 +84,9 @@ impl Bridge for Fake {
 
     fn stop(&self, args: StopArgs, done: Done) {
         self.push(Step::Stop(args));
-        if self.0.hold_stops.load(Ordering::SeqCst) {
+        if self.0.drop_stops.load(Ordering::SeqCst) {
+            drop(done);
+        } else if self.0.hold_stops.load(Ordering::SeqCst) {
             self.0.held.lock().unwrap().push(done);
         } else {
             done();
@@ -204,11 +215,21 @@ fn recording_a_start_waits_for_the_previous_stop_to_reach_the_plugin() {
     let rec = Arc::new(recorder(&fake, &registry).with_stop_wait(GUARD));
     drop(rec.start().unwrap());
     let before = fake.log().len();
+    let (tx, rx) = mpsc::channel();
+    rec.watch_waits(tx.clone());
+    *fake.0.watch.lock().unwrap() = Some(tx);
+    // The witness: the start reports that it waits before it asks for permissions. Without the
+    // wait the first word is "permissions", and the test fails at once (GUARD bounds only a
+    // start that never arrives).
     let second = {
         let rec = Arc::clone(&rec);
         std::thread::spawn(move || rec.start().map(|s| s.id().raw()))
     };
-    assert!(rec.wait_for_start_waiting(1, GUARD), "the start waits");
+    assert_eq!(
+        rx.recv_timeout(GUARD),
+        Ok("waiting"),
+        "the start waits first"
+    );
     assert_eq!(
         fake.log().len(),
         before,
@@ -269,4 +290,63 @@ fn recording_args_serialise_with_the_kotlin_field_names() {
     );
     let stop = serde_json::to_value(StopArgs { session: 7 }).unwrap();
     assert_eq!(stop, serde_json::json!({"session": 7}));
+}
+
+#[test]
+fn recording_a_stop_that_never_answers_delays_one_start_and_is_counted() {
+    let fake = Fake::new();
+    fake.0.hold_stops.store(true, Ordering::SeqCst);
+    let registry = Registry::new();
+    let rec = recorder(&fake, &registry).with_stop_wait(Duration::ZERO);
+    drop(rec.start().unwrap());
+    assert_eq!(rec.stops_given_up(), 0);
+    // The held answer never comes: the next start gives it up and goes on.
+    drop(rec.start().unwrap());
+    assert_eq!(rec.stops_given_up(), 1, "visible");
+    // Each stop is given up once: the first is not counted again, only the second start's stop.
+    assert!(rec.start().is_ok());
+    assert_eq!(rec.stops_given_up(), 2);
+    // An answer that comes late for a given-up stop changes nothing.
+    fake.release();
+    assert_eq!(rec.stops_given_up(), 2);
+}
+
+#[test]
+fn recording_a_stop_task_dropped_unrun_still_counts_as_answered() {
+    let fake = Fake::new();
+    fake.0.drop_stops.store(true, Ordering::SeqCst);
+    let registry = Registry::new();
+    let rec = recorder(&fake, &registry).with_stop_wait(Duration::ZERO);
+    drop(rec.start().unwrap());
+    assert!(rec.start().is_ok());
+    assert_eq!(
+        rec.stops_given_up(),
+        0,
+        "the dropped task answered through its guard"
+    );
+}
+
+#[test]
+fn recording_a_confirmed_start_arms_the_first_audio_deadline() {
+    // A refused start never arms (it has no source); a confirmed one does: with nothing sent,
+    // a pump past the deadline on the source's own clock is the NoAudio failure. The rule and
+    // its clock are tested in earshot-capture-android; here only that start arms it.
+    let fake = Fake::new();
+    let registry = Registry::new();
+    let source = recorder(&fake, &registry).start().unwrap();
+    let now = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let theirs = Arc::clone(&now);
+    let mut source = source.with_clock(Arc::new(move || {
+        Duration::from_nanos(theirs.load(Ordering::SeqCst))
+    }));
+    // The arming read the source's first clock; the hand clock now reads far later. What this
+    // pins is that start armed at all: an unarmed source never fails, however late.
+    let mut events = Vec::new();
+    now.store(u64::MAX / 2, Ordering::SeqCst);
+    let first = source.pump(&mut events);
+    assert_eq!(
+        first,
+        Err(earshot_capture_android::CaptureError::NoAudio),
+        "armed by the confirmed start"
+    );
 }
