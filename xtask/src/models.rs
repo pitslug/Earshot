@@ -165,9 +165,23 @@ mod tests {
                 "helpers-arm64",
                 "cuda-libraries",
                 "qnn-models",
-                "stream-eval"
+                "stream-eval",
+                "android"
             ]
         );
+        // What the APK carries from here (T10.4f): ONNX Runtime's Android build only, in no other
+        // set, so ci and desktop never fetch it.
+        assert_eq!(
+            ids(&m, "android"),
+            BTreeSet::from(["onnxruntime-android".to_owned()])
+        );
+        for a in m
+            .artefacts
+            .iter()
+            .filter(|a| a.sets.iter().any(|s| s == "android"))
+        {
+            assert_eq!(a.sets, ["android"], "{}", a.id);
+        }
         // The streaming models of T12.23 are evaluation only (the owner agreed NVIDIA's Open
         // Model License for evaluation, 2026-11-12): they join no other set.
         assert!(!ids(&m, "stream-eval").is_empty());
@@ -527,7 +541,7 @@ mod tests {
         for a in m
             .artefacts
             .iter()
-            .filter(|a| a.id.starts_with("onnxruntime-"))
+            .filter(|a| a.id.starts_with("onnxruntime-") && a.id != "onnxruntime-android")
         {
             assert!(
                 a.url.starts_with(
@@ -546,6 +560,39 @@ mod tests {
                 a.id
             );
         }
+    }
+
+    #[test]
+    fn models_onnx_runtime_for_android_is_microsofts_aar_from_maven_central() {
+        // T10.4f (PLAN D17, the owner 2026-11-29): only from Maven Central, at the desktop's
+        // version, with only the arm64-v8a library pinned (the APK carries nothing else of it).
+        let m = load();
+        let a = m
+            .artefacts
+            .iter()
+            .find(|a| a.id == "onnxruntime-android")
+            .expect("onnxruntime-android");
+        assert_eq!(
+            a.url,
+            "https://repo1.maven.org/maven2/com/microsoft/onnxruntime/onnxruntime-android/1.31.0/onnxruntime-android-1.31.0.aar"
+        );
+        assert_eq!(a.licence, "MIT");
+        assert!(
+            a.publisher_checksum
+                .as_deref()
+                .is_some_and(|c| c.starts_with("maven-central-sha1:")),
+            "{:?}",
+            a.publisher_checksum
+        );
+        let x = a.extract.as_ref().expect("extracted");
+        assert_eq!(x.format, "zip");
+        let libs: Vec<&str> = x
+            .members
+            .iter()
+            .map(|mm| mm.path.as_str())
+            .filter(|p| p.ends_with(".so"))
+            .collect();
+        assert_eq!(libs, ["jni/arm64-v8a/libonnxruntime.so"]);
     }
 
     #[test]
@@ -804,7 +851,9 @@ mod tests {
         for a in m.artefacts.iter().filter(|a| a.extract.is_some()) {
             let x = a.extract.as_ref().unwrap();
             // A model archive pins its ONNX model; an ONNX Runtime archive pins the library.
-            let wanted = if a.id.starts_with("onnxruntime-") {
+            let wanted = if a.id == "onnxruntime-android" {
+                "jni/arm64-v8a/libonnxruntime.so"
+            } else if a.id.starts_with("onnxruntime-") {
                 "/lib/onnxruntime.dll"
             } else if a.id.starts_with("qnn-ep-") {
                 "onnxruntime_providers_qnn.dll"

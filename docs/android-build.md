@@ -22,8 +22,8 @@ Prerequisites are GATE-05's: the Android SDK and NDK (`ANDROID_NDK_HOME`, or the
 - **bindgen** gets `--sysroot=<ndk sysroot> -isystem <ndk clang>/include` through `BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android`. Without it the host libclang finds no `stdbool.h`, and whisper-rs-sys falls back to its bundled bindings with only a warning.
 - **llama.cpp (T10.4d)** is built by llama-cpp-sys-2, which does not use CMake's own Android support: it sets `CMAKE_TOOLCHAIN_FILE` to the NDK's `android.toolchain.cmake` with `ANDROID_ABI` and `ANDROID_PLATFORM` itself, after it forwards the `CMAKE_*` variables, so its toolchain file wins. It finds the NDK from `ANDROID_NDK` and the API level from `ANDROID_API_LEVEL` (its own default is 28), which xtask sets to the same NDK and to 26, and it points bindgen at the NDK sysroot itself. Ninja, the `-fPIC` flags, the release-flag override and `GGML_CPU_ARM_ARCH` reach it through the same forwarded variables.
 - **llama.cpp's C++ runtime** is `libc++_shared.so`, the one whisper-rs-sys links: `earshot-llm-local` turns on llama-cpp-sys-2's `shared-stdcxx` feature for Android only. Without it the NDK toolchain file links `c++_static` (llama-cpp-sys-2's comment says otherwise), and each of llama.cpp's libraries carries its own static libc++.
-- **llama.cpp's libraries:** with `dynamic-link` its ggml is a set of shared libraries (`libllama.so`, `libggml.so`, `libggml-base.so`, `libggml-cpu.so` in llama-cpp-sys-2's `<out_dir>/lib`), apart from whisper.cpp's static ggml. That separation holds only while no binary that holds both exports whisper's `ggml_*` or `gguf_*` symbols, and while `-lggml` resolves to llama.cpp's `libggml.so`. T10.4a, the first binary holding both, must check that `llvm-nm -D --defined-only` shows no `ggml_*` or `gguf_*` export in any such binary and that `-lggml` resolves to llama.cpp's library.
-- **Which llama.cpp build is this run's:** cargo-ndk 4.1.2 reads cargo's JSON messages itself and passes on only compiler messages, and a shared target folder keeps older `llama-cpp-sys-2-<hash>` folders from other package sets. So `llama-cpp-sys-2` is also a root of the build (`-p llama-cpp-sys-2`), and cargo writes `libllama_cpp_sys_2.d` beside the profile on every build, one with nothing to compile included. `llama_dlls::android_libs` takes this run's `out` folder from the `out/bindings.rs` it names (read with Make's escapes), checks the `.so` set in `<out_dir>/lib`, and the build prints it. A broken set is refused with the exact `cargo clean ... -p llama-cpp-sys-2` for the build's target folder. The rule relies on cargo 1.99's build-folder layout, `build\<pkg>-<hash>\out`; later cargo writes `build\<pkg>\<hash>\out`, so after a toolchain bump check the layout and update `out_dir_from_dep_info` (its error says so). The copies llama-cpp-sys-2 links into the profile folder itself are not checked and may be stale: it links them only when its build script runs and only where no file of that name exists, and `cargo clean -p` leaves them. T10.4a copies from `<out_dir>/lib`. Nothing copies them into the APK yet, and no model is fetched for the phone (T10.4a).
+- **llama.cpp's libraries:** with `dynamic-link` its ggml is a set of shared libraries (`libllama.so`, `libggml.so`, `libggml-base.so`, `libggml-cpu.so` in llama-cpp-sys-2's `<out_dir>/lib`), apart from whisper.cpp's static ggml. That separation holds only while no binary that holds both exports whisper's `ggml_*` or `gguf_*` symbols, and while `-lggml` resolves to llama.cpp's `libggml.so`. The app's library is the first binary holding both (T10.4f): `cargo xtask android build` checks with `llvm-nm -D --defined-only` that it exports no `ggml_*` or `gguf_*` symbol. That `-lggml` resolves to llama.cpp's library matters once the app calls llama.cpp (T10.4), and is not yet checked.
+- **Which llama.cpp build is this run's:** cargo-ndk 4.1.2 reads cargo's JSON messages itself and passes on only compiler messages, and a shared target folder keeps older `llama-cpp-sys-2-<hash>` folders from other package sets. So `llama-cpp-sys-2` is also a root of the build (`-p llama-cpp-sys-2`), and cargo writes `libllama_cpp_sys_2.d` beside the profile on every build, one with nothing to compile included. `llama_dlls::android_libs` takes this run's `out` folder from the `out/bindings.rs` it names (read with Make's escapes), checks the `.so` set in `<out_dir>/lib`, and the build prints it. A broken set is refused with the exact `cargo clean ... -p llama-cpp-sys-2` for the build's target folder. The rule relies on cargo 1.99's build-folder layout, `build\<pkg>-<hash>\out`; later cargo writes `build\<pkg>\<hash>\out`, so after a toolchain bump check the layout and update `out_dir_from_dep_info` (its error says so). The copies llama-cpp-sys-2 links into the profile folder itself are not checked and may be stale: it links them only when its build script runs and only where no file of that name exists, and `cargo clean -p` leaves them. `cargo xtask android build` copies them into the APK from `<out_dir>/lib` (T10.4f), and no model is fetched for the phone.
 - **Target folder:** without `--target-dir`, an Android build uses `CARGO_TARGET_DIR` when it is set, so lanes can keep their own `C:\eb\<name>`; otherwise the short-folder rule of the other targets. The 30-byte profile-root limit guards only MSBuild's file tracker under ggml's nested Vulkan build, and the Android build uses Ninja and builds no Vulkan.
 - **`advapi32`:** whisper-rs-sys 0.15.0 also asks for `-ladvapi32` under the host's cfg, so linking anything Android that holds whisper.cpp fails in lld. `crates/earshot-asr-whisper/build.rs` puts an empty archive of that name on the link path for Android targets built on Windows. It adds no code. Remove it when whisper-rs-sys tests the target.
 
@@ -47,9 +47,41 @@ So whisper.cpp and the core run on the device. ONNX Runtime itself was not loade
 
 ## What the app must carry (T10.2)
 
-- **`libonnxruntime.so`** from Microsoft's official `com.microsoft.onnxruntime:onnxruntime-android` AAR on Maven Central (MIT). Version 1.31.0 is published and matches the desktop's pinned 1.31.0 and ort's `api-31`. It is a new download source: it goes through a manifest entry with its licence and SHA-256 before anything fetches it, and `earshot_onnx::init` loads it by path with its digest checked, as on Windows. Its own `minSdkVersion` is read from the AAR's manifest then.
-- **`libc++_shared.so`** from the NDK (`sysroot/usr/lib/aarch64-linux-android`). whisper-rs-sys links `c++_shared` on Android (and llama.cpp since T10.4d), so the app's `jniLibs/arm64-v8a` needs it beside the Rust library.
+- **`libonnxruntime.so`** from Microsoft's official `com.microsoft.onnxruntime:onnxruntime-android` AAR on Maven Central (MIT). Version 1.31.0 is published and matches the desktop's pinned 1.31.0 and ort's `api-31`. Carried since T10.4f (below).
+- **`libc++_shared.so`** from the NDK (`sysroot/usr/lib/aarch64-linux-android`). whisper-rs-sys links `c++_shared` on Android (and llama.cpp since T10.4d), so the app's `jniLibs/arm64-v8a` needs it beside the Rust library. Carried since T10.4f.
 - **Models** come from the models folder as on Windows. Nothing here bundles them.
+
+## Engines in the APK (T10.4f)
+
+- **The runtime with its engines:** `earshot-android` depends on `earshot-runtime` with `engines` on Android only (a target-specific dependency), so whisper.cpp, ONNX Runtime's adapter and llama.cpp are compiled into the app's library; host builds and `cargo test -p earshot-android` stay without them. `cargo xtask build --target aarch64-linux-android` builds `earshot-runtime` (its default features are the engines) beside the T10.1 crates. Nothing calls the engines on the phone yet (T10.4).
+- **ONNX Runtime:** manifest artefact `onnxruntime-android`, set `android` (no other set, so ci and desktop never fetch it), from `repo1.maven.org` (answered directly, no redirect, 2026-11-29). Only the AAR's `jni/arm64-v8a/libonnxruntime.so` is a pinned member and only it reaches the APK: the AAR's Java classes, its other ABIs and its manifest (which asks for `INTERNET` and registers a telemetry initialiser) are never used. Maven Central publishes SHA-1 and MD5 for the file, not SHA-256; the manifest records the SHA-1 as the publisher's checksum and pins its own SHA-256. The AAR holds no licence file; the POM names the MIT licence. The AAR's own manifest says `minSdkVersion` 24, below the app's 26.
+- **Loading it:** on Android `earshot_onnx::init` loads only `libonnxruntime.so` with `ORT_ANDROID_LIB_SHA256`, refusing any other name or digest before reading the file; `earshot_onnx::android_library(native_lib_dir)` names it in the app's native library folder (`ApplicationInfo.nativeLibraryDir`). `tests/runtime_pins.rs` ties the pin to the manifest. Telemetry is off as on Windows.
+- **How the libraries get in:** `cargo xtask android build` builds through the Tauri CLI with the native environment of `cargo xtask build --target aarch64-linux-android` (`build::apply_android_native_env`, the non-MSVC release flags, and `CARGO_TARGET_DIR` at that build's folder, so both share one build), and passes `-- -p llama-cpp-sys-2` to cargo so its dep-info names the llama.cpp build the app was linked against. Before Gradle packs the APK it copies ONNX Runtime (from the verified extraction, re-checked against its member pin), the NDK's `libc++_shared.so` and llama.cpp's `.so` set into `gen/android/app/src/main/jniLibs/arm64-v8a` (ignored by git). llama.cpp's set is known only after the Rust build inside Gradle, so the previous build's set goes in first; when the APK then holds other bytes (a first build, or llama.cpp rebuilt), the libraries are placed again and the APK built once more.
+- **Checked in the built APK:** each of `libonnxruntime.so`, `libllama.so`, `libggml.so`, `libggml-base.so`, `libggml-cpu.so` and `libc++_shared.so` must be in `lib/arm64-v8a/` with exactly the bytes of its source (read with `archive::read_zip_entry`); the dep-info must have been rewritten by this build; and `llvm-nm -D --defined-only` must show no `ggml_*` or `gguf_*` export from the app's library or ONNX Runtime, and no export of any carried library (the app's included) that `libc++_shared.so` also exports (one libc++).
+
+## Models on the phone (development)
+
+The phone's models folder is the app's private files folder (`Context.getFilesDir()`, `/data/data/io.github.pitslug.earshot/files`), laid out as `EARSHOT_MODELS` is on Windows. How models reach it for a user is not decided (T10.4 asks the owner): the app downloads nothing and has no `INTERNET` permission. ONNX Runtime is not a model here: it comes in the APK.
+
+For development, push a model with `adb` and copy it in with `run-as`, which works only on a debuggable build (`tauri android build --debug`, or `tauri android dev`), not on the release APK:
+
+```powershell
+adb push "$env:LOCALAPPDATA\Earshot\models\silero\silero_vad.onnx" /data/local/tmp/
+```
+
+```powershell
+adb shell run-as io.github.pitslug.earshot mkdir -p files/models/silero
+```
+
+```powershell
+adb shell run-as io.github.pitslug.earshot cp /data/local/tmp/silero_vad.onnx files/models/silero/
+```
+
+```powershell
+adb shell rm /data/local/tmp/silero_vad.onnx
+```
+
+`/data/local/tmp` is readable by the app's `run-as` shell. Check with `adb shell run-as io.github.pitslug.earshot ls -l files/models/silero`.
 
 ## The app's APK (T10.2a)
 
@@ -110,5 +142,5 @@ None has run yet; they need T10.5bc's folder setting and T10.5's export.
 
 ## Not covered
 
-- The store, the network crate and the runtime were not built for Android. T10.1's scope is the core and the two recogniser engines; T10.4d added llama.cpp's build only (not run on the phone, not in the APK).
+- The engines are built into the APK and its libraries carried since T10.4f, but nothing on the phone has loaded a model or ONNX Runtime yet (T10.4).
 - Building on an ARM64 Windows host: `android_env` names the NDK's `windows-x86_64` prebuilt folder, which is the only one the NDK ships for Windows. It runs under emulation on the Surface, untested.

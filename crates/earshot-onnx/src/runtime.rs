@@ -57,6 +57,42 @@ pub const ORT_CPU_DYLIB_ARM64: &str =
 /// SHA-256 of [`ORT_CPU_DYLIB_ARM64`], as pinned in `models/manifest.toml`.
 pub const ORT_CPU_DYLIB_ARM64_SHA256: &str =
     "b6da671624bce049c13c34a3b48b7ddfd1b521dbf07d20e83ff9af4441110641";
+/// ONNX Runtime for Android, as pinned in `models/manifest.toml` (manifest id
+/// `onnxruntime-android`, set `android`, T10.4f): the arm64-v8a library of Microsoft's
+/// `onnxruntime-android` AAR from Maven Central, relative to the models directory, where `cargo
+/// xtask android build` reads it to place it in the APK. On the phone it is loaded only from the
+/// app's native library folder ([`android_library`]).
+pub const ORT_ANDROID_LIB: &str = "onnxruntime/android-1.31.0/jni/arm64-v8a/libonnxruntime.so";
+/// The file name of [`ORT_ANDROID_LIB`] in the APK and in the app's native library folder.
+pub const ORT_ANDROID_LIB_NAME: &str = "libonnxruntime.so";
+/// SHA-256 of [`ORT_ANDROID_LIB`], as pinned in `models/manifest.toml`: on Android [`init`] loads
+/// no library with any other digest.
+pub const ORT_ANDROID_LIB_SHA256: &str =
+    "8005a741e57117b4d7b476417706c0e9af13cf1b89db47e60f0cbc56e1af91e0";
+
+/// The APK's ONNX Runtime in the app's native library folder `native_lib_dir`
+/// (`ApplicationInfo.nativeLibraryDir`), to pass to [`init`] with [`ORT_ANDROID_LIB_SHA256`].
+pub fn android_library(native_lib_dir: &Path) -> PathBuf {
+    native_lib_dir.join(ORT_ANDROID_LIB_NAME)
+}
+
+/// Why [`init`] refuses `library` with `expected_sha256` on Android (`android`): anything but the
+/// APK's own [`ORT_ANDROID_LIB_NAME`] with [`ORT_ANDROID_LIB_SHA256`]. Off Android it refuses
+/// nothing.
+fn refused_on_android(android: bool, library: &Path, expected_sha256: &str) -> Option<OnnxError> {
+    if !android {
+        return None;
+    }
+    let named = library.file_name().and_then(|n| n.to_str()) == Some(ORT_ANDROID_LIB_NAME);
+    if named && expected_sha256.eq_ignore_ascii_case(ORT_ANDROID_LIB_SHA256) {
+        return None;
+    }
+    Some(OnnxError::Library(format!(
+        "{} with SHA-256 {expected_sha256}: on Android only the app's own {ORT_ANDROID_LIB_NAME}          with SHA-256 {ORT_ANDROID_LIB_SHA256} is loaded",
+        library.display()
+    )))
+}
+
 /// The official CPU build of ONNX Runtime for the architecture this binary was built for
 /// ([`ORT_CPU_DYLIB_ARM64`] on ARM64, else [`ORT_CPU_DYLIB_X64`]); the QNN plugin is
 /// registered into it ([`crate::qnn`]).
@@ -582,8 +618,13 @@ fn refused_before_load(bound: Option<&Path>, canonical: &Path) -> Option<OnnxErr
 /// # Errors
 /// [`OnnxError::Library`] if the file is missing (with the fetch instruction), does not match
 /// the pin, cannot be loaded, is older than ONNX Runtime 1.31, or a different library was
-/// loaded already. A failure is not kept: another library can be tried after it.
+/// loaded already; on Android also for anything but [`android_library`] with
+/// [`ORT_ANDROID_LIB_SHA256`]. A failure is not kept: another library can be tried after it.
 pub fn init(library: &Path, expected_sha256: &str) -> Result<&'static Environment, OnnxError> {
+    if let Some(refused) = refused_on_android(cfg!(target_os = "android"), library, expected_sha256)
+    {
+        return Err(refused);
+    }
     if !library.is_file() {
         return Err(OnnxError::Library(format!(
             "{} not found; run `cargo xtask fetch-models --set {ORT_CPU_SET}` (CPU build) or \
@@ -1045,6 +1086,35 @@ impl OnnxSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// T10.4f: on Android only the APK's own `libonnxruntime.so` with its pin is loaded.
+    #[test]
+    fn runtime_android_loads_only_the_apks_library_with_its_pin() {
+        let dir = Path::new("/data/app/x/lib/arm64");
+        let lib = android_library(dir);
+        assert_eq!(lib, dir.join("libonnxruntime.so"));
+        assert_eq!(ORT_ANDROID_LIB_NAME, "libonnxruntime.so");
+        assert!(ORT_ANDROID_LIB.ends_with("/jni/arm64-v8a/libonnxruntime.so"));
+        assert_eq!(refused_on_android(true, &lib, ORT_ANDROID_LIB_SHA256), None);
+        // Any other digest, the Windows builds' included, is refused before anything is read.
+        for other in [ORT_CPU_DYLIB_X64_SHA256, ORT_CPU_DYLIB_ARM64_SHA256] {
+            let err = refused_on_android(true, &lib, other).expect("refused");
+            assert!(matches!(err, OnnxError::Library(_)), "{err:?}");
+        }
+        // The pin is compared without regard to case, as `init` compares digests.
+        assert_eq!(
+            refused_on_android(true, &lib, &ORT_ANDROID_LIB_SHA256.to_uppercase()),
+            None
+        );
+        // Another file name, even with the pin, is refused.
+        let renamed = dir.join("libother.so");
+        assert!(refused_on_android(true, &renamed, ORT_ANDROID_LIB_SHA256).is_some());
+        // Off Android the rule does nothing: the desktop's pins and paths stand.
+        assert_eq!(
+            refused_on_android(false, &renamed, ORT_CPU_DYLIB_X64_SHA256),
+            None
+        );
+    }
 
     /// T12.57: every CUDA session's arena grows by what is asked, and nothing else differs from
     /// ONNX Runtime's defaults.

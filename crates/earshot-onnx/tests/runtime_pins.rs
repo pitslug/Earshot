@@ -5,8 +5,9 @@ mod common;
 
 use earshot_onnx::qnn::{QNN_ARM64, QNN_HTP_LIB, QNN_PROVIDER_LIB, QNN_X64};
 use earshot_onnx::{
-    ORT_CPU_DYLIB, ORT_CPU_DYLIB_ARM64, ORT_CPU_DYLIB_ARM64_SHA256, ORT_CPU_DYLIB_SHA256,
-    ORT_CPU_DYLIB_X64, ORT_CPU_DYLIB_X64_SHA256, ORT_CUDA_DYLIB, ORT_CUDA_DYLIB_SHA256,
+    ORT_ANDROID_LIB, ORT_ANDROID_LIB_NAME, ORT_ANDROID_LIB_SHA256, ORT_CPU_DYLIB,
+    ORT_CPU_DYLIB_ARM64, ORT_CPU_DYLIB_ARM64_SHA256, ORT_CPU_DYLIB_SHA256, ORT_CPU_DYLIB_X64,
+    ORT_CPU_DYLIB_X64_SHA256, ORT_CUDA_DYLIB, ORT_CUDA_DYLIB_SHA256,
 };
 
 fn member_sha(manifest: &toml::Value, rel: &str) -> String {
@@ -41,6 +42,15 @@ fn runtime_dylib_pins_match_the_manifest() {
         ORT_CPU_DYLIB_ARM64_SHA256
     );
     assert_eq!(member_sha(&manifest, ORT_CUDA_DYLIB), ORT_CUDA_DYLIB_SHA256);
+    // T10.4f: the APK's library, and it is the only library the Android extraction pins.
+    assert_eq!(
+        member_sha(&manifest, ORT_ANDROID_LIB),
+        ORT_ANDROID_LIB_SHA256
+    );
+    assert_eq!(
+        member_libraries(&manifest, "onnxruntime/android-1.31.0"),
+        [format!("jni/arm64-v8a/{ORT_ANDROID_LIB_NAME}")]
+    );
 }
 
 #[test]
