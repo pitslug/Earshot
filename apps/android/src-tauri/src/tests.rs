@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use earshot_core::identity::EntityId;
 use earshot_runtime::RuntimeError;
 use earshot_views::ViewError;
 
@@ -246,5 +247,37 @@ fn phone_store_open_whose_thread_cannot_start_fills_the_slot_once() {
     assert_eq!(
         slot.services(Duration::ZERO).unwrap_err(),
         data_folder_error(None)
+    );
+}
+
+/// T10.2b1b: the phone answers the meeting detail with the desktop's shared builder: an id it
+/// cannot read is `invalid_id`, an unknown meeting `meeting_not_found`, each with the copy both
+/// apps share; a command before the store has opened waits for it.
+#[test]
+fn phone_meeting_detail_reads_through_the_shared_builder() {
+    let dir = TempDir::new("detail");
+    let slot = Arc::new(StoreSlot::default());
+    let unknown = EntityId::from_bytes([9; 16]).to_string();
+    let asker = {
+        let (slot, unknown) = (Arc::clone(&slot), unknown.clone());
+        std::thread::spawn(move || detail_from(&slot, &unknown, Duration::from_secs(600)))
+    };
+    assert!(
+        slot.wait_for_waiters(1, Duration::from_secs(60)),
+        "the command never started waiting"
+    );
+    slot.fill(open_services(&dir.0.join("app-data")));
+    assert_eq!(
+        asker.join().unwrap().unwrap_err(),
+        PhoneError::from(ViewError::NotFound)
+    );
+    let e = detail_from(&slot, "not an id", Duration::ZERO).unwrap_err();
+    assert_eq!(
+        (e.kind.as_str(), e.message.as_str(), e.retryable),
+        (
+            earshot_views::INVALID_ID_KIND,
+            earshot_views::INVALID_ID_COPY,
+            false
+        )
     );
 }

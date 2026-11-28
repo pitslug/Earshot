@@ -25,6 +25,9 @@ use rand_core::SeedableRng;
 use super::*;
 use crate::jobs::{JobEvent, JobKind, JobRunner, JobSink, JobWork};
 use crate::testutil::{T0, TempDir, services};
+use earshot_views::offload::{
+    IfNoAnswer, UNNAMED_INLINE, WAITING_TEMPLATE, if_no_answer, if_no_answer_copy, waiting_banner,
+};
 
 const SECRET: &str = "an-invented-setup-secret-for-offload-tests";
 
@@ -542,7 +545,7 @@ fn offload_a_worker_is_listed_with_where_its_local_model_runs() {
     let rack = devices.iter().find(|d| !d.this_device).unwrap();
     assert_eq!(rack.writer.as_deref(), Some("local model, graphics card"));
     // The order's step label reads what this process heard.
-    let cx = crate::summary_order::StepContext::read(&a.svc);
+    let cx = crate::summary_order::context(&a.svc);
     let step = earshot_runtime::summary_order::OrderStep::Computer(b.id());
     assert_eq!(
         crate::summary_order::step_label(step, &cx),
@@ -553,7 +556,7 @@ fn offload_a_worker_is_listed_with_where_its_local_model_runs() {
     worker.send_presence(false).unwrap();
     let view = helpers_view(&a.svc, &a.host).unwrap();
     assert_eq!(view.helpers[0].writer.as_deref(), Some("own server"));
-    let cx = crate::summary_order::StepContext::read(&a.svc);
+    let cx = crate::summary_order::context(&a.svc);
     assert_eq!(
         crate::summary_order::step_label(step, &cx),
         "On Invented rack (own server)"

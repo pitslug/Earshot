@@ -31,6 +31,8 @@ tauri = { version = "=2.12.4", features = [] }
 # The meeting views shared with the desktop (T10.2b1) over the runtime without its engines (the
 # phone has no whisper.cpp, ONNX Runtime or llama.cpp build yet) and the store they read.
 earshot-views = { path = "../../../crates/earshot-views" }
+# Meeting ids (`get_meeting`).
+earshot-core = { path = "../../../crates/earshot-core" }
 earshot-runtime = { path = "../../../crates/earshot-runtime", default-features = false }
 earshot-store = { path = "../../../crates/earshot-store" }
 serde = { version = "1.0.229", features = ["derive"] }

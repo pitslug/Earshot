@@ -987,7 +987,7 @@ pub(crate) fn summarise_run_with(
             earshot_runtime::RuntimeError::SummaryKeptLocal(*m),
         ));
     }
-    let cx = crate::summary_order::StepContext::read(svc);
+    let cx = crate::summary_order::context(svc);
     Ok(JobSummary {
         note: crate::summary_order::steps_text(&out.steps, &cx),
         result: out.summary,

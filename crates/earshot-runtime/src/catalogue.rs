@@ -59,10 +59,9 @@ mod tests;
 /// The manifest set of the shipped local summary models.
 const SUMMARY_SET: &str = "summary";
 
-/// The catalogue name of the speech helpers: Silero VAD, segmentation, CAM++ and ONNX Runtime,
-/// which every meeting needs (T9.1f). One item, because a user has no choice to make about
-/// any one of them.
-pub const HELPERS_MODEL: &str = "speech-helpers";
+// The model names the user sees live where the meeting views can read them without the
+// engines (T10.2b1b).
+pub use crate::model_names::{DISPLAY_NAMES, HELPERS_MODEL, display_name};
 
 /// The manifest set holding the speech helpers of the x64 build.
 pub const HELPERS_SET_X64: &str = "helpers-x64";
@@ -89,38 +88,6 @@ const NPU_DIR: &str = "parakeet-qnn";
 /// Whether this build offers the NPU conversions on the Models page: ARM64 only (the Snapdragon
 /// NPU; an x64 build never lists them).
 pub const NPU_OFFERED: bool = cfg!(target_arch = "aarch64");
-
-/// The names the app shows for catalogue models (manifest id, display name). Every text
-/// for the user names a model through [`display_name`], never by its manifest id; the
-/// catalogue tests pin this list to the catalogue (one entry per model, no other; the NPU
-/// versions as an ARM64 build lists them).
-pub const DISPLAY_NAMES: &[(&str, &str)] = &[
-    ("tiny.en", "Whisper tiny.en"),
-    ("base.en", "Whisper base.en"),
-    ("small.en", "Whisper small.en"),
-    ("small.en-q5_1", "Whisper small.en (compact)"),
-    ("large-v3-turbo", "Whisper large-v3-turbo"),
-    ("large-v3-turbo-q5_0", "Whisper large-v3-turbo (compact)"),
-    ("parakeet-ctc-110m", "Parakeet CTC 110M"),
-    ("parakeet-tdt-110m", "Parakeet 110M"),
-    ("parakeet-tdt-0.6b-v2", "Parakeet 0.6B v2"),
-    ("parakeet-tdt-0.6b-v3", "Parakeet 0.6B v3"),
-    ("qwen3.5-9b-q4_k_m", "Qwen 3.5 9B"),
-    ("qwen3.5-4b-q4_k_m", "Qwen 3.5 4B"),
-    (HELPERS_MODEL, "Speech helpers"),
-    ("parakeet-tdt-0.6b-v2-npu", "Parakeet 0.6B v2 (NPU version)"),
-    ("parakeet-tdt-110m-npu", "Parakeet 110M (NPU version)"),
-];
-
-/// The name the user sees for model `id` ([`DISPLAY_NAMES`]); an id the list does not
-/// know (a stored value of another version) is shown as it is.
-#[must_use]
-pub fn display_name(id: &str) -> &str {
-    DISPLAY_NAMES
-        .iter()
-        .find(|(m, _)| *m == id)
-        .map_or(id, |(_, name)| name)
-}
 
 /// The first catalogue model id that `text` names other than inside a display name
 /// (`"Whisper base.en"` names no id; `"base.en is too slow"` names `base.en`): the check

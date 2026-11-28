@@ -1,14 +1,17 @@
 //! Earshot on Android (M10): the Tauri 2 mobile shell. Since T10.2b1a it opens the app's store
-//! in its own files folder, on a thread of its own, and answers the meeting list with the desktop's shared builder
-//! (`earshot-views`), under the desktop's command name and result type, so the shared
-//! TypeScript bindings work unchanged on the phone.
+//! in its own files folder, on a thread of its own, and answers the meeting list and the meeting
+//! detail with the desktop's shared builders (`earshot-views`), under the desktop's command
+//! names and result types, so the shared TypeScript bindings work unchanged on the phone.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use earshot_core::identity::EntityId;
 use earshot_runtime::{RuntimeError, Services, SystemClock};
 use earshot_store::{DataDir, StoreError};
+use earshot_views::detail::MeetingDetail;
 use earshot_views::{DamageReport, DamageScope, MeetingListView, ViewError};
 use serde::Serialize;
 use tauri::{Manager, State};
@@ -38,7 +41,9 @@ impl PhoneError {
 }
 
 /// The error kinds and the copy the phone shares with the desktop (T10.2b1a).
-pub use earshot_views::{DATA_FOLDER_KIND, NEWER_DATA_COPY, NEWER_DATA_KIND};
+pub use earshot_views::{
+    DATA_FOLDER_KIND, INVALID_ID_COPY, INVALID_ID_KIND, NEWER_DATA_COPY, NEWER_DATA_KIND,
+};
 
 /// What the phone says when its data could not be opened.
 pub const DATA_FOLDER_COPY: &str = "Earshot could not open its data on this phone. Check that \
@@ -232,6 +237,37 @@ fn list_from(slot: &StoreSlot, wait: Duration) -> Result<MeetingListView, PhoneE
     meeting_list(&slot.services(wait)?)
 }
 
+/// The meeting detail of `meeting` ([`earshot_views::detail::meeting_detail`]). The phone has
+/// heard of none of the user's other computers yet, so a waiting banner says "your other
+/// computer".
+///
+/// # Errors
+/// [`earshot_views::MEETING_NOT_FOUND_KIND`] for an unknown or deleted meeting; fixed copy of a
+/// store failure.
+pub fn meeting_detail(services: &Services, meeting: EntityId) -> Result<MeetingDetail, PhoneError> {
+    Ok(earshot_views::detail::meeting_detail(
+        services,
+        meeting,
+        BTreeMap::new(),
+        &NoScans,
+    )?)
+}
+
+/// An id from the UI.
+fn parse_id(id: &str) -> Result<EntityId, PhoneError> {
+    id.parse()
+        .map_err(|_| PhoneError::new(INVALID_ID_KIND, INVALID_ID_COPY, false))
+}
+
+/// The meeting detail of `meeting` once the store has opened, waiting at most `wait` for it.
+fn detail_from(
+    slot: &StoreSlot,
+    meeting: &str,
+    wait: Duration,
+) -> Result<MeetingDetail, PhoneError> {
+    let meeting = parse_id(meeting)?;
+    meeting_detail(&slot.services(wait)?, meeting)
+}
 /// The store being opened, or opened, at start.
 struct PhoneState {
     slot: Arc<StoreSlot>,
@@ -247,6 +283,18 @@ async fn list_meetings(state: State<'_, PhoneState>) -> Result<MeetingListView, 
         .map_err(|_| PhoneError::new("internal", READ_FAILED_COPY, false))?
 }
 
+/// Everything the meeting detail screen shows of `meeting` (the desktop's `get_meeting`). Runs
+/// off the main thread; waits for the store when it is still opening.
+#[tauri::command]
+async fn get_meeting(
+    state: State<'_, PhoneState>,
+    meeting: String,
+) -> Result<MeetingDetail, PhoneError> {
+    let slot = Arc::clone(&state.slot);
+    tauri::async_runtime::spawn_blocking(move || detail_from(&slot, &meeting, OPEN_WAIT))
+        .await
+        .map_err(|_| PhoneError::new("internal", READ_FAILED_COPY, false))?
+}
 /// Starts the app: the entry point Android calls, and `main` on a desktop build.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -263,7 +311,7 @@ pub fn run() {
             start_opening(&slot, root);
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![list_meetings])
+        .invoke_handler(tauri::generate_handler![list_meetings, get_meeting])
         .run(tauri::generate_context!());
     if let Err(e) = built {
         // Nothing else can report it: the window never opened.

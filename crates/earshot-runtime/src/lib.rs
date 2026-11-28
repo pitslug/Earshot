@@ -83,6 +83,7 @@ pub mod meeting_queue;
 pub mod model_bench;
 #[cfg(feature = "engines")]
 pub mod model_check;
+pub mod model_names;
 #[cfg(feature = "engines")]
 pub mod model_settings;
 #[cfg(feature = "engines")]

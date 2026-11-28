@@ -20,6 +20,8 @@ use super::*;
 use crate::meeting::{StartRequest, meeting_summary, summary_setup};
 use crate::meeting_events::{CaptureMode, MeetingEvent, WarningKind, kept_local_banner};
 use crate::testutil::{TempDir, services};
+use earshot_runtime::summary_settings::SummaryWriter;
+use earshot_views::keep_local::KeptLocalView;
 
 /// A Claude Code probe that must never be asked.
 struct NeverClaude;

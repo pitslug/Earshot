@@ -37,6 +37,10 @@ use crate::ipc::{AppState, IpcError, blocking};
 use crate::meeting_events::{MeetingEvent, WarningKind};
 use crate::sync_settings::SyncHost;
 
+// The waiting banner's copy, shared with the phone (T10.2b1b): one copy, in earshot-views.
+use earshot_views::offload::named;
+pub use earshot_views::offload::waiting_copy;
+
 /// The banner key of a summary this computer wrote because the chosen one was not available.
 pub const OFFLOAD_BANNER_KEY: &str = "summary-offload";
 
@@ -75,14 +79,6 @@ pub const fn computer_writer_label(kind: WriterKind, place: Option<ModelPlace>) 
 
 /// `{device}` at the start of a sentence when the name is not known (the table's `unnamed`).
 pub const UNNAMED: &str = "Your other computer";
-/// `{device}` inside a sentence when the name is not known (the table's `unnamed_inline`).
-pub const UNNAMED_INLINE: &str = "your other computer";
-
-fn named(name: Option<&str>, unnamed: &str) -> String {
-    name.filter(|n| !n.trim().is_empty())
-        .unwrap_or(unnamed)
-        .to_owned()
-}
 
 /// The template of each reason the chosen computer was not asked, for a summary this computer
 /// stored instead (the table's `unavailable`). Shown only when a summary was stored here.
@@ -192,84 +188,6 @@ pub const fn here_word(why: &HereReason) -> &'static str {
 #[must_use]
 pub fn written_here_copy(why: &HereReason, name: Option<&str>) -> String {
     written_here_template(why).replace("{device}", &named(name, UNNAMED))
-}
-
-/// The template of the meeting's line while a request is open (the table's `waiting`).
-pub const WAITING_TEMPLATE: &str = "Waiting for {device} to write the summary.";
-
-/// The meeting's line while it waits for `name`'s summary.
-#[must_use]
-pub fn waiting_copy(name: Option<&str>) -> String {
-    WAITING_TEMPLATE.replace("{device}", &named(name, UNNAMED_INLINE))
-}
-
-/// The name of the computer a meeting waits for, as the waiting banner names it, for the header
-/// line (T14.66): its name as this process heard it, or "your other computer".
-#[must_use]
-pub fn waiting_device_name(device: DeviceId) -> String {
-    let name = known_computers().get(&device).and_then(|n| n.name.clone());
-    waiting_device_name_in(name.as_deref())
-}
-
-/// `name` mid-sentence, or "your other computer" when it is not known (`UNNAMED_INLINE`).
-#[must_use]
-pub fn waiting_device_name_in(name: Option<&str>) -> String {
-    named(name, UNNAMED_INLINE)
-}
-
-/// What happens to a meeting's summary if the computer it waits for does not answer (T12.81).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IfNoAnswer {
-    /// The next step is a writer here, or the request is from before the order (whose hand-back
-    /// writes here).
-    WritesHere,
-    /// The next step asks another computer.
-    NextComputer,
-    /// Nothing follows: a re-summarise "On <device>", or the order's last step.
-    Nothing,
-}
-
-/// The sentence for `then` (the table's `if_no_answer`).
-#[must_use]
-pub const fn if_no_answer_copy(then: IfNoAnswer) -> &'static str {
-    match then {
-        IfNoAnswer::WritesHere => "If it does not answer, this computer writes it.",
-        IfNoAnswer::NextComputer => {
-            "If it does not answer, the next computer in your summary order is asked."
-        }
-        IfNoAnswer::Nothing => {
-            "If it does not answer, no summary is written. Re-summarise to try again."
-        }
-    }
-}
-
-/// What follows a waiting run's computer step: the first step after it not yet tried.
-#[must_use]
-pub fn if_no_answer(view: &earshot_runtime::summary_order::run::RunView) -> IfNoAnswer {
-    use earshot_runtime::summary_order::OrderStep;
-    use earshot_runtime::summary_order::run::{RunOrigin, RunView};
-    match view {
-        RunView::Waiting(run) if run.origin == RunOrigin::Named => IfNoAnswer::Nothing,
-        RunView::Waiting(run) => match (run.cursor..run.steps.len())
-            .find(|i| run.outcome_of(*i).is_none())
-            .and_then(|i| run.steps.get(i))
-        {
-            Some(OrderStep::Writer(_)) => IfNoAnswer::WritesHere,
-            Some(OrderStep::Computer(_)) => IfNoAnswer::NextComputer,
-            None => IfNoAnswer::Nothing,
-        },
-        // A record that cannot be read promises nothing.
-        RunView::Unreadable => IfNoAnswer::Nothing,
-        // No run waits on it: a request asked before the order, whose hand-back writes here.
-        RunView::None | RunView::Ended(_) | RunView::Unfinished(_) => IfNoAnswer::WritesHere,
-    }
-}
-
-/// The one banner of a meeting waiting for another computer's summary (T12.81): who, and what
-/// happens if it does not answer.
-#[must_use]
-pub fn waiting_banner(name: Option<&str>, then: IfNoAnswer) -> String {
-    format!("{} {}", waiting_copy(name), if_no_answer_copy(then))
 }
 
 /// The banner of a summary step whose chosen computer was not asked; `None` for any other
@@ -763,7 +681,7 @@ pub fn stop_waiting(
     }
     Ok(crate::summary_order::stop_copy(
         answer,
-        &crate::summary_order::StepContext::read(services),
+        &crate::summary_order::context(services),
     ))
 }
 
@@ -893,7 +811,7 @@ impl OffloadHost for HostOffload {
                 },
                 crate::summary_order::continue_note(
                     job.helper,
-                    &crate::summary_order::StepContext::read(&self.services),
+                    &crate::summary_order::context(&self.services),
                 ),
             ),
         };
