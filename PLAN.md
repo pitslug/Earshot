@@ -281,7 +281,7 @@ WER is computed after Whisper-style English text normalisation. DER uses a 0.25 
 | exp.golden | M5 | export output equals golden files | pass |
 | exp.idempotent | M5 | re-export is byte-identical and preserves user edits | pass |
 | e2e.replay | M6 | replayed two-track meeting -> valid summary + export, all invariants | pass |
-| asr.wer_ami_sdm | M10 | AMI SDM, in-person pipeline, small.en q5 CPU | <= 40% (provisional) |
+| asr.wer_ami_sdm | M10 | AMI SDM, in-person pipeline, Parakeet TDT 0.6B v2 CPU | <= 40% (provisional) |
 | sync.no_audio | M11 | no audio types/bytes in any sync plaintext; no server row over the size limit | pass |
 | sync.convergence | M11 | two clients converge after concurrent edits | pass |
 
@@ -362,6 +362,7 @@ A gate is a hard stop that waits for the human. The protocol (how gates are open
 - Installers (T9.1c, T9.1p): NSIS carries CPL-1.0 on its LZMA stub (clear, not permissive; OK it before an installer leaves the owner's machines); the Visual C++ runtime's four DLLs are bundled beside the exe (T9.1w, the owner), because downloading Microsoft's installer would need an admin prompt and a new network destination; WebView2 is `skip` because every other mode contacts Microsoft (Windows 11 ships it); the default per-user NSIS folder is the data folder, `%LOCALAPPDATA%\Earshot`, and the owner chose to keep it per-user.
 - (Resolved at GATE-08, the owner, 2026-11-14: sync payloads are end-to-end encrypted, D25.)
 - (Resolved 2026-11-29, the owner: the phone's ONNX Runtime is Microsoft's `onnxruntime-android` AAR from Maven Central (T10.4). It is fetched only through `models/manifest.toml` with its licence and a SHA-256 pin, like every other artefact; nothing is fetched outside the manifest. D17.)
+- (Resolved 2026-11-29, the owner: `asr.wer_ami_sdm` measures Parakeet TDT 0.6B v2 on the CPU, a D22 default, in place of whisper small.en q5; the 40% target is unchanged. How it is scored (words in no segment, words in two overlapping segments, warnings) is still open, and T10.6a waits for it.)
 
 ---
 

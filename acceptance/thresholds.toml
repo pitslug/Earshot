@@ -235,7 +235,7 @@ provisional = false
 
 [thresholds."asr.wer_ami_sdm"]
 milestone = "m10"
-metric = "AMI SDM, in-person pipeline, small.en q5 CPU"
+metric = "AMI SDM, in-person pipeline, Parakeet TDT 0.6B v2 CPU"
 op = "<="
 value = 40.0
 unit = "%"
