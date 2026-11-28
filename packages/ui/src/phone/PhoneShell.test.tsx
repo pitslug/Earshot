@@ -4,6 +4,7 @@ import { act, cleanup, render, screen, waitFor, within } from "@testing-library/
 import userEvent from "@testing-library/user-event";
 import { webLightTheme } from "@fluentui/react-components";
 import phoneShellSource from "./PhoneShell.tsx?raw";
+import speakersPanelSource from "../detail/SpeakersPanel.tsx?raw";
 import { describe, expect, it, vi } from "vitest";
 
 import {
@@ -22,7 +23,9 @@ import { CRASH_COPY } from "../shell/RootErrorBoundary";
 import { recordingIpc } from "../test/recordingIpc";
 import { EarshotThemeProvider } from "../theme/EarshotThemeProvider";
 import { type ManualTimer, createManualTimer } from "../time";
-import { sampleDetail } from "../ipc/mockDetail";
+import { SAMPLE_SPEAKERS, sampleDetail, samplePersons } from "../ipc/mockDetail";
+import { VOICE_SAMPLE_COPY } from "../detail/voiceSampleCopy";
+import { SPEAKERS_LOCKED_NOTE, ownNameHint } from "../detail/SpeakersPanel";
 import {
   type BackButton,
   CIRCLE_RISE,
@@ -34,6 +37,7 @@ import {
   PhoneErrorBoundary,
   PhoneRoot,
   RECORD_COMING,
+  SAVE_OFF_REASON,
 } from "./PhoneShell";
 
 /** The phone's app as `main.tsx` renders it, over `base` behind the phone's allow-list, with
@@ -398,6 +402,20 @@ describe("phone shell", () => {
     await user.click(screen.getByRole("tab", { name: "Summary" }));
     await user.click(screen.getByRole("tab", { name: "Transcript" }));
     await user.click(screen.getByRole("tab", { name: "Summary" }));
+    // The Speakers tab (T10.2c): play, ignore and back, change a name, Not <name> (Save voice is
+    // off until T10.4, so `saveVoice` is never reached).
+    await user.click(screen.getByRole("tab", { name: "Speakers" }));
+    await user.click(await screen.findByRole("button", { name: "Play a sample of Speaker 2" }));
+    await user.click(screen.getAllByRole("button", { name: "Ignore" })[0]);
+    await user.click(await screen.findByRole("button", { name: /^Ignored/ }));
+    await user.click(await screen.findByRole("button", { name: "Stop ignoring" }));
+    await user.click(await screen.findByRole("button", { name: /^Named/ }));
+    await user.click(await screen.findByRole("button", { name: "Change name of Priya Shah" }));
+    const field = screen.getByRole("combobox", { name: "Name of Priya Shah" });
+    await user.clear(field);
+    await user.type(field, "Priya Shaw");
+    await user.click(screen.getByRole("button", { name: "Save name of Priya Shah" }));
+    await user.click(await screen.findByRole("button", { name: "Not Priya Shaw" }));
     await user.click(screen.getByRole("button", { name: "Back to meetings" }));
     await listLoaded();
     await user.click(within(nav()).getByRole("button", { name: "Record" }));
@@ -405,8 +423,10 @@ describe("phone shell", () => {
     await user.click(within(main()).getByRole("radio", { name: "Dark" }));
     await user.click(within(nav()).getByRole("button", { name: "Meetings" }));
     await listLoaded();
-    expect(new Set(calls)).toEqual(new Set(PHONE_COMMANDS));
+    // Registered for T10.4, which turns Save voice on: the only command no screen reaches yet.
+    expect(new Set(calls)).toEqual(new Set(PHONE_COMMANDS.filter((c) => c !== "saveVoice")));
   });
+
   it("phone shell: Today and Yesterday rows show the time only, older groups keep the date", async () => {
     const [a, b, c] = sampleMeetings(SAMPLE_NOW);
     const meetings: MeetingListItem[] = [
@@ -588,5 +608,217 @@ describe("phone shell", () => {
     });
     expect(both).toContain(PHONE_STALE_TRANSCRIPT);
     expect(both).toContain("Kept private: summarised only on your own devices.");
+  });
+
+  // ---- the Speakers tab (T10.2c) ----
+
+  /** The phone over a mock whose speaker commands are spies, opened on the second sample
+   * meeting's Speakers tab. */
+  async function openSpeakers(data: Parameters<typeof createMockIpc>[0] = {}) {
+    const base = createMockIpc({ now: SAMPLE_NOW, ...data });
+    const spies = {
+      listPersons: vi.spyOn(base, "listPersons"),
+      linkSpeaker: vi.spyOn(base, "linkSpeaker"),
+      saveVoice: vi.spyOn(base, "saveVoice"),
+      ignoreSpeaker: vi.spyOn(base, "ignoreSpeaker"),
+      unignoreSpeaker: vi.spyOn(base, "unignoreSpeaker"),
+      notThisPerson: vi.spyOn(base, "notThisPerson"),
+      speakerSample: vi.spyOn(base, "speakerSample"),
+    };
+    const rendered = renderPhone(base);
+    await listLoaded();
+    const item = sampleMeetings(SAMPLE_NOW)[1];
+    await rendered.user.click(within(main()).getByRole("button", { name: new RegExp(`^${item.title}`) }));
+    await rendered.user.click(await screen.findByRole("tab", { name: "Speakers" }));
+    await screen.findByRole("complementary", { name: "Speakers" });
+    return { ...rendered, spies, meeting: item.id };
+  }
+
+  it("phone speakers: the tab shows the voices with Play, and Play asks for the voice's clip", async () => {
+    const { user, spies, meeting } = await openSpeakers();
+    expect(spies.listPersons).toHaveBeenCalled();
+    const need = screen.getByRole("region", { name: "Need a name" });
+    expect(within(need).getByRole("listitem", { name: "Speaker 2" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Play a sample of Speaker 2" }));
+    expect(spies.speakerSample).toHaveBeenCalledWith(meeting, SAMPLE_SPEAKERS.second);
+    // The desktop's extras stay there: no Close, no Manage people, no "This is me".
+    expect(screen.queryByRole("button", { name: "Close Speakers" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Manage people" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "This is me" })).toBeNull();
+  });
+
+  it("phone speakers: a voice whose clip is not on this phone says so", async () => {
+    const base = createMockIpc({ now: SAMPLE_NOW });
+    vi.spyOn(base, "speakerSample").mockResolvedValue(null);
+    const { user } = renderPhone(base);
+    await listLoaded();
+    await user.click(within(main()).getAllByRole("button")[1]);
+    await user.click(await screen.findByRole("tab", { name: "Speakers" }));
+    await user.click(await screen.findByRole("button", { name: "Play a sample of Speaker 2" }));
+    const row = screen.getByRole("listitem", { name: "Speaker 2" });
+    expect(await within(row).findByText("Audio no longer kept")).toBeInTheDocument();
+  });
+
+  it("phone speakers: Save is shown but off until the phone records, and Enter saves nothing", async () => {
+    const { user, spies } = await openSpeakers();
+    const field = screen.getByRole("combobox", { name: "Name of Speaker 2" });
+    await user.type(field, "Tom");
+    await user.click(await screen.findByRole("option", { name: /^Tom Reid/ }));
+    const save = screen.getByRole("button", { name: "Save Speaker 2" });
+    // Off, not hidden (the owner, 2026-11-29: until T10.4 runs a final pass on the phone).
+    expect(save).toHaveAttribute("aria-disabled", "true");
+    await user.click(save);
+    await user.hover(save);
+    await waitFor(() => expect(save).toHaveAccessibleDescription(SAVE_OFF_REASON));
+    await user.type(screen.getByRole("combobox", { name: "Name of Speaker 3" }), "Dana Kowal{Enter}");
+    // A name already on the track never makes the voices one either: merging stays on the desktop.
+    await user.type(screen.getByRole("combobox", { name: "Name of Speaker 2" }), "{Control>}a{/Control}Priya Shah{Enter}");
+    expect(screen.queryByText(/become one/)).toBeNull();
+    expect(spies.saveVoice).not.toHaveBeenCalled();
+    expect(spies.linkSpeaker).not.toHaveBeenCalled();
+  });
+  it("phone speakers: the user's own name never points at This is me, which the phone does not offer", async () => {
+    // A voice the desktop would offer "This is me" for (an in-room meeting).
+    const item = sampleMeetings(SAMPLE_NOW)[1];
+    const detail = sampleDetail(item);
+    const speakers = detail.speakers.map((s) => (s.id === SAMPLE_SPEAKERS.second ? { ...s, can_mark_me: true } : s));
+    const { user } = await openSpeakers({ details: { [item.id]: { ...detail, speakers } } });
+    await user.type(screen.getByRole("combobox", { name: "Name of Speaker 2" }), "Casey");
+    expect(screen.getByText(ownNameHint(samplePersons()[0], false))).toBeInTheDocument();
+    expect(screen.queryByText(/This is me/)).toBeNull();
+  });
+
+  it("phone speakers: Ignore, then Stop ignoring", async () => {
+    const { user, spies, meeting } = await openSpeakers();
+    const row = screen.getByRole("listitem", { name: "Speaker 2" });
+    await user.click(within(row).getByRole("button", { name: "Ignore" }));
+    expect(spies.ignoreSpeaker).toHaveBeenCalledWith(meeting, SAMPLE_SPEAKERS.second);
+    await user.click(await screen.findByRole("button", { name: /^Ignored/ }));
+    await user.click(await screen.findByRole("button", { name: "Stop ignoring" }));
+    expect(spies.unignoreSpeaker).toHaveBeenCalledWith(meeting, SAMPLE_SPEAKERS.second);
+  });
+
+  it("phone speakers: a named voice offers Not <name> and a name change that links", async () => {
+    const { user, spies, meeting } = await openSpeakers();
+    await user.click(screen.getByRole("button", { name: /^Named/ }));
+    await user.click(await screen.findByRole("button", { name: "Change name of Priya Shah" }));
+    const field = screen.getByRole("combobox", { name: "Name of Priya Shah" });
+    await user.clear(field);
+    await user.type(field, "Priya Shaw");
+    await user.click(screen.getByRole("button", { name: "Save name of Priya Shah" }));
+    expect(spies.linkSpeaker).toHaveBeenCalledWith(meeting, SAMPLE_SPEAKERS.priya, { kind: "New", name: "Priya Shaw" });
+    await user.click(await screen.findByRole("button", { name: "Not Priya Shaw" }));
+    expect(spies.notThisPerson).toHaveBeenCalledWith(meeting, SAMPLE_SPEAKERS.priya);
+    // What it did, in the agreed voice sample copy.
+    expect(await screen.findByText(VOICE_SAMPLE_COPY.not_otherwise)).toBeInTheDocument();
+  });
+
+  it("phone speakers: a refused change shows the refusal and keeps what was typed", async () => {
+    const base = createMockIpc({ now: SAMPLE_NOW });
+    vi.spyOn(base, "linkSpeaker").mockRejectedValue(
+      new IpcFailure({ kind: "invalid_name", message: "Names can be up to 100 characters long.", retryable: false }),
+    );
+    const { user } = renderPhone(base);
+    await listLoaded();
+    await user.click(within(main()).getAllByRole("button")[1]);
+    await user.click(await screen.findByRole("tab", { name: "Speakers" }));
+    await user.click(await screen.findByRole("button", { name: /^Named/ }));
+    await user.click(await screen.findByRole("button", { name: "Change name of Priya Shah" }));
+    const field = screen.getByRole("combobox", { name: "Name of Priya Shah" });
+    await user.clear(field);
+    await user.type(field, "Dana Kowal");
+    await user.click(screen.getByRole("button", { name: "Save name of Priya Shah" }));
+    expect(await screen.findByText("Names can be up to 100 characters long.")).toBeInTheDocument();
+    expect(field).toHaveValue("Dana Kowal");
+  });
+  it("phone speakers: every control of the tab is a 48 px touch target", async () => {
+    await openSpeakers();
+    const panel = screen.getByRole("complementary", { name: "Speakers" });
+    // The phone's rules are descendant selectors (`.page button`, `.page .fui-Combobox`), which
+    // outrank Fluent's one-class rules in a browser; jsdom applies no cascade, so the rule is
+    // looked up by its form.
+    const phoneMinHeight = (el: Element) => {
+      let found = "";
+      for (const sheet of Array.from(document.styleSheets)) {
+        for (const rule of Array.from(sheet.cssRules)) {
+          if (!(rule instanceof CSSStyleRule) || !rule.selectorText.includes(" ")) continue;
+          if (rule.style.minHeight !== "" && el.matches(rule.selectorText)) found = rule.style.minHeight;
+        }
+      }
+      return found;
+    };
+    const buttons = Array.from(panel.querySelectorAll("button"));
+    expect(buttons.length).toBeGreaterThan(3);
+    for (const b of buttons) expect(phoneMinHeight(b)).toBe("48px");
+    const fields = Array.from(panel.querySelectorAll(".fui-Combobox"));
+    expect(fields.length).toBe(2);
+    for (const c of fields) expect(phoneMinHeight(c)).toBe("48px");
+  });
+
+  it("phone speakers: the touch rules are the phone's, the shared panel draws its own size", () => {
+    // The shared panel exposes no phone sizes (AGENTS: touch rules stay in PhoneShell.tsx).
+    expect(speakersPanelSource).not.toMatch(/48px|TOUCH/);
+  });
+
+  it("phone speakers: changes wait while the meeting records or its work after recording runs", async () => {
+    // The list says Processing; the detail is the settled sample's, so only the state differs.
+    const samples = sampleMeetings(SAMPLE_NOW);
+    const meetings = samples.map((m, i) => (i === 1 ? { ...m, state: "Processing" as const } : m));
+    const details = { [samples[1].id]: sampleDetail(samples[1]) };
+    const { user } = renderPhone(createMockIpc({ now: SAMPLE_NOW, meetings, details }));
+    await listLoaded();
+    await user.click(within(main()).getAllByRole("button")[1]);
+    await user.click(await screen.findByRole("tab", { name: "Speakers" }));
+    const row = await screen.findByRole("listitem", { name: "Speaker 2" });
+    expect(screen.getByText(SPEAKERS_LOCKED_NOTE)).toBeInTheDocument();
+    expect(within(row).getByRole("button", { name: "Ignore" })).toBeDisabled();
+    expect(within(row).getByRole("combobox", { name: "Name of Speaker 2" })).toBeDisabled();
+    // Playing a voice never waits.
+    expect(within(row).getByRole("button", { name: "Play a sample of Speaker 2" })).toBeEnabled();
+    await user.click(screen.getByRole("button", { name: /^Named/ }));
+    expect(await screen.findByRole("button", { name: "Not Priya Shah" })).toBeDisabled();
+  });
+
+  it("phone speakers: a meeting that did not finish recording stays editable, as on the desktop", async () => {
+    // The list says Interrupted; the detail is the settled sample's, so only the state differs.
+    const samples = sampleMeetings(SAMPLE_NOW);
+    const meetings = samples.map((m, i) => (i === 1 ? { ...m, state: "Interrupted" as const } : m));
+    const details = { [samples[1].id]: sampleDetail(samples[1]) };
+    const { user } = renderPhone(createMockIpc({ now: SAMPLE_NOW, meetings, details }));
+    await listLoaded();
+    await user.click(within(main()).getAllByRole("button")[1]);
+    await user.click(await screen.findByRole("tab", { name: "Speakers" }));
+    const row = await screen.findByRole("listitem", { name: "Speaker 2" });
+    expect(within(row).getByRole("button", { name: "Ignore" })).toBeEnabled();
+    expect(screen.queryByText(SPEAKERS_LOCKED_NOTE)).toBeNull();
+  });
+
+  it("phone speakers: a read that fails after a change says so instead of leaving old cards silently", async () => {
+    const base = createMockIpc({ now: SAMPLE_NOW });
+    const refused = { kind: "internal", message: "Earshot could not read its meetings. Try again.", retryable: false };
+    const getMeeting = base.getMeeting.bind(base);
+    let reads = 0;
+    vi.spyOn(base, "getMeeting").mockImplementation((m) => {
+      reads += 1;
+      return reads === 1 ? getMeeting(m) : Promise.reject(new IpcFailure(refused));
+    });
+    const { user } = renderPhone(base);
+    await listLoaded();
+    await user.click(within(main()).getAllByRole("button")[1]);
+    await user.click(await screen.findByRole("tab", { name: "Speakers" }));
+    const row = await screen.findByRole("listitem", { name: "Speaker 2" });
+    await user.click(within(row).getByRole("button", { name: "Ignore" }));
+    expect(await screen.findByText(refused.message)).toBeInTheDocument();
+  });
+
+  it("phone speakers: a persons list that cannot be read says so", async () => {
+    const base = createMockIpc({ now: SAMPLE_NOW });
+    const refused = { kind: "internal", message: "Earshot could not read its meetings. Try again.", retryable: false };
+    vi.spyOn(base, "listPersons").mockRejectedValue(new IpcFailure(refused));
+    const { user } = renderPhone(base);
+    await listLoaded();
+    await user.click(within(main()).getAllByRole("button")[1]);
+    await user.click(await screen.findByRole("tab", { name: "Speakers" }));
+    expect(await screen.findByText(refused.message)).toBeInTheDocument();
   });
 });

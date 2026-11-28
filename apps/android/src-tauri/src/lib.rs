@@ -1,7 +1,9 @@
 //! Earshot on Android (M10): the Tauri 2 mobile shell. Since T10.2b1a it opens the app's store
 //! in its own files folder, on a thread of its own, and answers the meeting list and the meeting
 //! detail with the desktop's shared builders (`earshot-views`), under the desktop's command
-//! names and result types, so the shared TypeScript bindings work unchanged on the phone.
+//! names and result types, so the shared TypeScript bindings work unchanged on the phone. Since
+//! T10.2c it also answers the Speakers panel: play a voice, name or link it, save it, Not <name>,
+//! ignore and stop ignoring, through the same shared views of the runtime's edits.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -12,6 +14,9 @@ use earshot_core::identity::EntityId;
 use earshot_runtime::{RuntimeError, Services, SystemClock};
 use earshot_store::{DataDir, StoreError};
 use earshot_views::detail::MeetingDetail;
+use earshot_views::speakers::{
+    LinkChoice, LinkResult, NotThisPersonResult, PersonListView, SavedVoiceResult,
+};
 use earshot_views::{DamageReport, DamageScope, MeetingListView, ViewError};
 use serde::Serialize;
 use tauri::{Manager, State};
@@ -67,11 +72,45 @@ impl From<ViewError> for PhoneError {
                 earshot_views::MEETING_NOT_FOUND_COPY,
                 false,
             ),
+            ViewError::InvalidId => Self::new(INVALID_ID_KIND, INVALID_ID_COPY, false),
             ViewError::Runtime(e @ RuntimeError::Store(StoreError::SchemaTooNew { .. })) => {
                 data_folder_error(Some(&e))
             }
             ViewError::Runtime(e) => Self::new("internal", READ_FAILED_COPY, e.is_retryable()),
         }
+    }
+}
+
+/// What the phone says when a speaker change could not be saved for any reason it has no
+/// words of its own for.
+pub const CHANGE_FAILED_COPY: &str = "Earshot could not save this change. Try again.";
+
+/// What the phone says while the meeting is busy (a change waits for its work to end).
+pub const MEETING_BUSY_COPY: &str =
+    "Earshot is still working on this meeting. Try again in a moment.";
+
+/// The refusal a damaged row causes, in the phone's words (the desktop's offers Repair).
+pub const DAMAGED_COPY: &str = "This can't be done because some items on this phone are damaged.";
+
+/// A speaker command's failure (T10.2c): an edit refusal in the words both apps share
+/// ([`earshot_views::speakers::edit_refusal`]), a busy meeting, else fixed phone copy; never an
+/// error's own text. `fallback`: the copy for any other failure.
+fn speaker_error(e: ViewError, fallback: &'static str) -> PhoneError {
+    use earshot_views::speakers::{EditRefusal, edit_refusal};
+    match e {
+        ViewError::Runtime(RuntimeError::Edit(edit)) => match edit_refusal(&edit) {
+            EditRefusal::Copy { kind, message } => PhoneError::new(kind, message, false),
+            EditRefusal::Damaged => PhoneError::new("damaged", DAMAGED_COPY, false),
+            EditRefusal::Internal => PhoneError::new("internal", fallback, false),
+        },
+        ViewError::Runtime(RuntimeError::MeetingBusy(_)) => {
+            PhoneError::new("meeting_busy", MEETING_BUSY_COPY, true)
+        }
+        ViewError::Runtime(e @ RuntimeError::Store(StoreError::SchemaTooNew { .. })) => {
+            data_folder_error(Some(&e))
+        }
+        ViewError::Runtime(e) => PhoneError::new("internal", fallback, e.is_retryable()),
+        other => other.into(),
     }
 }
 
@@ -269,9 +308,230 @@ fn detail_from(
     meeting_detail(&slot.services(wait)?, meeting)
 }
 
+// ---- the Speakers panel (T10.2c) ----
+//
+// The desktop's commands under its names and types, each the shared view of the runtime's own
+// edit (`earshot_views::speakers`, `earshot_runtime::edit`); only the error words are the
+// phone's.
+
+/// A speaker command on `slot`'s store once it has opened (waiting at most `wait`).
+fn with_store<T>(
+    slot: &StoreSlot,
+    wait: Duration,
+    f: impl FnOnce(&Services) -> Result<T, PhoneError>,
+) -> Result<T, PhoneError> {
+    f(&slot.services(wait)?)
+}
+
+/// Every live person, for the name fields (the desktop's `list_persons`).
+fn persons_from(slot: &StoreSlot, wait: Duration) -> Result<PersonListView, PhoneError> {
+    with_store(slot, wait, |s| {
+        Ok(earshot_views::speakers::persons(s, &NoScans)?)
+    })
+}
+
+/// Links a voice to a person (the desktop's `link_speaker`).
+fn link_from(
+    slot: &StoreSlot,
+    meeting: &str,
+    speaker: &str,
+    choice: &LinkChoice,
+    wait: Duration,
+) -> Result<LinkResult, PhoneError> {
+    let (meeting, speaker) = (parse_id(meeting)?, parse_id(speaker)?);
+    with_store(slot, wait, |s| {
+        earshot_views::speakers::link(s, meeting, speaker, choice)
+            .map_err(|e| speaker_error(e, CHANGE_FAILED_COPY))
+    })
+}
+
+/// "Save" on a voice (the desktop's `save_voice`): names it, links it and remembers the voice
+/// this phone stored for it, if any.
+fn save_from(
+    slot: &StoreSlot,
+    meeting: &str,
+    speaker: &str,
+    choice: &LinkChoice,
+    wait: Duration,
+) -> Result<SavedVoiceResult, PhoneError> {
+    let (meeting, speaker) = (parse_id(meeting)?, parse_id(speaker)?);
+    with_store(slot, wait, |s| {
+        earshot_views::speakers::save_voice(s, meeting, speaker, choice)
+            .map_err(|e| speaker_error(e, CHANGE_FAILED_COPY))
+    })
+}
+
+/// "Ignore" or "Stop ignoring" on a voice (the desktop's `ignore_speaker`, `unignore_speaker`).
+fn ignore_from(
+    slot: &StoreSlot,
+    meeting: &str,
+    speaker: &str,
+    ignore: bool,
+    wait: Duration,
+) -> Result<(), PhoneError> {
+    let (meeting, speaker) = (parse_id(meeting)?, parse_id(speaker)?);
+    with_store(slot, wait, |s| {
+        let done = if ignore {
+            earshot_runtime::edit::ignore_speaker(s, meeting, speaker)
+        } else {
+            earshot_runtime::edit::unignore_speaker(s, meeting, speaker)
+        };
+        done.map(drop)
+            .map_err(|e| speaker_error(e.into(), CHANGE_FAILED_COPY))
+    })
+}
+
+/// "Not <name>" on a named voice (the desktop's `not_this_person`).
+fn not_this_person_from(
+    slot: &StoreSlot,
+    meeting: &str,
+    speaker: &str,
+    wait: Duration,
+) -> Result<NotThisPersonResult, PhoneError> {
+    let (meeting, speaker) = (parse_id(meeting)?, parse_id(speaker)?);
+    with_store(slot, wait, |s| {
+        earshot_views::speakers::not_this_person(s, meeting, speaker)
+            .map_err(|e| speaker_error(e, CHANGE_FAILED_COPY))
+    })
+}
+
+/// A voice's play sample from the meeting's own recording on this phone, a base64 WAV file;
+/// `None` when the audio is not on this phone (the desktop's `speaker_sample`).
+fn sample_from(
+    slot: &StoreSlot,
+    meeting: &str,
+    speaker: &str,
+    wait: Duration,
+) -> Result<Option<String>, PhoneError> {
+    let (meeting, speaker) = (parse_id(meeting)?, parse_id(speaker)?);
+    with_store(slot, wait, |s| {
+        earshot_views::speakers::speaker_sample(s, meeting, speaker)
+            .map_err(|e| speaker_error(e, READ_FAILED_COPY))
+    })
+}
+
 /// The store being opened, or opened, at start.
 struct PhoneState {
     slot: Arc<StoreSlot>,
+}
+
+/// What a speaker command does, for the words of a failure no error describes (a panic in its
+/// thread).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Job {
+    /// Reads ([`READ_FAILED_COPY`]).
+    Read,
+    /// Changes something ([`CHANGE_FAILED_COPY`]).
+    Change,
+}
+
+impl Job {
+    fn failed(self) -> PhoneError {
+        let copy = match self {
+            Self::Read => READ_FAILED_COPY,
+            Self::Change => CHANGE_FAILED_COPY,
+        };
+        PhoneError::new("internal", copy, false)
+    }
+}
+
+/// Runs `job` with the store's slot off the main thread; a thread that panicked or was cancelled
+/// is `kind`'s fixed failure.
+async fn off_main<T: Send + 'static>(
+    state: &PhoneState,
+    kind: Job,
+    job: impl FnOnce(&StoreSlot) -> Result<T, PhoneError> + Send + 'static,
+) -> Result<T, PhoneError> {
+    let slot = Arc::clone(&state.slot);
+    tauri::async_runtime::spawn_blocking(move || job(&slot))
+        .await
+        .map_err(|_| kind.failed())?
+}
+
+/// Every live person, by name (the desktop's `list_persons`).
+#[tauri::command]
+async fn list_persons(state: State<'_, PhoneState>) -> Result<PersonListView, PhoneError> {
+    off_main(&state, Job::Read, |slot| persons_from(slot, OPEN_WAIT)).await
+}
+
+/// Links a speaker to an existing or a new person (the desktop's `link_speaker`).
+#[tauri::command]
+async fn link_speaker(
+    state: State<'_, PhoneState>,
+    meeting: String,
+    speaker: String,
+    choice: LinkChoice,
+) -> Result<LinkResult, PhoneError> {
+    off_main(&state, Job::Change, move |slot| {
+        link_from(slot, &meeting, &speaker, &choice, OPEN_WAIT)
+    })
+    .await
+}
+
+/// "Save" on a voice that needs a name (the desktop's `save_voice`).
+#[tauri::command]
+async fn save_voice(
+    state: State<'_, PhoneState>,
+    meeting: String,
+    speaker: String,
+    choice: LinkChoice,
+) -> Result<SavedVoiceResult, PhoneError> {
+    off_main(&state, Job::Change, move |slot| {
+        save_from(slot, &meeting, &speaker, &choice, OPEN_WAIT)
+    })
+    .await
+}
+
+/// "Ignore" on a voice that needs a name (the desktop's `ignore_speaker`).
+#[tauri::command]
+async fn ignore_speaker(
+    state: State<'_, PhoneState>,
+    meeting: String,
+    speaker: String,
+) -> Result<(), PhoneError> {
+    off_main(&state, Job::Change, move |slot| {
+        ignore_from(slot, &meeting, &speaker, true, OPEN_WAIT)
+    })
+    .await
+}
+
+/// Undoes "Ignore" (the desktop's `unignore_speaker`).
+#[tauri::command]
+async fn unignore_speaker(
+    state: State<'_, PhoneState>,
+    meeting: String,
+    speaker: String,
+) -> Result<(), PhoneError> {
+    off_main(&state, Job::Change, move |slot| {
+        ignore_from(slot, &meeting, &speaker, false, OPEN_WAIT)
+    })
+    .await
+}
+
+/// "Not <name>" on a named voice (the desktop's `not_this_person`).
+#[tauri::command]
+async fn not_this_person(
+    state: State<'_, PhoneState>,
+    meeting: String,
+    speaker: String,
+) -> Result<NotThisPersonResult, PhoneError> {
+    off_main(&state, Job::Change, move |slot| {
+        not_this_person_from(slot, &meeting, &speaker, OPEN_WAIT)
+    })
+    .await
+}
+
+/// A speaker's play-sample audio (the desktop's `speaker_sample`).
+#[tauri::command]
+async fn speaker_sample(
+    state: State<'_, PhoneState>,
+    meeting: String,
+    speaker: String,
+) -> Result<Option<String>, PhoneError> {
+    off_main(&state, Job::Read, move |slot| {
+        sample_from(slot, &meeting, &speaker, OPEN_WAIT)
+    })
+    .await
 }
 
 /// The live meetings, newest first (the desktop's `list_meetings`). Runs off the main thread;
@@ -343,7 +603,14 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             list_meetings,
             get_meeting,
-            app_info
+            app_info,
+            list_persons,
+            link_speaker,
+            save_voice,
+            ignore_speaker,
+            unignore_speaker,
+            not_this_person,
+            speaker_sample
         ])
         .run(tauri::generate_context!());
     if let Err(e) = built {

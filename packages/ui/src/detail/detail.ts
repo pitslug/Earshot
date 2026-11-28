@@ -2,7 +2,9 @@
 
 import {
   IpcFailure,
+  type LinkChoice,
   type MeetingDetail,
+  type PersonItem,
   type RememberOutcome,
   type SpeakerCard,
   type SummaryView,
@@ -196,3 +198,18 @@ export function recordingsGone(detail: MeetingDetail): boolean {
  * or recovery could not read it and tries again at the next start), and a Ready one's was not
  * kept; the copy claims neither cause. */
 export const RECORDING_GONE_TIP = "Recording not available";
+
+/** The name of the person speaker `s` is linked to now, before an edit changes it. */
+export function personNameOf(detail: MeetingDetail | null, s: string): string | null {
+  return detail?.speakers.find((c) => c.id === s)?.person?.name ?? null;
+}
+
+/** The name `choice` links to: a new person's typed name, or the listed person's. */
+export function choiceName(choice: LinkChoice, persons: PersonItem[]): string {
+  return choice.kind === "New" ? choice.name.trim() : (persons.find((p) => p.id === choice.person)?.name ?? "");
+}
+
+/** Whether `outcome` keeps the voice saved (a success notice; any other outcome is information). */
+export function voiceKept(outcome: RememberOutcome): boolean {
+  return outcome === "Remembered" || outcome === "Replaced" || outcome === "AlreadyRemembered";
+}

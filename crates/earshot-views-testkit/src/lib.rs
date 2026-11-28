@@ -213,3 +213,40 @@ pub fn put_summary(
     store.put_summary(s).unwrap();
     id
 }
+
+/// Stores a FLAC for each of `meeting`'s tracks: on the far end a pattern that differs from
+/// sample to sample, on the mic silence, both 8 s at 16 kHz. Returns the far end's samples.
+pub fn store_recordings(svc: &Services, meeting: EntityId, seed: u64) -> Vec<i16> {
+    let far: Vec<i16> = (0..128_000)
+        .map(|i: i32| ((i * 37) % 4_000 - 2_000) as i16)
+        .collect();
+    let clock: Arc<dyn Clock + Send + Sync> = Arc::clone(&svc.clock);
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
+    let mut db = svc.store();
+    let (store, _) = db.parts();
+    for track in store.tracks(meeting).unwrap() {
+        let samples: Vec<f32> = match track.kind {
+            TrackId::Reference => far
+                .iter()
+                .map(|&s| earshot_core::audio::i16_to_f32(s))
+                .collect(),
+            _ => vec![0.0; far.len()],
+        };
+        let mut w = svc.data.track_writer(meeting, track.kind, 16_000).unwrap();
+        w.write(&samples).unwrap();
+        store
+            .finalize_track_audio(
+                w,
+                &svc.data,
+                &track,
+                earshot_store::AudioProvenance {
+                    pipeline_version: "test".into(),
+                    aec_version: None,
+                },
+                &*clock,
+                &mut rng,
+            )
+            .unwrap();
+    }
+    far
+}

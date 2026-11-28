@@ -26,6 +26,18 @@ export function createAndroidIpc(): Ipc {
     listMeetings: async () => unwrap(await commands.listMeetings()),
     getMeeting: async (meeting) => unwrap(await commands.getMeeting(meeting)),
     appInfo: () => commands.appInfo(),
+    // The Speakers tab (T10.2c).
+    listPersons: async () => unwrap(await commands.listPersons()),
+    linkSpeaker: async (meeting, speaker, choice) => unwrap(await commands.linkSpeaker(meeting, speaker, choice)),
+    saveVoice: async (meeting, speaker, choice) => unwrap(await commands.saveVoice(meeting, speaker, choice)),
+    ignoreSpeaker: async (meeting, speaker) => {
+      unwrap(await commands.ignoreSpeaker(meeting, speaker));
+    },
+    unignoreSpeaker: async (meeting, speaker) => {
+      unwrap(await commands.unignoreSpeaker(meeting, speaker));
+    },
+    notThisPerson: async (meeting, speaker) => unwrap(await commands.notThisPerson(meeting, speaker)),
+    speakerSample: async (meeting, speaker) => unwrap(await commands.speakerSample(meeting, speaker)),
   });
 }
 

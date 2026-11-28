@@ -1,7 +1,9 @@
 // The phone's screens (T10.2b2, decided by the owner 2026-11-28): bottom tabs Meetings | Record |
 // Settings with Record in the middle; the meeting list and a meeting's Summary and Transcript,
-// read-only, through the desktop's own pieces. Record waits for T10.3 and T10.4. Everything goes
-// through `usePhoneIpc`, which offers only the commands `earshot-android` registers.
+// read-only, through the desktop's own pieces, and its Speakers (T10.2c: play, name or link,
+// Save, Not <name>, ignore) through the desktop's Speakers panel. Record waits for T10.3 and
+// T10.4. Everything goes through `usePhoneIpc`, which offers only the commands `earshot-android`
+// registers.
 
 import {
   Body1,
@@ -28,14 +30,19 @@ import {
   type Citation,
   type Ipc,
   IpcProvider,
+  type LinkChoice,
   type MeetingDetail,
   type MeetingListItem,
+  type PersonItem,
   type PhoneIpc,
   errorText,
   useIpc,
 } from "../ipc";
 import { ReadOnlySummary, ReadOnlyTranscript } from "../detail/MeetingDetailView";
-import { headerLine } from "../detail/detail";
+import { SpeakersPanel } from "../detail/SpeakersPanel";
+import { choiceName, headerLine, personNameOf } from "../detail/detail";
+import { useSamplePlayer } from "../detail/samplePlayer";
+import { linkedText, notThisPersonText } from "../detail/voiceSampleCopy";
 import { scrollLineIntoView } from "../detail/scrollLine";
 import { useLocalDay } from "../meeting/hooks";
 import { displayTitle, groupByDay, secondaryLine } from "../shell/meetings";
@@ -79,6 +86,10 @@ export function versionLine(version: string): string {
 
 /** What the list says when the phone holds no meeting. */
 export const NO_MEETINGS = "No meetings on this phone yet.";
+
+/** Why Save is off on a voice that needs a name (the owner, 2026-11-29: off until T10.4 runs a
+ * final pass on the phone, which is what stores a voice). */
+export const SAVE_OFF_REASON = "Saving a voice comes to the phone when it records meetings.";
 
 /** A list row's second line: the date and start time, and the length. No work state at all
  * (T10.2b2, review of T10.2b1a): `MeetingState`, `new_summary` and `summary_elsewhere` come from
@@ -301,6 +312,23 @@ const useStyles = makeStyles({
   note: {
     flexShrink: 0,
   },
+  // The Speakers panel as a page of its own (T10.2c): no side border or shading, and every
+  // control a 48 px touch target (the panel's own buttons and fields are desktop-sized).
+  speakers: {
+    "& > aside": {
+      borderLeft: "none",
+      backgroundColor: "transparent",
+      paddingLeft: 0,
+      paddingRight: 0,
+    },
+    "& button": {
+      minHeight: TOUCH,
+      minWidth: TOUCH,
+    },
+    "& .fui-Combobox": {
+      minHeight: TOUCH,
+    },
+  },
 });
 
 type Section = "meetings" | "record" | "settings";
@@ -488,7 +516,7 @@ function MeetingsPage({ timer, now, onOpen }: { timer: Timer; now: () => number;
   );
 }
 
-type Tab = "summary" | "transcript";
+type Tab = "summary" | "transcript" | "speakers";
 
 /** A meeting's Summary and Transcript, read-only (T10.2b2). */
 function PhoneMeeting({
@@ -510,6 +538,11 @@ function PhoneMeeting({
   const [cited, setCited] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
   const rows = useRef(new Map<string, HTMLDivElement>());
+  // Read again after a speaker change; a failure is the caller's to show (the change itself was
+  // made).
+  const reload = useCallback(async () => {
+    setDetail(await ipc.getMeeting(item.id));
+  }, [ipc, item.id]);
   useEffect(() => {
     let live = true;
     setError(null);
@@ -560,6 +593,9 @@ function PhoneMeeting({
           <Tab value="transcript" className={styles.tab}>
             Transcript
           </Tab>
+          <Tab value="speakers" className={styles.tab}>
+            Speakers
+          </Tab>
         </TabList>
       </div>
       {error !== null && (
@@ -580,12 +616,124 @@ function PhoneMeeting({
               <PhoneSummaryNotes detail={detail} />
               <ReadOnlySummary detail={detail} onCite={openCitation} />
             </>
-          ) : (
+          ) : tab === "transcript" ? (
             <ReadOnlyTranscript detail={detail} cited={cited} rowRef={rowRef} />
+          ) : (
+            <PhoneSpeakers detail={detail} state={item.state} onChanged={reload} />
           )}
         </div>
       )}
     </>
+  );
+}
+
+/** What a speaker change said: the voice sample copy on success, the refusal on failure. */
+type SpeakerNotice = { intent: "success" | "info" | "error"; title?: string; text: string };
+
+/** The meeting's Speakers as a page of its own (T10.2c): the desktop's Speakers panel over the
+ * phone's commands. Play reads the voice's clip from the meeting's own recording on this phone;
+ * Save is the per-voice consent, as on the desktop. "This is me", merging two voices and Manage
+ * people stay desktop-only, so a name here always links (or saves). */
+function PhoneSpeakers({
+  detail,
+  state,
+  onChanged,
+}: {
+  detail: MeetingDetail;
+  state: MeetingListItem["state"];
+  onChanged(): Promise<void>;
+}) {
+  const styles = useStyles();
+  const ipc = usePhoneIpc();
+  const [persons, setPersons] = useState<PersonItem[]>([]);
+  const [notice, setNotice] = useState<SpeakerNotice | null>(null);
+  const readPersons = useCallback(async () => {
+    setPersons((await ipc.listPersons()).persons);
+  }, [ipc]);
+  // A read that failed says so with the read's own refusal: the cards and the name list may be
+  // out of date until the next read.
+  const readFailed = (e: unknown) => setNotice({ intent: "error", text: errorText(e) });
+  useEffect(() => {
+    readPersons().catch(readFailed);
+  }, [readPersons]);
+  const sample = useSamplePlayer(
+    (speaker) => ipc.speakerSample(detail.id, speaker),
+    (e) => setNotice({ intent: "error", title: "The sample could not be played", text: errorText(e) }),
+  );
+  /** Runs a change and reads the meeting and the persons again; false when it was refused. */
+  const run = async (f: () => Promise<SpeakerNotice | null>, failTitle: string): Promise<boolean> => {
+    let said: SpeakerNotice | null;
+    try {
+      said = await f();
+    } catch (e) {
+      setNotice({ intent: "error", title: failTitle, text: errorText(e) });
+      return false;
+    }
+    setNotice(said);
+    try {
+      await Promise.all([onChanged(), readPersons()]);
+    } catch (e) {
+      readFailed(e);
+    }
+    return true;
+  };
+  // The desktop locks edits while the meeting finishes (its final pass may change who is who)
+  // and "Not <name>" while it records or finishes. The phone has no finishing signal yet: it locks
+  // both while the list said the meeting records or waits for or runs its work after recording,
+  // as read when the meeting was opened. T10.4 must wire the finishing signal, as the desktop's.
+  // Interrupted and Unprocessed meetings are settled, as on the desktop, and stay editable.
+  const locked = state === "Recording" || state === "Processing" || state === "Waiting";
+  const success = (text: string | null): SpeakerNotice | null => (text === null ? null : { intent: "success", text });
+  return (
+    <div className={styles.speakers}>
+      {notice !== null && (
+        <MessageBar intent={notice.intent} layout="multiline" className={styles.note}>
+          <MessageBarBody>
+            {notice.title !== undefined && <strong>{notice.title}. </strong>}
+            {notice.text}
+          </MessageBarBody>
+        </MessageBar>
+      )}
+      <SpeakersPanel
+        id={`speakers-${detail.id}`}
+        detail={detail}
+        persons={persons}
+        noAudio={sample.noAudio}
+        locked={locked}
+        linesLocked={locked}
+        onPlay={(s) => void sample.play(s)}
+        onLink={(s, choice: LinkChoice) =>
+          run(async () => {
+            const was = personNameOf(detail, s);
+            const result = await ipc.linkSpeaker(detail.id, s, choice);
+            return success(linkedText(was, choiceName(choice, persons), result));
+          }, "The speaker was not linked")
+        }
+        // Save voice stays off on the phone until T10.4 runs a final pass here, which is what
+        // stores a voice (the owner, 2026-11-29); T10.4 turns it on through `ipc.saveVoice`.
+        saveOffReason={SAVE_OFF_REASON}
+        onIgnore={(s) =>
+          run(async () => {
+            await ipc.ignoreSpeaker(detail.id, s);
+            return null;
+          }, "The voice was not ignored")
+        }
+        onUnignore={(s) =>
+          run(async () => {
+            await ipc.unignoreSpeaker(detail.id, s);
+            return null;
+          }, "The voice was not changed")
+        }
+        onNotThisPerson={(s) =>
+          run(async () => {
+            const was = personNameOf(detail, s) ?? "";
+            return success(notThisPersonText(was, await ipc.notThisPerson(detail.id, s)));
+          }, "The voice was not changed")
+        }
+      />
+      {/* The play-sample audio (blob: URL, CSP media-src blob:). */}
+      <audio ref={sample.audioRef} hidden />
+    </div>
   );
 }
 
