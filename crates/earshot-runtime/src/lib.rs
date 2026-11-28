@@ -77,6 +77,8 @@ pub mod identities;
 pub mod ignore_copy;
 #[cfg(feature = "engines")]
 pub mod in_person;
+#[cfg(feature = "engines")]
+pub mod in_person_meeting;
 pub mod keep_awake;
 pub mod keep_local;
 pub mod live;

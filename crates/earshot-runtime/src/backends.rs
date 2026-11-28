@@ -759,6 +759,49 @@ fn session_config(accel: Accelerator) -> Result<SessionConfig, RuntimeError> {
     })
 }
 
+/// Where the phone's ONNX Runtime library is (T10.4j): the APK's own `libonnxruntime.so` in the
+/// app's native library folder, registered once before any ONNX load.
+pub struct AndroidOnnx(std::sync::OnceLock<PathBuf>);
+
+impl AndroidOnnx {
+    /// None registered yet.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self(std::sync::OnceLock::new())
+    }
+
+    /// Registers the library in `native_lib_dir` (`ApplicationInfo.nativeLibraryDir`); whether
+    /// this call registered it (a later call changes nothing, so the library a load used stays
+    /// the one named).
+    pub fn register(&self, native_lib_dir: &Path) -> bool {
+        self.0
+            .set(earshot_onnx::android_library(native_lib_dir))
+            .is_ok()
+    }
+
+    /// The registered library.
+    ///
+    /// # Errors
+    /// [`RuntimeError::Unavailable`] before any registration.
+    pub fn library(&self) -> Result<&Path, RuntimeError> {
+        self.0
+            .get()
+            .map(PathBuf::as_path)
+            .ok_or(RuntimeError::Unavailable(
+                "ONNX Runtime's library was not registered before the first load",
+            ))
+    }
+}
+
+impl Default for AndroidOnnx {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The process's [`AndroidOnnx`], read by [`init_onnx`] on Android only.
+pub static ANDROID_ONNX: AndroidOnnx = AndroidOnnx::new();
+
 /// Loads ONNX Runtime for `accel` from the models directory (once per process). For QNN
 /// that is the CPU library with Qualcomm's QNN plugin registered into it from
 /// [`qnn_package_dir`] (`earshot_onnx::qnn::register_qnn_in`, every library checksum-verified).
@@ -772,6 +815,13 @@ fn session_config(accel: Accelerator) -> Result<SessionConfig, RuntimeError> {
 pub fn init_onnx(models: &ModelDir, accel: Accelerator) -> Result<PathBuf, RuntimeError> {
     // The one door to ONNX Runtime in a host: the choice of library may still be being made.
     crate::cuda::wait_for_onnx();
+    // On the phone the library is the APK's own, with its pin (T10.4f), whatever `accel`.
+    if cfg!(target_os = "android") {
+        let library = ANDROID_ONNX.library()?;
+        earshot_onnx::init(library, earshot_onnx::ORT_ANDROID_LIB_SHA256)
+            .map_err(RuntimeError::Onnx)?;
+        return Ok(library.to_path_buf());
+    }
     // The shipped build's CUDA library, from the folder of the optional download.
     if accel == Accelerator::Cuda
         && !cfg!(feature = "cuda")
@@ -2802,14 +2852,37 @@ pub fn live_asr_factory<L>(
     order: Vec<Accelerator>,
     vad_accel: Accelerator,
     clock: SharedClock,
+    rng: BoxRng,
+) -> LiveAsrFactory
+where
+    L: WhisperLoader + Send + Sync + 'static,
+{
+    live_asr_factory_with_threads(loader, models, model, order, vad_accel, clock, rng, None)
+}
+
+/// [`live_asr_factory`] with Parakeet's CPU threads fixed at `threads` (`None`: the two-track
+/// budget), for a host whose own rule sets them (the in-person rule, T10.4j); whisper's come
+/// from `loader`.
+#[allow(clippy::too_many_arguments)]
+pub fn live_asr_factory_with_threads<L>(
+    loader: Arc<L>,
+    models: ModelDir,
+    model: String,
+    order: Vec<Accelerator>,
+    vad_accel: Accelerator,
+    clock: SharedClock,
     mut rng: BoxRng,
+    threads: Option<std::num::NonZeroUsize>,
 ) -> LiveAsrFactory
 where
     L: WhisperLoader + Send + Sync + 'static,
 {
     Box::new(move |_track: TrackId, entity: EntityId| {
         let choice = select_asr(&*loader, &models, &model, &order, &|backend| {
-            Some(live_whisper_threads(backend, cores(), 2).get())
+            Some(threads.map_or_else(
+                || live_whisper_threads(backend, cores(), 2).get(),
+                std::num::NonZeroUsize::get,
+            ))
         })?;
         let vad = load_silero(&models, vad_accel)?;
         let config = ChunkerConfig::default();
