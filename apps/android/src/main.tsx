@@ -8,8 +8,7 @@ import { createRoot } from "react-dom/client";
 // the same allow-list (`phoneIpc`), so the preview reaches only what the phone reaches. The mock
 // is loaded only here, with a dynamic import, so the app's own bundle starts without it.
 //
-// Preview-only options (T10.2d): `?centreRecord=1` shows Record as the raised centre button the
-// owner is comparing; `?notes=1` marks the second sample meeting's summary out of date and kept
+// Preview-only option (T10.2d): `?notes=1` marks the second sample meeting's summary out of date and kept
 // on the user's computers, so the detail's notes can be seen.
 const params = new URLSearchParams(window.location.search);
 
@@ -35,10 +34,6 @@ if (!root) throw new Error("index.html has no #root");
 
 createRoot(root).render(
   <StrictMode>
-    <PhoneRoot
-      ipc={ipc}
-      backButton={tauri ? androidBackButton : undefined}
-      centreRecord={!tauri && params.get("centreRecord") === "1"}
-    />
+    <PhoneRoot ipc={ipc} backButton={tauri ? androidBackButton : undefined} />
   </StrictMode>,
 );

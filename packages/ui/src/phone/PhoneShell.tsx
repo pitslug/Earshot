@@ -11,7 +11,6 @@ import {
   MessageBar,
   MessageBarActions,
   MessageBarBody,
-  MessageBarTitle,
   Radio,
   RadioGroup,
   Spinner,
@@ -61,12 +60,12 @@ export const PHONE_STALE_TRANSCRIPT = "This summary is out of date: it refers to
 /** The detail's note on a summary that uses a speaker's earlier name. */
 export const PHONE_STALE_NAMES = "This summary is out of date: it uses a speaker's earlier name.";
 
-/** The title of the detail's note on a meeting kept on the user's own computers (T12.13). */
-export const PHONE_KEPT_LOCAL_TITLE = "Kept on your computers";
+/** The bold lead of the detail's note on a meeting kept on the user's own devices (T12.13). */
+export const PHONE_KEPT_LOCAL_LEAD = "Kept private:";
 
-/** What that note says: the phone writes no summary, so it names no writer to allow. */
-export const PHONE_KEPT_LOCAL =
-  "Its summary is written only by a model running on one of your own computers, never by an online service.";
+/** The note's whole sentence, the owner's wording (2026-11-28): the phone writes no summary, so
+ * it names no writer to allow. */
+export const PHONE_KEPT_LOCAL = `${PHONE_KEPT_LOCAL_LEAD} summarised only on your own devices.`;
 
 /** The Android Back (T10.2d): called with what to do on a press, returns a function that stops
  * listening. The phone listens only while a meeting is open, so on the list Android does what
@@ -268,10 +267,6 @@ const useStyles = makeStyles({
     color: tokens.colorBrandForeground1,
     fontWeight: tokens.fontWeightSemibold,
   },
-  // The `centreRecord` variant: the bar lets the raised circle overflow its top edge.
-  tabsCentre: {
-    overflow: "visible",
-  },
   centreButton: {
     justifyContent: "flex-end",
     paddingBottom: tokens.spacingVerticalXS,
@@ -306,27 +301,25 @@ type Section = "meetings" | "record" | "settings";
 
 /** The phone's app: the theme, the error boundary, `ipc` and the shell. `timer` and `now` give
  * the list's day (injected in tests); `children` stands in for the shell (tests). `backButton`
- * and `centreRecord` go to `PhoneShell`. */
+ * goes to `PhoneShell`. */
 export function PhoneRoot({
   ipc,
   timer = realTimer,
   now = timer.now,
   backButton,
-  centreRecord = false,
   children,
 }: {
   ipc: Ipc;
   timer?: Timer;
   now?: () => number;
   backButton?: BackButton;
-  centreRecord?: boolean;
   children?: ReactNode;
 }) {
   return (
     <EarshotThemeProvider>
       <PhoneErrorBoundary>
         <IpcProvider ipc={ipc}>
-          {children ?? <PhoneShell timer={timer} now={now} backButton={backButton} centreRecord={centreRecord} />}
+          {children ?? <PhoneShell timer={timer} now={now} backButton={backButton} />}
         </IpcProvider>
       </PhoneErrorBoundary>
     </EarshotThemeProvider>
@@ -334,19 +327,16 @@ export function PhoneRoot({
 }
 
 /** The bottom tabs and the page each opens. `backButton`: the Android Back, listened to while a
- * meeting is open (none: only the on-screen arrow closes it). `centreRecord`: Record as a larger
- * round button raised above the bar, a variant for the owner to compare (T10.2d; the preview's
- * `?centreRecord=1`), off by default. */
+ * meeting is open (none: only the on-screen arrow closes it). Record is a larger round button
+ * raised above the bar, in the middle (T10.2d, the owner's choice 2026-11-28). */
 export function PhoneShell({
   timer,
   now,
   backButton,
-  centreRecord = false,
 }: {
   timer: Timer;
   now: () => number;
   backButton?: BackButton;
-  centreRecord?: boolean;
 }) {
   const styles = useStyles();
   const [section, setSection] = useState<Section>("meetings");
@@ -378,13 +368,9 @@ export function PhoneShell({
           <SettingsPage />
         )}
       </main>
-      <nav aria-label="Sections" className={mergeClasses(styles.tabs, centreRecord && styles.tabsCentre)}>
+      <nav aria-label="Sections" className={styles.tabs}>
         <TabButton label="Meetings" icon={<MeetingsIcon />} selected={section === "meetings"} onPress={() => choose("meetings")} />
-        {centreRecord ? (
-          <CentreRecordButton selected={section === "record"} onPress={() => choose("record")} />
-        ) : (
-          <TabButton label="Record" icon={<RecordIcon />} selected={section === "record"} onPress={() => choose("record")} />
-        )}
+        <CentreRecordButton selected={section === "record"} onPress={() => choose("record")} />
         <TabButton label="Settings" icon={<SettingsIcon />} selected={section === "settings"} onPress={() => choose("settings")} />
       </nav>
     </div>
@@ -416,8 +402,8 @@ function TabButton({
   );
 }
 
-/** Record as a round button raised above the bar (the `centreRecord` variant): the whole column
- * is the touch target, the circle alone 64 px. */
+/** Record as a round button raised above the bar: the whole column is the touch target, the
+ * circle alone 64 px, and a tap on the raised part reaches the button. */
 function CentreRecordButton({ selected, onPress }: { selected: boolean; onPress(): void }) {
   const styles = useStyles();
   return (
@@ -612,7 +598,8 @@ function PhoneSummaryNotes({ detail }: { detail: MeetingDetail }) {
       {detail.kept_local !== null && detail.waiting_for === null && (
         <MessageBar intent="info" layout="multiline" className={styles.note}>
           <MessageBarBody>
-            <MessageBarTitle>{PHONE_KEPT_LOCAL_TITLE}</MessageBarTitle> {PHONE_KEPT_LOCAL}
+            <strong>{PHONE_KEPT_LOCAL_LEAD}</strong>
+            {PHONE_KEPT_LOCAL.slice(PHONE_KEPT_LOCAL_LEAD.length)}
           </MessageBarBody>
         </MessageBar>
       )}

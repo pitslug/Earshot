@@ -37,7 +37,7 @@ import {
 function renderPhone(
   base: Ipc = createMockIpc({ now: SAMPLE_NOW }),
   timer: ManualTimer = createManualTimer(SAMPLE_NOW),
-  props: { backButton?: BackButton; centreRecord?: boolean } = {},
+  props: { backButton?: BackButton } = {},
 ) {
   const { ipc, calls } = recordingIpc(phoneIpc(base));
   const user = userEvent.setup();
@@ -97,6 +97,31 @@ function hitArea(el: Element): {
           if (s.display !== "") out.display = s.display;
         }
       }
+    }
+  }
+  return out;
+}
+
+/** The declarations the page's style sheets give `el` for `position`, `top`, `width`, `height`
+ * and `min-height` (the last matching rule wins). */
+function ruleStyles(el: Element): { position: string; top: string; width: string; height: string; minHeight: string } {
+  const out = { position: "", top: "", width: "", height: "", minHeight: "" };
+  for (const sheet of Array.from(document.styleSheets)) {
+    for (const rule of Array.from(sheet.cssRules)) {
+      if (!(rule instanceof CSSStyleRule)) continue;
+      let matches = false;
+      try {
+        matches = el.matches(rule.selectorText);
+      } catch {
+        continue;
+      }
+      if (!matches) continue;
+      const s = rule.style;
+      if (s.position !== "") out.position = s.position;
+      if (s.top !== "") out.top = s.top;
+      if (s.width !== "") out.width = s.width;
+      if (s.height !== "") out.height = s.height;
+      if (s.minHeight !== "") out.minHeight = s.minHeight;
     }
   }
   return out;
@@ -442,7 +467,7 @@ describe("phone shell", () => {
     expect(within(about).getByText(PHONE_ABOUT)).toBeInTheDocument();
   });
 
-  it("phone shell: the detail says when its summary is out of date or kept on your computers", async () => {
+  it("phone shell: the detail says when its summary is out of date or kept private", async () => {
     const item = sampleMeetings(SAMPLE_NOW)[1];
     const open = async (data: Parameters<typeof createMockIpc>[0]) => {
       const { user } = renderPhone(createMockIpc({ now: SAMPLE_NOW, ...data }));
@@ -468,30 +493,32 @@ describe("phone shell", () => {
     expect(names).not.toContain(PHONE_STALE_TRANSCRIPT);
 
     const kept = await open({ keptLocal: [item.id] });
-    expect(kept).toContain(PHONE_KEPT_LOCAL);
+    expect(PHONE_KEPT_LOCAL).toBe("Kept private: summarised only on your own devices.");
+    expect(kept).toContain("Kept private: summarised only on your own devices.");
     expect(kept).not.toContain(PHONE_STALE_TRANSCRIPT);
     // Nothing to press: the desktop's Re-summarise and Allow stay there.
     for (const t of [stale, names, kept]) expect(t).not.toMatch(/Re-summarise|Allow|Let /);
   });
 
-  it("phone shell: Record is an ordinary tab unless the centre button is asked for", async () => {
-    renderPhone();
-    await listLoaded();
-    const plain = within(nav()).getByRole("button", { name: "Record" });
-    expect(plain).not.toHaveAttribute("data-centre");
-    cleanup();
-
-    const { user } = renderPhone(undefined, undefined, { centreRecord: true });
+  it("phone shell: Record is the raised round button in the middle of the bar", async () => {
+    const { user } = renderPhone();
     await listLoaded();
     const tabs = within(nav()).getAllByRole("button");
     expect(tabs.map((t) => t.textContent)).toEqual(["Meetings", "Record", "Settings"]);
-    const centre = within(nav()).getByRole("button", { name: "Record" });
-    expect(centre).toHaveAttribute("data-centre", "true");
-    // The round button is at least the 48 px touch target.
-    const round = centre.querySelector("[data-centre-circle]");
-    expect(round).not.toBeNull();
-    await user.click(centre);
-    expect(centre).toHaveAttribute("aria-current", "page");
+    const record = within(nav()).getByRole("button", { name: "Record" });
+    expect(record).toHaveAttribute("data-centre", "true");
+    const round = record.querySelector("[data-centre-circle]");
+    if (round === null) throw new Error("Record has no round button");
+    // The circle is raised above the bar and at least the 48 px touch target; the column under
+    // it is the bar's 56 px.
+    const rules = ruleStyles(round);
+    expect(rules.position).toBe("absolute");
+    expect(parseFloat(rules.top)).toBeLessThan(0);
+    expect(parseFloat(rules.width)).toBeGreaterThanOrEqual(48);
+    expect(parseFloat(rules.height)).toBeGreaterThanOrEqual(48);
+    expect(parseFloat(ruleStyles(record).minHeight)).toBeGreaterThanOrEqual(48);
+    await user.click(record);
+    expect(record).toHaveAttribute("aria-current", "page");
     expect(within(main()).getByText(RECORD_COMING)).toBeInTheDocument();
   });
 });
