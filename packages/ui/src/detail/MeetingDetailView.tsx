@@ -1788,6 +1788,8 @@ function Citations({ citations, onCite }: { citations: Citation[]; onCite(c: Cit
         ) : (
           <Link
             key={c.segment_id}
+            // The phone widens a citation's touch target through this mark (T10.2b2).
+            data-citation=""
             className={styles.cite}
             aria-label={`Show line ${c.row + 1} in the transcript`}
             onClick={() => onCite(c)}

@@ -22,7 +22,7 @@ import {
   mergeClasses,
   tokens,
 } from "@fluentui/react-components";
-import { type ReactNode, useCallback, useEffect, useId, useRef, useState } from "react";
+import { Component, type ReactNode, useCallback, useEffect, useId, useRef, useState } from "react";
 
 import {
   type Citation,
@@ -37,7 +37,10 @@ import {
 import { ReadOnlySummary, ReadOnlyTranscript } from "../detail/MeetingDetailView";
 import { headerLine } from "../detail/detail";
 import { scrollLineIntoView } from "../detail/scrollLine";
+import { useLocalDay } from "../meeting/hooks";
 import { displayTitle, groupByDay, secondaryLine } from "../shell/meetings";
+import { CrashScreen } from "../shell/RootErrorBoundary";
+import { type Timer, realTimer } from "../time";
 import { EarshotThemeProvider, type ThemeChoice, useThemeChoice } from "../theme/EarshotThemeProvider";
 
 /** What Record says until the phone records (T10.3, T10.4). */
@@ -171,7 +174,27 @@ const useStyles = makeStyles({
   tab: {
     minHeight: TOUCH,
   },
+  touch: {
+    minHeight: TOUCH,
+  },
+  // Citations ("[3]") keep the desktop's look and place and get a 48 px touch target: at least 48 px
+  // wide (the space after the label), so neighbours do not share one, and 48 px tall through a hit
+  // area that adds no line height.
   meetingBody: {
+    "& [data-citation]": {
+      position: "relative",
+      display: "inline-block",
+      minWidth: TOUCH,
+    },
+    "& [data-citation]::after": {
+      content: '""',
+      position: "absolute",
+      left: 0,
+      right: 0,
+      top: "50%",
+      height: TOUCH,
+      transform: "translateY(-50%)",
+    },
     display: "flex",
     flexDirection: "column",
     gap: tokens.spacingVerticalM,
@@ -223,20 +246,30 @@ const useStyles = makeStyles({
 
 type Section = "meetings" | "record" | "settings";
 
-/** The phone's app: the theme, `ipc` and the shell. `now` gives the list's day (injected in
- * tests). */
-export function PhoneRoot({ ipc, now = Date.now }: { ipc: Ipc; now?: () => number }) {
+/** The phone's app: the theme, the error boundary, `ipc` and the shell. `timer` and `now` give
+ * the list's day (injected in tests); `children` stands in for the shell (tests). */
+export function PhoneRoot({
+  ipc,
+  timer = realTimer,
+  now = timer.now,
+  children,
+}: {
+  ipc: Ipc;
+  timer?: Timer;
+  now?: () => number;
+  children?: ReactNode;
+}) {
   return (
     <EarshotThemeProvider>
-      <IpcProvider ipc={ipc}>
-        <PhoneShell now={now} />
-      </IpcProvider>
+      <PhoneErrorBoundary>
+        <IpcProvider ipc={ipc}>{children ?? <PhoneShell timer={timer} now={now} />}</IpcProvider>
+      </PhoneErrorBoundary>
     </EarshotThemeProvider>
   );
 }
 
 /** The bottom tabs and the page each opens. */
-export function PhoneShell({ now }: { now: () => number }) {
+export function PhoneShell({ timer, now }: { timer: Timer; now: () => number }) {
   const styles = useStyles();
   const [section, setSection] = useState<Section>("meetings");
   const [open, setOpen] = useState<MeetingListItem | null>(null);
@@ -250,7 +283,7 @@ export function PhoneShell({ now }: { now: () => number }) {
       <main className={styles.page}>
         {section === "meetings" ? (
           open === null ? (
-            <MeetingsPage now={now} onOpen={setOpen} />
+            <MeetingsPage timer={timer} now={now} onOpen={setOpen} />
           ) : (
             <PhoneMeeting item={open} onBack={() => setOpen(null)} />
           )
@@ -296,9 +329,11 @@ function TabButton({
 
 type ListLoad = { status: "loading" } | { status: "failed"; error: string } | { status: "loaded"; meetings: MeetingListItem[] };
 
-function MeetingsPage({ now, onOpen }: { now: () => number; onOpen(m: MeetingListItem): void }) {
+function MeetingsPage({ timer, now, onOpen }: { timer: Timer; now: () => number; onOpen(m: MeetingListItem): void }) {
   const styles = useStyles();
   const ipc = usePhoneIpc();
+  // The day the groups are relative to, moving at midnight while the list is open.
+  const today = useLocalDay(timer, now);
   const [load, setLoad] = useState<ListLoad>({ status: "loading" });
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
@@ -323,13 +358,15 @@ function MeetingsPage({ now, onOpen }: { now: () => number; onOpen(m: MeetingLis
         <MessageBar intent="error" layout="multiline">
           <MessageBarBody>{load.error}</MessageBarBody>
           <MessageBarActions>
-            <Button onClick={() => setAttempt((n) => n + 1)}>Try again</Button>
+            <Button className={styles.touch} onClick={() => setAttempt((n) => n + 1)}>
+              Try again
+            </Button>
           </MessageBarActions>
         </MessageBar>
       )}
       {load.status === "loaded" && load.meetings.length === 0 && <Body1 className={styles.muted}>{NO_MEETINGS}</Body1>}
       {load.status === "loaded" &&
-        groupByDay(load.meetings, now()).map((g) => (
+        groupByDay(load.meetings, today).map((g) => (
           <section key={g.key} className={styles.group} aria-labelledby={`group-${g.key}`}>
             <Subtitle2 as="h2" id={`group-${g.key}`} className={styles.groupHeading}>
               {g.label}
@@ -360,9 +397,11 @@ function PhoneMeeting({ item, onBack }: { item: MeetingListItem; onBack(): void 
   const [error, setError] = useState<string | null>(null);
   const [tab, setTab] = useState<Tab>("summary");
   const [cited, setCited] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
   const rows = useRef(new Map<string, HTMLDivElement>());
   useEffect(() => {
     let live = true;
+    setError(null);
     ipc.getMeeting(item.id).then(
       (d) => live && setDetail(d),
       (e: unknown) => live && setError(errorText(e)),
@@ -370,7 +409,7 @@ function PhoneMeeting({ item, onBack }: { item: MeetingListItem; onBack(): void 
     return () => {
       live = false;
     };
-  }, [ipc, item.id]);
+  }, [ipc, item.id, attempt]);
   // A citation shows its line; any other tab change opens at the top.
   const top = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
@@ -396,7 +435,14 @@ function PhoneMeeting({ item, onBack }: { item: MeetingListItem; onBack(): void 
           <Title2>{displayTitle(item)}</Title2>
         </h1>
         {detail !== null && <Caption1 className={styles.muted}>{headerLine(detail)}</Caption1>}
-        <TabList selectedValue={tab} onTabSelect={(_, d) => setTab(d.value as Tab)}>
+        <TabList
+          selectedValue={tab}
+          onTabSelect={(_, d) => {
+            // A tab picked by hand opens at the top: the last citation no longer applies.
+            setCited(null);
+            setTab(d.value as Tab);
+          }}
+        >
           <Tab value="summary" className={styles.tab}>
             Summary
           </Tab>
@@ -408,6 +454,11 @@ function PhoneMeeting({ item, onBack }: { item: MeetingListItem; onBack(): void 
       {error !== null && (
         <MessageBar intent="error" layout="multiline">
           <MessageBarBody>{error}</MessageBarBody>
+          <MessageBarActions>
+            <Button className={styles.touch} onClick={() => setAttempt((n) => n + 1)}>
+              Try again
+            </Button>
+          </MessageBarActions>
         </MessageBar>
       )}
       {detail === null && error === null && <Spinner label="Loading the meeting" />}
@@ -422,6 +473,31 @@ function PhoneMeeting({ item, onBack }: { item: MeetingListItem; onBack(): void 
       )}
     </>
   );
+}
+
+/** What the phone shows when a screen throws while rendering: the app's fixed words and Reload
+ * (`CrashScreen`), never the error. Not `RootErrorBoundary`, which asks the desktop's commands
+ * about a recording; the phone records nothing yet. */
+export class PhoneErrorBoundary extends Component<{ children: ReactNode; onReload?: () => void }, { failed: boolean }> {
+  state = { failed: false };
+
+  static getDerivedStateFromError() {
+    // Only that it failed: the error is not read or kept.
+    return { failed: true };
+  }
+
+  render() {
+    if (!this.state.failed) return this.props.children;
+    return (
+      <CrashScreen
+        recording={false}
+        stop="idle"
+        stopped={false}
+        onStop={() => {}}
+        onReload={() => (this.props.onReload ? this.props.onReload() : window.location.reload())}
+      />
+    );
+  }
 }
 
 function RecordPage() {
