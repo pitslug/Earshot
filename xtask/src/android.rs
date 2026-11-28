@@ -14,8 +14,9 @@
 //!
 //! After the build, the library that went into the APK must export every JNI entry point of
 //! the Android adapter crates ([`JNI_SOURCES`]): a missing one would fail only on the phone (an
-//! unlinked native method, or readings that silently stay unknown). The NDK's `llvm-readelf`
-//! lists the library's dynamic symbols and [`missing_symbols`] compares.
+//! unlinked native method, or readings that silently stay unknown). The library is read out of
+//! the APK just built ([`LIBRARY_ENTRY`]), the NDK's `llvm-readelf` lists its dynamic symbols
+//! and [`missing_symbols`] compares.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -40,12 +41,17 @@ pub const JNI_SOURCES: [&str; 2] = [
     "crates/earshot-device-android/src/android.rs",
 ];
 
-/// Where Gradle leaves the stripped library that goes into the APK.
+/// The APK entry of the app's Rust library.
+pub const LIBRARY_ENTRY: &str = "lib/arm64-v8a/libearshot_android_lib.so";
+
+/// The most bytes [`LIBRARY_ENTRY`] may hold before the check refuses to read it (the release
+/// library is tens of MB).
+const LIBRARY_MAX_BYTES: u64 = 512 << 20;
+
+/// Where the check writes the library it read out of the APK, for `llvm-readelf`.
 #[must_use]
-pub fn library_path(root: &Path) -> PathBuf {
-    root.join(
-        r"apps\android\src-tauri\gen\android\app\build\intermediates\stripped_native_libs\universalRelease\stripUniversalReleaseDebugSymbols\out\lib\arm64-v8a\libearshot_android_lib.so",
-    )
+pub fn extracted_library_path(root: &Path) -> PathBuf {
+    root.join(r"target\xtask-android\libearshot_android_lib.so")
 }
 
 /// The JNI entry points a Rust source exports: the names of its `pub extern "system" fn Java_*`.
@@ -57,6 +63,33 @@ pub fn jni_exports(source: &str) -> Vec<String> {
         .filter(|l| l.starts_with("Java_"))
         .map(|l| l[..l.find(['<', '(']).unwrap_or(l.len())].trim().to_owned())
         .collect()
+}
+
+/// Every function a Rust source names `Java_*` or `JNI_OnLoad`, however it is spelled: any `fn`
+/// token followed by such a name, comments included. Decides which sources must be in
+/// [`JNI_SOURCES`], and must equal [`jni_exports`] for each of them.
+#[must_use]
+pub fn jni_tokens(source: &str) -> Vec<String> {
+    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut out = Vec::new();
+    let mut rest = source;
+    while let Some(at) = rest.find("fn") {
+        let before = rest[..at].chars().next_back();
+        let after = &rest[at + 2..];
+        rest = after;
+        if before.is_some_and(ident) || !after.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let name: String = after
+            .trim_start()
+            .chars()
+            .take_while(|&c| ident(c))
+            .collect();
+        if name.starts_with("Java_") || name == "JNI_OnLoad" {
+            out.push(name);
+        }
+    }
+    out
 }
 
 /// The functions an ELF library defines and exports, from `llvm-readelf --dyn-symbols` output:
@@ -91,14 +124,14 @@ pub fn missing_symbols(expected: &[String], defined: &BTreeSet<String>) -> Vec<S
         .collect()
 }
 
-/// Checks the library the build put into the APK exports every JNI entry point of
-/// [`JNI_SOURCES`]; returns how many were checked.
+/// Checks the library in the APK just built ([`LIBRARY_ENTRY`] of `apk`) exports every JNI
+/// entry point of [`JNI_SOURCES`]; returns how many were checked.
 ///
 /// # Errors
-/// No library (Gradle's stripping task writes it, or keeps it when up to date with its
-/// input), no or unreadable `llvm-readelf` output, a
-/// source with no entry point, or any entry point missing.
-pub fn check_jni_exports(root: &Path, ndk: &Path) -> Result<usize> {
+/// A source with no entry point, or one naming a `Java_` function or `JNI_OnLoad` the strict
+/// reader does not read; no library entry in the APK (or an unreadable one); no or unreadable
+/// `llvm-readelf` output; or any entry point missing.
+pub fn check_jni_exports(root: &Path, ndk: &Path, apk: &Path) -> Result<usize> {
     let mut expected = Vec::new();
     for rel in JNI_SOURCES {
         let path = root.join(rel);
@@ -108,12 +141,27 @@ pub fn check_jni_exports(root: &Path, ndk: &Path) -> Result<usize> {
         if names.is_empty() {
             bail!("{} has no JNI entry point", path.display());
         }
+        if jni_tokens(&text) != names {
+            bail!(
+                "{} names a JNI function the check cannot read: write each as \
+                 `pub extern \"system\" fn Java_...` on one line",
+                path.display()
+            );
+        }
         expected.extend(names);
     }
-    let lib = library_path(root);
-    if !lib.is_file() {
-        bail!("no built library at {}", lib.display());
+    let file = std::fs::File::open(apk).with_context(|| format!("open {}", apk.display()))?;
+    let bytes = crate::archive::read_zip_entry(
+        std::io::BufReader::new(file),
+        LIBRARY_ENTRY,
+        LIBRARY_MAX_BYTES,
+    )
+    .with_context(|| format!("read the library out of {}", apk.display()))?;
+    let lib = extracted_library_path(root);
+    if let Some(dir) = lib.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     }
+    std::fs::write(&lib, &bytes).with_context(|| format!("write {}", lib.display()))?;
     let readelf = ndk.join(r"toolchains\llvm\prebuilt\windows-x86_64\bin\llvm-readelf.exe");
     let mut cmd = std::process::Command::new(&readelf);
     cmd.arg("--dyn-symbols").arg(&lib);
@@ -126,8 +174,8 @@ pub fn check_jni_exports(root: &Path, ndk: &Path) -> Result<usize> {
     let missing = missing_symbols(&expected, &defined_dynamic_symbols(&out.stdout));
     if !missing.is_empty() {
         bail!(
-            "{} does not export these JNI entry points: {}",
-            lib.display(),
+            "{LIBRARY_ENTRY} in {} does not export these JNI entry points: {}",
+            apk.display(),
             missing.join(", ")
         );
     }
@@ -209,7 +257,7 @@ pub fn build(root: &Path) -> Result<PathBuf> {
     if !apk.is_file() {
         bail!("the build passed but left no APK at {}", apk.display());
     }
-    let checked = check_jni_exports(root, &ndk)?;
+    let checked = check_jni_exports(root, &ndk, &apk)?;
     eprintln!("xtask android: the library exports all {checked} JNI entry points");
     eprintln!("xtask android: ok, {}", apk.display());
     Ok(apk)
@@ -334,6 +382,32 @@ Symbol table '.dynsym' contains 7 entries:
     }
 
     #[test]
+    fn android_jni_tokens_find_every_spelling_the_strict_reader_misses() {
+        let source = "pub extern \"system\" fn Java_a_B_one<'l>() {}\n\
+            pub extern \"C\" fn Java_a_B_c_abi() {}\n\
+            pub extern \"system\"\n    fn Java_a_B_split() {}\n\
+            extern \"system\" fn Java_a_B_private() {}\n\
+            pub unsafe extern \"system\" fn JNI_OnLoad() {}\n\
+            // fn Java_a_B_comment()\n\
+            fn helper_fn_Java_not() {}\n\
+            let x = cfn Java_no;\n";
+        assert_eq!(
+            jni_tokens(source),
+            [
+                "Java_a_B_one",
+                "Java_a_B_c_abi",
+                "Java_a_B_split",
+                "Java_a_B_private",
+                "JNI_OnLoad",
+                "Java_a_B_comment",
+            ]
+        );
+        // The strict reader reads only the first, so a file like this fails the check.
+        assert_eq!(jni_exports(source), ["Java_a_B_one"]);
+        assert_ne!(jni_tokens(source), jni_exports(source));
+    }
+
+    #[test]
     fn android_jni_sources_list_every_file_with_a_jni_entry_point() {
         let root = crate::repo_root();
         let mut found = Vec::new();
@@ -349,11 +423,15 @@ Symbol table '.dynsym' contains 7 entries:
                     if name != "target" && !path.join("CACHEDIR.TAG").exists() {
                         stack.push(path);
                     }
-                } else if name.ends_with(".rs")
-                    && !jni_exports(&std::fs::read_to_string(&path).unwrap()).is_empty()
-                {
-                    let rel = path.strip_prefix(&root).unwrap();
-                    found.push(rel.to_string_lossy().replace('\\', "/"));
+                } else if name.ends_with(".rs") {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    let tokens = jni_tokens(&text);
+                    if !tokens.is_empty() {
+                        let rel = path.strip_prefix(&root).unwrap();
+                        // Every spelling the loose scan finds is one the strict reader reads.
+                        assert_eq!(jni_exports(&text), tokens, "{}", rel.display());
+                        found.push(rel.to_string_lossy().replace('\\', "/"));
+                    }
                 }
             }
         }

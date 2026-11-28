@@ -33,13 +33,14 @@ object DeviceReadings {
   /**
    * Hands Rust the application context, which reads both values once and starts its poller.
    * MainActivity and CaptureService call it in onCreate (main thread); only the first call that
-   * starts them counts. A failure is logged once, with fixed words.
+   * starts them counts. Any failure (a Throwable) is caught, so the readings can never affect
+   * capture, and logged once, with fixed words.
    */
   fun start(context: Context) {
     val started = try {
       System.loadLibrary(LIBRARY)
       nativeInit(context.applicationContext)
-    } catch (e: LinkageError) {
+    } catch (e: Throwable) {
       false
     }
     if (!started && !failureLogged) {

@@ -413,52 +413,86 @@ fn extract_zip_entries<R: Read + Seek>(
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
         }
-        // Local file header (APPNOTE 4.3.7): 30 fixed bytes, then name and extra field.
-        r.seek(SeekFrom::Start(z.local_offset))?;
-        let mut lh = [0u8; 30];
-        r.read_exact(&mut lh)?;
-        if le32(&lh, 0) != 0x0403_4b50 {
-            bail!("zip entry `{raw}`: bad local header");
-        }
-        let skip = le16(&lh, 26) + le16(&lh, 28);
-        r.seek(SeekFrom::Current(i64::try_from(skip)?))?;
-        let data = r.by_ref().take(z.compressed);
-        let src: Box<dyn Read + '_> = match z.method {
-            0 => Box::new(data),
-            8 => Box::new(flate2::read::DeflateDecoder::new(data)),
-            m => bail!("zip entry `{raw}` uses unsupported compression method {m}"),
-        };
-        // Never write more than the declared size (+1 byte to detect an overrun).
-        let limit = z
-            .size
-            .checked_add(1)
-            .with_context(|| format!("zip entry `{raw}`: declared size {} is too large", z.size))?;
-        let mut src = src.take(limit);
         let mut out = File::create(&dest).with_context(|| format!("create {}", dest.display()))?;
-        let mut crc = flate2::Crc::new();
-        let mut buf = vec![0u8; 1 << 16];
-        let mut written = 0u64;
-        loop {
-            let k = src.read(&mut buf)?;
-            if k == 0 {
-                break;
-            }
-            crc.update(&buf[..k]);
-            written += k as u64;
-            if written > z.size {
-                bail!(
-                    "zip entry `{raw}` expands past its declared size of {} bytes",
-                    z.size
-                );
-            }
-            out.write_all(&buf[..k])?;
-        }
-        if written != z.size || crc.sum() != z.crc {
-            bail!("zip entry `{raw}`: size or CRC-32 mismatch");
-        }
+        copy_entry(r, z, &mut out)?;
         files += 1;
     }
     Ok(files)
+}
+
+/// Writes the data of entry `z` to `out`: stored or deflated, never more than its declared
+/// size, and checked against its size and CRC-32.
+fn copy_entry<R: Read + Seek>(r: &mut R, z: &ZipEntry, out: &mut impl Write) -> Result<()> {
+    let raw = &z.name;
+    // Local file header (APPNOTE 4.3.7): 30 fixed bytes, then name and extra field.
+    r.seek(SeekFrom::Start(z.local_offset))?;
+    let mut lh = [0u8; 30];
+    r.read_exact(&mut lh)?;
+    if le32(&lh, 0) != 0x0403_4b50 {
+        bail!("zip entry `{raw}`: bad local header");
+    }
+    let skip = le16(&lh, 26) + le16(&lh, 28);
+    r.seek(SeekFrom::Current(i64::try_from(skip)?))?;
+    let data = r.by_ref().take(z.compressed);
+    let src: Box<dyn Read + '_> = match z.method {
+        0 => Box::new(data),
+        8 => Box::new(flate2::read::DeflateDecoder::new(data)),
+        m => bail!("zip entry `{raw}` uses unsupported compression method {m}"),
+    };
+    // Never write more than the declared size (+1 byte to detect an overrun).
+    let limit = z
+        .size
+        .checked_add(1)
+        .with_context(|| format!("zip entry `{raw}`: declared size {} is too large", z.size))?;
+    let mut src = src.take(limit);
+    let mut crc = flate2::Crc::new();
+    let mut buf = vec![0u8; 1 << 16];
+    let mut written = 0u64;
+    loop {
+        let k = src.read(&mut buf)?;
+        if k == 0 {
+            break;
+        }
+        crc.update(&buf[..k]);
+        written += k as u64;
+        if written > z.size {
+            bail!(
+                "zip entry `{raw}` expands past its declared size of {} bytes",
+                z.size
+            );
+        }
+        out.write_all(&buf[..k])?;
+    }
+    if written != z.size || crc.sum() != z.crc {
+        bail!("zip entry `{raw}`: size or CRC-32 mismatch");
+    }
+    Ok(())
+}
+
+/// The bytes of the one entry named exactly `name` in the zip archive `r` (an APK, say),
+/// checked as extraction checks them.
+///
+/// # Errors
+/// No such entry, two of them, an encrypted entry, one larger than `max` bytes, or any read,
+/// size or CRC-32 failure.
+pub fn read_zip_entry<R: Read + Seek>(mut r: R, name: &str, max: u64) -> Result<Vec<u8>> {
+    let entries = zip_directory(&mut r)?;
+    let mut found = entries.iter().filter(|z| z.name == name);
+    let z = found
+        .next()
+        .with_context(|| format!("no zip entry `{name}`"))?;
+    if found.next().is_some() {
+        bail!("zip entry `{name}` appears twice; refusing");
+    }
+    if z.flags & 1 != 0 {
+        bail!("zip entry `{name}` is encrypted; refusing");
+    }
+    if z.size > max {
+        bail!("zip entry `{name}` is {} bytes, over {max}", z.size);
+    }
+    let mut out = Vec::with_capacity(usize::try_from(z.size)?);
+    copy_entry(&mut r, z, &mut out)?;
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -805,6 +839,43 @@ mod tests {
 
     fn zip_extract(z: Vec<u8>, into: &Path) -> Result<()> {
         extract_zip(std::io::Cursor::new(z), into, "abc")
+    }
+
+    #[test]
+    fn zip_read_entry_gives_one_entry_and_fails_closed() {
+        let z = zip_bytes(&[
+            (
+                "lib/arm64-v8a/libx.so",
+                b"stored bytes",
+                false,
+                0o100_644,
+                0,
+            ),
+            (
+                "classes.dex",
+                b"deflated bytes deflated bytes",
+                true,
+                0o100_644,
+                0,
+            ),
+        ]);
+        let read = |name: &str, max: u64| read_zip_entry(std::io::Cursor::new(&z), name, max);
+        assert_eq!(read("lib/arm64-v8a/libx.so", 100).unwrap(), b"stored bytes");
+        assert_eq!(
+            read("classes.dex", 100).unwrap(),
+            b"deflated bytes deflated bytes"
+        );
+        let missing = read("lib/arm64-v8a/liby.so", 100).unwrap_err().to_string();
+        assert!(missing.contains("no zip entry"), "{missing}");
+        assert!(read("lib/arm64-v8a/libx.so", 3).is_err(), "over the limit");
+        // Names match exactly, never by suffix.
+        assert!(read("libx.so", 100).is_err());
+        // An entry named twice is refused.
+        let twice = zip_bytes(&[
+            ("lib/a.so", b"one", false, 0o100_644, 0),
+            ("lib/a.so", b"two", false, 0o100_644, 0),
+        ]);
+        assert!(read_zip_entry(std::io::Cursor::new(&twice), "lib/a.so", 100).is_err());
     }
 
     #[test]

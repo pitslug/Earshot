@@ -792,7 +792,7 @@ fn pins_device_readings_jni_names_and_bodies() {
                 "val started = try {",
                 "System.loadLibrary(LIBRARY)",
                 "nativeInit(context.applicationContext)",
-                "} catch (e: LinkageError) {",
+                "} catch (e: Throwable) {",
                 "false",
                 "}",
                 "if (!started && !failureLogged) {",

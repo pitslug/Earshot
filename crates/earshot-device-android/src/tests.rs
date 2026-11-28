@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use earshot_runtime::power::{PowerProbe, PowerSupply};
 use earshot_runtime::thermal::{ThermalProbe, ThermalState};
 
@@ -123,57 +125,181 @@ fn device_readings_off_android_are_unknown_through_the_seams() {
     assert_eq!(PowerProbe::new(PhonePower).supply(), PowerSupply::Unknown);
 }
 
-#[test]
-fn device_cache_before_any_poll_is_not_started_and_asked_nothing() {
-    let cache = cache::Cache::new();
-    assert!(!cache.started());
-    assert_eq!(cache.thermal(), None);
-    assert_eq!(cache.plugged(), None);
-    // Off Android nothing ever starts the process's readings.
-    assert!(!started());
+/// A reader answering `thermal` and `plugged`, counting its calls.
+fn reader(
+    thermal: Option<i32>,
+    plugged: Option<i32>,
+    calls: &std::sync::atomic::AtomicUsize,
+) -> impl Fn(&str) -> Option<i32> + '_ {
+    move |method| {
+        calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        match method {
+            THERMAL_METHOD => thermal,
+            PLUGGED_METHOD => plugged,
+            _ => panic!("{method}"),
+        }
+    }
+}
+
+fn secs(s: u64) -> Duration {
+    Duration::from_secs(s)
+}
+
+fn ok_spawn() -> std::io::Result<()> {
+    Ok(())
+}
+
+fn failed_spawn() -> std::io::Result<()> {
+    Err(std::io::Error::other("no thread"))
 }
 
 #[test]
-fn device_cache_poll_asks_each_kotlin_function_once_and_keeps_the_answers() {
+fn device_cache_before_any_start_is_not_started_and_answers_nothing() {
     let cache = cache::Cache::new();
-    let asked = std::sync::Mutex::new(Vec::new());
-    cache.poll(|method| {
-        asked.lock().unwrap().push(method.to_owned());
-        match method {
-            THERMAL_METHOD => Some(THERMAL_STATUS_SEVERE),
-            PLUGGED_METHOD => Some(ON_BATTERY),
-            _ => panic!("{method}"),
-        }
-    });
-    assert_eq!(*asked.lock().unwrap(), [THERMAL_METHOD, PLUGGED_METHOD]);
-    assert_eq!(cache.thermal(), Some(THERMAL_STATUS_SEVERE));
-    assert_eq!(cache.plugged(), Some(ON_BATTERY));
-    // Polling alone does not mark the readings started: nativeInit does after its first poll.
     assert!(!cache.started());
-    cache.mark_started();
+    assert_eq!(cache.age(secs(1)), None);
+    assert_eq!(cache.thermal(secs(1)), None);
+    assert_eq!(cache.plugged(secs(1)), None);
+    // Off Android nothing ever starts the process's readings.
+    assert!(!started());
+    assert_eq!(reading_age(), None);
+}
+
+#[test]
+fn device_cache_a_poll_before_the_start_answers_nothing() {
+    // A poll alone (as at the start, before the poller is known to run) is never an answer.
+    let cache = cache::Cache::new();
+    cache.poll(|_| Some(THERMAL_STATUS_SEVERE), secs(10));
+    assert_eq!(cache.age(secs(10)), Some(Duration::ZERO));
+    assert_eq!(cache.thermal(secs(10)), None);
+    assert_eq!(cache.plugged(secs(10)), None);
+}
+
+#[test]
+fn device_start_polls_once_spawns_once_and_answers() {
+    let cache = cache::Cache::new();
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let spawns = std::cell::Cell::new(0);
+    let spawn = || {
+        spawns.set(spawns.get() + 1);
+        Ok(())
+    };
+    assert!(cache::start(
+        &cache,
+        reader(Some(THERMAL_STATUS_SEVERE), Some(ON_BATTERY), &calls),
+        secs(100),
+        spawn
+    ));
     assert!(cache.started());
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::Relaxed),
+        2,
+        "one poll"
+    );
+    assert_eq!(spawns.get(), 1);
+    assert_eq!(cache.thermal(secs(100)), Some(THERMAL_STATUS_SEVERE));
+    assert_eq!(cache.plugged(secs(100)), Some(ON_BATTERY));
+    // A second start (MainActivity, then CaptureService) polls and spawns nothing.
+    assert!(cache::start(
+        &cache,
+        reader(Some(THERMAL_STATUS_NONE), None, &calls),
+        secs(101),
+        || panic!("a second poller")
+    ));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 2);
+    assert_eq!(cache.thermal(secs(101)), Some(THERMAL_STATUS_SEVERE));
+}
+
+#[test]
+fn device_start_with_a_failed_spawn_resets_the_cache_and_a_retry_starts() {
+    let cache = cache::Cache::new();
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    assert!(!cache::start(
+        &cache,
+        reader(
+            Some(THERMAL_STATUS_SEVERE),
+            Some(BATTERY_PLUGGED_AC),
+            &calls
+        ),
+        secs(5),
+        failed_spawn
+    ));
+    // No first reading is left frozen: never started, nothing asked.
+    assert!(!cache.started());
+    assert_eq!(cache.age(secs(5)), None);
+    assert_eq!(cache.thermal(secs(5)), None);
+    assert_eq!(cache.plugged(secs(5)), None);
+    // The next start tries again, polls afresh and answers.
+    assert!(cache::start(
+        &cache,
+        reader(Some(THERMAL_STATUS_LIGHT), Some(ON_BATTERY), &calls),
+        secs(6),
+        ok_spawn
+    ));
+    assert!(cache.started());
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::Relaxed),
+        4,
+        "two polls"
+    );
+    assert_eq!(cache.thermal(secs(6)), Some(THERMAL_STATUS_LIGHT));
+    assert_eq!(cache.plugged(secs(6)), Some(ON_BATTERY));
+}
+
+#[test]
+fn device_cache_answers_until_stale_after_then_nothing() {
+    let cache = cache::Cache::new();
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let t0 = secs(1_000);
+    assert!(cache::start(
+        &cache,
+        reader(Some(THERMAL_STATUS_MODERATE), Some(ON_BATTERY), &calls),
+        t0,
+        ok_spawn
+    ));
+    assert_eq!(STALE_AFTER, 3 * POLL_INTERVAL);
+    let edge = t0 + STALE_AFTER;
+    assert_eq!(cache.age(edge), Some(STALE_AFTER));
+    assert_eq!(cache.thermal(edge), Some(THERMAL_STATUS_MODERATE));
+    assert_eq!(cache.plugged(edge), Some(ON_BATTERY));
+    // One nanosecond past the limit: the poller stopped answering, so nothing is answered.
+    let past = edge + Duration::from_nanos(1);
+    assert_eq!(cache.thermal(past), None);
+    assert_eq!(cache.plugged(past), None);
+    assert!(cache.started(), "still started; only too old");
+    // The next poll makes it fresh again.
+    cache.poll(|_| Some(THERMAL_STATUS_NONE), past);
+    assert_eq!(cache.thermal(past), Some(THERMAL_STATUS_NONE));
+    // A clock reading before the poll (never expected) counts as age zero.
+    assert_eq!(cache.age(secs(1)), Some(Duration::ZERO));
 }
 
 #[test]
 fn device_cache_latest_answer_stands_a_failed_read_included() {
     let cache = cache::Cache::new();
-    cache.poll(|_| Some(THERMAL_STATUS_NONE));
-    assert_eq!(cache.thermal(), Some(THERMAL_STATUS_NONE));
+    assert!(cache::start(
+        &cache,
+        |_| Some(THERMAL_STATUS_NONE),
+        secs(1),
+        ok_spawn
+    ));
+    assert_eq!(cache.thermal(secs(1)), Some(THERMAL_STATUS_NONE));
     // A failed JNI call is "nothing could be asked", not the old value.
-    cache.poll(|_| None);
-    assert_eq!(cache.thermal(), None);
-    assert_eq!(cache.plugged(), None);
+    cache.poll(|_| None, secs(2));
+    assert_eq!(cache.thermal(secs(2)), None);
+    assert_eq!(cache.plugged(secs(2)), None);
     // "No reading" from Kotlin stays apart from "nothing asked".
-    cache.poll(|_| Some(NO_READING));
-    assert_eq!(cache.thermal(), Some(NO_READING));
+    cache.poll(|_| Some(NO_READING), secs(3));
+    assert_eq!(cache.thermal(secs(3)), Some(NO_READING));
 }
 
 #[test]
 fn device_cache_keeps_every_i32_exactly() {
     let cache = cache::Cache::new();
+    assert!(cache::start(&cache, |_| None, secs(1), ok_spawn));
     for value in [i32::MIN, -1, 0, 1, i32::MAX] {
-        cache.poll(|_| Some(value));
-        assert_eq!(cache.thermal(), Some(value));
-        assert_eq!(cache.plugged(), Some(value));
+        cache.poll(|_| Some(value), secs(2));
+        assert_eq!(cache.thermal(secs(2)), Some(value));
+        assert_eq!(cache.plugged(secs(2)), Some(value));
     }
 }

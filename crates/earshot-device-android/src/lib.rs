@@ -19,6 +19,10 @@
 //!   no call into Java. The cost is two system (binder) calls of at most milliseconds every
 //!   [`POLL_INTERVAL`] on the poller thread, for the life of the process, and an answer up to
 //!   [`POLL_INTERVAL`] old.
+//! - An answer is given only while the readings are started and the last completed poll is at
+//!   most [`STALE_AFTER`] old ([`reading_age`]); otherwise the reading is Unknown. A start whose
+//!   poller could not be spawned is reset to "not asked" (no first reading is left frozen) and
+//!   the next `start` tries again.
 //!
 //! Neither read needs a permission. The Kotlin side returns Android's numbers unchanged (or
 //! [`NO_READING`] / [`NO_BATTERY`]); this crate decides what they mean, in the pure, host-tested
@@ -29,12 +33,16 @@
 
 #![deny(unsafe_code)]
 
-// All `unsafe` of the crate: the JNI entry point and the calls back into Kotlin.
+// All `unsafe` of the crate: the JNI entry point and the one call into liblog.
 #[cfg(target_os = "android")]
 #[allow(unsafe_code)]
 pub mod android;
 
+// The writers (`start`, `poll`) run only on Android and in tests.
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
 mod cache;
+
+pub use cache::STALE_AFTER;
 
 #[cfg(test)]
 mod tests;
@@ -136,24 +144,31 @@ pub fn started() -> bool {
     cache::CACHE.started()
 }
 
+/// How long ago the last poll completed (`None`: none has). Readings older than
+/// [`STALE_AFTER`] answer nothing.
+#[must_use]
+pub fn reading_age() -> Option<std::time::Duration> {
+    cache::CACHE.age(cache::now())
+}
+
 /// The phone's thermal state ([`thermal_from_status`] over the last `DeviceReadings.thermalStatus`
-/// answer, read from memory; [`ThermalState::Unknown`] off Android or before [`started`]).
+/// answer, read from memory; [`ThermalState::Unknown`] off Android, before [`started`] or past [`STALE_AFTER`]).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PhoneThermal;
 
 impl ThermalSource for PhoneThermal {
     fn state(&self) -> ThermalState {
-        thermal_from_status(cache::CACHE.thermal())
+        thermal_from_status(cache::CACHE.thermal(cache::now()))
     }
 }
 
 /// The phone's power supply ([`power_from_plugged`] over the last `DeviceReadings.plugged`
-/// answer, read from memory; [`PowerSupply::Unknown`] off Android or before [`started`]).
+/// answer, read from memory; [`PowerSupply::Unknown`] off Android, before [`started`] or past [`STALE_AFTER`]).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PhonePower;
 
 impl PowerSource for PhonePower {
     fn supply(&self) -> PowerSupply {
-        power_from_plugged(cache::CACHE.plugged())
+        power_from_plugged(cache::CACHE.plugged(cache::now()))
     }
 }
