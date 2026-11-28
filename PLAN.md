@@ -3055,9 +3055,9 @@ Held from the review, with the reason (not done in this batch):
   - deps: T10.5bb
   - do: a Kotlin `VaultPlugin`: the system folder picker (ACTION_OPEN_DOCUMENT_TREE plus takePersistableUriPermission) and an ACTION_SEND text/markdown share for one note; the tree URI and its display name in a device-local record through `earshot_runtime::local`; phone commands to read, choose and clear it (joining `PHONE_COMMANDS` and `generate_handler!` together) and a small "Obsidian vault" part in the phone's Settings. No new permission; release manifest still without INTERNET.
   - accept: `cargo test -p earshot-android`; `cmd /c pnpm -r test`; `cargo xtask android build` produces an APK
-- [~] T10.5c Export command on the phone
+- [x] T10.5c Export command on the phone
   - deps: T10.5bc
-  - do: split from T10.5 (host-testable before the phone records). A phone command exports one stored meeting to the chosen vault folder through `earshot_runtime::export` over `SafVaultFs` (one `android::Attachment` per run, never on the main thread), or, with no folder chosen, renders the note and hands it to T10.5bc's share sheet; refusals as fixed copy (the desktop's export copy, the T14.63 re-export question from `fixtures/ui/reexport_copy_cases.json` included); an Export action on the phone's meeting page through `usePhoneIpc()`. Host tests run the command over `MemVaultFs` and a fake share; the command joins `PHONE_COMMANDS` and `generate_handler!` together.
+  - do: split from T10.5 (host-testable before the phone records). A phone command exports one stored meeting to the chosen vault folder through `earshot_runtime::export` over `SafVaultFs` (one `android::Attachment` per run, never on the main thread), or, with no folder chosen, renders the note and hands it to T10.5bc's share sheet; refusals as fixed copy (the desktop's export copy, the T14.63 re-export question from `fixtures/ui/reexport_copy_cases.json` included); an Export action on the phone's meeting page through `usePhoneIpc()`. Host tests run the command over `StdVaultFs` in a temp folder (`MemVaultFs` is test-only inside earshot-store) and a fake share; the command joins `PHONE_COMMANDS` and `generate_handler!` together.
   - accept: `cargo test -p earshot-android`; `cargo test -p earshot-store export`; `cmd /c pnpm -r test`; `cargo xtask android build` produces an APK
 - [ ] T10.5 Android export
   - deps: T10.4, T10.5bc, T10.5c
@@ -3067,7 +3067,7 @@ Held from the review, with the reason (not done in this batch):
   - deps: T10.4b
   - do: split from T10.6a so the runner can be built while the owner decides which model `asr.wer_ami_sdm` measures (the row's small.en q5 against D22). The harness only: `m2_prod --in-person` (the in-person pipeline of T10.4b on one AMI SDM track: no reference, no canceller, single-track diarisation, production constructors only) and xtask `accept/m10.rs` registered in `REGISTRY`, emitting `asr.wer_ami_sdm` and the SDM DER as an informational Check, with the model taken from one named place that T10.6a sets; scoring through `asr_eval/refs.rs` (`load_ami(.., AmiMic::Sdm)`) unchanged. It never chooses the model and never edits PLAN 4.2 or `acceptance/thresholds.toml`.
   - accept: `cargo test -p xtask accept`; `cargo build --release -p earshot-runtime --example m2_prod`
-- [~] T10.6a m10 host runner
+- [x] T10.6a m10 host runner
   - deps: T10.4b, T10.6c
   - do: split from T10.6. `accept m10`'s runner (xtask/src/accept registers m10 with no runner): `asr.wer_ami_sdm` (PLAN 4.2, M10) measured through the in-person pipeline on the AMI SDM fixture with the model the metric names, and the SDM DER of that pipeline as an informational check (the only `dia.der_ami_sdm` row is M3's; an m10 threshold row is the owner's decision). Stop if the named model is not in `models/manifest.toml` (a new download source is the owner's). Model: Parakeet TDT 0.6B v2 on the CPU (`M10_MODEL`); scored by meeteval tcORC-WER as section 7 records (the owner, 2026-11-29, chosen after measuring). A miss of 40% is reported as measured, never met by changing scoring or threshold.
   - accept: `cargo xtask accept m10` (host part)
