@@ -198,27 +198,31 @@ impl Stops {
         self.changed.notify_all();
     }
 
-    /// Waits at most `bound` until no stop sent in the last `bound` is pending; whether none
-    /// was. A stop older than `bound`, or still pending when the wait ends, is given up
-    /// ([`Recorder::stops_given_up`]), so a stop that never answers delays one start at most.
+    /// Waits at most `bound` until no stop is pending; whether every stop was answered (none
+    /// given up). A stop sent more than `bound` before the wait, or still pending when the wait
+    /// ends, is given up ([`Recorder::stops_given_up`]), so a stop that never answers delays
+    /// one start at most.
     fn wait(&self, bound: Duration) -> bool {
-        let deadline = Instant::now() + bound;
+        let entered = Instant::now();
+        let deadline = entered + bound;
         let mut s = self.lock();
         #[cfg(test)]
         if let Some(watch) = &s.watch {
             let _ = watch.send("waiting");
         }
+        // A stop sent longer ago than `bound` has had its chance: given up now.
+        let before = s.pending.len();
+        s.pending
+            .retain(|_, sent| entered.duration_since(*sent) < bound);
+        let aged = before - s.pending.len();
+        s.given_up += aged;
         loop {
-            let now = Instant::now();
-            let before = s.pending.len();
-            s.pending
-                .retain(|_, sent| now.duration_since(*sent) < bound);
-            s.given_up += before - s.pending.len();
             if s.pending.is_empty() {
-                return true;
+                return aged == 0;
             }
-            let left = deadline.saturating_duration_since(now);
+            let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
+                // The timed give-up: whatever is still pending when the wait ends.
                 s.given_up += s.pending.len();
                 s.pending.clear();
                 return false;
@@ -231,6 +235,7 @@ impl Stops {
         }
     }
 }
+
 /// Reads the monotonic clock (`earshot_capture_android::android::monotonic_now` on the phone).
 pub type Clock = Arc<dyn Fn() -> Option<DeviceTime> + Send + Sync>;
 

@@ -254,14 +254,23 @@ impl AudioSource for AndroidSource {
             )
         };
         if !closed && first_audio_overdue(self.armed_at, (self.clock)(), heard) {
-            // Closed as a failure under the lock, unless a stop or a failure got there first.
+            // Decided again under the lock: a stop or failure that got there first wins, and a
+            // chunk that landed since the queue was taken meets the deadline (it is delivered
+            // by the next pump).
             let mut inner = self.shared.lock();
-            if !inner.closed {
+            let no_audio = !inner.closed && !inner.heard;
+            if no_audio {
                 inner.closed = true;
                 inner.failure = Some(CaptureError::NoAudio);
             }
-            closed = true;
+            closed = inner.closed;
             failure = inner.failure;
+            drop(inner);
+            if no_audio {
+                // Rust decided this, so the service must hear it: stop it, or its session would
+                // keep the next start refused as busy.
+                self.run_stopper();
+            }
         }
         let mut delivered = false;
         for chunk in chunks {

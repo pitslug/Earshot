@@ -30,6 +30,10 @@ fn service() -> String {
     read(&format!("{KOTLIN_DIR}/CaptureService.kt"))
 }
 
+fn lifecycle() -> String {
+    read(&format!("{KOTLIN_DIR}/CaptureLifecycle.kt"))
+}
+
 fn plugin() -> String {
     read(&format!("{KOTLIN_DIR}/RecorderPlugin.kt"))
 }
@@ -116,7 +120,13 @@ fn pins_kotlin_parser_reads_whole_values() {
 
 #[test]
 fn pins_service_failure_codes_and_no_timestamp_match_the_crate() {
-    let c = kotlin_consts(&service());
+    // The failure codes live once, in the lifecycle; the service defines none of its own.
+    let c = kotlin_consts(&lifecycle());
+    let s = kotlin_consts(&service());
+    assert!(
+        !s.keys().any(|k| k.starts_with("FAIL_")),
+        "one copy of the codes"
+    );
     for (name, code) in [
         ("FAIL_RECORDER", FAIL_RECORDER),
         ("FAIL_READ", FAIL_READ),
@@ -128,7 +138,7 @@ fn pins_service_failure_codes_and_no_timestamp_match_the_crate() {
     }
     let fails = c.keys().filter(|k| k.starts_with("FAIL_")).count();
     assert_eq!(fails, 5, "every service failure code is known to the crate");
-    assert_eq!(int(&c, "NO_TIMESTAMP"), NO_TIMESTAMP);
+    assert_eq!(int(&s, "NO_TIMESTAMP"), NO_TIMESTAMP);
 }
 
 #[test]
@@ -342,4 +352,61 @@ fn pins_the_window_cannot_reach_the_recorder_plugin() {
         r#"{"permissions": [{"identifier": "recorder:allow-start-recording"}]}"#
     ));
     assert!(!names_recorder(r#"{"permissions": ["recorders:default"]}"#));
+}
+
+/// The names of the subclasses of the sealed Kotlin class `sealed` declared in `text`.
+fn sealed_cases(text: &str, sealed: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| l.ends_with(&format!(": {sealed}()")))
+        .filter_map(|l| {
+            let l = l
+                .strip_prefix("data class ")
+                .or_else(|| l.strip_prefix("object "))?;
+            Some(l[..l.find(['(', ' ']).unwrap()].to_owned())
+        })
+        .collect()
+}
+
+#[test]
+fn pins_the_service_applies_every_lifecycle_action_and_decides_nothing_itself() {
+    let lifecycle = lifecycle();
+    let service = service();
+    let actions = sealed_cases(&lifecycle, "CaptureAction");
+    assert_eq!(
+        actions,
+        ["StartReader", "StopReader", "Report", "SendStop", "Finish"]
+    );
+    // Each action is applied by exactly this line of the service's dispatch (a no-op arm would
+    // pass a name check).
+    let applied = [
+        "is CaptureAction.SendStop -> context?.let { sendStop(it, action.session) }",
+        "is CaptureAction.StartReader -> live?.startReader(action.session, action.rate)",
+        "is CaptureAction.StopReader -> live?.stopReader(action.session)",
+        "is CaptureAction.Report -> live?.report(action.session, action.code)",
+        "is CaptureAction.Finish -> live?.finish()",
+    ];
+    for action in &actions {
+        let line = applied
+            .iter()
+            .find(|l| l.starts_with(&format!("is CaptureAction.{action} ->")))
+            .unwrap_or_else(|| panic!("no expected line for {action}"));
+        assert!(
+            service.lines().any(|l| l.trim() == *line),
+            "the service applies {action} as `{line}`"
+        );
+    }
+    let commands = sealed_cases(&lifecycle, "CaptureCommand");
+    assert_eq!(commands.len(), 7, "{commands:?}");
+    // The rules are the lifecycle's: no session rule names a reader or a cancel in the service.
+    for gone in [
+        "cancelledSession",
+        "FAIL_BUSY",
+        "FAIL_FOREGROUND",
+        "FAIL_SERVICE_ENDED",
+    ] {
+        assert!(!service.contains(gone), "{gone} belongs to the lifecycle");
+    }
+    // The lifecycle file holds no Android type.
+    assert!(!lifecycle.contains("import android"), "pure Kotlin");
 }

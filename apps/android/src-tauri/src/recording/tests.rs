@@ -1,7 +1,7 @@
 //! The recording steps against a fake plugin: their order, the sessions they name, and the wait
 //! for earlier stops.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
@@ -34,6 +34,11 @@ struct Inner {
     drop_stops: AtomicBool,
     /// Told "permissions" when a start asks for them (the witness that the wait ended).
     watch: Mutex<Option<mpsc::Sender<&'static str>>>,
+    /// Stops sent, and stops whose answer has been run (counted before it runs).
+    stops_sent: AtomicUsize,
+    stops_answered: AtomicUsize,
+    /// For each permission request: whether every stop sent before it had been answered.
+    permissions_saw_answered: Mutex<Vec<bool>>,
 }
 
 #[derive(Clone)]
@@ -49,6 +54,9 @@ impl Fake {
             held: Mutex::new(Vec::new()),
             drop_stops: AtomicBool::new(false),
             watch: Mutex::new(None),
+            stops_sent: AtomicUsize::new(0),
+            stops_answered: AtomicUsize::new(0),
+            permissions_saw_answered: Mutex::new(Vec::new()),
         }))
     }
 
@@ -63,6 +71,7 @@ impl Fake {
     fn release(&self) {
         let held: Vec<Done> = std::mem::take(&mut *self.0.held.lock().unwrap());
         for done in held {
+            self.0.stops_answered.fetch_add(1, Ordering::SeqCst);
             done();
         }
     }
@@ -71,6 +80,13 @@ impl Fake {
 impl Bridge for Fake {
     fn ensure_permissions(&self) -> Result<(), Refusal> {
         self.push(Step::Permissions);
+        let answered = self.0.stops_answered.load(Ordering::SeqCst)
+            == self.0.stops_sent.load(Ordering::SeqCst);
+        self.0
+            .permissions_saw_answered
+            .lock()
+            .unwrap()
+            .push(answered);
         if let Some(watch) = &*self.0.watch.lock().unwrap() {
             let _ = watch.send("permissions");
         }
@@ -84,11 +100,13 @@ impl Bridge for Fake {
 
     fn stop(&self, args: StopArgs, done: Done) {
         self.push(Step::Stop(args));
+        self.0.stops_sent.fetch_add(1, Ordering::SeqCst);
         if self.0.drop_stops.load(Ordering::SeqCst) {
             drop(done);
         } else if self.0.hold_stops.load(Ordering::SeqCst) {
             self.0.held.lock().unwrap().push(done);
         } else {
+            self.0.stops_answered.fetch_add(1, Ordering::SeqCst);
             done();
         }
     }
@@ -236,19 +254,13 @@ fn recording_a_start_waits_for_the_previous_stop_to_reach_the_plugin() {
         "nothing sent while the stop is pending"
     );
     fake.release();
-    let b = second.join().unwrap().unwrap();
-    let log = fake.log();
-    let stop_at = log.iter().position(|s| matches!(s, Step::Stop(_))).unwrap();
-    let start_b = log
-        .iter()
-        .position(|s| {
-            *s == Step::Start(StartArgs {
-                session: b,
-                sample_rate: 48_000,
-            })
-        })
-        .unwrap();
-    assert!(stop_at < start_b, "{log:?}");
+    second.join().unwrap().unwrap();
+    // The blocking itself: when the second start asked for permissions, the first start's stop
+    // had been answered (without the wait it asks while the stop is still held).
+    assert_eq!(
+        *fake.0.permissions_saw_answered.lock().unwrap(),
+        [true, true]
+    );
 }
 
 #[test]
@@ -349,4 +361,44 @@ fn recording_a_confirmed_start_arms_the_first_audio_deadline() {
         Err(earshot_capture_android::CaptureError::NoAudio),
         "armed by the confirmed start"
     );
+}
+
+#[test]
+fn recording_a_stop_sent_during_the_wait_is_given_up_when_the_wait_ends() {
+    // The timed branch: a stop pending at the start of the wait (younger than the bound) keeps
+    // it waiting; a second stop sent meanwhile is still pending when the bound ends. Both are
+    // given up then. The bound is long enough that the first stop is young at the wait's start.
+    let stops = Arc::new(Stops::default());
+    let (tx, rx) = mpsc::channel();
+    stops.lock().watch = Some(tx);
+    let first = stops.sent();
+    let waiter = {
+        let stops = Arc::clone(&stops);
+        std::thread::spawn(move || stops.wait(Duration::from_secs(2)))
+    };
+    assert_eq!(rx.recv_timeout(GUARD), Ok("waiting"));
+    let second = stops.sent();
+    assert!(!waiter.join().unwrap(), "the wait ended with stops pending");
+    let s = stops.lock();
+    assert_eq!(s.given_up, 2, "both given up at the end of the wait");
+    assert!(s.pending.is_empty());
+    drop(s);
+    drop((first, second));
+}
+
+#[test]
+fn recording_a_late_answer_for_a_given_up_stop_leaves_a_newer_stop_pending() {
+    let stops = Arc::new(Stops::default());
+    let old = stops.sent();
+    assert!(!stops.wait(Duration::ZERO), "given up at once");
+    assert_eq!(stops.lock().given_up, 1);
+    let newer = stops.sent();
+    drop(old); // the given-up stop's answer comes late
+    assert_eq!(
+        stops.lock().pending.len(),
+        1,
+        "the newer stop is still pending"
+    );
+    drop(newer);
+    assert!(stops.lock().pending.is_empty());
 }

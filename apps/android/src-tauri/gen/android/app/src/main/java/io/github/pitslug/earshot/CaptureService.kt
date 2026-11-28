@@ -27,15 +27,14 @@ import android.util.Log
  * its own thread and hands every chunk to Rust through [nativeChunk], a JNI method in the same
  * process (earshot-capture-android's `android.rs`). PCM never goes through Tauri's plugin IPC.
  *
- * Every start and stop names a session (the id Rust began it with). The service records one
- * session at a time: a stop for another session is ignored, and a start for another session
- * while one records is reported to Rust as [FAIL_BUSY]. Every `onStartCommand` makes the service
- * a foreground service first, before anything can return or stop it, because Android ends an
- * app whose `startForegroundService` is not answered by `startForeground`.
+ * Which session records, and what a start or stop does, is decided only by the pure
+ * [CaptureLifecycle.transition]: this class turns each event into a [CaptureCommand], keeps the
+ * returned [CaptureState] and applies the [CaptureAction]s. Every `onStartCommand` makes the
+ * service a foreground service first, before anything can return or stop it, because Android
+ * ends an app whose `startForegroundService` is not answered by `startForeground`.
  *
- * It is never restarted by the system ([START_NOT_STICKY]): a recording the system ended is
- * reported to Rust as [FAIL_SERVICE_ENDED]. A partial wake lock keeps the CPU running while the
- * screen is off.
+ * It is never restarted by the system ([START_NOT_STICKY]). A partial wake lock keeps the CPU
+ * running while the screen is off.
  */
 class CaptureService : Service() {
   companion object {
@@ -62,13 +61,6 @@ class CaptureService : Service() {
     const val EXTRA_SESSION = "io.github.pitslug.earshot.extra.SESSION"
     const val EXTRA_RATE = "io.github.pitslug.earshot.extra.RATE"
 
-    /** Failure codes, the same numbers as earshot-capture-android's `FAIL_*` (pinned by tests). */
-    const val FAIL_RECORDER = 1
-    const val FAIL_READ = 2
-    const val FAIL_SERVICE_ENDED = 3
-    const val FAIL_FOREGROUND = 4
-    const val FAIL_BUSY = 5
-
     /** No timestamp for a chunk (earshot-capture-android's `NO_TIMESTAMP`). */
     const val NO_TIMESTAMP = -1L
 
@@ -82,22 +74,23 @@ class CaptureService : Service() {
     private const val READER_JOIN_MS = 500L
 
     /**
-     * The session last asked to start and not yet asked to stop (0: none). Read and written on
-     * the main thread only, where the plugin's commands and the service's callbacks run.
+     * The sessions' state. Read and written on the main thread only, where the plugin's
+     * commands and the service's callbacks run. Kept here, not in the instance, because a start
+     * or stop can be asked for before the service exists.
      */
-    var requestedSession = 0L
-      private set
+    private var state = CaptureState()
 
-    /**
-     * A session stopped before its start reached the service (0: none): its start, when it
-     * arrives, answers `startForegroundService` and then ends without recording. Main thread only.
-     */
-    private var cancelledSession = 0L
+    /** The running service, if any (main thread only). */
+    private var live: CaptureService? = null
 
     init {
       // Already loaded by the activity in this process; loading again is a no-op.
       System.loadLibrary(LIBRARY)
     }
+
+    /** The session asked to start and not yet asked to stop (0: none): the plugin's busy check. */
+    val requestedSession: Long
+      get() = state.requested
 
     /** Starts the service for `session` at `rate` Hz. Call only while the app is in the foreground. */
     fun start(context: Context, session: Long, rate: Int) {
@@ -106,7 +99,7 @@ class CaptureService : Service() {
         .putExtra(EXTRA_SESSION, session)
         .putExtra(EXTRA_RATE, rate)
       context.startForegroundService(intent)
-      requestedSession = session
+      dispatch(context, CaptureCommand.Request(session))
     }
 
     /**
@@ -114,8 +107,25 @@ class CaptureService : Service() {
      * changes nothing. The stop goes to the service in order behind its start.
      */
     fun stop(context: Context, session: Long) {
-      if (session <= 0L || session != requestedSession) return
-      requestedSession = 0L
+      dispatch(context, CaptureCommand.AskStop(session))
+    }
+
+    /** Applies [CaptureLifecycle.transition] for `command`. Main thread only. */
+    private fun dispatch(context: Context?, command: CaptureCommand) {
+      val next = CaptureLifecycle.transition(state, command)
+      state = next.state
+      for (action in next.actions) {
+        when (action) {
+          is CaptureAction.SendStop -> context?.let { sendStop(it, action.session) }
+          is CaptureAction.StartReader -> live?.startReader(action.session, action.rate)
+          is CaptureAction.StopReader -> live?.stopReader(action.session)
+          is CaptureAction.Report -> live?.report(action.session, action.code)
+          is CaptureAction.Finish -> live?.finish()
+        }
+      }
+    }
+
+    private fun sendStop(context: Context, session: Long) {
       val intent = Intent(context, CaptureService::class.java)
         .setAction(ACTION_STOP)
         .putExtra(EXTRA_SESSION, session)
@@ -124,8 +134,8 @@ class CaptureService : Service() {
       } catch (e: IllegalStateException) {
         // The app is in the background and the service is not a foreground service yet, so its
         // start is still on its way. Never stopService here: a service stopped before it calls
-        // startForeground can end the app. Its start ends itself when it arrives.
-        cancelledSession = session
+        // startForeground can end the app. The lifecycle cancels the session instead.
+        dispatch(context, CaptureCommand.StopUndelivered(session))
       }
     }
   }
@@ -144,47 +154,32 @@ class CaptureService : Service() {
 
   override fun onBind(intent: Intent?): IBinder? = null
 
+  override fun onCreate() {
+    super.onCreate()
+    live = this
+  }
+
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
     lastStartId = startId
-    val action = intent?.action
+    live = this
     val session = intent?.getLongExtra(EXTRA_SESSION, 0L) ?: 0L
     // First, before any return or stop: answer the startForegroundService. If Android refuses
     // (it should not: the plugin starts only from the foreground with the microphone granted),
-    // nothing better can be done than to report it and end; whether a refused startForeground
-    // still counts as answered is not something these sources show.
+    // the lifecycle reports it and finishes; whether a refused startForeground still counts as
+    // answered is not something these sources show.
     val foreground = enterForeground()
-    when (action) {
-      ACTION_START -> {
-        val rate = intent?.getIntExtra(EXTRA_RATE, 0) ?: 0
-        val current = reader
-        when {
-          session <= 0L || rate <= 0 -> {}
-          session == cancelledSession -> cancelledSession = 0L // stopped before it arrived
-          !foreground -> {
-            report(session, FAIL_FOREGROUND)
-            if (session == requestedSession) requestedSession = 0L
-          }
-          current == null -> startReader(session, rate)
-          current.session == session -> {} // the same start twice
-          else -> report(session, FAIL_BUSY)
-        }
-      }
-      ACTION_STOP -> {
-        // Stopping needs no foreground: handled whatever enterForeground said.
-        val current = reader
-        if (current != null && current.session == session) stopReader(current)
-      }
+    val command = when (intent?.action) {
+      ACTION_START -> CaptureCommand.Start(session, intent?.getIntExtra(EXTRA_RATE, 0) ?: 0, foreground)
+      ACTION_STOP -> CaptureCommand.Stop(session)
+      else -> CaptureCommand.Stop(0L)
     }
-    finishIfIdle()
+    dispatch(this, command)
     return START_NOT_STICKY
   }
 
   override fun onDestroy() {
-    reader?.let {
-      // Ended by the system: Rust hears of it. (A stop Rust asked for cleared `reader` first.)
-      stopReader(it)
-      report(it.session, FAIL_SERVICE_ENDED)
-    }
+    dispatch(this, CaptureCommand.Destroyed)
+    if (live === this) live = null
     super.onDestroy()
   }
 
@@ -204,11 +199,10 @@ class CaptureService : Service() {
   }
 
   /**
-   * With nothing recording, leaves the foreground and stops, but only if no newer start has been
-   * delivered since ([lastStartId]): a late stop never ends a start still queued behind it.
+   * Nothing records: leaves the foreground and stops, but only if no newer start has been
+   * delivered since ([lastStartId]), so a late stop never ends a start still queued behind it.
    */
-  private fun finishIfIdle() {
-    if (reader != null) return
+  private fun finish() {
     if (stopSelfResult(lastStartId)) stopForeground(STOP_FOREGROUND_REMOVE)
   }
 
@@ -221,12 +215,13 @@ class CaptureService : Service() {
     reader = Reader(session, rate).also { it.start() }
   }
 
-  /** Stops `r` and lets go of the wake lock. Main thread only. */
-  private fun stopReader(r: Reader) {
+  /** Stops the reader of `session`, if it runs, and lets go of the wake lock. Main thread only. */
+  private fun stopReader(session: Long) {
+    val r = reader ?: return
+    if (r.session != session) return
     r.running = false
     r.join(READER_JOIN_MS)
-    if (reader === r) reader = null
-    if (requestedSession == r.session) requestedSession = 0L
+    reader = null
     wakeLock?.let { if (it.isHeld) it.release() }
     wakeLock = null
   }
@@ -265,16 +260,10 @@ class CaptureService : Service() {
       .build()
   }
 
-  /** After the reader failed on its own: clean up on the main thread and stop. */
-  private fun readerEnded(r: Reader) {
-    Handler(Looper.getMainLooper()).post {
-      if (reader === r) {
-        stopReader(r)
-        finishIfIdle()
-      }
-    }
+  /** After the reader of `session` failed on its own (it reported why): tell the lifecycle. */
+  private fun readerEnded(session: Long) {
+    Handler(Looper.getMainLooper()).post { dispatch(this, CaptureCommand.ReaderEnded(session)) }
   }
-
   /** Reads the microphone until [running] is cleared or something fails. */
   private inner class Reader(val session: Long, private val rate: Int) : Thread("earshot-capture") {
     @Volatile var running = true
@@ -285,28 +274,28 @@ class CaptureService : Service() {
         record()
       } catch (e: Exception) {
         // startRecording's IllegalStateException, or anything else the recorder throws.
-        fail(FAIL_RECORDER)
+        fail(CaptureLifecycle.FAIL_RECORDER)
       } catch (e: LinkageError) {
         // An UnsatisfiedLinkError on the first native call: `report` swallows the next one.
-        fail(FAIL_RECORDER)
+        fail(CaptureLifecycle.FAIL_RECORDER)
       }
     }
 
     private fun fail(code: Int) {
       report(session, code)
-      readerEnded(this)
+      readerEnded(session)
     }
 
     private fun record() {
       val record = open()
       if (record == null) {
-        fail(FAIL_RECORDER)
+        fail(CaptureLifecycle.FAIL_RECORDER)
         return
       }
       try {
         record.startRecording()
         if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
-          fail(FAIL_RECORDER)
+          fail(CaptureLifecycle.FAIL_RECORDER)
           return
         }
         val chunk = rate * CHUNK_MS / 1000
@@ -321,7 +310,7 @@ class CaptureService : Service() {
         while (running) {
           val n = record.read(buf, 0, chunk)
           if (n < 0) {
-            fail(FAIL_READ)
+            fail(CaptureLifecycle.FAIL_READ)
             return
           }
           if (n == 0) continue

@@ -684,3 +684,61 @@ fn capture_a_stop_before_the_deadline_is_a_stop_not_a_failure() {
     assert!(errors.is_empty());
     assert_eq!(ends(&events)[0].reason, EndReason::Stopped);
 }
+
+#[test]
+fn capture_no_audio_stops_the_service_exactly_once() {
+    use std::sync::atomic::AtomicUsize;
+    let reg = Registry::new();
+    let (source, _id) = reg.begin(rate(), origin()).unwrap();
+    let (now, clock) = hand_clock();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = Arc::clone(&calls);
+    let mut source = source.with_clock(clock).with_stopper(move || {
+        c.fetch_add(1, Ordering::SeqCst);
+    });
+    source.arm_first_audio();
+    set(&now, FIRST_AUDIO_DEADLINE);
+    let (_, errors, status) = drain(&mut source);
+    assert_eq!(errors, vec![CaptureError::NoAudio]);
+    assert_eq!(status, SourceStatus::Ended);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "the service is told to stop"
+    );
+    source.stop();
+    drop(source);
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "and only once");
+}
+
+#[test]
+fn capture_a_chunk_landing_while_the_deadline_is_judged_meets_it() {
+    // The clock is read between the pump's two looks at the queue; this clock sends a chunk
+    // when read, so the chunk lands exactly between them. It must count as heard.
+    let (_reg, source, p) = fresh();
+    let now = Arc::new(AtomicU64::new(0));
+    let theirs = Arc::clone(&now);
+    let sender = p.clone();
+    let sent = std::sync::atomic::AtomicBool::new(false);
+    let clock: Clock = Arc::new(move || {
+        let t = Duration::from_nanos(theirs.load(Ordering::SeqCst));
+        if t >= FIRST_AUDIO_DEADLINE && !sent.swap(true, Ordering::SeqCst) {
+            sender.chunk(&pcm(0, PF), T0, None);
+        }
+        t
+    });
+    let mut source = source.with_clock(clock);
+    source.arm_first_audio();
+    set(&now, FIRST_AUDIO_DEADLINE);
+    let mut events = Vec::new();
+    let first = source.pump(&mut events);
+    assert_eq!(first, Ok(SourceStatus::Idle), "not NoAudio");
+    let (events, errors, status) = drain(&mut source);
+    assert!(errors.is_empty());
+    assert_eq!(status, SourceStatus::Idle);
+    assert_eq!(
+        frames(&events).len(),
+        1,
+        "the chunk is delivered by the next pump"
+    );
+}

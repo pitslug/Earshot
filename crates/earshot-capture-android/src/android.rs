@@ -33,11 +33,11 @@ use crate::registry::{Registry, SessionId};
 /// timestamp), for session `session`.
 //
 // SAFETY: the JVM resolves `nativeChunk` of `io.github.pitslug.earshot.CaptureService` to
-// exactly this symbol (JNI's `Java_<class>_<method>` mangling; the test
-// earshot-android's `android_pins::pins_jni_names_match_the_service_class` pins both names, and
-// the signatures), and no other symbol of the
-// process has this name. It calls it with the arguments of the Kotlin declaration above, in this
-// order and with these JNI types: `JNIEnv*`, the `jobject` `this`, `jlong`, `jshortArray`,
+// exactly this symbol by JNI's `Java_<class>_<method>` mangling, and no other symbol of the
+// process has this name. earshot-android's test
+// `android_pins::pins_jni_names_match_the_service_class` pins the class, the method names and
+// their Kotlin signatures against these functions. The JVM calls it with the arguments of the
+// Kotlin declaration above, in this order and with these JNI types: `JNIEnv*`, the `jobject` `this`, `jlong`, `jshortArray`,
 // `jint`, `jlong`. `JNIEnv`, `JObject` and `JShortArray` are `#[repr(transparent)]` wrappers of
 // those pointers in `jni` 0.21, whose documented pattern this is, and the references they hold
 // are local to this call.
