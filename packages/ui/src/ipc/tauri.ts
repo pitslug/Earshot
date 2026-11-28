@@ -42,9 +42,9 @@ export function phoneRefusal(e: unknown): Error {
 }
 
 /** A phone-only command (T10.5bc), which the desktop's generated bindings do not hold. */
-async function phoneCommand<T>(name: string): Promise<T> {
+async function phoneCommand<T>(name: string, args?: Record<string, unknown>): Promise<T> {
   try {
-    return await invoke<T>(name);
+    return await (args === undefined ? invoke<T>(name) : invoke<T>(name, args));
   } catch (e) {
     throw phoneRefusal(e);
   }
@@ -74,6 +74,8 @@ export function createAndroidIpc(): PhoneAppIpc {
     phoneVault: () => phoneCommand("phone_vault"),
     choosePhoneVault: () => phoneCommand("choose_phone_vault"),
     clearPhoneVault: () => phoneCommand("clear_phone_vault"),
+    // Export (T10.5c).
+    exportPhoneMeeting: (meeting) => phoneCommand("export_phone_meeting", { meeting }),
   });
 }
 

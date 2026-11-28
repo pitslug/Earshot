@@ -1,0 +1,7 @@
+{
+  "about": "The shape of earshot-android's PhoneExportDone (phone_export.rs) and the UI's PhoneExportDone type (packages/ui/src/ipc/phone.ts), T10.5c: the note's path in the vault folder, or null when the note went to the share sheet. Both suites read every case; a field change edits both types and this table.",
+  "cases": [
+    { "note_path": null },
+    { "note_path": "Meetings/2026-11-29 Weekly.md" }
+  ]
+}

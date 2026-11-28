@@ -16,7 +16,9 @@ import {
   sampleMeetings,
 } from "../ipc";
 import { NOT_ON_PHONE, PHONE_COMMANDS, type PhoneVaultIpc, phoneIpc } from "../ipc/phone";
-import { MOCK_PICKED_FOLDER, createMockPhoneVault } from "../ipc/mockPhoneVault";
+import { MOCK_PICKED_FOLDER, createMockPhoneVault, mockNotePath } from "../ipc/mockPhoneVault";
+import { REEXPORT_COPY } from "../detail/reexportCopy";
+import { exportedText } from "../detail/detail";
 import { ReadOnlySummary } from "../detail/MeetingDetailView";
 import { DAY_CHECK_MS } from "../meeting/hooks";
 import { secondaryLine } from "../shell/meetings";
@@ -32,6 +34,7 @@ import {
   CIRCLE_RISE,
   CIRCLE_SIZE,
   PHONE_ABOUT,
+  PHONE_EXPORT,
   PHONE_KEPT_LOCAL,
   PHONE_STALE_NAMES,
   PHONE_STALE_TRANSCRIPT,
@@ -239,9 +242,10 @@ describe("phone shell", () => {
     await user.click(within(main()).getByRole("button", { name: new RegExp(`^${first.title}`) }));
     expect(await screen.findByRole("heading", { level: 1, name: first.title })).toBeInTheDocument();
     expect(await screen.findByRole("heading", { name: "TL;DR" })).toBeInTheDocument();
-    // Nothing to change on the phone.
+    // Nothing to change on the phone; Export (T10.5c) is the one action beside the tabs.
     expect(screen.queryAllByRole("button", { name: /^Edit / })).toEqual([]);
-    expect(screen.queryByRole("button", { name: /Re-summarise|Export|Speakers|Find/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Re-summarise|Export to Obsidian|Speakers|Find/ })).toBeNull();
+    expect(screen.getByRole("button", { name: PHONE_EXPORT })).toBeInTheDocument();
 
     await user.click(screen.getAllByRole("button", { name: /^Show line \d+ in the transcript$/ })[0]);
     expect(screen.getByRole("tab", { name: "Transcript" })).toHaveAttribute("aria-selected", "true");
@@ -429,6 +433,13 @@ describe("phone shell", () => {
     await user.click(within(nav()).getByRole("button", { name: "Record" }));
     await user.click(within(nav()).getByRole("button", { name: "Settings" }));
     await user.click(within(main()).getByRole("radio", { name: "Dark" }));
+    // Export with no folder chosen: the share sheet (T10.5c).
+    await user.click(within(nav()).getByRole("button", { name: "Meetings" }));
+    await listLoaded();
+    await user.click(within(main()).getAllByRole("button")[1]);
+    await user.click(await screen.findByRole("button", { name: PHONE_EXPORT }));
+    await waitFor(() => expect(calls).toContain("exportPhoneMeeting"));
+    await user.click(within(nav()).getByRole("button", { name: "Settings" }));
     // The Obsidian vault folder (T10.5bc).
     await user.click(await within(main()).findByRole("button", { name: PHONE_VAULT_CHOOSE }));
     await user.click(await within(main()).findByRole("button", { name: PHONE_VAULT_CLEAR }));
@@ -949,5 +960,98 @@ describe("phone shell", () => {
     await user.click(within(main()).getAllByRole("button")[1]);
     await user.click(await screen.findByRole("tab", { name: "Speakers" }));
     expect(await screen.findByText(refused.message)).toBeInTheDocument();
+  });
+
+  // ---- Export (T10.5c) ----
+
+  /** Opens the second sample meeting (it has a summary) and waits for its Export button. */
+  async function openForExport(user: ReturnType<typeof userEvent.setup>) {
+    await listLoaded();
+    const m = sampleMeetings(SAMPLE_NOW)[1];
+    await user.click(within(main()).getByRole("button", { name: new RegExp(`^${m.title}`) }));
+    return { id: m.id, button: await screen.findByRole("button", { name: PHONE_EXPORT }) };
+  }
+
+  /** `base` with every meeting reading as exported from this phone before. */
+  function exportedBefore(base: Ipc): Ipc {
+    return { ...base, getMeeting: async (meeting) => ({ ...(await base.getMeeting(meeting)), exported: true }) };
+  }
+
+  it("phone export: with no folder chosen the note goes to the share sheet and nothing is said", async () => {
+    const { calls, user } = renderPhone();
+    const { button } = await openForExport(user);
+    await user.click(button);
+    await waitFor(() => expect(calls.filter((c) => c === "exportPhoneMeeting")).toHaveLength(1));
+    expect(screen.queryByText(/^Exported to /)).toBeNull();
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+  });
+
+  it("phone export: with a folder it says where the note went, then asks before exporting again", async () => {
+    const { calls, user } = renderPhone(undefined, undefined, {
+      vault: createMockPhoneVault({ chosen: { name: "Notes", usable: true } }),
+    });
+    const { id, button } = await openForExport(user);
+    await user.click(button);
+    expect(await screen.findByText(exportedText(mockNotePath(id)))).toBeInTheDocument();
+    const exports = () => calls.filter((c) => c === "exportPhoneMeeting").length;
+    expect(exports()).toBe(1);
+    // Again: the shared question first; Cancel exports nothing.
+    await user.click(button);
+    const ask = await screen.findByRole("alertdialog", { name: REEXPORT_COPY.single });
+    await user.click(within(ask).getByRole("button", { name: REEXPORT_COPY.cancel }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(exports()).toBe(1);
+    await user.click(button);
+    const again = await screen.findByRole("alertdialog", { name: REEXPORT_COPY.single });
+    await user.click(within(again).getByRole("button", { name: REEXPORT_COPY.confirm }));
+    await waitFor(() => expect(exports()).toBe(2));
+  });
+
+  it("phone export: a meeting exported before asks only when the note goes to a folder", async () => {
+    // No folder: a share replaces no note, so no question.
+    const shared = renderPhone(exportedBefore(createMockIpc({ now: SAMPLE_NOW })));
+    const first = await openForExport(shared.user);
+    await shared.user.click(first.button);
+    await waitFor(() => expect(shared.calls).toContain("exportPhoneMeeting"));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    cleanup();
+    // A folder: the question before anything is exported.
+    const toFolder = renderPhone(exportedBefore(createMockIpc({ now: SAMPLE_NOW })), undefined, {
+      vault: createMockPhoneVault({ chosen: { name: "Notes", usable: true } }),
+    });
+    const second = await openForExport(toFolder.user);
+    await toFolder.user.click(second.button);
+    expect(await screen.findByRole("alertdialog", { name: REEXPORT_COPY.single })).toBeInTheDocument();
+    expect(toFolder.calls).not.toContain("exportPhoneMeeting");
+  });
+
+  it("phone export: a folder read that fails asks before exporting a meeting exported before", async () => {
+    const base = createMockPhoneVault();
+    const { calls, user } = renderPhone(exportedBefore(createMockIpc({ now: SAMPLE_NOW })), undefined, {
+      vault: { ...base, phoneVault: () => Promise.reject(new IpcFailure(BUSY)) },
+    });
+    const { button } = await openForExport(user);
+    await user.click(button);
+    expect(await screen.findByRole("alertdialog", { name: REEXPORT_COPY.single })).toBeInTheDocument();
+    expect(calls).not.toContain("exportPhoneMeeting");
+  });
+
+  it("phone export: a refused export shows the phone's words", async () => {
+    const refusal = { kind: "vault_unusable", message: "An invented refusal.", retryable: false };
+    const { user } = renderPhone(undefined, undefined, {
+      vault: createMockPhoneVault({ chosen: { name: "Notes", usable: false }, exportRefusal: refusal }),
+    });
+    const { button } = await openForExport(user);
+    await user.click(button);
+    expect(await screen.findByText(refusal.message)).toBeInTheDocument();
+    expect(screen.queryByText(/^Exported to /)).toBeNull();
+  });
+
+  it("phone export: the Export button is a 48 px touch target", async () => {
+    const { user } = renderPhone();
+    const { button } = await openForExport(user);
+    const style = getComputedStyle(button);
+    expect(style.minHeight).toBe("48px");
+    expect(style.minWidth).toBe("48px");
   });
 });

@@ -1,7 +1,8 @@
 // The phone's screens (T10.2b2, decided by the owner 2026-11-28): bottom tabs Meetings | Record |
 // Settings with Record in the middle; the meeting list and a meeting's Summary and Transcript,
 // read-only, through the desktop's own pieces, and its Speakers (T10.2c: play, name or link,
-// Save, Not <name>, ignore) through the desktop's Speakers panel. Record waits for T10.3 and
+// Save, Not <name>, ignore) through the desktop's Speakers panel; Export (T10.5c) writes the note
+// to the vault folder, or hands it to the share sheet when none is chosen. Record waits for T10.3 and
 // T10.4. Everything goes through `usePhoneIpc`, which offers only the commands `earshot-android`
 // registers.
 
@@ -50,7 +51,8 @@ import {
 } from "../ipc";
 import { ReadOnlySummary, ReadOnlyTranscript } from "../detail/MeetingDetailView";
 import { SpeakersPanel } from "../detail/SpeakersPanel";
-import { choiceName, headerLine, personNameOf } from "../detail/detail";
+import { choiceName, exportedText, headerLine, personNameOf } from "../detail/detail";
+import { ReexportQuestion } from "../detail/ReexportQuestion";
 import { useSamplePlayer } from "../detail/samplePlayer";
 import { linkedText, notThisPersonText } from "../detail/voiceSampleCopy";
 import { scrollLineIntoView } from "../detail/scrollLine";
@@ -128,6 +130,10 @@ export function vaultFolderLine(name: string): string {
 /** The vault part's buttons. */
 export const PHONE_VAULT_CHOOSE = "Choose folder";
 export const PHONE_VAULT_CLEAR = "Clear";
+
+/** The meeting page's Export button (T10.5c): to the vault folder, or the share sheet when none
+ * is chosen. */
+export const PHONE_EXPORT = "Export";
 
 /** The phone's whole `Ipc`, with its own commands (`PhoneRoot` provides it). */
 const PhoneIpcContext = createContext<PhoneAppIpc | null>(null);
@@ -610,6 +616,42 @@ function PhoneMeeting({
     setCited(c.segment_id);
     setTab("transcript");
   };
+  // Export (T10.5c). A share sheet opened says nothing more; a note written says where.
+  const [exportNotice, setExportNotice] = useState<{ intent: "success" | "warning"; text: string } | null>(null);
+  const [exporting, setExporting] = useState(false);
+  const [askingReexport, setAskingReexport] = useState(false);
+  // This page exported the meeting to a folder since its detail was read (T14.63).
+  const [exportedHere, setExportedHere] = useState(false);
+  const runExport = async () => {
+    setExporting(true);
+    setExportNotice(null);
+    try {
+      const done = await ipc.exportPhoneMeeting(item.id);
+      if (done.note_path !== null) {
+        setExportedHere(true);
+        setExportNotice({ intent: "success", text: exportedText(done.note_path) });
+      }
+    } catch (e) {
+      setExportNotice({ intent: "warning", text: errorText(e) });
+    } finally {
+      setExporting(false);
+    }
+  };
+  // T14.63: exporting again replaces the whole note, so a meeting exported before asks first,
+  // but only when the note goes to a folder: a share replaces nothing. A folder read that fails
+  // asks (the safe way round).
+  const onExport = async () => {
+    if (exporting) return;
+    if (!((detail?.exported ?? false) || exportedHere)) return void runExport();
+    let toFolder = true;
+    try {
+      toFolder = (await ipc.phoneVault()).name !== null;
+    } catch {
+      // Asks.
+    }
+    if (toFolder) setAskingReexport(true);
+    else void runExport();
+  };
   return (
     <>
       <div className={styles.meetingTop} ref={top}>
@@ -620,6 +662,18 @@ function PhoneMeeting({
           <Title2>{displayTitle(item)}</Title2>
         </h1>
         {detail !== null && <Caption1 className={styles.muted}>{headerLine(detail)}</Caption1>}
+        {detail !== null && (
+          <div className={styles.buttons}>
+            <Button className={styles.touchButton} onClick={() => void onExport()}>
+              {PHONE_EXPORT}
+            </Button>
+          </div>
+        )}
+        <ReexportQuestion
+          open={askingReexport}
+          onExport={() => void runExport()}
+          onClose={() => setAskingReexport(false)}
+        />
         <TabList
           selectedValue={tab}
           onTabSelect={(_, d) => {
@@ -647,6 +701,11 @@ function PhoneMeeting({
               Try again
             </Button>
           </MessageBarActions>
+        </MessageBar>
+      )}
+      {exportNotice !== null && (
+        <MessageBar intent={exportNotice.intent} layout="multiline" className={styles.note}>
+          <MessageBarBody>{exportNotice.text}</MessageBarBody>
         </MessageBar>
       )}
       {detail === null && error === null && <Spinner label="Loading the meeting" />}

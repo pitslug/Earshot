@@ -11,8 +11,12 @@ import { EVENT_METHODS, type Ipc, type IpcError, IpcFailure, type LinkChoice } f
  * the grant or the folder fails the export's checks). */
 export type PhoneVaultView = { name: string | null; usable: boolean };
 
+/** What an export on the phone did (T10.5c): the note's path inside the vault folder, or `null`
+ * when no folder is chosen and the note went to the share sheet. */
+export type PhoneExportDone = { note_path: string | null };
+
 /** The phone's own commands (earshot-android's `phone_vault`, `choose_phone_vault`,
- * `clear_phone_vault`), which the desktop does not have. */
+ * `clear_phone_vault`, `export_phone_meeting`), which the desktop does not have. */
 export interface PhoneVaultIpc {
   /** The vault folder as it is now. */
   phoneVault(): Promise<PhoneVaultView>;
@@ -20,10 +24,12 @@ export interface PhoneVaultIpc {
   choosePhoneVault(): Promise<PhoneVaultView | null>;
   /** Forgets the vault folder. */
   clearPhoneVault(): Promise<PhoneVaultView>;
+  /** Exports `meeting` to the vault folder, or to the share sheet when none is chosen (T10.5c). */
+  exportPhoneMeeting(meeting: string): Promise<PhoneExportDone>;
 }
 
 /** The commands only the phone registers, by their names in `PhoneVaultIpc`. */
-export const PHONE_ONLY_COMMANDS = ["phoneVault", "choosePhoneVault", "clearPhoneVault"] as const;
+export const PHONE_ONLY_COMMANDS = ["phoneVault", "choosePhoneVault", "clearPhoneVault", "exportPhoneMeeting"] as const;
 
 /** The commands `earshot-android` registers (`apps/android/src-tauri`), by their `Ipc` (or
  * `PhoneVaultIpc`) names. A command joins this list in the same commit as its registration
@@ -86,5 +92,6 @@ export function phoneIpc(base: Pick<Ipc, SharedCommand>, vault: PhoneVaultIpc): 
   ipc.phoneVault = () => vault.phoneVault();
   ipc.choosePhoneVault = () => vault.choosePhoneVault();
   ipc.clearPhoneVault = () => vault.clearPhoneVault();
+  ipc.exportPhoneMeeting = (meeting: string) => vault.exportPhoneMeeting(meeting);
   return ipc as unknown as PhoneAppIpc;
 }

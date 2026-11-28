@@ -117,6 +117,7 @@ import {
 import {
   COPIED_MS,
   choiceName as choiceNameIn,
+  exportedText,
   failureText,
   personNameOf as personNameOfIn,
   voiceKept,
@@ -1082,7 +1083,7 @@ export function MeetingDetailView({
     try {
       const done = await ipc.exportMeeting(id);
       setExportedId(id);
-      setNotice({ key: "export", intent: "success", text: `Exported to ${done.note_path}` });
+      setNotice({ key: "export", intent: "success", text: exportedText(done.note_path) });
     } catch (e) {
       setNotice({ key: "export", intent: "warning", text: failureText(e) });
     }
