@@ -5,6 +5,7 @@ import userEvent from "@testing-library/user-event";
 import { webLightTheme } from "@fluentui/react-components";
 import phoneShellSource from "./PhoneShell.tsx?raw";
 import speakersPanelSource from "../detail/SpeakersPanel.tsx?raw";
+import reexportQuestionSource from "../detail/ReexportQuestion.tsx?raw";
 import { describe, expect, it, vi } from "vitest";
 
 import {
@@ -19,6 +20,7 @@ import { NOT_ON_PHONE, PHONE_COMMANDS, type PhoneVaultIpc, phoneIpc } from "../i
 import { MOCK_PICKED_FOLDER, createMockPhoneVault, mockNotePath } from "../ipc/mockPhoneVault";
 import { REEXPORT_COPY } from "../detail/reexportCopy";
 import { exportedText } from "../detail/detail";
+import { TABSTER_HIDE_PASS_MS } from "../test/meetingDetail";
 import { ReadOnlySummary } from "../detail/MeetingDetailView";
 import { DAY_CHECK_MS } from "../meeting/hooks";
 import { secondaryLine } from "../shell/meetings";
@@ -1053,5 +1055,92 @@ describe("phone shell", () => {
     const style = getComputedStyle(button);
     expect(style.minHeight).toBe("48px");
     expect(style.minWidth).toBe("48px");
+  });
+
+  it("phone export: Back with the question open closes only the question and exports nothing", async () => {
+    const pressed: (() => void)[] = [];
+    const backButton: BackButton = (onBack) => {
+      pressed.push(onBack);
+      return () => {};
+    };
+    const { calls, user } = renderPhone(exportedBefore(createMockIpc({ now: SAMPLE_NOW })), undefined, {
+      backButton,
+      vault: createMockPhoneVault({ chosen: { name: "Notes", usable: true } }),
+    });
+    const { button } = await openForExport(user);
+    await user.click(button);
+    await screen.findByRole("alertdialog", { name: REEXPORT_COPY.single });
+    // Past tabster's hide pass, as a person would be.
+    await act(() => new Promise((r) => setTimeout(r, TABSTER_HIDE_PASS_MS)));
+    act(() => pressed[pressed.length - 1]());
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(calls).not.toContain("exportPhoneMeeting");
+    // Still on the meeting, and the page is reachable again.
+    await act(() => new Promise((r) => setTimeout(r, TABSTER_HIDE_PASS_MS)));
+    expect(screen.getByRole("button", { name: PHONE_EXPORT })).toBeInTheDocument();
+    expect(main().closest("[aria-hidden='true']")).toBeNull();
+    // A second Back closes the meeting.
+    act(() => pressed[pressed.length - 1]());
+    expect(await screen.findByRole("heading", { level: 1, name: "Meetings" })).toBeInTheDocument();
+  });
+
+  it("phone export: a double tap starts one run, and the button is off while it runs", async () => {
+    let finish: (() => void) | undefined;
+    const base = createMockPhoneVault({ chosen: { name: "Notes", usable: true } });
+    const { calls, user } = renderPhone(undefined, undefined, {
+      vault: {
+        ...base,
+        exportPhoneMeeting: (meeting) =>
+          new Promise((resolve) => {
+            finish = () => resolve({ note_path: mockNotePath(meeting) });
+          }),
+      },
+    });
+    const { button } = await openForExport(user);
+    await user.dblClick(button);
+    await waitFor(() => expect(button).toHaveAttribute("aria-disabled", "true"));
+    expect(calls.filter((c) => c === "exportPhoneMeeting")).toHaveLength(1);
+    act(() => finish?.());
+    await waitFor(() => expect(button).not.toHaveAttribute("aria-disabled", "true"));
+  });
+
+  it("phone export: a double tap while the folder is read asks once", async () => {
+    let answer: (() => void) | undefined;
+    const base = createMockPhoneVault({ chosen: { name: "Notes", usable: true } });
+    const { calls, user } = renderPhone(exportedBefore(createMockIpc({ now: SAMPLE_NOW })), undefined, {
+      vault: {
+        ...base,
+        phoneVault: () =>
+          new Promise((resolve) => {
+            answer = () => resolve({ name: "Notes", usable: true });
+          }),
+      },
+    });
+    const { button } = await openForExport(user);
+    await user.dblClick(button);
+    expect(calls.filter((c) => c === "phoneVault")).toHaveLength(1);
+    act(() => answer?.());
+    expect(await screen.findAllByRole("alertdialog", { name: REEXPORT_COPY.single })).toHaveLength(1);
+    expect(calls).not.toContain("exportPhoneMeeting");
+  });
+
+  it("phone export: the question's buttons are 48 px touch targets on the phone", async () => {
+    const { user } = renderPhone(exportedBefore(createMockIpc({ now: SAMPLE_NOW })), undefined, {
+      vault: createMockPhoneVault({ chosen: { name: "Notes", usable: true } }),
+    });
+    const { button } = await openForExport(user);
+    await user.click(button);
+    const ask = await screen.findByRole("alertdialog", { name: REEXPORT_COPY.single });
+    const buttons = within(ask).getAllByRole("button");
+    expect(buttons.map((b) => b.textContent)).toEqual([REEXPORT_COPY.confirm, REEXPORT_COPY.cancel]);
+    for (const b of buttons) {
+      const style = getComputedStyle(b);
+      expect(style.minHeight).toBe("48px");
+      expect(style.minWidth).toBe("48px");
+    }
+  });
+
+  it("phone export: the touch rule for the question lives in the phone's shell, not the shared dialog", () => {
+    expect(reexportQuestionSource).not.toMatch(/48px|minHeight/);
   });
 });

@@ -128,6 +128,9 @@ impl Records for FakeRecords {
 struct TempTree {
     root: PathBuf,
     attaches: bool,
+    /// Every note write fails after the vault's first check passed (a folder cleared or a
+    /// grant taken back mid-run).
+    fails_writes: bool,
     runs: AtomicUsize,
 }
 
@@ -136,6 +139,7 @@ impl TempTree {
         Self {
             root,
             attaches: true,
+            fails_writes: false,
             runs: AtomicUsize::new(0),
         }
     }
@@ -155,7 +159,56 @@ impl TreeVault for TempTree {
             return None;
         }
         self.runs.fetch_add(1, Ordering::Relaxed);
+        if self.fails_writes {
+            return Some(export(&FailingWrites, &self.root));
+        }
         Some(export(&StdVaultFs, &self.root))
+    }
+}
+
+/// [`StdVaultFs`] whose note writes fail with an I/O error.
+struct FailingWrites;
+
+impl VaultFs for FailingWrites {
+    fn stat(&self, p: &Path) -> std::io::Result<earshot_store::VaultStat> {
+        StdVaultFs.stat(p)
+    }
+    fn read(&self, p: &Path) -> std::io::Result<Vec<u8>> {
+        StdVaultFs.read(p)
+    }
+    fn read_head(&self, p: &Path, max: u64) -> std::io::Result<Vec<u8>> {
+        StdVaultFs.read_head(p, max)
+    }
+    fn list(
+        &self,
+        dir: &Path,
+        keep: &dyn Fn(&std::ffi::OsStr) -> bool,
+    ) -> std::io::Result<Vec<earshot_store::VaultEntry>> {
+        StdVaultFs.list(dir, keep)
+    }
+    fn create_dir_all(&self, dir: &Path) -> std::io::Result<()> {
+        StdVaultFs.create_dir_all(dir)
+    }
+    fn write_new(&self, _p: &Path, _content: &[u8]) -> std::io::Result<()> {
+        Err(std::io::Error::other("an invented provider failure"))
+    }
+    fn probe(&self, p: &Path) -> std::io::Result<std::time::SystemTime> {
+        StdVaultFs.probe(p)
+    }
+    fn rename_noreplace(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        StdVaultFs.rename_noreplace(from, to)
+    }
+    fn replace(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        StdVaultFs.replace(from, to)
+    }
+    fn remove(&self, p: &Path) -> std::io::Result<()> {
+        StdVaultFs.remove(p)
+    }
+    fn sync_dir(&self, dir: &Path) -> std::io::Result<()> {
+        StdVaultFs.sync_dir(dir)
+    }
+    fn recover_note(&self, p: &Path, ours: &dyn Fn(&Path) -> bool) -> std::io::Result<()> {
+        StdVaultFs.recover_note(p, ours)
     }
 }
 
@@ -337,7 +390,7 @@ fn phone_export_a_share_sheet_that_does_not_open_is_fixed_copy() {
 }
 
 #[test]
-fn phone_export_an_unknown_meeting_or_unreadable_record_is_fixed_copy() {
+fn phone_export_an_unknown_meeting_is_not_found_and_an_unreadable_record_fixed_copy() {
     let w = world();
     let unknown = EntityId::from_bytes([9; 16]);
     for records in [FakeRecords::none(), FakeRecords::chosen()] {
@@ -351,8 +404,12 @@ fn phone_export_an_unknown_meeting_or_unreadable_record_is_fixed_copy() {
         )
         .unwrap_err();
         assert_eq!(
-            (e.kind.as_str(), e.message.as_str()),
-            ("internal", EXPORT_FAILED_COPY)
+            (e.kind.as_str(), e.message.as_str(), e.retryable),
+            (
+                earshot_views::MEETING_NOT_FOUND_KIND,
+                earshot_views::MEETING_NOT_FOUND_COPY,
+                false
+            )
         );
     }
     let failing = FakeRecords {
@@ -430,4 +487,71 @@ fn phone_export_done_shape_is_the_shared_fixture() {
         );
     }
     assert!(serde_json::from_str::<PhoneExportDone>(r#"{"note_path":null,"x":1}"#).is_err());
+}
+
+#[test]
+fn phone_export_a_file_failure_during_the_run_is_the_vault_copy() {
+    let w = world();
+    let tree = TempTree {
+        fails_writes: true,
+        ..TempTree::at(w.vault.clone())
+    };
+    let e = export(
+        &w.services,
+        w.meeting,
+        &FakeRecords::chosen(),
+        &FakeBridge::new(),
+        &tree,
+        &mut os_seeded_rng(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        (e.kind.as_str(), e.message.as_str(), e.retryable),
+        ("vault_unusable", EXPORT_VAULT_COPY, false)
+    );
+    assert!(!e.message.contains("invented"));
+    assert_eq!(tree.runs(), 1);
+    assert!(!exported(&w));
+    // Outside the vault run an I/O error is not the vault's.
+    let other = export_error(RuntimeError::Store(StoreError::Io(std::io::Error::other(
+        "an invented failure",
+    ))));
+    assert_eq!(other.message, EXPORT_FAILED_COPY);
+}
+
+/// The text of the item that starts at `start` in `source`, to its closing `}` at column 0.
+fn item<'a>(source: &'a str, start: &str) -> &'a str {
+    let at = source.find(start).unwrap_or_else(|| panic!("no {start}"));
+    let rest = &source[at..];
+    &rest[..rest
+        .find(
+            "
+}
+",
+        )
+        .expect("the item ends")]
+}
+
+#[test]
+fn phone_export_command_runs_off_the_main_thread() {
+    let body = item(include_str!("../lib.rs"), "async fn export_phone_meeting(");
+    assert!(body.contains("off_main(&state, Job::Export,"), "{body}");
+    assert!(body.contains("phone_export::export("), "{body}");
+    assert_eq!(body.matches("phone_export::export(").count(), 1, "{body}");
+}
+
+#[test]
+fn phone_export_tree_run_holds_one_attachment_around_the_export() {
+    let body = item(
+        include_str!("../vault_plugin.rs"),
+        "impl TreeVault for SafTrees",
+    );
+    assert_eq!(body.matches("attach()").count(), 1, "{body}");
+    let attach = body.find("let _attached = earshot_vault_android::android::attach()");
+    let run = body.find("export(&fs, Path::new(VAULT_ROOT))");
+    assert!(
+        matches!((attach, run), (Some(a), Some(r)) if a < r),
+        "the attachment is taken before the export runs and lives to its end: {body}"
+    );
+    assert_eq!(body.matches("export(").count(), 1, "{body}");
 }

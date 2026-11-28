@@ -12,7 +12,9 @@
 //! - **No folder is chosen**: the note is rendered
 //!   ([`earshot_runtime::export::render_note`]: nothing written, no export record) and handed
 //!   to the share sheet ([`VaultBridge::share`]) as the note's file name and its whole Markdown.
-//!   No record means no re-export question after a share: sharing replaces no note.
+//!   No record means no re-export question after a share: sharing replaces no note. The note
+//!   goes as text today; T10.5 adds the file route for long notes (a shared file through a
+//!   FileProvider), because an Intent's text is bounded by Android's binder limit.
 //!
 //! Whether to ask the re-export question (T14.63) is the UI's: it asks with the shared copy of
 //! `fixtures/ui/reexport_copy_cases.json` when a folder is chosen and the meeting's detail says
@@ -20,7 +22,9 @@
 //! rule, `plain_text::runtime_text`), in the phone's words; never an error's own text or a
 //! path. This changes neither the vault record nor any grant, so it holds no
 //! [`crate::vault_folder::VaultSteps`]: a folder cleared meanwhile fails the run with the vault
-//! copy, because its grant is released.
+//! copy, because its grant is released. A file failure during the run (the export's
+//! `StoreError::Io`, after the vault passed its first check) is the vault copy too, and an
+//! unknown or deleted meeting is the shared `meeting_not_found` refusal.
 
 use std::path::Path;
 
@@ -95,7 +99,21 @@ fn export_error(e: RuntimeError) -> PhoneError {
             PhoneError::new("busy", EXPORT_TRY_AGAIN_COPY, true)
         }
         RuntimeError::Store(StoreError::Vault(_)) => vault_failed(),
+        RuntimeError::Internal(earshot_runtime::export::NO_SUCH_MEETING) => PhoneError::new(
+            earshot_views::MEETING_NOT_FOUND_KIND,
+            earshot_views::MEETING_NOT_FOUND_COPY,
+            false,
+        ),
         other => PhoneError::new("internal", EXPORT_FAILED_COPY, other.is_retryable()),
+    }
+}
+
+/// A failure of the vault run: a file failure there (the folder cleared or its grant taken back
+/// after the first check) is the vault copy; anything else as [`export_error`].
+fn run_error(e: RuntimeError) -> PhoneError {
+    match e {
+        RuntimeError::Store(StoreError::Io(_)) => vault_failed(),
+        other => export_error(other),
     }
 }
 
@@ -147,7 +165,7 @@ pub fn export(
             )
         })
         .ok_or_else(vault_failed)?
-        .map_err(export_error)?;
+        .map_err(run_error)?;
     Ok(PhoneExportDone {
         note_path: Some(report.path.as_str().to_owned()),
     })

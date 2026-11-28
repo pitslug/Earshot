@@ -90,6 +90,11 @@ pub enum ExportSelection {
 /// `fixtures/ui/reexport_copy_cases.json`, which the UI reads too.
 pub const REEXPORT_WARNING: &str = "This meeting has already been exported. Exporting again replaces the whole note, including anything you ticked, changed or added there.";
 
+/// The words of the [`RuntimeError::Internal`] that [`export_meeting`], [`export_meeting_in`]
+/// and [`render_note`] give for an unknown or deleted meeting (the phone answers it as not
+/// found, T10.5c).
+pub const NO_SUCH_MEETING: &str = "no such meeting";
+
 /// The button that goes ahead after [`REEXPORT_WARNING`].
 pub const REEXPORT_CONFIRM: &str = "Export again";
 
@@ -243,7 +248,7 @@ pub fn export_meeting_in<R: Rng + ?Sized>(
             crate::edit::user_name_in(&**db)?,
         )
     };
-    let view = view.ok_or(RuntimeError::Internal("no such meeting"))?;
+    let view = view.ok_or(RuntimeError::Internal(NO_SUCH_MEETING))?;
     let note = rendered(&view, user_name.as_deref(), options)?;
     let mut locked = LockedStore {
         services,
@@ -275,7 +280,7 @@ pub fn render_note(
             crate::edit::user_name_in(&**db)?,
         )
     };
-    let view = view.ok_or(RuntimeError::Internal("no such meeting"))?;
+    let view = view.ok_or(RuntimeError::Internal(NO_SUCH_MEETING))?;
     rendered(&view, user_name.as_deref(), options)
 }
 
