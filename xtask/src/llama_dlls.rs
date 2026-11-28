@@ -57,29 +57,64 @@ pub fn bin_dirs(messages: &str) -> Vec<PathBuf> {
     dirs
 }
 
-/// The paths of a Makefile-style dep-info text (`<target>: <dep> <dep> ...`), with `\ `
-/// read as a space in a path, as cargo and rustc write it.
+/// The paths of a Makefile-style dep-info text (`<target>: <dep> <dep> ...`), read with
+/// Make's escapes, which cargo and rustc follow (they escape a space in a path as `\ `):
+/// - a run of backslashes followed by a space or the end of a line: each `\\` pair is one
+///   backslash, and an odd last backslash escapes the space (`\ ` is a space in the path) or,
+///   at the end of a line, continues the line;
+/// - any other backslash is itself (Windows path separators are written as they are).
+///
+/// So a path ending in a backslash (written `dir\\` before the separator) stays apart from
+/// the next path.
 fn dep_info_paths(text: &str) -> Vec<String> {
-    let mut paths = Vec::new();
+    // Join continued lines: an odd run of backslashes ends the line.
+    let mut lines: Vec<String> = Vec::new();
+    let mut pending: Option<String> = None;
     for line in text.lines() {
+        let mut l = pending.take().unwrap_or_default();
+        l.push_str(line);
+        if l.chars().rev().take_while(|&c| c == '\\').count() % 2 == 1 {
+            l.pop();
+            l.push(' ');
+            pending = Some(l);
+        } else {
+            lines.push(l);
+        }
+    }
+    lines.extend(pending);
+
+    let mut paths = Vec::new();
+    for line in &lines {
         // Only the dependency side; a Windows target path holds a drive colon itself.
         let Some((_, deps)) = line.split_once(": ") else {
             continue;
         };
+        let chars: Vec<char> = deps.chars().collect();
         let mut cur = String::new();
-        let mut chars = deps.chars().peekable();
-        while let Some(c) = chars.next() {
-            match c {
-                '\\' if chars.peek() == Some(&' ') => {
-                    cur.push(' ');
-                    chars.next();
-                }
-                c if c.is_whitespace() => {
-                    if !cur.is_empty() {
-                        paths.push(std::mem::take(&mut cur));
+        let mut i = 0;
+        while i < chars.len() {
+            let c = chars[i];
+            if c == '\\' {
+                let run = chars[i..].iter().take_while(|&&c| c == '\\').count();
+                let next = chars.get(i + run).copied();
+                if next.is_none_or(|n| n == ' ') {
+                    cur.extend(std::iter::repeat_n('\\', run / 2));
+                    if run % 2 == 1 && next == Some(' ') {
+                        cur.push(' ');
+                        i += 1;
                     }
+                } else {
+                    cur.extend(std::iter::repeat_n('\\', run));
                 }
-                c => cur.push(c),
+                i += run;
+            } else if c.is_whitespace() {
+                if !cur.is_empty() {
+                    paths.push(std::mem::take(&mut cur));
+                }
+                i += 1;
+            } else {
+                cur.push(c);
+                i += 1;
             }
         }
         if !cur.is_empty() {
@@ -92,7 +127,8 @@ fn dep_info_paths(text: &str) -> Vec<String> {
 /// The `<out_dir>` of this run's llama-cpp-sys-2 build, from its dep-info `text`
 /// ([`ANDROID_DEP_INFO`]): the folder of the `out/bindings.rs` the crate was compiled from
 /// (llama-cpp-sys-2 writes its bindings into `OUT_DIR` and includes them), under a
-/// `llama-cpp-sys-2-<hash>` build folder.
+/// `llama-cpp-sys-2-<hash>` build folder (cargo 1.99's layout, `build\<pkg>-<hash>\out`;
+/// later cargo writes `build\<pkg>\<hash>\out`, so a toolchain bump re-checks this).
 ///
 /// # Errors
 /// No such path, or two different ones.
@@ -116,7 +152,12 @@ pub fn out_dir_from_dep_info(text: &str) -> Result<PathBuf> {
     }
     match found.as_slice() {
         [one] => Ok(one.clone()),
-        [] => bail!("the dep-info names no llama-cpp-sys-2 out/bindings.rs"),
+        [] => bail!(
+            "the dep-info names no llama-cpp-sys-2 out/bindings.rs under a \
+             `build\\llama-cpp-sys-2-<hash>\\out` folder (cargo 1.99's layout); after a \
+             toolchain bump, check cargo's build-folder layout (later cargo writes \
+             `build\\<pkg>\\<hash>\\out`) and update `out_dir_from_dep_info`"
+        ),
         many => bail!("the dep-info names several llama-cpp-sys-2 builds: {many:?}"),
     }
 }
@@ -505,8 +546,13 @@ mod tests {
             out_dir_from_dep_info(spaced).unwrap(),
             PathBuf::from(r"C:\my dir\build\llama-cpp-sys-2-abc\out")
         );
-        // Not llama-cpp-sys-2's bindings, none at all, or two builds: errors.
-        assert!(out_dir_from_dep_info(r"x.rlib: C:\b\whisper-rs-sys-1\out\bindings.rs").is_err());
+        // Not llama-cpp-sys-2's bindings, none at all, or two builds: errors. The none case
+        // names the build-folder layout to check after a toolchain bump.
+        let e = out_dir_from_dep_info(r"x.rlib: C:\b\whisper-rs-sys-1\out\bindings.rs")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("cargo's build-folder layout"), "{e}");
+        assert!(e.contains("toolchain bump"), "{e}");
         assert!(out_dir_from_dep_info("").is_err());
         let two = concat!(
             r"x.rlib: C:\b\llama-cpp-sys-2-abc\out\bindings.rs ",
@@ -514,6 +560,32 @@ mod tests {
         );
         let e = out_dir_from_dep_info(two).unwrap_err();
         assert!(format!("{e}").contains("several"), "{e}");
+    }
+
+    #[test]
+    fn build_llama_dep_info_escapes_are_read_as_make_writes_them() {
+        // Windows separators stay; `\ ` is a space inside a path.
+        assert_eq!(
+            dep_info_paths(r"t: C:\a\b.rs C:\my\ dir\c.rs"),
+            [r"C:\a\b.rs", r"C:\my dir\c.rs"]
+        );
+        // A path ending in a backslash (`\\` before the separator) stays apart from the next
+        // path, and `\\\ ` is a backslash then an escaped space.
+        assert_eq!(
+            dep_info_paths(r"t: C:\dir\\ C:\next.rs C:\x\\\ y.rs"),
+            [r"C:\dir\", r"C:\next.rs", r"C:\x\ y.rs"]
+        );
+        // A path ending in a backslash at the end of a line, and a continued line.
+        assert_eq!(dep_info_paths("t: C:\\dir\\\\\n"), [r"C:\dir\"]);
+        assert_eq!(
+            dep_info_paths("t: C:\\a.rs \\\n  C:\\b.rs\n"),
+            [r"C:\a.rs", r"C:\b.rs"]
+        );
+        // A UNC-style leading run is literal; lines without a dependency side are skipped.
+        assert_eq!(
+            dep_info_paths("t: \\\\?\\C:\\a.rs\n# env-dep:OUT_DIR=C:\\o\n"),
+            [r"\\?\C:\a.rs"]
+        );
     }
 
     #[test]
