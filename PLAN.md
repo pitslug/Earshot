@@ -2986,28 +2986,40 @@ Held from the review, with the reason (not done in this batch):
   - deps: T10.2b2
   - do: from the owner's look at T10.2b2's screens (2026-11-28: "a good start, we can work with this") and the implementer's notes. The Android hardware Back button closes an open meeting (today only the on-screen arrow does); a meeting under Today or Yesterday shows only its time, not the full date; Record in the middle of the bar is offered as a larger centre button if the owner wants it (ask with a screenshot); the detail reopens on the tab last used; the phone's about line shows the app's version (a command the phone registers); the phone detail's missing notes (summary out of date, kept on this computer) get phone copy of their own. Screenshots in light and dark before it is done.
   - accept: `pnpm -r test`; `cargo xtask android build` produces an APK
-- [ ] T10.2c Speakers on Android
+- [~] T10.2c Speakers on Android
   - deps: T10.2b2
   - do: split from T10.2b; reuses the T10.2b1a and T10.2b1b views and T10.2b2 pieces. Decided by the owner (2026-11-28): "I will need at least speaker identification on the phone", because audio never syncs, so only the device holding a meeting's audio can play a voice's clip. The meeting detail's Speakers panel on the phone: play a voice's sample clip (from the meeting's own FLAC), name it or link it to a person, Save voice (the per-voice consent), Not this person, ignore. The same runtime paths as the desktop (`edit::save_voice`, `link_speaker`, `ignore_speaker`, `not_this_person`, the sample from the meeting's audio) as `earshot-android` commands; built over the store and tested with the existing fakes until T10.3 and T10.4 record real meetings.
   - accept: `cargo xtask android build` produces an APK; `pnpm -r test`; `cargo test -p earshot-android`
-- [ ] T10.3 Foreground service capture
+- [~] T10.3 Foreground service capture
   - deps: T10.2b2
   - do: Kotlin Tauri plugin: microphone foreground service, permissions (RECORD_AUDIO, POST_NOTIFICATIONS, FOREGROUND_SERVICE_MICROPHONE), partial wake lock, `AudioRecord` -> a direct JNI native method on the service class (same process as the Rust library; never Tauri plugin IPC/JSON for PCM) -> `earshot-capture-android`.
   - accept: `cargo test -p earshot-capture-android` (host-side buffer/JNI-free logic; this task creates the crate, whose empty placeholder was removed in T12.51) and APK builds
-- [ ] T10.4 In-person mode in runtime
-  - deps: T10.3, T6.13
-  - do: mic-only pipeline, no AEC, single-track diarisation, thermal/battery-aware model choice. Cleanup follows the T6.8 design (T6.13): during the meeting, best effort (speakers first, re-transcription only with spare capacity and never when the device is hot), never deferred more than 30 minutes after the end.
+- [~] T10.4b In-person policy and cleanup scheduler (host)
+  - deps: T6.13, T6.27
+  - do: split from T10.4 so its host-side part runs before the Android capture lands (overnight run, 2026-11-28). A `ThermalSource` trait (Cool, Warm, Hot, Unknown) beside `power::PowerSource`, with a fake; a pure rule over thermal, power and backlog choosing the in-person model and threads (not yet wired into `host::choose_model`, which T10.4 does with the real phone readings); the T6.8 cleanup scheduler for an in-person meeting: speakers first, re-transcription only with spare capacity and never when hot, never deferred more than 30 minutes after the end (past that the re-transcription is dropped and the live words stand), tested with an injected clock; an end-to-end in-person replay (mic only, no canceller, single-track diarisation). New tests carry `in_person` in their names (three existing post tests already match the filter).
   - accept: `cargo test -p earshot-runtime in_person`
+- [ ] T10.4 In-person mode in runtime
+  - deps: T10.3, T10.4b
+  - do: the Android wiring of the in-person mode (T10.4b holds the host-side policy and scheduler): the phone's AudioSource from earshot-capture-android, the real thermal reading (PowerManager over JNI) feeding T10.4b's rule and `host::choose_model`, and the Record button starting a real meeting. Original scope: mic-only pipeline, no AEC, single-track diarisation, thermal/battery-aware model choice. Cleanup follows the T6.8 design (T6.13): during the meeting, best effort (speakers first, re-transcription only with spare capacity and never when the device is hot), never deferred more than 30 minutes after the end.
+  - accept: `cargo test -p earshot-runtime in_person`; `cargo xtask android build` produces an APK
 - [ ] T10.4a On-device summaries on the Pixel
   - deps: T10.4, T6.21b
   - do: D19. A spike first: Gemini Nano through AICore and the ML Kit GenAI APIs (Prompt API) on the Pixel's TPU from the Tauri Android app: availability on the Pixel 11, input limit, latency, battery; the existing split-and-combine planner sized to the input limit; output validated and repaired against `summary.v1`. Fallback when Gemini Nano is unavailable: the smallest T6.20 model that meets the thresholds, on the CPU via the T6.19 crate. Nothing leaves the phone unless the user opted in to a remote provider.
   - accept: on-device test on the Pixel recorded at GATE-06; `cargo test -p earshot-runtime summary`
+- [~] T10.5a Vault writer seam (host)
+  - deps: none beyond what is done
+  - do: split from T10.5 so the store side runs before the phone records meetings. A `VaultFs` trait in earshot-store over the operations export uses (read bytes, stat, list a folder, create-new temp, rename without replace, replace after the stamp and bytes re-check, remove, folder clock, sync), a `StdVaultFs` keeping today's behaviour, threaded through `export_note`, `export_notes`, `TempFiles` and `validate_vault`; every existing export test passes through it unchanged, plus an in-memory fake proving export reaches the vault only through the trait. Each export invariant in AGENTS states which trait operation carries it, so the SAF backend (T10.5) can say which it cannot keep.
+  - accept: `cargo test -p earshot-store export`
 - [ ] T10.5 Android export
-  - deps: T10.4
-  - do: Obsidian vault folder via SAF tree URI, share sheet fallback.
+  - deps: T10.4, T10.5a
+  - do: a SAF `VaultFs` (DocumentsContract over JNI) behind T10.5a's seam, the tree URI kept in the phone's settings, and the share-sheet fallback; DocumentsContract renames and creates rename on a clash instead of failing, so each export invariant SAF cannot keep (no-replace rename, atomic replace, the folder clock) is named and handled, never assumed. Original scope: Obsidian vault folder via SAF tree URI, share sheet fallback.
   - accept: `cargo test -p earshot-store export` and APK builds
+- [ ] T10.6a m10 host runner
+  - deps: T10.4b
+  - do: split from T10.6. `accept m10`'s runner (xtask/src/accept registers m10 with no runner): `asr.wer_ami_sdm` (PLAN 4.2, M10) measured through the in-person pipeline on the AMI SDM fixture with the model the metric names, and the SDM DER of that pipeline as an informational check (the only `dia.der_ami_sdm` row is M3's; an m10 threshold row is the owner's decision). Stop if the named model is not in `models/manifest.toml` (a new download source is the owner's).
+  - accept: `cargo xtask accept m10` (host part)
 - [ ] T10.6 M10 acceptance
-  - deps: T10.5
+  - deps: T10.5, T10.6a
   - do: `accept m10`: in-person pipeline on the AMI SDM fixture on the host (asr.wer_ami_sdm, dia.der_ami_sdm), APK build. Emulator tests run if available but do not gate.
   - accept: `cargo xtask accept m10`
 - [ ] T10.7 Wear OS companion (remote control)
