@@ -3002,27 +3002,35 @@ Held from the review, with the reason (not done in this batch):
   - deps: T10.3, T10.4b
   - do: the Android wiring of the in-person mode (T10.4b holds the host-side policy and scheduler): the phone's AudioSource from earshot-capture-android, the real thermal reading (PowerManager over JNI) feeding T10.4b's rule and `host::choose_model`, and the Record button starting a real meeting. Turns Save voice on in the phone's Speakers panel (off since T10.2c, the owner 2026-11-29): pass `onSave` through `ipc.saveVoice` with the agreed voice sample copy, and drop `SAVE_OFF_REASON`. Original scope: mic-only pipeline, no AEC, single-track diarisation, thermal/battery-aware model choice. Cleanup follows the T6.8 design (T6.13): during the meeting, best effort (speakers first, re-transcription only with spare capacity and never when the device is hot), never deferred more than 30 minutes after the end.
   - accept: `cargo test -p earshot-runtime in_person`; `cargo xtask android build` produces an APK
-- [ ] T10.4d llama.cpp built for Android
+- [~] T10.4d llama.cpp built for Android
   - deps: T10.1, T6.21b
   - do: split from T10.4a (needs no phone and no model on the phone). D19's CPU fallback starts with a build: `earshot-llm-local` joins `ANDROID_PACKAGES`, llama.cpp built for `aarch64-linux-android` through `cargo xtask build` with the T10.1 rules (CMake's own Android support, Ninja by full path, bindgen at the NDK sysroot), dynamic-link as on the desktop so its ggml never meets whisper.cpp's static copy, and the built `.so` set named and checked the way `llama_dlls` checks the Windows DLLs. Nothing reaches the APK yet and no model is fetched for the phone (models reaching the phone are the owner's).
   - accept: `cargo xtask build --target aarch64-linux-android` builds `earshot-llm-local`; `cargo test -p xtask build`
 - [ ] T10.4a On-device summaries on the Pixel
-  - deps: T10.4, T6.21b
+  - deps: T10.4, T6.21b, T10.4d
   - do: D19. A spike first: Gemini Nano through AICore and the ML Kit GenAI APIs (Prompt API) on the Pixel's TPU from the Tauri Android app: availability on the Pixel 11, input limit, latency, battery; the existing split-and-combine planner sized to the input limit; output validated and repaired against `summary.v1`. Fallback when Gemini Nano is unavailable: the smallest T6.20 model that meets the thresholds, on the CPU via the T6.19 crate. Nothing leaves the phone unless the user opted in to a remote provider.
   - accept: on-device test on the Pixel recorded at GATE-06; `cargo test -p earshot-runtime summary`
 - [x] T10.5a Vault writer seam (host)
   - deps: none beyond what is done
   - do: split from T10.5 so the store side runs before the phone records meetings. A `VaultFs` trait in earshot-store over the operations export uses (read bytes, stat, list a folder, create-new temp, rename without replace, replace after the stamp and bytes re-check, remove, folder clock, sync), a `StdVaultFs` keeping today's behaviour, threaded through `export_note`, `export_notes`, `TempFiles` and `validate_vault`; every existing export test passes through it unchanged, plus an in-memory fake proving export reaches the vault only through the trait. Each export invariant in AGENTS states which trait operation carries it, so the SAF backend (T10.5) can say which it cannot keep.
   - accept: `cargo test -p earshot-store export`
-- [~] T10.5b SAF vault writer (Android)
+- [~] T10.5ba SAF vault writer logic (host)
   - deps: T10.5a, T10.2b2
-  - do: split from T10.5 (the writer needs no recording). A SAF `VaultFs` (DocumentsContract over JNI, its own Android adapter crate with all `unsafe` in one file) behind T10.5a's seam, the tree URI chosen with the system folder picker and kept in the phone's settings, and the share-sheet fallback for a note. DocumentsContract renames and creates rename on a clash instead of failing, so each export invariant SAF cannot keep (no-replace rename, atomic replace, the folder clock) is named and handled, never assumed; the JNI-free logic is host-tested against `MemVaultFs`-style fakes. No new permission (SAF grants are per tree URI).
-  - accept: `cargo test -p earshot-store export`; the adapter crate's host tests; `cargo xtask android build` produces an APK
+  - do: split from T10.5b (too large for one task). The SAF `VaultFs` over a `Documents` trait (one DocumentsContract or ContentResolver call per method, no JNI) in a new adapter crate `earshot-vault-android`, with a fake provider that behaves like Android's `FileSystemProvider` (a taken name lands at `name (n)`, names compared ignoring case, a rename gives a new id). DocumentsContract renames and creates rename on a clash instead of failing, so each export invariant SAF cannot keep (no-replace rename, atomic replace, the folder clock, `write_new`/`probe` answering AlreadyExists only when nothing was created) is named in the crate docs and handled, never assumed. No new permission.
+  - accept: `cargo test -p earshot-vault-android`; `cargo test -p earshot-store export`
+- [ ] T10.5bb SAF provider over JNI
+  - deps: T10.5ba, T10.3
+  - do: the real `Documents`: a Kotlin `SafDocuments` object of static DocumentsContract calls and a native init that hands Rust the application context; `src/android.rs` the crate's only `unsafe` file (`jni` at T10.3's pin), Java exceptions mapped to fixed-word io errors; the keep rule and the JNI names pinned in `android_pins`; the crate a dependency of earshot-android.
+  - accept: `cargo ndk -t arm64-v8a -P 26 clippy -p earshot-vault-android -- -D warnings`; `cargo test -p earshot-android`; `cargo xtask android build` produces an APK
+- [ ] T10.5bc Vault folder setting and share sheet
+  - deps: T10.5bb
+  - do: a Kotlin `VaultPlugin`: the system folder picker (ACTION_OPEN_DOCUMENT_TREE plus takePersistableUriPermission) and an ACTION_SEND text/markdown share for one note; the tree URI and its display name in a device-local record through `earshot_runtime::local`; phone commands to read, choose and clear it (joining `PHONE_COMMANDS` and `generate_handler!` together) and a small "Obsidian vault" part in the phone's Settings. No new permission; release manifest still without INTERNET.
+  - accept: `cargo test -p earshot-android`; `cmd /c pnpm -r test`; `cargo xtask android build` produces an APK
 - [ ] T10.5 Android export
-  - deps: T10.4, T10.5b
-  - do: the phone's Export to Obsidian for a recorded meeting through T10.5b's writer, and the share sheet when no vault folder is set. Original: a SAF `VaultFs` (DocumentsContract over JNI) behind T10.5a's seam, the tree URI kept in the phone's settings, and the share-sheet fallback; DocumentsContract renames and creates rename on a clash instead of failing, so each export invariant SAF cannot keep (no-replace rename, atomic replace, the folder clock) is named and handled, never assumed. Original scope: Obsidian vault folder via SAF tree URI, share sheet fallback.
+  - deps: T10.4, T10.5bc
+  - do: the phone's Export to Obsidian for a recorded meeting through T10.5bb's writer, and the share sheet when no vault folder is set. Original: a SAF `VaultFs` (DocumentsContract over JNI) behind T10.5a's seam, the tree URI kept in the phone's settings, and the share-sheet fallback; DocumentsContract renames and creates rename on a clash instead of failing, so each export invariant SAF cannot keep (no-replace rename, atomic replace, the folder clock) is named and handled, never assumed. Original scope: Obsidian vault folder via SAF tree URI, share sheet fallback.
   - accept: `cargo test -p earshot-store export` and APK builds
-- [ ] T10.6c m10 runner harness
+- [~] T10.6c m10 runner harness
   - deps: T10.4b
   - do: split from T10.6a so the runner can be built while the owner decides which model `asr.wer_ami_sdm` measures (the row's small.en q5 against D22). The harness only: `m2_prod --in-person` (the in-person pipeline of T10.4b on one AMI SDM track: no reference, no canceller, single-track diarisation, production constructors only) and xtask `accept/m10.rs` registered in `REGISTRY`, emitting `asr.wer_ami_sdm` and the SDM DER as an informational Check, with the model taken from one named place that T10.6a sets; scoring through `asr_eval/refs.rs` (`load_ami(.., AmiMic::Sdm)`) unchanged. It never chooses the model and never edits PLAN 4.2 or `acceptance/thresholds.toml`.
   - accept: `cargo test -p xtask accept`; `cargo build --release -p earshot-runtime --example m2_prod`
