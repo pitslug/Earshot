@@ -19,3 +19,9 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+
+# Recording (T10.3): the JVM finds CaptureService's native methods by class and method name
+# (earshot-capture-android's android.rs), so R8 keeps both.
+-keep class io.github.pitslug.earshot.CaptureService {
+    native <methods>;
+}

@@ -353,7 +353,11 @@ fn raw_track(
         // A timestamp-error packet has no usable qpc. The WASAPI timeline placed it
         // directly after the previous packet, so stamp it at that packet's end on this
         // track: deriving it from track_frame would drop the device drift the previous
-        // qpc carries and could step backwards without a marker.
+        // qpc carries and could step backwards without a marker. This is not
+        // `PacketStamper::place`'s no-timestamp rule, on purpose: a first packet without a
+        // stamp goes to origin + track_frame (where the WASAPI timeline put it), not to the
+        // origin, and every step uses checked arithmetic that fails as `BadTimeline`. Only
+        // the rule below (`follow_previous`) is shared.
         let ts = if p.timestamp_error {
             match steps.last() {
                 Some(prev) => prev.ts.checked_after_frames(prev.len, rate),
@@ -366,14 +370,18 @@ fn raw_track(
         // A stamp at or before the previous packet's start is unusable (the WASAPI
         // timeline appended the packet after the previous one): stamp it at that
         // packet's end, as the live source does, so timestamps never go back. A stamp
-        // inside the previous packet is jitter and is kept.
-        let ts = match steps.last() {
-            Some(prev) if ts <= prev.ts => prev
-                .ts
-                .checked_after_frames(prev.len, rate)
-                .ok_or(ReplayError::BadTimeline)?,
-            _ => ts,
+        // inside the previous packet is jitter and is kept (the shared rule,
+        // `stamp::follow_previous`). A step's end was checked when it was pushed.
+        let prev = match steps.last() {
+            Some(prev) => Some((
+                prev.ts,
+                prev.ts
+                    .checked_after_frames(prev.len, rate)
+                    .ok_or(ReplayError::BadTimeline)?,
+            )),
+            None => None,
         };
+        let ts = super::follow_previous(ts, prev);
         ts.checked_after_frames(kept, rate)
             .ok_or(ReplayError::BadTimeline)?;
         while reopens.next_if(|&f| p.track_frame >= f).is_some() {

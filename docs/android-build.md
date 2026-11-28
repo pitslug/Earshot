@@ -60,6 +60,25 @@ It runs `tauri android build --apk --target aarch64` in `apps/android` (the `@ea
 - **reqwest:** Tauri depends on it on Android and calls it only under `cfg(all(dev, mobile))`, its dev-server proxy. The net guard allows it in `earshot-android`'s Android graph only as a direct dependency of `tauri` (`net_guard::ALLOWED_BENEATH`, D26). Tauri's `dev` cfg means "no `custom-protocol` feature", not the debug profile. So `earshot-android` turns `custom-protocol` on by default, and no build of it compiles the proxy unless default features are turned off for a dev build against the Vite server.
 - **Unsigned:** installing on the phone needs a signing key. That and the app's version (the APK says `1.0` until `tauri.conf.json` gets one) are open.
 
+## Recording (T10.3)
+
+- **Path of the audio:** `CaptureService` (a microphone foreground service in the app module, `gen/android/app/src/main/java/io/github/pitslug/earshot/`) reads 20 ms PCM16 mono chunks at 48 kHz from `AudioRecord` on its own thread and calls `nativeChunk`, a JNI method on the service class. The library is already loaded in the process, so the call lands in `earshot-capture-android`'s `android.rs`, which copies the chunk and queues it for `AndroidSource` (the core `AudioSource`). PCM never crosses Tauri's plugin bridge.
+- **Session rules:** which session records and what each start or stop does is one pure Kotlin function, `CaptureLifecycle.transition` (state and command in, state and actions out, no Android types); `CaptureService` only applies its actions, so a JVM test can drive the rules (no test framework is added yet: its licence is the owner's question).
+- **Start and stop:** the Kotlin `RecorderPlugin`, registered by `earshot-android`'s `recorder` module and called only from Rust (no capability names it). `earshot-android`'s `recording::Recorder` waits for earlier stops to reach the plugin, asks for the microphone (and notifications on Android 13+), only then reads the clock and begins the session, and starts the service with the session id. Every stop names its session and the service ignores a stop for another; a start for another session while one records is refused (`busy`, or `FAIL_BUSY` from the service). Every `onStartCommand` calls `startForeground` first, because Android ends an app that does not answer `startForegroundService`. Nothing calls `Recorder::start` yet: T10.4 makes meetings.
+- **Stamping** is the shared rule (`earshot_core::capture::PacketStamper`, also used by the WASAPI live source and raw replay), with the clock read at the JNI entry as the horizon: a chunk stamped later than its arrival is stamped at the previous end. The service picks one timestamp source per session at its first chunk.
+- **Manifest:** `RECORD_AUDIO`, `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_MICROPHONE`, `POST_NOTIFICATIONS`, `WAKE_LOCK`, and the service with `foregroundServiceType="microphone"`. Still no `INTERNET` in release builds.
+- **Release builds:** R8 keeps `CaptureService`'s class name and native methods (`proguard-rules.pro`); the JNI symbols must be in the library's dynamic symbol table (`llvm-readelf --dyn-symbols` on `libearshot_android_lib.so` lists `Java_io_github_pitslug_earshot_CaptureService_nativeChunk` and `_nativeFailed`).
+- **Timestamps** are the monotonic clock: `AudioRecord.getTimestamp(TIMEBASE_MONOTONIC)` or `System.nanoTime()` on the Kotlin side, `CLOCK_MONOTONIC` for the session origin in Rust.
+
+### Phone checks for recording
+
+These need the phone and a build that can start a recording (T10.4). None has run yet. For each, `adb logcat -s earshot-capture` should stay quiet, the app must not close, and the notification "Earshot is recording" must be shown exactly while a recording runs.
+
+1. **Stop, then start at once.** Stop a recording and start the next within a second. The new recording must hear audio, and the old one's stop must not end it (the service ignores a stop for another session, and `stopSelfResult` keeps a start that is still queued).
+2. **Start while recording.** Ask for a second start while one records. It must be refused (`busy` from the plugin, or `FAIL_BUSY` from the service, which ends that session with an error). The first recording goes on.
+3. **Stop with the app in the background.** Start a recording, switch to another app, then stop it. The recording must end and the notification go. If the app was put in the background before the service became a foreground service, the lifecycle cancels that session (`CaptureLifecycle`, a set of cancelled sessions) and its start ends without recording; the app must not close.
+4. **No audio.** A service that cannot reach Rust (for example a missing native method) must end the session within `FIRST_AUDIO_DEADLINE` (5 s) with `CaptureError::NoAudio`, not leave it open and silent.
+
 ## Not covered
 
 - llama.cpp (local summaries), the store, the network crate and the runtime were not built for Android. T10.1's scope is the core and the two recogniser engines. Summaries on Android are not in v2's scope.

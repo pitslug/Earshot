@@ -3,6 +3,14 @@
     <!-- No INTERNET permission in release builds: Earshot on the phone sends nothing (PLAN 3.9,
          D26). Debug builds get it from src/debug/AndroidManifest.xml, for the dev server. -->
 
+    <!-- Recording (T10.3): the microphone, the foreground service that keeps it open with the
+         screen off (type microphone, API 34), its notification (API 33) and a partial wake lock. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+
     <application
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
@@ -19,6 +27,11 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <service
+            android:name=".CaptureService"
+            android:exported="false"
+            android:foregroundServiceType="microphone" />
 
         <provider
           android:name="androidx.core.content.FileProvider"
