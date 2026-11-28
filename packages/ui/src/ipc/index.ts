@@ -229,4 +229,6 @@ export type {
 } from "./cuda";
 export { CUDA_STEP_MS, createCudaMock } from "./mockCuda";
 export type { CudaMockData } from "./mockCuda";
-export { createTauriIpc, isTauri } from "./tauri";
+export { createAndroidIpc, createTauriIpc, isTauri } from "./tauri";
+export { NOT_ON_PHONE, PHONE_COMMANDS, phoneIpc } from "./phone";
+export type { PhoneIpc } from "./phone";

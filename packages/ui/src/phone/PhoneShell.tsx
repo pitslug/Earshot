@@ -1,0 +1,519 @@
+// The phone's screens (T10.2b2, decided by the owner 2026-11-28): bottom tabs Meetings | Record |
+// Settings with Record in the middle; the meeting list and a meeting's Summary and Transcript,
+// read-only, through the desktop's own pieces. Record waits for T10.3 and T10.4. Everything goes
+// through `usePhoneIpc`, which offers only the commands `earshot-android` registers.
+
+import {
+  Body1,
+  Body1Strong,
+  Button,
+  Caption1,
+  MessageBar,
+  MessageBarActions,
+  MessageBarBody,
+  Radio,
+  RadioGroup,
+  Spinner,
+  Subtitle2,
+  Tab,
+  TabList,
+  Title2,
+  makeStyles,
+  mergeClasses,
+  tokens,
+} from "@fluentui/react-components";
+import { type ReactNode, useCallback, useEffect, useId, useRef, useState } from "react";
+
+import {
+  type Citation,
+  type Ipc,
+  IpcProvider,
+  type MeetingDetail,
+  type MeetingListItem,
+  type PhoneIpc,
+  errorText,
+  useIpc,
+} from "../ipc";
+import { ReadOnlySummary, ReadOnlyTranscript } from "../detail/MeetingDetailView";
+import { headerLine } from "../detail/detail";
+import { scrollLineIntoView } from "../detail/scrollLine";
+import { displayTitle, groupByDay, secondaryLine } from "../shell/meetings";
+import { EarshotThemeProvider, type ThemeChoice, useThemeChoice } from "../theme/EarshotThemeProvider";
+
+/** What Record says until the phone records (T10.3, T10.4). */
+export const RECORD_COMING = "Recording on this phone comes in a later version of Earshot.";
+
+/** The about line on Settings. */
+export const PHONE_ABOUT =
+  "Earshot for Android, an early version. It shows the meetings stored on this phone; recording comes later.";
+
+/** What the theme's "System" does on the phone. */
+export const PHONE_THEME_SYSTEM = "System follows the light or dark setting of your phone.";
+
+/** What the list says when the phone holds no meeting. */
+export const NO_MEETINGS = "No meetings on this phone yet.";
+
+/** A list row's second line: the date and start time, and the length. No work state at all
+ * (T10.2b2, review of T10.2b1a): `MeetingState`, `new_summary` and `summary_elsewhere` come from
+ * this process's activity and this device's records, so for a meeting synced from another device
+ * they would mislead (Interrupted while it records elsewhere, Unprocessed when its final pass
+ * found no speech). The phone neither records nor syncs yet, so it shows the desktop's line for
+ * a settled meeting and nothing more. */
+export function phoneLine(m: MeetingListItem): string {
+  return secondaryLine({ ...m, state: "Ready", new_summary: false, summary_elsewhere: false });
+}
+
+/** The phone's `Ipc`: only what `earshot-android` registers can be called from here. */
+function usePhoneIpc(): PhoneIpc {
+  return useIpc();
+}
+
+/** The smallest touch target (Android's 48 dp guidance, at least 44 px). */
+const TOUCH = "48px";
+
+const useStyles = makeStyles({
+  app: {
+    height: "100%",
+    display: "flex",
+    flexDirection: "column",
+    backgroundColor: tokens.colorNeutralBackground1,
+    color: tokens.colorNeutralForeground1,
+  },
+  page: {
+    flexGrow: 1,
+    minHeight: 0,
+    overflowY: "auto",
+    boxSizing: "border-box",
+    paddingTop: `max(${tokens.spacingVerticalL}, env(safe-area-inset-top))`,
+    paddingLeft: `max(${tokens.spacingHorizontalL}, env(safe-area-inset-left))`,
+    paddingRight: `max(${tokens.spacingHorizontalL}, env(safe-area-inset-right))`,
+    paddingBottom: tokens.spacingVerticalL,
+    display: "flex",
+    flexDirection: "column",
+    gap: tokens.spacingVerticalM,
+  },
+  heading: {
+    margin: 0,
+    overflowWrap: "anywhere",
+  },
+  muted: {
+    color: tokens.colorNeutralForeground3,
+  },
+  group: {
+    display: "flex",
+    flexDirection: "column",
+    gap: tokens.spacingVerticalXS,
+  },
+  groupHeading: {
+    margin: 0,
+    color: tokens.colorNeutralForeground3,
+  },
+  list: {
+    listStyleType: "none",
+    margin: 0,
+    padding: 0,
+    display: "flex",
+    flexDirection: "column",
+  },
+  row: {
+    width: "100%",
+    minHeight: "56px",
+    boxSizing: "border-box",
+    display: "flex",
+    flexDirection: "column",
+    alignItems: "flex-start",
+    justifyContent: "center",
+    gap: tokens.spacingVerticalXXS,
+    paddingTop: tokens.spacingVerticalS,
+    paddingBottom: tokens.spacingVerticalS,
+    paddingLeft: tokens.spacingHorizontalS,
+    paddingRight: tokens.spacingHorizontalS,
+    border: "none",
+    borderRadius: tokens.borderRadiusMedium,
+    backgroundColor: "transparent",
+    color: "inherit",
+    font: "inherit",
+    textAlign: "left",
+    cursor: "pointer",
+    ":active": { backgroundColor: tokens.colorNeutralBackground1Pressed },
+    ":focus-visible": {
+      outline: `${tokens.strokeWidthThick} solid ${tokens.colorStrokeFocus2}`,
+      outlineOffset: "-2px",
+    },
+  },
+  rowTitle: {
+    display: "block",
+    overflowWrap: "anywhere",
+  },
+  rowLine: {
+    display: "block",
+    color: tokens.colorNeutralForeground3,
+  },
+  // The meeting's title, its line and the tabs stay in view while its content scrolls.
+  meetingTop: {
+    position: "sticky",
+    top: `calc(-1 * max(${tokens.spacingVerticalL}, env(safe-area-inset-top)))`,
+    zIndex: 1,
+    marginTop: `calc(-1 * max(${tokens.spacingVerticalL}, env(safe-area-inset-top)))`,
+    paddingTop: `max(${tokens.spacingVerticalL}, env(safe-area-inset-top))`,
+    display: "flex",
+    flexDirection: "column",
+    gap: tokens.spacingVerticalXS,
+    backgroundColor: tokens.colorNeutralBackground1,
+    borderBottom: `${tokens.strokeWidthThin} solid ${tokens.colorNeutralStroke2}`,
+  },
+  back: {
+    alignSelf: "flex-start",
+    minHeight: TOUCH,
+    minWidth: TOUCH,
+    marginLeft: `calc(-1 * ${tokens.spacingHorizontalS})`,
+  },
+  tab: {
+    minHeight: TOUCH,
+  },
+  meetingBody: {
+    display: "flex",
+    flexDirection: "column",
+    gap: tokens.spacingVerticalM,
+    minWidth: 0,
+  },
+  radio: {
+    minHeight: TOUCH,
+    alignItems: "center",
+  },
+  section: {
+    display: "flex",
+    flexDirection: "column",
+    gap: tokens.spacingVerticalXS,
+  },
+  tabs: {
+    flexShrink: 0,
+    display: "grid",
+    gridTemplateColumns: "repeat(3, 1fr)",
+    paddingBottom: "env(safe-area-inset-bottom)",
+    paddingLeft: "env(safe-area-inset-left)",
+    paddingRight: "env(safe-area-inset-right)",
+    backgroundColor: tokens.colorNeutralBackground2,
+    borderTop: `${tokens.strokeWidthThin} solid ${tokens.colorNeutralStroke2}`,
+  },
+  tabButton: {
+    minHeight: "56px",
+    display: "flex",
+    flexDirection: "column",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: tokens.spacingVerticalXXS,
+    border: "none",
+    backgroundColor: "transparent",
+    color: tokens.colorNeutralForeground3,
+    fontFamily: tokens.fontFamilyBase,
+    fontSize: tokens.fontSizeBase200,
+    lineHeight: tokens.lineHeightBase200,
+    cursor: "pointer",
+    ":focus-visible": {
+      outline: `${tokens.strokeWidthThick} solid ${tokens.colorStrokeFocus2}`,
+      outlineOffset: "-2px",
+    },
+  },
+  tabSelected: {
+    color: tokens.colorBrandForeground1,
+    fontWeight: tokens.fontWeightSemibold,
+  },
+});
+
+type Section = "meetings" | "record" | "settings";
+
+/** The phone's app: the theme, `ipc` and the shell. `now` gives the list's day (injected in
+ * tests). */
+export function PhoneRoot({ ipc, now = Date.now }: { ipc: Ipc; now?: () => number }) {
+  return (
+    <EarshotThemeProvider>
+      <IpcProvider ipc={ipc}>
+        <PhoneShell now={now} />
+      </IpcProvider>
+    </EarshotThemeProvider>
+  );
+}
+
+/** The bottom tabs and the page each opens. */
+export function PhoneShell({ now }: { now: () => number }) {
+  const styles = useStyles();
+  const [section, setSection] = useState<Section>("meetings");
+  const [open, setOpen] = useState<MeetingListItem | null>(null);
+  const choose = (s: Section) => {
+    // Meetings pressed on Meetings goes back to the list, as the system's tabs do.
+    if (s === "meetings" && section === "meetings") setOpen(null);
+    setSection(s);
+  };
+  return (
+    <div className={styles.app}>
+      <main className={styles.page}>
+        {section === "meetings" ? (
+          open === null ? (
+            <MeetingsPage now={now} onOpen={setOpen} />
+          ) : (
+            <PhoneMeeting item={open} onBack={() => setOpen(null)} />
+          )
+        ) : section === "record" ? (
+          <RecordPage />
+        ) : (
+          <SettingsPage />
+        )}
+      </main>
+      <nav aria-label="Sections" className={styles.tabs}>
+        <TabButton label="Meetings" icon={<MeetingsIcon />} selected={section === "meetings"} onPress={() => choose("meetings")} />
+        <TabButton label="Record" icon={<RecordIcon />} selected={section === "record"} onPress={() => choose("record")} />
+        <TabButton label="Settings" icon={<SettingsIcon />} selected={section === "settings"} onPress={() => choose("settings")} />
+      </nav>
+    </div>
+  );
+}
+
+function TabButton({
+  label,
+  icon,
+  selected,
+  onPress,
+}: {
+  label: string;
+  icon: ReactNode;
+  selected: boolean;
+  onPress(): void;
+}) {
+  const styles = useStyles();
+  return (
+    <button
+      type="button"
+      className={mergeClasses(styles.tabButton, selected && styles.tabSelected)}
+      aria-current={selected ? "page" : undefined}
+      onClick={onPress}
+    >
+      {icon}
+      <span>{label}</span>
+    </button>
+  );
+}
+
+type ListLoad = { status: "loading" } | { status: "failed"; error: string } | { status: "loaded"; meetings: MeetingListItem[] };
+
+function MeetingsPage({ now, onOpen }: { now: () => number; onOpen(m: MeetingListItem): void }) {
+  const styles = useStyles();
+  const ipc = usePhoneIpc();
+  const [load, setLoad] = useState<ListLoad>({ status: "loading" });
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    let live = true;
+    setLoad({ status: "loading" });
+    ipc.listMeetings().then(
+      (view) => live && setLoad({ status: "loaded", meetings: view.meetings }),
+      (e: unknown) => live && setLoad({ status: "failed", error: errorText(e) }),
+    );
+    return () => {
+      live = false;
+    };
+  }, [ipc, attempt]);
+
+  return (
+    <>
+      <h1 className={styles.heading}>
+        <Title2>Meetings</Title2>
+      </h1>
+      {load.status === "loading" && <Spinner label="Loading meetings" />}
+      {load.status === "failed" && (
+        <MessageBar intent="error" layout="multiline">
+          <MessageBarBody>{load.error}</MessageBarBody>
+          <MessageBarActions>
+            <Button onClick={() => setAttempt((n) => n + 1)}>Try again</Button>
+          </MessageBarActions>
+        </MessageBar>
+      )}
+      {load.status === "loaded" && load.meetings.length === 0 && <Body1 className={styles.muted}>{NO_MEETINGS}</Body1>}
+      {load.status === "loaded" &&
+        groupByDay(load.meetings, now()).map((g) => (
+          <section key={g.key} className={styles.group} aria-labelledby={`group-${g.key}`}>
+            <Subtitle2 as="h2" id={`group-${g.key}`} className={styles.groupHeading}>
+              {g.label}
+            </Subtitle2>
+            <ul className={styles.list} aria-label={g.label}>
+              {g.meetings.map((m) => (
+                <li key={m.id}>
+                  <button type="button" className={styles.row} data-meeting={m.id} onClick={() => onOpen(m)}>
+                    <Body1Strong className={styles.rowTitle}>{displayTitle(m)}</Body1Strong>{" "}
+                    <Caption1 className={styles.rowLine}>{phoneLine(m)}</Caption1>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </section>
+        ))}
+    </>
+  );
+}
+
+type Tab = "summary" | "transcript";
+
+/** A meeting's Summary and Transcript, read-only (T10.2b2). */
+function PhoneMeeting({ item, onBack }: { item: MeetingListItem; onBack(): void }) {
+  const styles = useStyles();
+  const ipc = usePhoneIpc();
+  const [detail, setDetail] = useState<MeetingDetail | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [tab, setTab] = useState<Tab>("summary");
+  const [cited, setCited] = useState<string | null>(null);
+  const rows = useRef(new Map<string, HTMLDivElement>());
+  useEffect(() => {
+    let live = true;
+    ipc.getMeeting(item.id).then(
+      (d) => live && setDetail(d),
+      (e: unknown) => live && setError(errorText(e)),
+    );
+    return () => {
+      live = false;
+    };
+  }, [ipc, item.id]);
+  // A citation shows its line; any other tab change opens at the top.
+  const top = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    const row = tab === "transcript" && cited !== null ? rows.current.get(cited) : undefined;
+    if (row !== undefined) return scrollLineIntoView(row);
+    top.current?.scrollIntoView?.({ block: "start" });
+  }, [tab, cited]);
+  const rowRef = useCallback((segment: string, el: HTMLDivElement | null) => {
+    if (el === null) rows.current.delete(segment);
+    else rows.current.set(segment, el);
+  }, []);
+  const openCitation = (c: Citation) => {
+    setCited(c.segment_id);
+    setTab("transcript");
+  };
+  return (
+    <>
+      <div className={styles.meetingTop} ref={top}>
+        <Button appearance="subtle" className={styles.back} aria-label="Back to meetings" icon={<BackIcon />} onClick={onBack}>
+          Meetings
+        </Button>
+        <h1 className={styles.heading}>
+          <Title2>{displayTitle(item)}</Title2>
+        </h1>
+        {detail !== null && <Caption1 className={styles.muted}>{headerLine(detail)}</Caption1>}
+        <TabList selectedValue={tab} onTabSelect={(_, d) => setTab(d.value as Tab)}>
+          <Tab value="summary" className={styles.tab}>
+            Summary
+          </Tab>
+          <Tab value="transcript" className={styles.tab}>
+            Transcript
+          </Tab>
+        </TabList>
+      </div>
+      {error !== null && (
+        <MessageBar intent="error" layout="multiline">
+          <MessageBarBody>{error}</MessageBarBody>
+        </MessageBar>
+      )}
+      {detail === null && error === null && <Spinner label="Loading the meeting" />}
+      {detail !== null && (
+        <div className={styles.meetingBody}>
+          {tab === "summary" ? (
+            <ReadOnlySummary detail={detail} onCite={openCitation} />
+          ) : (
+            <ReadOnlyTranscript detail={detail} cited={cited} rowRef={rowRef} />
+          )}
+        </div>
+      )}
+    </>
+  );
+}
+
+function RecordPage() {
+  const styles = useStyles();
+  return (
+    <>
+      <h1 className={styles.heading}>
+        <Title2>Record</Title2>
+      </h1>
+      <Body1>{RECORD_COMING}</Body1>
+    </>
+  );
+}
+
+function SettingsPage() {
+  const styles = useStyles();
+  const { choice, setChoice } = useThemeChoice();
+  const themeId = useId();
+  return (
+    <>
+      <h1 className={styles.heading}>
+        <Title2>Settings</Title2>
+      </h1>
+      <section className={styles.section} aria-labelledby={themeId}>
+        <Subtitle2 as="h2" id={themeId} className={styles.heading}>
+          Theme
+        </Subtitle2>
+        <RadioGroup aria-labelledby={themeId} value={choice} onChange={(_, d) => setChoice(d.value as ThemeChoice)}>
+          <Radio className={styles.radio} value="system" label="System" />
+          <Radio className={styles.radio} value="light" label="Light" />
+          <Radio className={styles.radio} value="dark" label="Dark" />
+        </RadioGroup>
+        <Caption1 className={styles.muted}>{PHONE_THEME_SYSTEM}</Caption1>
+      </section>
+      <section className={styles.section} aria-label="About">
+        <Subtitle2 as="h2" className={styles.heading}>
+          About
+        </Subtitle2>
+        <Body1>{PHONE_ABOUT}</Body1>
+      </section>
+    </>
+  );
+}
+
+function Icon({ children }: { children: ReactNode }) {
+  return (
+    <svg
+      width="24"
+      height="24"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.6"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      {children}
+    </svg>
+  );
+}
+
+function MeetingsIcon() {
+  return (
+    <Icon>
+      <path d="M5 6h14M5 12h14M5 18h9" />
+    </Icon>
+  );
+}
+
+function RecordIcon() {
+  return (
+    <Icon>
+      <rect x="9" y="3" width="6" height="11" rx="3" />
+      <path d="M6 11a6 6 0 0 0 12 0M12 17v4" />
+    </Icon>
+  );
+}
+
+function SettingsIcon() {
+  return (
+    <Icon>
+      <circle cx="12" cy="12" r="3" />
+      <path d="M12 3v2.5M12 18.5V21M3 12h2.5M18.5 12H21M5.6 5.6l1.8 1.8M16.6 16.6l1.8 1.8M5.6 18.4l1.8-1.8M16.6 7.4l1.8-1.8" />
+    </Icon>
+  );
+}
+
+function BackIcon() {
+  return (
+    <Icon>
+      <path d="M15 5l-7 7 7 7" />
+    </Icon>
+  );
+}

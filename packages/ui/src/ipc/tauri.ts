@@ -3,6 +3,7 @@
 
 import { commands, events } from "./bindings";
 import { type Ipc, type IpcError, IpcFailure } from "./ipc";
+import { phoneIpc } from "./phone";
 
 type Result<T> = { status: "ok"; data: T } | { status: "error"; error: IpcError };
 
@@ -14,6 +15,15 @@ function unwrap<T>(result: Result<T>): T {
 /** True when the page runs inside the Tauri webview. */
 export function isTauri(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+/** `Ipc` over the commands `earshot-android` registers (T10.2b2): everything else is refused
+ * by `phoneIpc` without reaching Rust. */
+export function createAndroidIpc(): Ipc {
+  return phoneIpc({
+    listMeetings: async () => unwrap(await commands.listMeetings()),
+    getMeeting: async (meeting) => unwrap(await commands.getMeeting(meeting)),
+  });
 }
 
 /** `Ipc` over the app's Rust commands and events. */
