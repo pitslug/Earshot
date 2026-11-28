@@ -79,6 +79,13 @@ These need the phone and a build that can start a recording (T10.4). None has ru
 3. **Stop with the app in the background.** Start a recording, switch to another app, then stop it. The recording must end and the notification go. If the app was put in the background before the service became a foreground service, the lifecycle cancels that session (`CaptureLifecycle`, a set of cancelled sessions) and its start ends without recording; the app must not close.
 4. **No audio.** A service that cannot reach Rust (for example a missing native method) must end the session within `FIRST_AUDIO_DEADLINE` (5 s) with `CaptureError::NoAudio`, not leave it open and silent.
 
+## Thermal and power readings (T10.4e)
+
+- **Where:** the crate `earshot-device-android` (`PhoneThermal`, `PhonePower`: the runtime's `ThermalSource` and `PowerSource`) over the Kotlin object `DeviceReadings`. Nothing reads them until T10.4.
+- **How:** `MainActivity.onCreate` calls `DeviceReadings.start`, which hands Rust the application context through the static native method `nativeInit`. Each reading then calls the static Kotlin `thermalStatus` (`PowerManager.getCurrentThermalStatus`, API 29+) or `plugged` (the sticky `ACTION_BATTERY_CHANGED` intent's `EXTRA_PLUGGED`, or `NO_BATTERY` when `EXTRA_PRESENT` is false) on the calling thread. Kotlin returns Android's own numbers; what they mean is the crate's pure `thermal_from_status` and `power_from_plugged`. Below API 29, before `start`, after a failed call, or for a value Android may add later, the answer is Unknown (a cool device on mains for the policy).
+- **No permission:** neither read needs one; the manifest is unchanged.
+- **Release builds:** R8 keeps `DeviceReadings`'s class name, `nativeInit`, `thermalStatus` and `plugged`; `llvm-readelf --dyn-symbols` on the library lists `Java_io_github_pitslug_earshot_DeviceReadings_nativeInit`.
+
 ## Not covered
 
 - llama.cpp (local summaries), the store, the network crate and the runtime were not built for Android. T10.1's scope is the core and the two recogniser engines. Summaries on Android are not in v2's scope.

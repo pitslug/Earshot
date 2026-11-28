@@ -39,6 +39,9 @@ serde = { version = "1.0.229", features = ["derive"] }
 # The microphone (T10.3): the foreground service's PCM over JNI, as the core AudioSource. Its
 # JNI entry points are compiled into this cdylib on Android only.
 earshot-capture-android = { path = "../../../crates/earshot-capture-android" }
+# The phone's thermal state and power supply (T10.4e) over JNI, for the in-person policy. Its JNI
+# entry point is compiled into this cdylib on Android only; T10.4 reads it.
+earshot-device-android = { path = "../../../crates/earshot-device-android" }
 
 [dev-dependencies]
 # The meeting written the way the runtime writes it, shared by the views' tests (T10.2b1b); a

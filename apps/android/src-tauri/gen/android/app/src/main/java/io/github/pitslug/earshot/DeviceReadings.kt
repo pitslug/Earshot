@@ -1,0 +1,67 @@
+package io.github.pitslug.earshot
+
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.BatteryManager
+import android.os.Build
+import android.os.PowerManager
+import android.util.Log
+
+/**
+ * The phone's thermal state and power supply for Rust (T10.4e), read when Rust asks:
+ * earshot-device-android's `android.rs` calls [thermalStatus] and [plugged] over JNI with the
+ * application context [start] handed it, and decides what the numbers mean itself (its pure,
+ * host-tested `thermal_from_status` and `power_from_plugged`). Neither read needs a permission.
+ *
+ * Both return Android's own number, or [NO_READING] / [NO_BATTERY], and never throw to Rust.
+ */
+object DeviceReadings {
+  private const val LIBRARY = "earshot_android_lib"
+  private const val LOG_TAG = "earshot-device"
+
+  /** No reading: below API 29 for the thermal state, or no battery intent. */
+  const val NO_READING = -1
+
+  /** The battery intent says the phone has no battery (`EXTRA_PRESENT` false). */
+  const val NO_BATTERY = -2
+
+  /** Hands Rust the application context. MainActivity calls it at each start; Rust keeps the first. */
+  fun start(context: Context) {
+    try {
+      System.loadLibrary(LIBRARY)
+      nativeInit(context.applicationContext)
+    } catch (e: LinkageError) {
+      Log.e(LOG_TAG, "device readings unavailable: the native library could not be told")
+    }
+  }
+
+  /** `PowerManager.getCurrentThermalStatus` (a `THERMAL_STATUS_*` value), [NO_READING] below API 29. */
+  @JvmStatic
+  fun thermalStatus(context: Context): Int {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+      val power = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return NO_READING
+      return try {
+        power.currentThermalStatus
+      } catch (e: Exception) {
+        NO_READING
+      }
+    }
+    return NO_READING
+  }
+
+  /** The sticky battery intent's `EXTRA_PLUGGED` (0 on battery), [NO_BATTERY] or [NO_READING]. */
+  @JvmStatic
+  fun plugged(context: Context): Int {
+    val battery = try {
+      context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+    } catch (e: Exception) {
+      null
+    } ?: return NO_READING
+    if (!battery.getBooleanExtra(BatteryManager.EXTRA_PRESENT, true)) return NO_BATTERY
+    return battery.getIntExtra(BatteryManager.EXTRA_PLUGGED, NO_READING)
+  }
+
+  @JvmStatic
+  private external fun nativeInit(context: Context)
+}

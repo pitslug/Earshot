@@ -21,6 +21,11 @@ use earshot_views::{DamageReport, DamageScope, MeetingListView, ViewError};
 use serde::Serialize;
 use tauri::{Manager, State};
 
+// The phone's thermal and power readings (T10.4e). Nothing calls them until T10.4, so the crate
+// is named here to link it: `DeviceReadings.nativeInit` must be in this library, or
+// `MainActivity` would find no native method (it logs and goes on without readings).
+extern crate earshot_device_android;
+
 /// The microphone foreground service's plugin (T10.3).
 #[cfg(target_os = "android")]
 pub mod recorder;

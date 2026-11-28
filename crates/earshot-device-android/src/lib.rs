@@ -1,0 +1,150 @@
+//! The phone's thermal state and power supply (T10.4e), behind the seams of the in-person
+//! policy (T10.4b, `earshot_runtime::in_person`): [`PhoneThermal`] is a
+//! [`ThermalSource`](earshot_runtime::thermal::ThermalSource) and [`PhonePower`] a
+//! [`PowerSource`](earshot_runtime::power::PowerSource). Nothing reads them yet: T10.4 wires
+//! them into a meeting.
+//!
+//! The readings come from the Kotlin object `DeviceReadings` in the app's Gradle project
+//! (`gen/android/app/src/main/java/io/github/pitslug/earshot/DeviceReadings.kt`), over JNI
+//! ([`android`], Android only):
+//! - `MainActivity.onCreate` calls `DeviceReadings.start`, which hands Rust the application
+//!   context through the native method `nativeInit`;
+//! - each reading then calls back into one of its static functions on the calling thread:
+//!   `thermalStatus` (`PowerManager.getCurrentThermalStatus`, API 29+) or `plugged` (the
+//!   sticky `ACTION_BATTERY_CHANGED` intent's `EXTRA_PLUGGED` and `EXTRA_PRESENT`). Each is one
+//!   system call of at most milliseconds; nothing is cached.
+//!
+//! Neither read needs a permission. The Kotlin side returns Android's numbers unchanged (or
+//! [`NO_READING`] / [`NO_BATTERY`]); this crate decides what they mean, in the pure, host-tested
+//! [`thermal_from_status`] and [`power_from_plugged`]. Anything that cannot be read (not
+//! Android, `start` never ran, a failed JNI call, below API 29, a value a newer Android adds)
+//! is [`ThermalState::Unknown`] or [`PowerSupply::Unknown`], which the policy treats as a cool
+//! device on mains.
+
+#![deny(unsafe_code)]
+
+// All `unsafe` of the crate: the JNI entry point and the calls back into Kotlin.
+#[cfg(target_os = "android")]
+#[allow(unsafe_code)]
+pub mod android;
+
+#[cfg(test)]
+mod tests;
+
+use earshot_runtime::power::{PowerSource, PowerSupply};
+use earshot_runtime::thermal::{ThermalSource, ThermalState};
+
+/// `PowerManager.THERMAL_STATUS_NONE`: not under throttling.
+pub const THERMAL_STATUS_NONE: i32 = 0;
+/// `PowerManager.THERMAL_STATUS_LIGHT`: light throttling, the user experience not affected.
+pub const THERMAL_STATUS_LIGHT: i32 = 1;
+/// `PowerManager.THERMAL_STATUS_MODERATE`: moderate throttling.
+pub const THERMAL_STATUS_MODERATE: i32 = 2;
+/// `PowerManager.THERMAL_STATUS_SEVERE`: severe throttling.
+pub const THERMAL_STATUS_SEVERE: i32 = 3;
+/// `PowerManager.THERMAL_STATUS_CRITICAL`: the platform has done all it can to reduce power.
+pub const THERMAL_STATUS_CRITICAL: i32 = 4;
+/// `PowerManager.THERMAL_STATUS_EMERGENCY`: key components are shutting down.
+pub const THERMAL_STATUS_EMERGENCY: i32 = 5;
+/// `PowerManager.THERMAL_STATUS_SHUTDOWN`: the device must shut down at once.
+pub const THERMAL_STATUS_SHUTDOWN: i32 = 6;
+
+/// `BatteryManager.EXTRA_PLUGGED` when the phone runs on its battery.
+pub const ON_BATTERY: i32 = 0;
+/// `BatteryManager.BATTERY_PLUGGED_AC`.
+pub const BATTERY_PLUGGED_AC: i32 = 1;
+/// `BatteryManager.BATTERY_PLUGGED_USB`.
+pub const BATTERY_PLUGGED_USB: i32 = 2;
+/// `BatteryManager.BATTERY_PLUGGED_WIRELESS`.
+pub const BATTERY_PLUGGED_WIRELESS: i32 = 4;
+/// `BatteryManager.BATTERY_PLUGGED_DOCK` (API 33).
+pub const BATTERY_PLUGGED_DOCK: i32 = 8;
+
+/// Every power source `EXTRA_PLUGGED` names in the Android versions this build knows.
+const KNOWN_PLUGS: i32 =
+    BATTERY_PLUGGED_AC | BATTERY_PLUGGED_USB | BATTERY_PLUGGED_WIRELESS | BATTERY_PLUGGED_DOCK;
+
+/// What `DeviceReadings` returns for a reading the phone cannot give (Kotlin `NO_READING`):
+/// below API 29 for the thermal state, or no battery intent.
+pub const NO_READING: i32 = -1;
+/// What `DeviceReadings.plugged` returns when the battery intent says there is no battery
+/// (`EXTRA_PRESENT` false; Kotlin `NO_BATTERY`).
+pub const NO_BATTERY: i32 = -2;
+
+/// The binary name of the Kotlin object the readings come from.
+pub const READINGS_CLASS: &str = "io/github/pitslug/earshot/DeviceReadings";
+/// The static Kotlin function that reads the thermal status.
+pub const THERMAL_METHOD: &str = "thermalStatus";
+/// The static Kotlin function that reads the plugged state.
+pub const PLUGGED_METHOD: &str = "plugged";
+/// The JNI signature of both: `(context: Context): Int`.
+pub const READ_SIGNATURE: &str = "(Landroid/content/Context;)I";
+
+/// The thermal state a `getCurrentThermalStatus` answer stands for (`None`: nothing could be
+/// asked). A judgement on Android's descriptions: light throttling is warm (optional work
+/// waits), moderate throttling and above is hot (the model steps down, no re-transcription).
+/// [`NO_READING`] and any value Android does not define are unknown.
+#[must_use]
+pub fn thermal_from_status(status: Option<i32>) -> ThermalState {
+    match status {
+        Some(THERMAL_STATUS_NONE) => ThermalState::Cool,
+        Some(THERMAL_STATUS_LIGHT) => ThermalState::Warm,
+        Some(
+            THERMAL_STATUS_MODERATE
+            | THERMAL_STATUS_SEVERE
+            | THERMAL_STATUS_CRITICAL
+            | THERMAL_STATUS_EMERGENCY
+            | THERMAL_STATUS_SHUTDOWN,
+        ) => ThermalState::Hot,
+        _ => ThermalState::Unknown,
+    }
+}
+
+/// The power supply an `EXTRA_PLUGGED` answer stands for (`None`: nothing could be asked):
+/// [`ON_BATTERY`] is the battery, any combination of the known `BATTERY_PLUGGED_*` sources is
+/// mains, [`NO_BATTERY`] is a device with no battery. [`NO_READING`] and a source this build
+/// does not know are unknown (which the policy treats as mains).
+#[must_use]
+pub fn power_from_plugged(plugged: Option<i32>) -> PowerSupply {
+    match plugged {
+        Some(ON_BATTERY) => PowerSupply::Battery,
+        Some(NO_BATTERY) => PowerSupply::NoBattery,
+        Some(p) if p > 0 && p & !KNOWN_PLUGS == 0 => PowerSupply::Mains,
+        _ => PowerSupply::Unknown,
+    }
+}
+
+/// The phone's thermal state ([`thermal_from_status`] over `DeviceReadings.thermalStatus`;
+/// [`ThermalState::Unknown`] off Android).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PhoneThermal;
+
+impl ThermalSource for PhoneThermal {
+    fn state(&self) -> ThermalState {
+        thermal_from_status(read(THERMAL_METHOD))
+    }
+}
+
+/// The phone's power supply ([`power_from_plugged`] over `DeviceReadings.plugged`;
+/// [`PowerSupply::Unknown`] off Android).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PhonePower;
+
+impl PowerSource for PhonePower {
+    fn supply(&self) -> PowerSupply {
+        power_from_plugged(read(PLUGGED_METHOD))
+    }
+}
+
+/// What the static Kotlin function `method` answers, or `None` when it could not be asked.
+fn read(method: &str) -> Option<i32> {
+    #[cfg(target_os = "android")]
+    {
+        android::read(method)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = method;
+        None
+    }
+}
