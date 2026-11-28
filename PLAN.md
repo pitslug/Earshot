@@ -3010,9 +3010,13 @@ Held from the review, with the reason (not done in this batch):
   - deps: none beyond what is done
   - do: split from T10.5 so the store side runs before the phone records meetings. A `VaultFs` trait in earshot-store over the operations export uses (read bytes, stat, list a folder, create-new temp, rename without replace, replace after the stamp and bytes re-check, remove, folder clock, sync), a `StdVaultFs` keeping today's behaviour, threaded through `export_note`, `export_notes`, `TempFiles` and `validate_vault`; every existing export test passes through it unchanged, plus an in-memory fake proving export reaches the vault only through the trait. Each export invariant in AGENTS states which trait operation carries it, so the SAF backend (T10.5) can say which it cannot keep.
   - accept: `cargo test -p earshot-store export`
+- [ ] T10.5b SAF vault writer (Android)
+  - deps: T10.5a, T10.2b2
+  - do: split from T10.5 (the writer needs no recording). A SAF `VaultFs` (DocumentsContract over JNI, its own Android adapter crate with all `unsafe` in one file) behind T10.5a's seam, the tree URI chosen with the system folder picker and kept in the phone's settings, and the share-sheet fallback for a note. DocumentsContract renames and creates rename on a clash instead of failing, so each export invariant SAF cannot keep (no-replace rename, atomic replace, the folder clock) is named and handled, never assumed; the JNI-free logic is host-tested against `MemVaultFs`-style fakes. No new permission (SAF grants are per tree URI).
+  - accept: `cargo test -p earshot-store export`; the adapter crate's host tests; `cargo xtask android build` produces an APK
 - [ ] T10.5 Android export
-  - deps: T10.4, T10.5a
-  - do: a SAF `VaultFs` (DocumentsContract over JNI) behind T10.5a's seam, the tree URI kept in the phone's settings, and the share-sheet fallback; DocumentsContract renames and creates rename on a clash instead of failing, so each export invariant SAF cannot keep (no-replace rename, atomic replace, the folder clock) is named and handled, never assumed. Original scope: Obsidian vault folder via SAF tree URI, share sheet fallback.
+  - deps: T10.4, T10.5b
+  - do: the phone's Export to Obsidian for a recorded meeting through T10.5b's writer, and the share sheet when no vault folder is set. Original: a SAF `VaultFs` (DocumentsContract over JNI) behind T10.5a's seam, the tree URI kept in the phone's settings, and the share-sheet fallback; DocumentsContract renames and creates rename on a clash instead of failing, so each export invariant SAF cannot keep (no-replace rename, atomic replace, the folder clock) is named and handled, never assumed. Original scope: Obsidian vault folder via SAF tree URI, share sheet fallback.
   - accept: `cargo test -p earshot-store export` and APK builds
 - [ ] T10.6a m10 host runner
   - deps: T10.4b
