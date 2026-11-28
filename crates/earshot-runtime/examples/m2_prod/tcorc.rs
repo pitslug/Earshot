@@ -37,7 +37,8 @@
 //!   and `overlaps`: the matrix, pruning, `unsigned int` arithmetic (ported as wrapping `u32`)
 //!   and the backtracking order that splits substitutions, deletions and insertions.
 //!
-//! Checked against meeteval itself: `fixtures/meeteval/tcorc_expected.json`, written by
+//! The metric as `accept m10` gates it is defined in docs/m10-scoring.md. Checked against
+//! meeteval itself: `fixtures/meeteval/tcorc_expected.json`, written by
 //! `cargo xtask meeteval-cases`.
 
 use earshot_core::metrics::wer::WerCounts;
@@ -47,14 +48,26 @@ use earshot_core::metrics::wer::WerCounts;
 /// readings at [`INFORMATIONAL_COLLARS_S`] are reported beside it). meeteval itself has no
 /// default (`--collar` is `required=True` in `meeteval/wer/__main__.py`). Sources for 5 s:
 /// every time-constrained example in meeteval 0.4.3's README.md (the source archive above:
-/// `meeteval-wer tcpwer|tcorcwer|tcmimower|greedy_tcorcwer ... --collar 5`); and CHiME-8 DASR,
-/// whose official scoring scores its ranking metric, tcpWER, with `collar=5`
-/// (`chime_utils/scoring/meeteval.py` line 175 in github.com/chimechallenge/chime-utils at
-/// commit 152882404f572d40769ef02bf91c5a9a9cfc9c78; its README calls these the scripts the
-/// organisers use for ranking). CHiME-7 DASR used no time-constrained WER: it ranked by
-/// DA-WER (speaker-attributed WER), with no collar
-/// (https://www.chimechallenge.org/challenges/chime7/task1/index). CHiME-8 scored tcpWER,
-/// not tcORC-WER; the same collar is used here for tcORC-WER.
+/// `meeteval-wer tcpwer|tcorcwer|tcmimower|greedy_tcorcwer ... --collar 5`); and CHiME-8's
+/// tcpWER, chime-utils meeteval.py line 175 at 1528824 (`chime_utils/scoring/meeteval.py` in
+/// github.com/chimechallenge/chime-utils, commit 152882404f572d40769ef02bf91c5a9a9cfc9c78:
+/// `meeteval.wer.tcpwer(..., collar=5, ...)`). CHiME-8 scored tcpWER, not tcORC-WER; the same
+/// collar is used here for tcORC-WER.
+///
+/// Why the tighter collars read so much worse (meeteval 0.4.3 source, archive above): the
+/// reference here is oracle segments with no word times, so each reference word's interval is
+/// meeteval's estimate inside its segment, proportional to characters (`character_based`,
+/// `meeteval/wer/wer/time_constrained.py` line 75), while each hypothesis word is a point at
+/// the middle of its own share (`character_based_points`, line 96). The collar widens only the
+/// hypothesis (`meeteval/wer/preprocess.py` lines 538 and 549: `collar=None` for the reference;
+/// `apply_collar` at line 499, only when `collar > 0`, line 497), and a word may be correct or
+/// substituted only where the two intervals overlap strictly (`overlaps`,
+/// `meeteval/wer/matching/levenshtein.h` lines 94-95, used at lines 317 and 366). At 0 s a
+/// correctly recognised word therefore counts only if its point falls inside the estimated
+/// interval of the reference word, else it costs a deletion and an insertion; so a tight
+/// collar mostly measures how far the character-proportional estimate is from when the word
+/// was said, not recognition. [`collar_diagnostic`] counts it on the words matched at the
+/// gated collar.
 pub const COLLAR_S: f64 = 5.0;
 
 /// The other collars (seconds) reported beside the gated one as informational readings.
@@ -173,7 +186,7 @@ fn tc_levenshtein(
     reference_timing: &[(f64, f64)],
     hypothesis_timing: &[(f64, f64)],
     prune: bool,
-) -> WerCounts {
+) -> (WerCounts, Vec<(usize, usize)>) {
     const COST: u32 = 1;
     let (r_len, h_len) = (reference.len(), hypothesis.len());
     let max_value = u32::MAX - COST;
@@ -249,6 +262,8 @@ fn tc_levenshtein(
         ref_words: r_len,
         ..WerCounts::default()
     };
+    // The (reference, hypothesis) word pairs the backtracking matched as correct.
+    let mut correct = Vec::new();
     let (mut ref_index, mut hyp_index) = (r_len, h_len);
     while ref_index > 0 || hyp_index > 0 {
         if ref_index == 0 {
@@ -270,7 +285,9 @@ fn tc_levenshtein(
                 if cost_cor_sub < cost_deletion.min(cost_insertion) {
                     ref_index -= 1;
                     hyp_index -= 1;
-                    if !same {
+                    if same {
+                        correct.push((ref_index, hyp_index));
+                    } else {
                         out.substitutions += 1;
                     }
                     continue;
@@ -285,7 +302,7 @@ fn tc_levenshtein(
             }
         }
     }
-    out
+    (out, correct)
 }
 
 /// tcORC-WER counts of `reference` (every speaker's segments) against one hypothesis stream
@@ -293,23 +310,75 @@ fn tc_levenshtein(
 /// of reference words scored.
 #[must_use]
 pub fn tcorc_counts(reference: &[Segment], hypothesis: &[Segment], collar: f64) -> WerCounts {
+    tcorc_with_pairs(reference, hypothesis, collar).0
+}
+
+/// [`tcorc_counts`] and the (reference, hypothesis) indices, into the timed words of
+/// [`timed_words`], of the pairs matched as correct.
+fn tcorc_with_pairs(
+    reference: &[Segment],
+    hypothesis: &[Segment],
+    collar: f64,
+) -> (WerCounts, Vec<(usize, usize)>) {
     let (r_words, r_times) = timed_words(reference, character_based, 0.0);
     let (h_words, h_times) = timed_words(hypothesis, character_based_points, collar);
     if r_words.is_empty() {
-        return WerCounts {
+        let c = WerCounts {
             insertions: h_words.len(),
             ..WerCounts::default()
         };
+        return (c, Vec::new());
     }
     if h_words.is_empty() {
-        return WerCounts {
+        let c = WerCounts {
             ref_words: r_words.len(),
             deletions: r_words.len(),
             ..WerCounts::default()
         };
+        return (c, Vec::new());
     }
     let prune = timings_sorted(&r_times) && timings_sorted(&h_times);
     tc_levenshtein(&r_words, &h_words, &r_times, &h_times, prune)
+}
+
+/// How the words matched as correct at one collar sit against the estimated reference word
+/// intervals (`COLLAR_S` docs): informational only, never a count of the metric.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CollarDiagnostic {
+    /// Words matched as correct at the collar given.
+    pub correct: usize,
+    /// Of them, how many could not be matched at each tighter collar asked for: the
+    /// hypothesis point, widened by that collar as meeteval widens it, does not overlap the
+    /// estimated interval of the reference word it matched.
+    pub outside: [usize; 2],
+}
+
+/// [`CollarDiagnostic`] of the words matched as correct at `collar`, against `tighter`.
+#[must_use]
+pub fn collar_diagnostic(
+    reference: &[Segment],
+    hypothesis: &[Segment],
+    collar: f64,
+    tighter: [f64; 2],
+) -> CollarDiagnostic {
+    let (_, pairs) = tcorc_with_pairs(reference, hypothesis, collar);
+    let (_, r_times) = timed_words(reference, character_based, 0.0);
+    let (_, points) = timed_words(hypothesis, character_based_points, 0.0);
+    let mut out = CollarDiagnostic {
+        correct: pairs.len(),
+        ..CollarDiagnostic::default()
+    };
+    for (n, &c) in out.outside.iter_mut().zip(&tighter) {
+        *n = pairs
+            .iter()
+            .filter(|&&(r, h)| {
+                let p = points[h];
+                let widened = if c > 0.0 { (p.0 - c, p.1 + c) } else { p };
+                !overlaps(widened, r_times[r])
+            })
+            .count();
+    }
+    out
 }
 
 #[cfg(test)]
@@ -408,6 +477,31 @@ mod tests {
                 "no case at collar {collar}"
             );
         }
+    }
+
+    #[test]
+    fn m2_prod_tcorc_collar_diagnostic_counts_matches_a_tighter_collar_loses() {
+        let seg = |start: f64, end: f64, words: &str| Segment {
+            start,
+            end,
+            words: words.split_whitespace().map(str::to_owned).collect(),
+        };
+        // One 8 s reference segment of two three-letter words: estimated intervals 0-4 s and
+        // 4-8 s. "red" said at 4.5 s (outside its estimate by 0.5 s), "tan" at 6 s (inside).
+        let reference = [seg(0.0, 8.0, "red tan")];
+        let hypothesis = [seg(4.5, 4.5, "red"), seg(6.0, 6.0, "tan")];
+        let d = collar_diagnostic(&reference, &hypothesis, COLLAR_S, [0.0, 1.0]);
+        assert_eq!(
+            d,
+            CollarDiagnostic {
+                correct: 2,
+                outside: [1, 0]
+            }
+        );
+        // The counts agree with scoring at those collars.
+        assert_eq!(tcorc_counts(&reference, &hypothesis, COLLAR_S).errors(), 0);
+        assert_eq!(tcorc_counts(&reference, &hypothesis, 0.0).errors(), 2);
+        assert_eq!(tcorc_counts(&reference, &hypothesis, 1.0).errors(), 0);
     }
 
     #[test]

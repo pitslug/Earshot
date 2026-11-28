@@ -8,6 +8,9 @@
 //! The model comes only from [`M10_MODEL`]: Parakeet TDT 0.6B v2 on the CPU, a PLAN D22
 //! default (the owner, 2026-11-29). The runner never chooses a model itself.
 //!
+//! The complete definition is docs/m10-scoring.md; a change to any parameter changes that
+//! spec, these pins and, when scoring code changes, the meeteval fixture, in one commit.
+//!
 //! Scoring (the metric chosen by the owner, the 5 s collar by the coordinator under the
 //! owner's delegation, both 2026-11-29 and both after measuring;
 //! `m2_prod`'s `in_person.rs` and `tcorc.rs` docs): meeteval's time-constrained ORC-WER
@@ -280,7 +283,11 @@ pub const COLLAR_S: f64 = 5.0;
 /// `alternatives.tcorc_collar_0` and `alternatives.tcorc_collar_1`.
 pub const INFORMATIONAL_COLLARS_S: [f64; 2] = [0.0, 1.0];
 /// Every other fixed scoring parameter `m2_prod` reports, with the only accepted value:
-/// the meeteval version ported and meeteval's defaults for word timing and sorting.
+/// the meeteval version ported and meeteval's defaults for word timing and sorting. These are
+/// labels: they record which behaviour the port claims, and pinning them catches a label
+/// changed alone. What holds the behaviour itself is the port's test against meeteval's own
+/// output (`m2_prod_tcorc_matches_meeteval_on_every_committed_case`, over
+/// `fixtures/meeteval/tcorc_expected.json`).
 pub const SCORING_PARAMETERS: [(&str, &str); 5] = [
     ("meeteval", "0.4.3"),
     ("reference_word_timing", "character_based"),
@@ -358,8 +365,9 @@ fn scoring_check(json: &Value, wer: &Value) -> Result<Check> {
         let outside = &m["outside_segments"];
         parts.push(format!(
             "{name}: tcORC-WER {}; outside segments {} words ({} deletions); {} hypothesis \
-             words in {} segments ({} joined by the normaliser), {} tokens; per-segment \
-             readings: {} in one segment, {} in no segment ({} insertions after normalising), \
+             words in {} segments ({} joined by the normaliser, {} of them across a reference \
+             segment boundary), {} tokens; informational tcORC-WER at collar {} s {} and at {} \
+             s {}; per-segment readings: {} in one segment, {} in no segment ({} insertions after normalising), \
              {} in two or more segments ({} segments not given them, {} placed by the \
              tie-break); post warnings {} ({})",
             counts(&m["score"], &what)?,
@@ -368,7 +376,12 @@ fn scoring_check(json: &Value, wer: &Value) -> Result<Check> {
             uint(m, "hypothesis_words", &what)?,
             uint(m, "hypothesis_segments", &what)?,
             uint(m, "joined_segments", &what)?,
+            uint(m, "joins_across_reference_boundaries", &what)?,
             uint(m, "hypothesis_tokens", &what)?,
+            collar_at(wer, 0)?,
+            counts(&m["tcorc_collar_0"], &what)?,
+            collar_at(wer, 1)?,
+            counts(&m["tcorc_collar_1"], &what)?,
             uint(m, "placed_words", &what)?,
             uint(m, "unsegmented_words", &what)?,
             uint(m, "unsegmented_insertions", &what)?,
@@ -382,7 +395,7 @@ fn scoring_check(json: &Value, wer: &Value) -> Result<Check> {
     let outside = &wer["outside_segments"];
     parts.push(format!(
         "total: tcORC-WER {}; outside segments {} words; {} hypothesis words in {} segments ({} \
-         joined by the normaliser), {} tokens; per-segment readings: {} in one segment, {} in \
+         joined by the normaliser, {} of them across a reference segment boundary), {} tokens; per-segment readings: {} in one segment, {} in \
          no segment ({} insertions after normalising), {} in two or more segments ({} \
          segments not given them, {} placed by the tie-break)",
         counts(&wer["score"], WER_ID)?,
@@ -390,6 +403,7 @@ fn scoring_check(json: &Value, wer: &Value) -> Result<Check> {
         uint(wer, "hypothesis_words", WER_ID)?,
         uint(wer, "hypothesis_segments", WER_ID)?,
         uint(wer, "joined_segments", WER_ID)?,
+        uint(wer, "joins_across_reference_boundaries", WER_ID)?,
         uint(wer, "hypothesis_tokens", WER_ID)?,
         uint(wer, "placed_words", WER_ID)?,
         uint(wer, "unsegmented_words", WER_ID)?,
@@ -419,7 +433,11 @@ fn alternatives_check(wer: &Value, gated: f64) -> Result<Check> {
         format!(
             "informational readings not chosen, never the gated value ({gated:.2}%, tcORC-WER \
              at the {} s collar chosen after measuring): tcORC-WER at collar {} s {}; tcORC-WER \
-             at collar {} s {}; per-segment, membership by where a word starts, ties to the segment that started \
+             at collar {} s {} (the tighter collars mostly measure meeteval's reference word \
+             times, estimated inside each oracle segment by characters against hypothesis \
+             points, not recognition: of {} words matched as correct at {} s, {} have a point \
+             outside the estimated interval of their reference word at {} s and {} at {} s); \
+             per-segment, membership by where a word starts, ties to the segment that started \
              earlier, words in no segment as insertions (T10.6a's first rule) {}; ties to the \
              segment that started later {}; membership by any overlap, words overlapping no \
              segment as insertions {}; every word in every segment its start lies in, words in \
@@ -430,6 +448,12 @@ fn alternatives_check(wer: &Value, gated: f64) -> Result<Check> {
             counts(&alt["tcorc_collar_0"], &what)?,
             collar_at(wer, 1)?,
             counts(&alt["tcorc_collar_1"], &what)?,
+            uint(&wer["collar_diagnostic"], "correct_at_gated", WER_ID)?,
+            num(wer, "collar_s", WER_ID)?,
+            uint(&wer["collar_diagnostic"], "outside_at_0", WER_ID)?,
+            collar_at(wer, 0)?,
+            uint(&wer["collar_diagnostic"], "outside_at_1", WER_ID)?,
+            collar_at(wer, 1)?,
             counts(&alt["per_segment_earlier_tie"], &what)?,
             counts(&alt["ties_to_later_start"], &what)?,
             counts(&alt["any_overlap"], &what)?,
@@ -480,7 +504,8 @@ fn wer_of([s, d, i, n]: [u64; 4], what: &str) -> Result<f64> {
 }
 
 /// The per-meeting word counts whose totals must be the meetings' sums.
-const WORD_KEYS: [&str; 10] = [
+const WORD_KEYS: [&str; 11] = [
+    "joins_across_reference_boundaries",
     "hypothesis_words",
     "hypothesis_segments",
     "joined_segments",
@@ -563,6 +588,85 @@ fn check_alternatives(wer: &Value, gated: [u64; 4]) -> Result<()> {
     Ok(())
 }
 
+/// The collar readings, per meeting and in total: a wider collar can only allow more matches,
+/// so errors never rise with it (`errors(0 s) >= errors(1 s) >= errors(5 s)`); each meeting's
+/// 0 s and 1 s counts match their WER, and the totals are the meetings' sums.
+fn check_collar_readings(json: &Value, wer: &Value) -> Result<()> {
+    let errors = |[s, d, i, _]: [u64; 4]| s + d + i;
+    let monotone = |zero: [u64; 4], one: [u64; 4], gated: [u64; 4], what: &str| -> Result<()> {
+        let (z, o, g) = (errors(zero), errors(one), errors(gated));
+        if !(z >= o && o >= g) {
+            bail!(
+                "m2_prod --in-person: {what} errors are not monotone in the collar: {z} at 0 s, \
+                 {o} at 1 s, {g} at the gated collar"
+            );
+        }
+        Ok(())
+    };
+    let mut sums = [[0u64; 4]; 2];
+    for m in meetings(json)? {
+        let what = format!("meeting {}", name_of(m)?);
+        let zero = sdin(&m["tcorc_collar_0"], &what)?;
+        let one = sdin(&m["tcorc_collar_1"], &what)?;
+        for (key, c) in [("tcorc_collar_0", zero), ("tcorc_collar_1", one)] {
+            if (wer_of(c, &what)? - num(&m[key], "wer_percent", &what)?).abs() > RECOMPUTE_EPSILON {
+                bail!("m2_prod --in-person: {what} {key} WER does not match its counts");
+            }
+        }
+        monotone(zero, one, sdin(&m["score"], &what)?, &what)?;
+        for (sum, c) in sums.iter_mut().zip([zero, one]) {
+            for (a, b) in sum.iter_mut().zip(c) {
+                *a += b;
+            }
+        }
+    }
+    let alt = &wer["alternatives"];
+    let zero = sdin(&alt["tcorc_collar_0"], WER_ID)?;
+    let one = sdin(&alt["tcorc_collar_1"], WER_ID)?;
+    if [zero, one] != sums {
+        bail!(
+            "m2_prod --in-person: {WER_ID} collar readings {zero:?} and {one:?} are not the \
+             meetings' sums {sums:?}"
+        );
+    }
+    monotone(zero, one, sdin(&wer["score"], WER_ID)?, WER_ID)
+}
+
+/// The keys of a collar diagnostic.
+const DIAGNOSTIC_KEYS: [&str; 3] = ["correct_at_gated", "outside_at_0", "outside_at_1"];
+
+/// The collar diagnostic (informational): per meeting and in total, a word a wider collar
+/// loses is lost at the tighter one too (`outside_at_1 <= outside_at_0 <= correct_at_gated`),
+/// and the total is the meetings' sum.
+fn check_collar_diagnostic(json: &Value, wer: &Value) -> Result<()> {
+    let read = |v: &Value, what: &str| -> Result<[u64; 3]> {
+        let d = &v["collar_diagnostic"];
+        let [c, o0, o1] = [
+            uint(d, DIAGNOSTIC_KEYS[0], what)?,
+            uint(d, DIAGNOSTIC_KEYS[1], what)?,
+            uint(d, DIAGNOSTIC_KEYS[2], what)?,
+        ];
+        if !(o1 <= o0 && o0 <= c) {
+            bail!("m2_prod --in-person: {what} collar diagnostic {c}, {o0}, {o1} is inconsistent");
+        }
+        Ok([c, o0, o1])
+    };
+    let mut sum = [0u64; 3];
+    for m in meetings(json)? {
+        let what = format!("meeting {}", name_of(m)?);
+        for (a, b) in sum.iter_mut().zip(read(m, &what)?) {
+            *a += b;
+        }
+    }
+    let total = read(wer, WER_ID)?;
+    if total != sum {
+        bail!(
+            "m2_prod --in-person: {WER_ID} collar diagnostic {total:?} is not the meetings' sum {sum:?}"
+        );
+    }
+    Ok(())
+}
+
 /// The gated value is recomputed from the total counts, the total equals the sum of the
 /// meetings' counts, each meeting's WER matches its own counts, each hypothesis word is counted
 /// exactly once by the per-segment readings (per meeting and in total), the word counts,
@@ -625,6 +729,8 @@ fn check_totals(json: &Value, wer: &Value, value: f64) -> Result<()> {
              sum {outside_sum}"
         );
     }
+    check_collar_diagnostic(json, wer)?;
+    check_collar_readings(json, wer)?;
     let per_segment = sdin(&wer["alternatives"]["per_segment_earlier_tie"], WER_ID)?;
     if per_segment != per_segment_sum {
         bail!(
@@ -797,7 +903,7 @@ mod tests {
                 "tie_decided_words": 3,
             })
         };
-        json!({
+        let mut j = json!({
             "mode": "in_person",
             "selected_backend": "cpu",
             "model": {"name": model},
@@ -840,7 +946,19 @@ mod tests {
                 "total_s": 1000.0, "missed_s": 100.0, "false_alarm_s": 40.0,
                 "confusion_s": 100.0, "collar_per_side_s": 0.25, "lines_without_speaker": 0,
             }],
-        })
+        });
+        // Outside `json!`, whose recursion limit the sample already nears.
+        j["metrics"][0]["collar_diagnostic"] =
+            json!({"correct_at_gated": 140, "outside_at_0": 80, "outside_at_1": 20});
+        j["metrics"][0]["joins_across_reference_boundaries"] = json!(2);
+        for m in j["meetings"].as_array_mut().unwrap() {
+            m["collar_diagnostic"] =
+                json!({"correct_at_gated": 70, "outside_at_0": 40, "outside_at_1": 10});
+            m["joins_across_reference_boundaries"] = json!(1);
+            m["tcorc_collar_0"] = wer_counts(45.0, 15, 20, 10, 100);
+            m["tcorc_collar_1"] = wer_counts(33.0, 11, 12, 10, 100);
+        }
+        j
     }
 
     fn ctx(root: &Path) -> Ctx<'_> {
@@ -993,14 +1111,15 @@ mod tests {
         }
         for want in [
             "IS1009a: tcORC-WER 30.00% (S 10, D 10, I 10, N 100)",
-            "95 hypothesis words in 90 segments (2 joined by the normaliser), 93 tokens",
+            "95 hypothesis words in 90 segments (2 joined by the normaliser, 1 of them across a \
+             reference segment boundary), 93 tokens",
             "outside segments 3 words (3 deletions)",
             "per-segment readings: 89 in one segment, 6 in no segment (5 insertions after \
              normalising), 4 in two or more segments (4 segments not given them, 3 placed by \
              the tie-break)",
             "post warnings 2 (RepetitionDropped 2)",
             "total: tcORC-WER 30.00% (S 20, D 20, I 20, N 200)",
-            "190 hypothesis words in 180 segments (4 joined by the normaliser), 186 tokens",
+            "190 hypothesis words in 180 segments (4 joined by the normaliser, 2 of them across a reference segment boundary)",
             "178 in one segment, 12 in no segment (10 insertions after normalising), 8 in two \
              or more segments (8 segments not given them, 6 placed by the tie-break)",
         ] {
@@ -1019,6 +1138,8 @@ mod tests {
             "5 s collar chosen after measuring",
             "tcORC-WER at collar 0 s 45.00% (S 30, D 40, I 20, N 200)",
             "tcORC-WER at collar 1 s 33.00% (S 22, D 24, I 20, N 200)",
+            "of 140 words matched as correct at 5 s, 80 have a point outside the estimated \
+             interval of their reference word at 0 s and 20 at 1 s",
             "every placement, words in no segment as insertions 32.50%",
             "each word once, words in no segment unscored 26.00%",
             "ties to the segment that started later 31.00% (S 21, D 21, I 20, N 200)",
@@ -1235,6 +1356,28 @@ mod tests {
             f(&mut j);
             evaluate(&j, "a-model").is_err()
         };
+        // A collar diagnostic that is missing, inconsistent or not the meetings' sum.
+        assert!(fails(&|j| {
+            j["metrics"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("collar_diagnostic");
+        }));
+        assert!(fails(&|j| {
+            j["meetings"][1]
+                .as_object_mut()
+                .unwrap()
+                .remove("collar_diagnostic");
+        }));
+        assert!(fails(
+            &|j| j["metrics"][0]["collar_diagnostic"]["outside_at_1"] = json!(90)
+        ));
+        assert!(fails(
+            &|j| j["meetings"][0]["collar_diagnostic"]["outside_at_0"] = json!(71)
+        ));
+        assert!(fails(
+            &|j| j["metrics"][0]["collar_diagnostic"]["correct_at_gated"] = json!(141)
+        ));
         // A wrong or missing collar.
         assert!(fails(&|j| j["metrics"][0]["collar_s"] = json!(1.0)));
         assert!(fails(&|j| j["metrics"][0]["collar_s"] = json!("5")));
@@ -1277,6 +1420,89 @@ mod tests {
         );
         assert_eq!(COLLAR_S, 5.0);
         assert_eq!(INFORMATIONAL_COLLARS_S, [0.0, 1.0]);
+    }
+
+    #[test]
+    fn m10_evaluate_requires_collar_readings_monotone_and_summed() {
+        let good = sample("a-model");
+        assert!(evaluate(&good, "a-model").is_ok());
+        let fails = |f: &dyn Fn(&mut Value)| {
+            let mut j = good.clone();
+            f(&mut j);
+            evaluate(&j, "a-model").is_err()
+        };
+        // A swapped pair in total (0 s better than 1 s), the sums kept consistent.
+        assert!(fails(&|j| {
+            j["metrics"][0]["alternatives"]["tcorc_collar_0"] = wer_counts(33.0, 22, 24, 20, 200);
+            j["metrics"][0]["alternatives"]["tcorc_collar_1"] = wer_counts(45.0, 30, 40, 20, 200);
+            for m in j["meetings"].as_array_mut().unwrap() {
+                m["tcorc_collar_0"] = wer_counts(33.0, 11, 12, 10, 100);
+                m["tcorc_collar_1"] = wer_counts(45.0, 15, 20, 10, 100);
+            }
+        }));
+        // One meeting's 1 s reading better than its gated one.
+        assert!(fails(&|j| {
+            j["meetings"][0]["tcorc_collar_1"] = wer_counts(25.0, 5, 10, 10, 100);
+            j["meetings"][1]["tcorc_collar_1"] = wer_counts(41.0, 17, 14, 10, 100);
+        }));
+        // Totals that are not the meetings' sums, a missing per-meeting reading, and a
+        // per-meeting WER that is not its counts'.
+        assert!(fails(
+            &|j| j["meetings"][0]["tcorc_collar_0"] = wer_counts(46.0, 16, 20, 10, 100)
+        ));
+        assert!(fails(&|j| {
+            j["meetings"][1]
+                .as_object_mut()
+                .unwrap()
+                .remove("tcorc_collar_1");
+        }));
+        assert!(fails(
+            &|j| j["meetings"][1]["tcorc_collar_0"]["wer_percent"] = json!(44.0)
+        ));
+        // The counts reach the scoring Check per meeting.
+        let out = evaluate(&good, "a-model").unwrap();
+        let d = check(&out, SCORING_CHECK).detail.clone().unwrap();
+        assert!(
+            d.contains(
+                "informational tcORC-WER at collar 0 s 45.00% (S 15, D 20, I 10, N 100) \
+                        and at 1 s 33.00% (S 11, D 12, I 10, N 100)"
+            ),
+            "{d}"
+        );
+        assert!(
+            d.contains("1 of them across a reference segment boundary"),
+            "{d}"
+        );
+    }
+
+    #[test]
+    fn m10_check_text_prints_the_reported_parameters_never_a_literal() {
+        // Called directly, past `check_parameters`, with values other than the pins: the text
+        // shows what was reported.
+        let mut wer = sample("a-model")["metrics"][0].clone();
+        wer["collar_s"] = json!(2.5);
+        wer["informational_collars_s"] = json!([0.25, 0.75]);
+        wer["reference_word_timing"] = json!("equidistant_intervals");
+        wer["hypothesis_sort"] = json!("word");
+        let rule = scoring_rule(&wer).unwrap();
+        assert!(rule.contains("collar 2.5 s"), "{rule}");
+        assert!(
+            rule.contains("word timing reference equidistant_intervals"),
+            "{rule}"
+        );
+        assert!(rule.contains("hypothesis word (meeteval's"), "{rule}");
+        assert!(!rule.contains("collar 5 s"), "{rule}");
+        let alt = alternatives_check(&wer, 30.0).unwrap().detail.unwrap();
+        assert!(alt.contains("at the 2.5 s collar"), "{alt}");
+        assert!(
+            alt.contains("collar 0.25 s") && alt.contains("collar 0.75 s"),
+            "{alt}"
+        );
+        assert!(alt.contains("matched as correct at 2.5 s"), "{alt}");
+        assert!(
+            !alt.contains("the 5 s collar") && !alt.contains("collar 0 s"),
+            "{alt}"
+        );
     }
 
     #[test]

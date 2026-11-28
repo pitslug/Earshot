@@ -19,8 +19,10 @@
 //!
 //! Every pip call is `python -I -m pip install --isolated --disable-pip-version-check
 //! --no-input --index-url https://pypi.org/simple ...` ([`crate::qnn_convert::pip_install_prefix`],
-//! shared with `qnn-convert`), run from inside the venv folder, so PyPI is the only index and no
-//! pip configuration, environment variable or current-folder module can change what is fetched.
+//! shared with `qnn-convert`), run from inside the venv folder, so PyPI is the only index and
+//! neither a pip configuration file, a `PIP_*` variable nor a module in the current folder
+//! applies. Proxy variables (`HTTPS_PROXY` and the like) still route the connection; what is
+//! installed is bounded by the SHA-256 pins, which pip checks on every file.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
