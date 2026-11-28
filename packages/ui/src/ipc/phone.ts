@@ -48,16 +48,28 @@ export interface PhoneRecordingIpc {
   phoneRecording(): Promise<PhoneRecordingView>;
 }
 
+/** The third-party notices the APK carries (earshot-android's `third_party_notices`, T10.6d). */
+export interface PhoneAboutIpc {
+  /** The notices as text, read from the APK. */
+  thirdPartyNotices(): Promise<string>;
+}
+
+/** An about part that has nothing: every notices read is refused with `NOT_ON_PHONE`. */
+export const NO_ABOUT: PhoneAboutIpc = {
+  thirdPartyNotices: () => Promise.reject(new IpcFailure(NOT_ON_PHONE)),
+};
+
 /** The phone's recording commands, by their names in `PhoneRecordingIpc`. */
 export const PHONE_RECORDING_COMMANDS = ["startPhoneRecording", "stopPhoneRecording", "phoneRecording"] as const;
 
-/** The commands only the phone registers, by their names in `PhoneVaultIpc` and
- * `PhoneRecordingIpc`. */
+/** The commands only the phone registers, by their names in `PhoneVaultIpc`,
+ * `PhoneRecordingIpc` and `PhoneAboutIpc`. */
 export const PHONE_ONLY_COMMANDS = [
   "phoneVault",
   "choosePhoneVault",
   "clearPhoneVault",
   ...PHONE_RECORDING_COMMANDS,
+  "thirdPartyNotices",
 ] as const;
 
 /** The commands `earshot-android` registers (`apps/android/src-tauri`), by their `Ipc` (or
@@ -75,7 +87,8 @@ export const PHONE_COMMANDS = [
   "unignoreSpeaker",
   "notThisPerson",
   "speakerSample",
-  // The Obsidian vault folder (T10.5bc) and the recording screen (T10.4h).
+  // The Obsidian vault folder (T10.5bc), the recording screen (T10.4h) and the third-party
+  // notices (T10.6d).
   ...PHONE_ONLY_COMMANDS,
 ] as const;
 
@@ -83,11 +96,11 @@ export const PHONE_COMMANDS = [
 type SharedCommand = Exclude<(typeof PHONE_COMMANDS)[number], (typeof PHONE_ONLY_COMMANDS)[number]>;
 
 /** What the phone can ask of Rust. */
-export type PhoneIpc = Pick<Ipc, SharedCommand> & PhoneVaultIpc & PhoneRecordingIpc;
+export type PhoneIpc = Pick<Ipc, SharedCommand> & PhoneVaultIpc & PhoneRecordingIpc & PhoneAboutIpc;
 
 /** The whole `Ipc` the phone's app runs on: the desktop's, refused outside the phone's
  * commands, and the phone's own. */
-export type PhoneAppIpc = Ipc & PhoneVaultIpc & PhoneRecordingIpc;
+export type PhoneAppIpc = Ipc & PhoneVaultIpc & PhoneRecordingIpc & PhoneAboutIpc;
 
 /** Every other command's answer on the phone: fixed copy in the app's error shape. */
 export const NOT_ON_PHONE: IpcError = {
@@ -96,8 +109,8 @@ export const NOT_ON_PHONE: IpcError = {
   retryable: false,
 };
 
-/** A whole `Ipc` that reaches `base` only for `PHONE_COMMANDS`, and `vault` and `recording` for
- * the phone's own:
+/** A whole `Ipc` that reaches `base` only for `PHONE_COMMANDS`, and `vault`, `recording` and
+ * `about` (the third-party notices; `NO_ABOUT` when not given) for the phone's own:
  * every other command rejects with `NOT_ON_PHONE` and every event subscribes to nothing. The
  * command names come from the generated bindings (only their names are read here). The browser
  * preview wraps the mock with it, so the preview reaches what the phone reaches. */
@@ -105,6 +118,7 @@ export function phoneIpc(
   base: Pick<Ipc, SharedCommand>,
   vault: PhoneVaultIpc,
   recording: PhoneRecordingIpc,
+  about: PhoneAboutIpc = NO_ABOUT,
 ): PhoneAppIpc {
   const ipc: Record<string, unknown> = {};
   for (const name of Object.keys(commands)) {
@@ -129,5 +143,6 @@ export function phoneIpc(
   ipc.startPhoneRecording = () => recording.startPhoneRecording();
   ipc.stopPhoneRecording = () => recording.stopPhoneRecording();
   ipc.phoneRecording = () => recording.phoneRecording();
+  ipc.thirdPartyNotices = () => about.thirdPartyNotices();
   return ipc as unknown as PhoneAppIpc;
 }

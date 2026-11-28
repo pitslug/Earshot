@@ -66,11 +66,14 @@ pub const FILE_COPYLEFT_ACCEPTED: &[&str] = &["MPL-2.0"];
 pub const EXCEPTIONS: &[&str] = &["LLVM-exception"];
 
 /// Standard texts for packages that ship no licence file: exactly the licences the shipped trees
-/// need them for (2026-11-26). The MIT and BSD texts have their copyright line removed.
+/// need them for (2026-11-26; MPL-2.0 for the APK's `selectors` 0.38.0, T10.6d, the text as
+/// Servo's `cssparser` 0.37.0 ships it, trailing spaces dropped). The MIT and BSD texts have
+/// their copyright line removed.
 pub const CANONICAL: &[(&str, &str)] = &[
     ("Apache-2.0", include_str!("licences/Apache-2.0.txt")),
     ("BSD-3-Clause", include_str!("licences/BSD-3-Clause.txt")),
     ("MIT", include_str!("licences/MIT.txt")),
+    ("MPL-2.0", include_str!("licences/MPL-2.0.txt")),
     ("Unlicense", include_str!("licences/Unlicense.txt")),
 ];
 
@@ -471,7 +474,10 @@ pub fn normalise(text: &str) -> String {
 }
 
 /// Reads `path` as text (lossily, so a stray byte cannot stop a build), normalised.
-fn read_text(path: &Path) -> Result<String> {
+///
+/// # Errors
+/// An unreadable file.
+pub fn read_text(path: &Path) -> Result<String> {
     let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
     Ok(normalise(&String::from_utf8_lossy(&bytes)))
 }
@@ -667,7 +673,7 @@ pub fn checked_licence_where(
 ///
 /// # Errors
 /// By `who`: a licence xtask holds no standard text of.
-fn standard_texts(who: &str, chosen: &[Term]) -> Result<Vec<String>> {
+pub fn standard_texts(who: &str, chosen: &[Term]) -> Result<Vec<String>> {
     chosen
         .iter()
         .map(|term| {
@@ -684,7 +690,8 @@ fn standard_texts(who: &str, chosen: &[Term]) -> Result<Vec<String>> {
 
 /// What an entry using [`standard_texts`] says about them; `what` names the thing that ships no
 /// file.
-fn standard_text_notes(what: &str, chosen: &[Term]) -> Vec<String> {
+#[must_use]
+pub fn standard_text_notes(what: &str, chosen: &[Term]) -> Vec<String> {
     let ids: Vec<String> = chosen.iter().map(Term::text).collect();
     let mut notes = vec![format!(
         "The {what} ships no licence file: the standard text of {} is used.",
@@ -791,25 +798,44 @@ pub fn tree_args(target: &str, features: &[String]) -> Vec<String> {
         .iter()
         .position(|a| a == "--features")
         .map_or(String::new(), |i| build[i + 1].clone());
-    [
+    tree_args_of(DESKTOP_PACKAGE, target, &at)
+}
+
+/// The package whose crates the installer's notices list.
+pub const DESKTOP_PACKAGE: &str = "earshot-desktop";
+
+/// `cargo tree`'s arguments for the crates of `package` on `target` with `features` (a
+/// comma-separated list, left out when empty: the package's default features): normal edges
+/// only, procedural macros left out, from the lockfile and the local sources only. The desktop's
+/// ([`tree_args`]) and the APK's (`android::notices`) notices both read their trees this way.
+#[must_use]
+pub fn tree_args_of(package: &str, target: &str, features: &str) -> Vec<String> {
+    let mut args: Vec<String> = [
         "tree",
         "-p",
-        "earshot-desktop",
+        package,
         "-e",
         "normal,no-proc-macro",
         "--target",
         target,
-        "--features",
-        &at,
-        "--prefix",
-        "none",
-        "--format",
-        "{p}|{l}",
-        "--locked",
-        "--offline",
     ]
     .map(str::to_owned)
-    .to_vec()
+    .to_vec();
+    if !features.is_empty() {
+        args.extend(["--features".to_owned(), features.to_owned()]);
+    }
+    args.extend(
+        [
+            "--prefix",
+            "none",
+            "--format",
+            "{p}|{l}",
+            "--locked",
+            "--offline",
+        ]
+        .map(str::to_owned),
+    );
+    args
 }
 
 /// The crates of a `cargo tree` run with [`tree_args`], each once, sorted, without the
@@ -820,8 +846,16 @@ pub fn tree_args(target: &str, features: &[String]) -> Vec<String> {
 /// # Errors
 /// Output not rooted at `earshot-desktop`, a line of another shape, or a package of another source.
 pub fn parse_tree(stdout: &str, root: &Path) -> Result<Vec<TreeCrate>> {
+    parse_tree_of(stdout, root, DESKTOP_PACKAGE)
+}
+
+/// [`parse_tree`] of a tree rooted at `package`.
+///
+/// # Errors
+/// As [`parse_tree`].
+pub fn parse_tree_of(stdout: &str, root: &Path, package: &str) -> Result<Vec<TreeCrate>> {
     let first = stdout.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-    crate::purity::require_tree_root("earshot-desktop", first)?;
+    crate::purity::require_tree_root(package, first)?;
     let root_key = path_key(root);
     let mut crates = std::collections::BTreeSet::new();
     for line in stdout.lines().filter(|l| !l.trim().is_empty()) {
@@ -901,17 +935,30 @@ pub fn shipped_crates(
     features: &[String],
     homes: &[PathBuf],
 ) -> Result<Vec<TreeCrate>> {
-    let args = tree_args(target, features);
+    tree_crates(root, DESKTOP_PACKAGE, &tree_args(target, features), homes)
+}
+
+/// The crates of `cargo tree` run with `args` (rooted at `package`, [`tree_args_of`]), offline,
+/// with the first of `homes` it succeeds with.
+///
+/// # Errors
+/// As [`shipped_crates`].
+pub fn tree_crates(
+    root: &Path,
+    package: &str,
+    args: &[String],
+    homes: &[PathBuf],
+) -> Result<Vec<TreeCrate>> {
     let what = format!("`cargo {}`", args.join(" "));
     let mut failures = Vec::new();
     for home in homes {
         let mut cmd = crate::ci::cargo_command();
-        cmd.args(&args).current_dir(root).env("CARGO_HOME", home);
+        cmd.args(args).current_dir(root).env("CARGO_HOME", home);
         let out = crate::proc::run_with_timeout(&mut cmd, TREE_TIMEOUT)
             .with_context(|| format!("{what} could not start or took too long"))?;
         out.require_complete(&what)?;
         if out.success {
-            return parse_tree(&out.stdout, root);
+            return parse_tree_of(&out.stdout, root, package);
         }
         failures.push(format!("with {}: {}", home.display(), out.describe()));
     }
@@ -1015,18 +1062,52 @@ pub fn licence_digest(dir: &Path) -> Result<String> {
     Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// The entries of [`VENDORED`] and [`DISCLAIMERS`] for the crates of `packages`.
+/// The native code one product's crates carry, by hand: what [`vendored_entries_of`] quotes.
+#[derive(Debug, Clone, Copy)]
+pub struct Natives {
+    /// Licence files inside a crate's sources ([`VENDORED`] for the installer).
+    pub vendored: &'static [Vendored],
+    /// Notices inside compiled source files ([`IN_FILE`]).
+    pub in_file: &'static [InFile],
+    /// Sources whose authors disclaim copyright ([`DISCLAIMERS`]).
+    pub disclaimers: &'static [Disclaimer],
+    /// Libraries a crate links in prebuilt ([`LINKED_PREBUILT`]).
+    pub linked_prebuilt: &'static [LinkedPrebuilt],
+}
+
+/// The installer's native code: [`VENDORED`], [`IN_FILE`], [`DISCLAIMERS`], [`LINKED_PREBUILT`].
+pub const DESKTOP_NATIVES: Natives = Natives {
+    vendored: VENDORED,
+    in_file: IN_FILE,
+    disclaimers: DISCLAIMERS,
+    linked_prebuilt: LINKED_PREBUILT,
+};
+
+/// The entries of [`DESKTOP_NATIVES`] for the crates of `packages` on `target`.
 ///
 /// # Errors
-/// A listed file missing from its crate, or a disclaimer whose words are not in its file.
+/// As [`vendored_entries_of`].
 pub fn vendored_entries(packages: &[Package], target: &str) -> Result<Vec<Entry>> {
-    let mut entries = Vec::new();
     let arch = if target == crate::build::ARM64_WINDOWS {
         "arm64"
     } else {
         "x64"
     };
-    for l in LINKED_PREBUILT {
+    vendored_entries_of(packages, &DESKTOP_NATIVES, arch)
+}
+
+/// The entries of `natives` for the crates of `packages`, `arch` standing for `{arch}` in a
+/// prebuilt library's path.
+///
+/// # Errors
+/// A listed file missing from its crate, or a disclaimer whose words are not in its file.
+pub fn vendored_entries_of(
+    packages: &[Package],
+    natives: &Natives,
+    arch: &str,
+) -> Result<Vec<Entry>> {
+    let mut entries = Vec::new();
+    for l in natives.linked_prebuilt {
         for p in packages.iter().filter(|p| p.name == l.krate) {
             let file = l.file.replace("{arch}", arch);
             ensure!(
@@ -1050,7 +1131,7 @@ pub fn vendored_entries(packages: &[Package], target: &str) -> Result<Vec<Entry>
             });
         }
     }
-    for v in VENDORED {
+    for v in natives.vendored {
         for p in packages.iter().filter(|p| p.name == v.krate) {
             let path = p.dir.join(v.file);
             ensure!(
@@ -1071,7 +1152,7 @@ pub fn vendored_entries(packages: &[Package], target: &str) -> Result<Vec<Entry>
             });
         }
     }
-    for n in IN_FILE {
+    for n in natives.in_file {
         for p in packages.iter().filter(|p| p.name == n.krate) {
             let path = p.dir.join(n.file);
             let text = read_text(&path)?;
@@ -1100,7 +1181,7 @@ pub fn vendored_entries(packages: &[Package], target: &str) -> Result<Vec<Entry>
             });
         }
     }
-    for d in DISCLAIMERS {
+    for d in natives.disclaimers {
         for p in packages.iter().filter(|p| p.name == d.krate) {
             let path = p.dir.join(d.file);
             let text = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
@@ -1316,8 +1397,16 @@ fn installed(dir: &Path) -> bool {
 /// A root or package that cannot be read, or a dependency that is not installed (run
 /// `pnpm install`).
 pub fn npm_packages(root: &Path) -> Result<Vec<Package>> {
+    npm_packages_of(root, NPM_ROOTS)
+}
+
+/// [`npm_packages`] of the production dependency closure of `roots` (folders below `root`).
+///
+/// # Errors
+/// As [`npm_packages`].
+pub fn npm_packages_of(root: &Path, roots: &[&str]) -> Result<Vec<Package>> {
     let mut pending: Vec<PathBuf> = Vec::new();
-    for r in NPM_ROOTS {
+    for r in roots {
         let dir = root.join(r);
         pending.push(
             dir.canonicalize()
@@ -1364,7 +1453,7 @@ pub fn npm_packages(root: &Path) -> Result<Vec<Package>> {
 ///
 /// # Errors
 /// As [`package_entry`].
-fn entries_of(packages: &[Package], copyleft: &mut Vec<String>) -> Result<Vec<Entry>> {
+pub fn entries_of(packages: &[Package], copyleft: &mut Vec<String>) -> Result<Vec<Entry>> {
     let mut entries = Vec::new();
     let mut failed = Vec::new();
     for p in packages {

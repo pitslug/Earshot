@@ -664,3 +664,32 @@ fn phone_recording_start_whose_thread_is_lost_tells_the_screen_and_fails() {
     let none = tauri::async_runtime::block_on(start_recording_on(None));
     assert_eq!(none.unwrap_err().kind, "not_on_phone");
 }
+
+#[test]
+fn phone_notices_are_the_apks_asset_or_fixed_copy() {
+    let mut asked = None;
+    let text = notices_from(|name| {
+        asked = Some(name.to_owned());
+        Some(b"# Third-party notices: invented\n".to_vec())
+    })
+    .unwrap();
+    assert_eq!(text, "# Third-party notices: invented\n");
+    assert_eq!(
+        asked.as_deref(),
+        Some(earshot_device_android::NOTICES_ASSET)
+    );
+    // Missing or not text: fixed copy, never the bytes or an error's own words.
+    let missing = notices_from(|_| None).unwrap_err();
+    assert_eq!(missing.kind, "notices_unreadable");
+    assert_eq!(missing.message, NOTICES_UNREADABLE_COPY);
+    assert!(missing.retryable);
+    assert_eq!(
+        notices_from(|_| Some(vec![0xff, 0xfe])).unwrap_err(),
+        missing
+    );
+    // Off Android there is no asset to read.
+    assert_eq!(
+        notices_from(earshot_device_android::app_asset).unwrap_err(),
+        missing
+    );
+}

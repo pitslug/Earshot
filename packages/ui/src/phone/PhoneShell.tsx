@@ -85,6 +85,13 @@ export const RECORD_POLL_MS = 200;
 export const PHONE_ABOUT =
   "Earshot for Android, an early version. It shows the meetings stored on this phone; recording comes later.";
 
+/** The About part's button and the heading of the page it opens: the third-party notices the APK
+ * carries (T10.6d), read from the APK when the page opens. */
+export const PHONE_NOTICES = "Third-party notices";
+
+/** The line under that heading. */
+export const PHONE_NOTICES_INTRO = "Earshot is built with the software listed below, each under its own licence.";
+
 /** What the theme's "System" does on the phone. */
 export const PHONE_THEME_SYSTEM = "System follows the light or dark setting of your phone.";
 
@@ -277,6 +284,19 @@ const useStyles = makeStyles({
     display: "flex",
     flexWrap: "wrap",
     gap: tokens.spacingHorizontalS,
+  },
+  // The third-party notices (T10.6d): the file as it is, wrapped to the screen's width.
+  noticesIntro: {
+    paddingBottom: tokens.spacingVerticalS,
+  },
+  notices: {
+    margin: 0,
+    paddingTop: tokens.spacingVerticalM,
+    whiteSpace: "pre-wrap",
+    overflowWrap: "anywhere",
+    fontFamily: tokens.fontFamilyMonospace,
+    fontSize: tokens.fontSizeBase200,
+    lineHeight: tokens.lineHeightBase200,
   },
   // Citations ("[3]") lay out exactly as the desktop's (their own inline width) and get a 48 px
   // touch target from a 48 x 48 `::after` centred on the link, which adds no width or line height.
@@ -481,17 +501,26 @@ export function PhoneShell({
   const [open, setOpen] = useState<MeetingListItem | null>(null);
   // The detail's tab, kept while the app runs so a meeting reopens on the one last used.
   const [tab, setTab] = useState<Tab>("summary");
+  // The third-party notices, opened from Settings (T10.6d).
+  const [noticesOpen, setNoticesOpen] = useState(false);
   const choose = (s: Section) => {
-    // Meetings pressed on Meetings goes back to the list, as the system's tabs do.
+    // Meetings pressed on Meetings goes back to the list, as the system's tabs do, and Settings
+    // on Settings from the notices.
     if (s === "meetings" && section === "meetings") setOpen(null);
+    if (s === "settings" && section === "settings") setNoticesOpen(false);
     setSection(s);
   };
   const recording = usePhoneRecording(timer);
   const meetingShown = section === "meetings" && open !== null;
+  const noticesShown = section === "settings" && noticesOpen;
   useEffect(() => {
     if (!meetingShown || backButton === undefined) return;
     return backButton(() => setOpen(null));
   }, [meetingShown, backButton]);
+  useEffect(() => {
+    if (!noticesShown || backButton === undefined) return;
+    return backButton(() => setNoticesOpen(false));
+  }, [noticesShown, backButton]);
   return (
     <div className={styles.app}>
       <main className={styles.page}>
@@ -503,8 +532,10 @@ export function PhoneShell({
           )
         ) : section === "record" ? (
           <RecordPage recording={recording} />
+        ) : noticesOpen ? (
+          <NoticesPage onBack={() => setNoticesOpen(false)} />
         ) : (
-          <SettingsPage />
+          <SettingsPage onNotices={() => setNoticesOpen(true)} />
         )}
       </main>
       <nav aria-label="Sections" className={styles.tabs}>
@@ -1150,7 +1181,7 @@ function RecordPage({ recording }: { recording: PhoneRecording }) {
   );
 }
 
-function SettingsPage() {
+function SettingsPage({ onNotices }: { onNotices(): void }) {
   const styles = useStyles();
   const ipc = usePhoneIpc();
   const { choice, setChoice } = useThemeChoice();
@@ -1190,7 +1221,62 @@ function SettingsPage() {
         </Subtitle2>
         <Body1>{PHONE_ABOUT}</Body1>
         {version !== null && <Caption1 className={styles.muted}>{versionLine(version)}</Caption1>}
+        <div className={styles.buttons}>
+          <Button className={styles.touchButton} onClick={onNotices}>
+            {PHONE_NOTICES}
+          </Button>
+        </div>
       </section>
+    </>
+  );
+}
+
+/** The third-party notices the APK carries (T10.6d), read when the page opens: the text as it
+ * is, scrolled with the page; a failed read says so and offers Try again. */
+function NoticesPage({ onBack }: { onBack(): void }) {
+  const styles = useStyles();
+  const ipc = usePhoneIpc();
+  const [text, setText] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    let live = true;
+    setError(null);
+    ipc.thirdPartyNotices().then(
+      (t) => live && setText(t),
+      (e: unknown) => live && setError(errorText(e)),
+    );
+    return () => {
+      live = false;
+    };
+  }, [ipc, attempt]);
+  return (
+    <>
+      <div className={styles.meetingTop}>
+        <Button appearance="subtle" className={styles.back} aria-label="Back to Settings" icon={<BackIcon />} onClick={onBack}>
+          Settings
+        </Button>
+        <h1 className={styles.heading}>
+          <Title2>{PHONE_NOTICES}</Title2>
+        </h1>
+        <Caption1 className={mergeClasses(styles.muted, styles.noticesIntro)}>{PHONE_NOTICES_INTRO}</Caption1>
+      </div>
+      {error !== null && (
+        <MessageBar intent="error" layout="multiline">
+          <MessageBarBody>{error}</MessageBarBody>
+          <MessageBarActions>
+            <Button className={styles.touch} onClick={() => setAttempt((n) => n + 1)}>
+              Try again
+            </Button>
+          </MessageBarActions>
+        </MessageBar>
+      )}
+      {text === null && error === null && <Spinner label="Loading the notices" />}
+      {text !== null && (
+        <pre role="document" aria-label={PHONE_NOTICES} className={styles.notices}>
+          {text}
+        </pre>
+      )}
     </>
   );
 }

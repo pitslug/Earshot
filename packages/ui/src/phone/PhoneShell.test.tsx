@@ -18,6 +18,7 @@ import {
 import {
   NOT_ON_PHONE,
   PHONE_COMMANDS,
+  type PhoneAboutIpc,
   type PhoneRecordingIpc,
   type PhoneRecordingState,
   type PhoneRecordingView,
@@ -26,6 +27,7 @@ import {
 } from "../ipc/phone";
 import { MOCK_PICKED_FOLDER, createMockPhoneVault } from "../ipc/mockPhoneVault";
 import { createMockPhoneRecorder } from "../ipc/mockPhoneRecorder";
+import { MOCK_NOTICES, createMockPhoneAbout } from "../ipc/mockPhoneAbout";
 import { ReadOnlySummary } from "../detail/MeetingDetailView";
 import { DAY_CHECK_MS } from "../meeting/hooks";
 import { secondaryLine } from "../shell/meetings";
@@ -42,6 +44,8 @@ import {
   CIRCLE_SIZE,
   PHONE_ABOUT,
   PHONE_KEPT_LOCAL,
+  PHONE_NOTICES,
+  PHONE_NOTICES_INTRO,
   PHONE_STALE_NAMES,
   PHONE_STALE_TRANSCRIPT,
   PHONE_VAULT_CHOOSE,
@@ -65,10 +69,15 @@ import {
 function renderPhone(
   base: Ipc = createMockIpc({ now: SAMPLE_NOW }),
   timer: ManualTimer = createManualTimer(SAMPLE_NOW),
-  props: { backButton?: BackButton; vault?: PhoneVaultIpc; recorder?: PhoneRecordingIpc } = {},
+  props: { backButton?: BackButton; vault?: PhoneVaultIpc; recorder?: PhoneRecordingIpc; about?: PhoneAboutIpc } = {},
 ) {
-  const { vault = createMockPhoneVault(), recorder = createMockPhoneRecorder({ now: timer.now }), ...rest } = props;
-  const { ipc, calls } = recordingIpc(phoneIpc(base, vault, recorder));
+  const {
+    vault = createMockPhoneVault(),
+    recorder = createMockPhoneRecorder({ now: timer.now }),
+    about = createMockPhoneAbout(),
+    ...rest
+  } = props;
+  const { ipc, calls } = recordingIpc(phoneIpc(base, vault, recorder, about));
   const user = userEvent.setup();
   render(<PhoneRoot ipc={ipc} timer={timer} {...rest} />);
   return { calls, user, timer };
@@ -652,6 +661,10 @@ describe("phone shell", () => {
     await user.click(await within(main()).findByRole("button", { name: PHONE_VAULT_CHOOSE }));
     await user.click(await within(main()).findByRole("button", { name: PHONE_VAULT_CLEAR }));
     await within(main()).findByText(PHONE_VAULT_NONE);
+    // The third-party notices (T10.6d).
+    await user.click(within(main()).getByRole("button", { name: PHONE_NOTICES }));
+    await within(main()).findByRole("document", { name: PHONE_NOTICES });
+    await user.click(screen.getByRole("button", { name: "Back to Settings" }));
     await user.click(within(nav()).getByRole("button", { name: "Meetings" }));
     await listLoaded();
     // Registered for T10.4, which turns Save voice on: the only command no screen reaches yet.
@@ -740,6 +753,68 @@ describe("phone shell", () => {
     const about = within(main()).getByRole("region", { name: "About" });
     expect(await within(about).findByText("Version 9.8.7")).toBeInTheDocument();
     expect(within(about).getByText(PHONE_ABOUT)).toBeInTheDocument();
+  });
+
+  it("phone shell: Settings opens the third-party notices and Back closes them", async () => {
+    const pressed: (() => void)[] = [];
+    let stops = 0;
+    const backButton: BackButton = (onBack) => {
+      pressed.push(onBack);
+      return () => {
+        stops += 1;
+      };
+    };
+    const { user, calls } = renderPhone(undefined, undefined, { backButton });
+    await listLoaded();
+    await user.click(within(nav()).getByRole("button", { name: "Settings" }));
+    const about = within(main()).getByRole("region", { name: "About" });
+    // Nothing is read until the notices are asked for.
+    expect(calls).not.toContain("thirdPartyNotices");
+    expect(pressed).toEqual([]);
+    await user.click(within(about).getByRole("button", { name: PHONE_NOTICES }));
+    expect(await screen.findByRole("heading", { level: 1, name: PHONE_NOTICES })).toBeInTheDocument();
+    expect(within(main()).getByText(PHONE_NOTICES_INTRO)).toBeInTheDocument();
+    const text = await within(main()).findByRole("document", { name: PHONE_NOTICES });
+    // The whole text as the APK holds it, line breaks kept.
+    expect(text.textContent).toBe(MOCK_NOTICES);
+    expect(calls.filter((c) => c === "thirdPartyNotices")).toHaveLength(1);
+    // The Android Back closes them, back on Settings.
+    expect(pressed).toHaveLength(1);
+    act(() => pressed[0]());
+    expect(await screen.findByRole("heading", { level: 1, name: "Settings" })).toBeInTheDocument();
+    expect(stops).toBe(1);
+    // The on-screen arrow too.
+    await user.click(within(main()).getByRole("button", { name: PHONE_NOTICES }));
+    await screen.findByRole("heading", { level: 1, name: PHONE_NOTICES });
+    await user.click(screen.getByRole("button", { name: "Back to Settings" }));
+    expect(await screen.findByRole("heading", { level: 1, name: "Settings" })).toBeInTheDocument();
+    expect(stops).toBe(2);
+    // Settings pressed again goes back from the notices, as Meetings does from a meeting.
+    await user.click(within(main()).getByRole("button", { name: PHONE_NOTICES }));
+    await screen.findByRole("heading", { level: 1, name: PHONE_NOTICES });
+    await user.click(within(nav()).getByRole("button", { name: "Settings" }));
+    expect(await screen.findByRole("heading", { level: 1, name: "Settings" })).toBeInTheDocument();
+    expect(stops).toBe(3);
+  });
+
+  it("phone shell: notices that cannot be read say so and can be read again", async () => {
+    const refusal = { kind: "notices_unreadable", message: "Invented: the notices could not be read.", retryable: true };
+    let fails = true;
+    const base = createMockPhoneAbout();
+    const about: PhoneAboutIpc = {
+      thirdPartyNotices: () => (fails ? Promise.reject(new IpcFailure(refusal)) : base.thirdPartyNotices()),
+    };
+    const { user } = renderPhone(undefined, undefined, { about });
+    await listLoaded();
+    await user.click(within(nav()).getByRole("button", { name: "Settings" }));
+    await user.click(within(main()).getByRole("button", { name: PHONE_NOTICES }));
+    expect(await within(main()).findByText(refusal.message)).toBeInTheDocument();
+    expect(within(main()).queryByRole("document", { name: PHONE_NOTICES })).toBeNull();
+    fails = false;
+    await user.click(within(main()).getByRole("button", { name: "Try again" }));
+    const text = await within(main()).findByRole("document", { name: PHONE_NOTICES });
+    expect(text.textContent).toBe(MOCK_NOTICES);
+    expect(within(main()).queryByText(refusal.message)).toBeNull();
   });
 
   it("phone shell: Settings chooses the Obsidian vault folder, shows its name and clears it", async () => {

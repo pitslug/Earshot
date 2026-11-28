@@ -4,7 +4,8 @@
 //! names and result types, so the shared TypeScript bindings work unchanged on the phone. Since
 //! T10.2c it also answers the Speakers panel: play a voice, name or link it, save it, Not <name>,
 //! ignore and stop ignoring, through the same shared views of the runtime's edits. Since
-//! T10.5bc it keeps the Obsidian vault folder chosen with Android's folder picker.
+//! T10.5bc it keeps the Obsidian vault folder chosen with Android's folder picker. Since T10.6d
+//! it reads the APK's third-party notices for Settings.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -24,7 +25,8 @@ use tauri::{Manager, State};
 
 // The phone's thermal and power readings (T10.4e). Nothing calls them until T10.4, so the crate
 // is named here to link it: `DeviceReadings.nativeInit` must be in this library, or
-// `MainActivity` would find no native method (it logs and goes on without readings).
+// `MainActivity` would find no native method (it logs and goes on without readings). Its asset
+// read (`app_asset`, T10.6d) gives Settings the third-party notices.
 extern crate earshot_device_android;
 
 /// The recording screen: Record, the mic level and voice activity, Stop (T10.4h).
@@ -744,6 +746,30 @@ fn app_info(app: tauri::AppHandle) -> AppInfo {
     app_info_in(app.path().app_data_dir().ok())
 }
 
+/// What Settings says when the third-party notices cannot be read.
+pub const NOTICES_UNREADABLE_COPY: &str =
+    "Earshot could not read its third-party notices. Try again.";
+
+/// The APK's third-party notices as text, read by `read` (the APK's asset by its path below
+/// `assets/`, [`earshot_device_android::app_asset`] in the app) at
+/// [`earshot_device_android::NOTICES_ASSET`]: fixed copy when it cannot be read or is not UTF-8.
+///
+/// # Errors
+/// [`NOTICES_UNREADABLE_COPY`] (kind `notices_unreadable`, retryable).
+pub fn notices_from(read: impl FnOnce(&str) -> Option<Vec<u8>>) -> Result<String, PhoneError> {
+    let unreadable = || PhoneError::new("notices_unreadable", NOTICES_UNREADABLE_COPY, true);
+    let bytes = read(earshot_device_android::NOTICES_ASSET).ok_or_else(unreadable)?;
+    String::from_utf8(bytes).map_err(|_| unreadable())
+}
+
+/// The third-party notices the APK carries (T10.6d), for Settings; read off the main thread.
+#[tauri::command]
+async fn third_party_notices() -> Result<String, PhoneError> {
+    tauri::async_runtime::spawn_blocking(|| notices_from(earshot_device_android::app_asset))
+        .await
+        .map_err(|_| Job::Read.failed())?
+}
+
 /// Starts the app: the entry point Android calls, and `main` on a desktop build.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -781,7 +807,8 @@ pub fn run() {
             clear_phone_vault,
             start_phone_recording,
             stop_phone_recording,
-            phone_recording
+            phone_recording,
+            third_party_notices
         ])
         .run(tauri::generate_context!());
     if let Err(e) = built {

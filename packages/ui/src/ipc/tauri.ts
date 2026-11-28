@@ -79,6 +79,9 @@ export function createAndroidIpc(): PhoneAppIpc {
     startPhoneRecording: () => phoneCommand("start_phone_recording"),
     stopPhoneRecording: () => phoneCommand("stop_phone_recording"),
     phoneRecording: () => phoneCommand("phone_recording"),
+  }, {
+    // The third-party notices the APK carries (T10.6d).
+    thirdPartyNotices: () => phoneCommand("third_party_notices"),
   });
 }
 
