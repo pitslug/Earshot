@@ -909,10 +909,11 @@ pub fn build(root: &Path) -> Result<PathBuf> {
     // not yet, and the build after it places them.
     match notices::write(root, &ndk, &notices_dir) {
         Ok(c) => first.push(c),
-        Err(e) => eprintln!(
+        Err(e) if notices::is_cold_gradle_cache(&e) => eprintln!(
             "xtask android: the third-party notices cannot be written before Gradle has run \
              ({e:#}); they are placed after it"
         ),
+        Err(e) => return Err(e),
     }
     first.push(as_is(libcxx_path(&ndk))?);
     if let Ok(libs) = crate::llama_dlls::android_libs(&profile, &clean_args) {

@@ -109,7 +109,8 @@ pub const READ_SIGNATURE: &str = "(Landroid/content/Context;)I";
 /// `android_notices_file_is_in_the_apks_licence_folder_where_the_app_reads_it`).
 pub const NOTICES_ASSET: &str = "licences/third-party-notices.txt";
 
-/// The most bytes [`app_asset`] reads from one asset (the notices are a few megabytes).
+/// The most bytes [`app_asset`] reads from one asset (a judgement: the notices are under one
+/// megabyte today, so this leaves them room to grow).
 pub const ASSET_MAX_BYTES: usize = 16 << 20;
 
 /// The bytes of the APK's asset `name` (its path below `assets/`), read through Android's

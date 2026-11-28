@@ -754,6 +754,25 @@ pub fn cached_artefact(home: &Path, lib: &GradleLibrary) -> Result<Option<PathBu
     }
 }
 
+/// A library Gradle has not resolved on this machine yet: the one failure the notices may wait
+/// out before the APK's first Gradle run ([`is_cold_gradle_cache`]).
+#[derive(Debug)]
+pub struct NotInGradleCache(String);
+
+impl std::fmt::Display for NotInGradleCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotInGradleCache {}
+
+/// Whether `e` failed only because a library is not in Gradle's cache yet.
+#[must_use]
+pub fn is_cold_gradle_cache(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.is::<NotInGradleCache>())
+}
+
 /// The folders of `coordinate` `version` in Gradle's cache below `home` (one per file hash).
 fn cached_dirs(home: &Path, coordinate: &str, version: &str) -> Result<Vec<PathBuf>> {
     let (group, artifact) = coordinate
@@ -764,13 +783,17 @@ fn cached_dirs(home: &Path, coordinate: &str, version: &str) -> Result<Vec<PathB
         .join(group)
         .join(artifact)
         .join(version);
-    let mut dirs: Vec<PathBuf> = std::fs::read_dir(&dir)
-        .with_context(|| {
-            format!(
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(anyhow::Error::new(NotInGradleCache(format!(
                 "{coordinate} {version} is not in Gradle's cache ({}): build the APK first",
                 dir.display()
-            )
-        })?
+            ))));
+        }
+        Err(e) => return Err(e).with_context(|| format!("read {}", dir.display())),
+    };
+    let mut dirs: Vec<PathBuf> = entries
         .filter_map(Result::ok)
         .map(|e| e.path())
         .filter(|p| p.is_dir())
@@ -792,6 +815,16 @@ pub fn gradle_entry(
 ) -> Result<Entry> {
     let who = format!("{} {}", lib.coordinate, lib.version);
     let (expr, chosen) = notices::checked_licence(&who, Some(lib.licence))?;
+    // A file carried inside the library under the GPL family stops the build, whatever its POM
+    // says (the MPL-2.0 text names those licences as secondary ones, so it alone is let through).
+    for (name, text) in &files {
+        let ids = notices::identify(name, text);
+        let gpl = ids.iter().any(|id| *id == "GPL" || *id == "LGPL");
+        ensure!(
+            !gpl || ids.contains(&"MPL-2.0"),
+            "{who} carries {name}, which is under a GNU licence: nothing copyleft may ship              (AGENTS.md ground rule 11); ask the owner"
+        );
+    }
     let mut notes = vec!["Its licence is the one its POM declares.".to_owned()];
     if !code {
         notes.push("A list of versions for Gradle; it puts no code in the APK.".to_owned());
@@ -807,6 +840,17 @@ pub fn gradle_entry(
         texts.extend(notices::standard_texts(&who, &missing)?);
         notes.extend(notices::standard_text_notes("library", &missing));
     }
+    let copyleft: Vec<String> = chosen
+        .iter()
+        .filter(|t| notices::FILE_COPYLEFT_ACCEPTED.contains(&t.id.as_str()))
+        .map(|t| t.id.clone())
+        .collect();
+    for id in &copyleft {
+        notes.push(format!(
+            "Used unmodified under {id}; its source code is at {}.",
+            library_url(lib)
+        ));
+    }
     Ok(Entry {
         line: format!(
             "{} {expr} | {}",
@@ -815,7 +859,7 @@ pub fn gradle_entry(
         ),
         texts,
         notes,
-        copyleft: Vec::new(),
+        copyleft,
     })
 }
 
@@ -862,6 +906,27 @@ pub fn gradle_entries(home: &Path, packages: &[Package]) -> Result<Vec<Entry>> {
     Ok(entries)
 }
 
+/// The crates [`ANDROID_NATIVES`] names that are not among `packages`: each would be skipped
+/// silently, so the notices refuse to be written while any is.
+#[must_use]
+pub fn natives_missing(packages: &[Package]) -> Vec<String> {
+    let mut names: Vec<&str> = ANDROID_NATIVES
+        .vendored
+        .iter()
+        .map(|v| v.krate)
+        .chain(ANDROID_NATIVES.in_file.iter().map(|n| n.krate))
+        .chain(ANDROID_NATIVES.disclaimers.iter().map(|d| d.krate))
+        .chain(ANDROID_NATIVES.linked_prebuilt.iter().map(|l| l.krate))
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
+        .into_iter()
+        .filter(|n| !packages.iter().any(|p| p.name == *n))
+        .map(str::to_owned)
+        .collect()
+}
+
 /// The APK's notices, with `libcxx_notice` the NDK's [`LIBCXX_NOTICE`] and `gradle_home`
 /// Gradle's user folder ([`gradle_user_home`]), and the packages under file-level copyleft (by
 /// `name version`), for the owner.
@@ -879,7 +944,19 @@ pub fn notices(
     let mut copyleft = Vec::new();
     let crates = notices::entries_of(&packages, &mut copyleft)?;
     let npm = notices::entries_of(&notices::npm_packages_of(root, NPM_ROOTS)?, &mut copyleft)?;
+    let missing = natives_missing(&packages);
+    ensure!(
+        missing.is_empty(),
+        "android::notices::ANDROID_NATIVES names crates no longer in the APK's tree: {}",
+        missing.join(", ")
+    );
     let mut native = notices::vendored_entries_of(&packages, &ANDROID_NATIVES, "arm64")?;
+    let gradle = gradle_entries(gradle_home, &packages)?;
+    for e in &gradle {
+        if !e.copyleft.is_empty() {
+            copyleft.push(format!("{} ({})", e.line, e.copyleft.join(", ")));
+        }
+    }
     native.extend(prebuilt_entries(
         root,
         libcxx_texts(&notices::read_text(libcxx_notice)?)?,
@@ -920,7 +997,7 @@ pub fn notices(
         Section {
             heading: SECTION_GRADLE.to_owned(),
             intro: "The Java and Kotlin libraries the APK's code is built with.".to_owned(),
-            entries: gradle_entries(gradle_home, &packages)?,
+            entries: gradle,
         },
     ];
     let own = notices::own_licence(
@@ -937,6 +1014,23 @@ pub fn notices(
     ))
 }
 
+/// Refuses notices `text` that name the build machine (its user or home folder), by the
+/// install scan's rule (`bundle::paths::scan_bytes`, which allows only `OWN_COPYRIGHT`).
+///
+/// # Errors
+/// A finding, described.
+pub fn refuse_build_paths(text: &str, needles: &crate::bundle::paths::Needles) -> Result<()> {
+    let found =
+        crate::bundle::paths::scan_bytes(Path::new(NOTICES_ENTRY), text.as_bytes(), needles);
+    match found {
+        None => Ok(()),
+        Some(f) => bail!(
+            "the APK's third-party notices name the build machine: {}",
+            crate::bundle::paths::describe(&[f])
+        ),
+    }
+}
+
 /// Writes [`notices`] into `dir` as [`notices::NOTICES_FILE`], prints the packages under
 /// file-level copyleft, and returns it as a carried file at [`NOTICES_ENTRY`].
 ///
@@ -944,6 +1038,7 @@ pub fn notices(
 /// As [`notices`]; a failed write.
 pub fn write(root: &Path, ndk: &Path, dir: &Path) -> Result<super::Carried> {
     let (text, copyleft) = notices(root, &ndk.join(LIBCXX_NOTICE), &gradle_user_home())?;
+    refuse_build_paths(&text, &crate::bundle::paths::Needles::of_this_user()?)?;
     for p in &copyleft {
         println!(
             "xtask android: {}: under file-level copyleft, used unmodified: {p}",

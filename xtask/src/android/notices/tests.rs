@@ -495,6 +495,120 @@ fn android_notices_the_real_apk_tree_passes_and_is_named_whole() {
     let profile = std::env::var("USERPROFILE").unwrap_or_default();
     assert!(profile.is_empty() || !text.contains(&profile));
     assert!(!text.contains(&root.display().to_string()));
+    // The install scan's rule, as `write` applies it.
+    refuse_build_paths(
+        &text,
+        &crate::bundle::paths::Needles::of_this_user().unwrap(),
+    )
+    .unwrap();
     println!("{} bytes; file-level copyleft: {copyleft:?}", text.len());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn android_notices_refuse_a_gnu_file_inside_a_gradle_library_and_list_mpl_as_copyleft() {
+    let lib = GradleLibrary {
+        coordinate: "org.example:thing",
+        version: "1.0",
+        licence: "Apache-2.0",
+    };
+    let gpl = "GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007 (invented copy)";
+    let lgpl = "GNU LESSER GENERAL PUBLIC LICENSE (invented copy)";
+    for (name, text) in [("META-INF/LICENSE", gpl), ("META-INF/x-NOTICE", lgpl)] {
+        let err = gradle_entry(
+            &lib,
+            vec![
+                ("META-INF/LICENSE.txt".into(), APACHE_WORDS.into()),
+                (name.into(), text.into()),
+            ],
+            true,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains(name), "{err:#}");
+    }
+    // The MPL-2.0 text names the GNU licences as secondary ones: let through, and listed.
+    let mpl = GradleLibrary {
+        licence: "MPL-2.0",
+        ..lib
+    };
+    let text = crate::bundle::notices::canonical("MPL-2.0").unwrap();
+    assert!(crate::bundle::notices::identify("LICENSE", text).contains(&"GPL"));
+    let e = gradle_entry(&mpl, vec![("META-INF/LICENSE".into(), text.into())], true).unwrap();
+    assert_eq!(e.copyleft, ["MPL-2.0"]);
+    assert!(
+        e.notes
+            .iter()
+            .any(|n| n.contains("Used unmodified under MPL-2.0"))
+    );
+    let plain = gradle_entry(&lib, vec![("LICENSE".into(), APACHE_WORDS.into())], true).unwrap();
+    assert!(plain.copyleft.is_empty());
+}
+
+#[test]
+fn android_notices_name_every_native_crate_missing_from_the_tree() {
+    let p = |name: &str| Package {
+        name: name.into(),
+        version: "1.0.0".into(),
+        licence: Some("MIT".into()),
+        dir: PathBuf::new(),
+        url: String::new(),
+    };
+    let all: Vec<Package> = [
+        "whisper-rs-sys",
+        "llama-cpp-sys-2",
+        "ring",
+        "libsqlite3-sys",
+    ]
+    .into_iter()
+    .map(p)
+    .collect();
+    assert_eq!(natives_missing(&all), Vec::<String>::new());
+    assert_eq!(
+        natives_missing(&all[..2]),
+        ["libsqlite3-sys".to_owned(), "ring".to_owned()]
+    );
+    assert_eq!(natives_missing(&[]).len(), 4);
+}
+
+#[test]
+fn android_notices_refuse_a_build_machines_path_but_allow_earshots_copyright_line() {
+    let needles =
+        crate::bundle::paths::Needles::new("buildperson", r"C:\Users\Build Person").unwrap();
+    let clean = format!("# Notices\n\n{}\n", crate::bundle::notices::OWN_COPYRIGHT);
+    assert!(refuse_build_paths(&clean, &needles).is_ok());
+    let leaked = format!("{clean}from {}\n", r"C:\Users\Build Person\.cargo\registry");
+    assert!(refuse_build_paths(&leaked, &needles).is_err());
+    assert!(refuse_build_paths("by buildperson\n", &needles).is_err());
+}
+
+#[test]
+fn android_notices_wait_out_only_a_cold_gradle_cache() {
+    let home = tmp("cold");
+    let lib = GradleLibrary {
+        coordinate: "org.example:absent",
+        version: "1.0",
+        licence: "Apache-2.0",
+    };
+    assert!(is_cold_gradle_cache(
+        &cached_artefact(&home, &lib).unwrap_err()
+    ));
+    assert!(is_cold_gradle_cache(
+        &declared_licences(&home, &lib).unwrap_err()
+    ));
+    // Any other failure stops the build.
+    let bad = GradleLibrary {
+        coordinate: "no-colon",
+        ..lib
+    };
+    assert!(!is_cold_gradle_cache(
+        &cached_artefact(&home, &bad).unwrap_err()
+    ));
+    let gpl = GradleLibrary {
+        licence: "GPL-3.0-only",
+        ..lib
+    };
+    assert!(!is_cold_gradle_cache(
+        &gradle_entry(&gpl, Vec::new(), true).unwrap_err()
+    ));
+    let _ = std::fs::remove_dir_all(&home);
 }

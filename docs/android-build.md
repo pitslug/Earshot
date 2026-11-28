@@ -142,6 +142,17 @@ None has run yet; they need T10.5bc's folder setting and T10.5's export.
 2. **No time.** Confirm the chosen folder's provider gives `COLUMN_LAST_MODIFIED` for a new file; a provider that gives none is refused as a vault (no folder clock).
 3. **What a missing document raises.** In a throwaway debug build, on a document of the chosen tree: delete it, delete the same id again, then query the deleted id, catching each exception and logging only `e.javaClass.name` (never the message, which can hold the name). Record the classes here. Whatever they are, the export must still work, because absence comes from the folder's listing.
 
+## Third-party notices (T10.6d)
+
+- **What:** `assets/licences/third-party-notices.txt`, assembled by `cargo xtask android build` (`xtask::android::notices`, with the installer's rules from `bundle::notices`): the crates of `earshot-android`'s Android tree, the Rust standard library, native code (whisper.cpp, llama.cpp, SQLite, ONNX Runtime, the NDK's libc++), the phone UI's npm packages and the Gradle runtime classpath. The APK must hold exactly the bytes this checkout assembles; after the first Gradle run the classpath must be the hand list `GRADLE_LIBRARIES`, each library under the licence its POM declares.
+- **On the phone:** Settings, About, "Third-party notices" reads the file through Android's asset manager (`earshot_device_android::app_asset`, command `third_party_notices`).
+
+### Phone checks for the notices
+
+None has run yet.
+
+1. **The text shows.** Open Settings, About, "Third-party notices". The page must show the notices (its first line starts "# Third-party notices: Earshot"), scroll to the licence texts at the end, and the Android Back must return to Settings. No error banner.
+
 ## Not covered
 
 - The engines are built into the APK and its libraries carried since T10.4f, but nothing on the phone has loaded a model or ONNX Runtime yet (T10.4).

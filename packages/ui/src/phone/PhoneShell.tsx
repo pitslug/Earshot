@@ -82,8 +82,7 @@ export const RECORD_AGAIN = "Record again";
 export const RECORD_POLL_MS = 200;
 
 /** The about line on Settings. */
-export const PHONE_ABOUT =
-  "Earshot for Android, an early version. It shows the meetings stored on this phone; recording comes later.";
+export const PHONE_ABOUT = "Earshot for Android, an early version.";
 
 /** The About part's button and the heading of the page it opens: the third-party notices the APK
  * carries (T10.6d), read from the APK when the page opens. */
@@ -513,14 +512,12 @@ export function PhoneShell({
   const recording = usePhoneRecording(timer);
   const meetingShown = section === "meetings" && open !== null;
   const noticesShown = section === "settings" && noticesOpen;
+  // What the Android Back closes now, if anything: registered only while there is one.
+  const closable = meetingShown ? "meeting" : noticesShown ? "notices" : null;
   useEffect(() => {
-    if (!meetingShown || backButton === undefined) return;
-    return backButton(() => setOpen(null));
-  }, [meetingShown, backButton]);
-  useEffect(() => {
-    if (!noticesShown || backButton === undefined) return;
-    return backButton(() => setNoticesOpen(false));
-  }, [noticesShown, backButton]);
+    if (closable === null || backButton === undefined) return;
+    return backButton(() => (closable === "meeting" ? setOpen(null) : setNoticesOpen(false)));
+  }, [closable, backButton]);
   return (
     <div className={styles.app}>
       <main className={styles.page}>
