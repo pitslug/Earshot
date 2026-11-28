@@ -368,6 +368,31 @@ fn sealed_cases(text: &str, sealed: &str) -> Vec<String> {
         .collect()
 }
 
+/// The body of the Kotlin function whose declaration line starts (after its indentation) with
+/// `signature`: every line up to the `}` at the declaration's own indentation, trimmed, without
+/// blank lines and `//` comments. Fails unless exactly one declaration matches.
+fn kotlin_body(text: &str, signature: &str) -> Vec<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let starts: Vec<usize> = (0..lines.len())
+        .filter(|&i| lines[i].trim_start().starts_with(signature))
+        .collect();
+    assert_eq!(starts.len(), 1, "one declaration of `{signature}`");
+    let first = lines[starts[0]];
+    let indent = &first[..first.len() - first.trim_start().len()];
+    let close = format!("{indent}}}");
+    let mut body = Vec::new();
+    for line in &lines[starts[0] + 1..] {
+        if *line == close {
+            return body;
+        }
+        let t = line.trim();
+        if !t.is_empty() && !t.starts_with("//") {
+            body.push(t.to_owned());
+        }
+    }
+    panic!("no end of `{signature}`");
+}
+
 #[test]
 fn pins_the_service_applies_every_lifecycle_action_and_decides_nothing_itself() {
     let lifecycle = lifecycle();
@@ -377,27 +402,129 @@ fn pins_the_service_applies_every_lifecycle_action_and_decides_nothing_itself() 
         actions,
         ["StartReader", "StopReader", "Report", "SendStop", "Finish"]
     );
-    // Each action is applied by exactly this line of the service's dispatch (a no-op arm would
-    // pass a name check).
-    let applied = [
-        "is CaptureAction.SendStop -> context?.let { sendStop(it, action.session) }",
-        "is CaptureAction.StartReader -> live?.startReader(action.session, action.rate)",
-        "is CaptureAction.StopReader -> live?.stopReader(action.session)",
-        "is CaptureAction.Report -> live?.report(action.session, action.code)",
-        "is CaptureAction.Finish -> live?.finish()",
-    ];
-    for action in &actions {
-        let line = applied
-            .iter()
-            .find(|l| l.starts_with(&format!("is CaptureAction.{action} ->")))
-            .unwrap_or_else(|| panic!("no expected line for {action}"));
-        assert!(
-            service.lines().any(|l| l.trim() == *line),
-            "the service applies {action} as `{line}`"
-        );
-    }
     let commands = sealed_cases(&lifecycle, "CaptureCommand");
     assert_eq!(commands.len(), 7, "{commands:?}");
+    // Every piece of the service's glue, line by line: the order of the steps, the commands each
+    // event becomes, and that each action is applied and nothing else is decided. A rule that
+    // changes belongs in CaptureLifecycle; a change here is a review of the glue.
+    let glue: [(&str, &[&str]); 9] = [
+        (
+            "fun start(context: Context, session: Long, rate: Int) {",
+            &[
+                "val intent = Intent(context, CaptureService::class.java)",
+                ".setAction(ACTION_START)",
+                ".putExtra(EXTRA_SESSION, session)",
+                ".putExtra(EXTRA_RATE, rate)",
+                "context.startForegroundService(intent)",
+                "dispatch(context, live, CaptureCommand.Request(session))",
+            ],
+        ),
+        (
+            "fun stop(context: Context, session: Long) {",
+            &["dispatch(context, live, CaptureCommand.AskStop(session))"],
+        ),
+        (
+            "private fun dispatch(context: Context?, service: CaptureService?, command: CaptureCommand) {",
+            &[
+                "val next = CaptureLifecycle.transition(state, command)",
+                "state = next.state",
+                "for (action in next.actions) {",
+                "when (action) {",
+                "is CaptureAction.SendStop -> context?.let { sendStop(it, action.session) }",
+                "is CaptureAction.StartReader -> service?.startReader(action.session, action.rate)",
+                "is CaptureAction.StopReader -> service?.stopReader(action.session)",
+                "is CaptureAction.Report -> service?.report(action.session, action.code)",
+                "is CaptureAction.Finish -> service?.finish()",
+                "}",
+                "}",
+            ],
+        ),
+        (
+            "private fun sendStop(context: Context, session: Long) {",
+            &[
+                "val intent = Intent(context, CaptureService::class.java)",
+                ".setAction(ACTION_STOP)",
+                ".putExtra(EXTRA_SESSION, session)",
+                "try {",
+                "context.startService(intent)",
+                "} catch (e: Exception) {",
+                "dispatch(context, live, CaptureCommand.StopUndelivered(session))",
+                "}",
+            ],
+        ),
+        (
+            "override fun onCreate() {",
+            &["super.onCreate()", "live = this"],
+        ),
+        (
+            "override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {",
+            &[
+                "lastStartId = startId",
+                "live = this",
+                "val session = intent?.getLongExtra(EXTRA_SESSION, 0L) ?: 0L",
+                "val foreground = enterForeground()",
+                "val command = when (intent?.action) {",
+                "ACTION_START -> CaptureCommand.Start(session, intent?.getIntExtra(EXTRA_RATE, 0) ?: 0, foreground)",
+                "ACTION_STOP -> CaptureCommand.Stop(session)",
+                "else -> CaptureCommand.Stop(0L)",
+                "}",
+                "dispatch(this, this, command)",
+                "return START_NOT_STICKY",
+            ],
+        ),
+        (
+            "override fun onDestroy() {",
+            &[
+                "dispatch(this, this, CaptureCommand.Destroyed)",
+                "if (live === this) live = null",
+                "super.onDestroy()",
+            ],
+        ),
+        (
+            "private fun finish() {",
+            &["if (stopSelfResult(lastStartId)) stopForeground(STOP_FOREGROUND_REMOVE)"],
+        ),
+        (
+            "private fun readerEnded(session: Long) {",
+            &[
+                "Handler(Looper.getMainLooper()).post { dispatch(this, this, CaptureCommand.ReaderEnded(session)) }",
+            ],
+        ),
+    ];
+    for (signature, expected) in glue {
+        assert_eq!(
+            kotlin_body(&service, signature),
+            expected,
+            "the body of `{signature}`"
+        );
+    }
+    // The start id begins at 0 (stopSelfResult with it ends nothing queued).
+    assert_eq!(
+        service
+            .lines()
+            .filter(|l| l.trim().starts_with("private var lastStartId"))
+            .map(str::trim)
+            .collect::<Vec<_>>(),
+        ["private var lastStartId = 0"]
+    );
+    // `dispatch(` is called only at the pinned sites above (plus its declaration).
+    let mut calls: Vec<&str> = service
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.contains("dispatch("))
+        .collect();
+    calls.sort_unstable();
+    let mut expected_calls = vec![
+        "dispatch(context, live, CaptureCommand.Request(session))",
+        "dispatch(context, live, CaptureCommand.AskStop(session))",
+        "private fun dispatch(context: Context?, service: CaptureService?, command: CaptureCommand) {",
+        "dispatch(context, live, CaptureCommand.StopUndelivered(session))",
+        "dispatch(this, this, command)",
+        "dispatch(this, this, CaptureCommand.Destroyed)",
+        "Handler(Looper.getMainLooper()).post { dispatch(this, this, CaptureCommand.ReaderEnded(session)) }",
+    ];
+    expected_calls.sort_unstable();
+    assert_eq!(calls, expected_calls);
     // The rules are the lifecycle's: no session rule names a reader or a cancel in the service.
     for gone in [
         "cancelledSession",
@@ -409,4 +536,29 @@ fn pins_the_service_applies_every_lifecycle_action_and_decides_nothing_itself() 
     }
     // The lifecycle file holds no Android type.
     assert!(!lifecycle.contains("import android"), "pure Kotlin");
+}
+
+#[test]
+fn pins_a_session_is_started_at_most_once_and_a_running_one_can_always_be_stopped() {
+    // Until a JVM test can drive CaptureLifecycle (no test framework yet: the owner's licence
+    // question), these rules are pinned as text. The plugin refuses any start while a session is
+    // requested, the same session included.
+    let start = kotlin_body(&plugin(), "fun startRecording(invoke: Invoke) {");
+    let busy = start
+        .iter()
+        .position(|l| l == "if (CaptureService.requestedSession != 0L) {")
+        .expect("the busy check");
+    assert_eq!(
+        start[busy + 1],
+        "invoke.reject(\"another recording is still running\", BUSY)"
+    );
+    // A stop names the requested or the recording session, so a running reader can always be
+    // stopped.
+    let lifecycle = lifecycle();
+    assert!(lifecycle.lines().any(
+        |l| l.trim() == "if (session > 0L && (session == requested || session == recording)) {"
+    ));
+    // A start that did not end up recording leaves nothing requested.
+    assert!(lifecycle.lines().any(|l| l.trim()
+        == "if (session > 0L && recording != session && requested == session) requested = 0L"));
 }

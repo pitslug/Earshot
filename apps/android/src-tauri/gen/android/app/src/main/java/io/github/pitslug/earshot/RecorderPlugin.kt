@@ -91,8 +91,9 @@ class RecorderPlugin(private val activity: Activity) : Plugin(activity) {
       invoke.reject("microphone permission not granted", PERMISSION_DENIED)
       return
     }
-    val running = CaptureService.requestedSession
-    if (running != 0L && running != args.session) {
+    // Any start while a session is requested is refused, the same session included: a session
+    // id is started at most once, so no second reader can run that no stop names.
+    if (CaptureService.requestedSession != 0L) {
       invoke.reject("another recording is still running", BUSY)
       return
     }

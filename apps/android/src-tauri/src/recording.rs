@@ -144,11 +144,20 @@ impl From<Refusal> for StartError {
     }
 }
 
+/// Readings of the clock the stop wait judges time by (a seam: tests pass a hand clock).
+type StopClock = Arc<dyn Fn() -> Instant + Send + Sync>;
+
 /// Stops sent and not yet answered.
-#[derive(Debug, Default)]
 struct Stops {
     state: Mutex<StopsState>,
     changed: Condvar,
+    clock: StopClock,
+}
+
+impl Default for Stops {
+    fn default() -> Self {
+        Self::with_clock(Arc::new(Instant::now))
+    }
 }
 
 #[derive(Debug, Default)]
@@ -177,6 +186,14 @@ impl Drop for Answer {
 }
 
 impl Stops {
+    fn with_clock(clock: StopClock) -> Self {
+        Self {
+            state: Mutex::new(StopsState::default()),
+            changed: Condvar::new(),
+            clock,
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, StopsState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -186,7 +203,7 @@ impl Stops {
         let mut s = self.lock();
         let id = s.next;
         s.next += 1;
-        s.pending.insert(id, Instant::now());
+        s.pending.insert(id, (self.clock)());
         Answer {
             stops: Arc::clone(self),
             id,
@@ -203,7 +220,7 @@ impl Stops {
     /// ends, is given up ([`Recorder::stops_given_up`]), so a stop that never answers delays
     /// one start at most.
     fn wait(&self, bound: Duration) -> bool {
-        let entered = Instant::now();
+        let entered = (self.clock)();
         let deadline = entered + bound;
         let mut s = self.lock();
         #[cfg(test)]
@@ -220,7 +237,7 @@ impl Stops {
             if s.pending.is_empty() {
                 return aged == 0;
             }
-            let left = deadline.saturating_duration_since(Instant::now());
+            let left = deadline.saturating_duration_since((self.clock)());
             if left.is_zero() {
                 // The timed give-up: whatever is still pending when the wait ends.
                 s.given_up += s.pending.len();

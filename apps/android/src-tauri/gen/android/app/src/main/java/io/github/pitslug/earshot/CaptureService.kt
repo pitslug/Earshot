@@ -99,7 +99,7 @@ class CaptureService : Service() {
         .putExtra(EXTRA_SESSION, session)
         .putExtra(EXTRA_RATE, rate)
       context.startForegroundService(intent)
-      dispatch(context, CaptureCommand.Request(session))
+      dispatch(context, live, CaptureCommand.Request(session))
     }
 
     /**
@@ -107,20 +107,24 @@ class CaptureService : Service() {
      * changes nothing. The stop goes to the service in order behind its start.
      */
     fun stop(context: Context, session: Long) {
-      dispatch(context, CaptureCommand.AskStop(session))
+      dispatch(context, live, CaptureCommand.AskStop(session))
     }
 
-    /** Applies [CaptureLifecycle.transition] for `command`. Main thread only. */
-    private fun dispatch(context: Context?, command: CaptureCommand) {
+    /**
+     * Applies [CaptureLifecycle.transition] for `command`, its service actions on `service`: the
+     * instance that dispatched, or for a command from the plugin the running instance, if any.
+     * Main thread only.
+     */
+    private fun dispatch(context: Context?, service: CaptureService?, command: CaptureCommand) {
       val next = CaptureLifecycle.transition(state, command)
       state = next.state
       for (action in next.actions) {
         when (action) {
           is CaptureAction.SendStop -> context?.let { sendStop(it, action.session) }
-          is CaptureAction.StartReader -> live?.startReader(action.session, action.rate)
-          is CaptureAction.StopReader -> live?.stopReader(action.session)
-          is CaptureAction.Report -> live?.report(action.session, action.code)
-          is CaptureAction.Finish -> live?.finish()
+          is CaptureAction.StartReader -> service?.startReader(action.session, action.rate)
+          is CaptureAction.StopReader -> service?.stopReader(action.session)
+          is CaptureAction.Report -> service?.report(action.session, action.code)
+          is CaptureAction.Finish -> service?.finish()
         }
       }
     }
@@ -131,11 +135,12 @@ class CaptureService : Service() {
         .putExtra(EXTRA_SESSION, session)
       try {
         context.startService(intent)
-      } catch (e: IllegalStateException) {
-        // The app is in the background and the service is not a foreground service yet, so its
-        // start is still on its way. Never stopService here: a service stopped before it calls
-        // startForeground can end the app. The lifecycle cancels the session instead.
-        dispatch(context, CaptureCommand.StopUndelivered(session))
+      } catch (e: Exception) {
+        // Typically the app is in the background and the service is not a foreground service
+        // yet, so its start is still on its way; any refusal is treated the same. Never
+        // stopService here: a service stopped before it calls startForeground can end the app.
+        // The lifecycle cancels the session instead.
+        dispatch(context, live, CaptureCommand.StopUndelivered(session))
       }
     }
   }
@@ -173,12 +178,12 @@ class CaptureService : Service() {
       ACTION_STOP -> CaptureCommand.Stop(session)
       else -> CaptureCommand.Stop(0L)
     }
-    dispatch(this, command)
+    dispatch(this, this, command)
     return START_NOT_STICKY
   }
 
   override fun onDestroy() {
-    dispatch(this, CaptureCommand.Destroyed)
+    dispatch(this, this, CaptureCommand.Destroyed)
     if (live === this) live = null
     super.onDestroy()
   }
@@ -262,7 +267,7 @@ class CaptureService : Service() {
 
   /** After the reader of `session` failed on its own (it reported why): tell the lifecycle. */
   private fun readerEnded(session: Long) {
-    Handler(Looper.getMainLooper()).post { dispatch(this, CaptureCommand.ReaderEnded(session)) }
+    Handler(Looper.getMainLooper()).post { dispatch(this, this, CaptureCommand.ReaderEnded(session)) }
   }
   /** Reads the microphone until [running] is cleared or something fails. */
   private inner class Reader(val session: Long, private val rate: Int) : Thread("earshot-capture") {

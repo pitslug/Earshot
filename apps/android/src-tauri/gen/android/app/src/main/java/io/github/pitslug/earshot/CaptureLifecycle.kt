@@ -7,8 +7,10 @@ package io.github.pitslug.earshot
  * [CaptureAction]s, and only applies those actions. A JVM test can drive [transition] directly.
  *
  * The rules:
+ * - a session id is started at most once (Rust never reuses one, and the plugin refuses any
+ *   start while a session is requested, the same session included);
  * - one session records at a time; every start and stop names its session;
- * - a stop for another session changes nothing;
+ * - a stop for a session that is neither requested nor recording changes nothing;
  * - a start for the session already recording changes nothing, even if the foreground was
  *   refused this time (it is already a foreground service);
  * - a start refused the foreground, or arriving while another session records, is reported
@@ -36,9 +38,10 @@ object CaptureLifecycle {
     when (command) {
       is CaptureCommand.Request -> requested = command.session
       is CaptureCommand.AskStop -> {
-        if (command.session > 0L && command.session == requested) {
-          requested = 0L
-          actions.add(CaptureAction.SendStop(command.session))
+        val session = command.session
+        if (session > 0L && (session == requested || session == recording)) {
+          if (requested == session) requested = 0L
+          actions.add(CaptureAction.SendStop(session))
         }
       }
       is CaptureCommand.StopUndelivered -> {
@@ -66,6 +69,9 @@ object CaptureLifecycle {
           }
           else -> actions.add(CaptureAction.Report(session, FAIL_BUSY))
         }
+        // A start that did not end up recording leaves nothing requested, or the plugin would
+        // refuse every later start as busy.
+        if (session > 0L && recording != session && requested == session) requested = 0L
         finish = true
       }
       is CaptureCommand.Stop -> {

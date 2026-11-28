@@ -1,7 +1,7 @@
 //! The recording steps against a fake plugin: their order, the sessions they name, and the wait
 //! for earlier stops.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
@@ -365,19 +365,44 @@ fn recording_a_confirmed_start_arms_the_first_audio_deadline() {
 
 #[test]
 fn recording_a_stop_sent_during_the_wait_is_given_up_when_the_wait_ends() {
-    // The timed branch: a stop pending at the start of the wait (younger than the bound) keeps
-    // it waiting; a second stop sent meanwhile is still pending when the bound ends. Both are
-    // given up then. The bound is long enough that the first stop is young at the wait's start.
-    let stops = Arc::new(Stops::default());
+    // The timed branch, on a hand clock (no real sleep): a stop pending at the start of the wait
+    // keeps it waiting; a second stop is sent meanwhile; when the clock reaches the bound both
+    // are still pending and are given up together.
+    let base = std::time::Instant::now();
+    let offset = Arc::new(AtomicU64::new(0));
+    let theirs = Arc::clone(&offset);
+    let stops = Arc::new(Stops::with_clock(Arc::new(move || {
+        base + Duration::from_nanos(theirs.load(Ordering::SeqCst))
+    })));
     let (tx, rx) = mpsc::channel();
     stops.lock().watch = Some(tx);
+    let bound = Duration::from_secs(5);
     let first = stops.sent();
     let waiter = {
         let stops = Arc::clone(&stops);
-        std::thread::spawn(move || stops.wait(Duration::from_secs(2)))
+        std::thread::spawn(move || stops.wait(bound))
     };
     assert_eq!(rx.recv_timeout(GUARD), Ok("waiting"));
     let second = stops.sent();
+    // Just short of the bound: the waiter re-checks and keeps waiting.
+    offset.store(
+        (bound - Duration::from_millis(1)).as_nanos() as u64,
+        Ordering::SeqCst,
+    );
+    stops.changed.notify_all();
+    assert_eq!(
+        stops.lock().given_up,
+        0,
+        "nothing given up before the bound"
+    );
+    // At the bound the waiter gives up both.
+    offset.store(bound.as_nanos() as u64, Ordering::SeqCst);
+    let guard = std::time::Instant::now() + GUARD;
+    while !waiter.is_finished() {
+        assert!(std::time::Instant::now() < guard, "the wait never ended");
+        stops.changed.notify_all();
+        std::thread::yield_now();
+    }
     assert!(!waiter.join().unwrap(), "the wait ended with stops pending");
     let s = stops.lock();
     assert_eq!(s.given_up, 2, "both given up at the end of the wait");
@@ -385,7 +410,6 @@ fn recording_a_stop_sent_during_the_wait_is_given_up_when_the_wait_ends() {
     drop(s);
     drop((first, second));
 }
-
 #[test]
 fn recording_a_late_answer_for_a_given_up_stop_leaves_a_newer_stop_pending() {
     let stops = Arc::new(Stops::default());
