@@ -60,8 +60,11 @@ pub const ORT_CPU_DYLIB_ARM64_SHA256: &str =
 /// ONNX Runtime for Android, as pinned in `models/manifest.toml` (manifest id
 /// `onnxruntime-android`, set `android`, T10.4f): the arm64-v8a library of Microsoft's
 /// `onnxruntime-android` AAR from Maven Central, relative to the models directory, where `cargo
-/// xtask android build` reads it to place it in the APK. On the phone it is loaded only from the
-/// app's native library folder ([`android_library`]).
+/// xtask android build` reads it to place it in the APK. The APK is packed with legacy JNI
+/// packaging (`useLegacyPackaging`, `extractNativeLibs="true"`, both checked by the build), so
+/// Android extracts it into the app's native library folder at install, where a caller finds it
+/// with [`android_library`]. On Android [`init`] checks its file name and digest; which folder it
+/// is read from is the caller's.
 pub const ORT_ANDROID_LIB: &str = "onnxruntime/android-1.31.0/jni/arm64-v8a/libonnxruntime.so";
 /// The file name of [`ORT_ANDROID_LIB`] in the APK and in the app's native library folder.
 pub const ORT_ANDROID_LIB_NAME: &str = "libonnxruntime.so";
@@ -71,14 +74,15 @@ pub const ORT_ANDROID_LIB_SHA256: &str =
     "8005a741e57117b4d7b476417706c0e9af13cf1b89db47e60f0cbc56e1af91e0";
 
 /// The APK's ONNX Runtime in the app's native library folder `native_lib_dir`
-/// (`ApplicationInfo.nativeLibraryDir`), to pass to [`init`] with [`ORT_ANDROID_LIB_SHA256`].
+/// (`ApplicationInfo.nativeLibraryDir`, where Android extracts it at install because the APK
+/// uses legacy JNI packaging), to pass to [`init`] with [`ORT_ANDROID_LIB_SHA256`].
 pub fn android_library(native_lib_dir: &Path) -> PathBuf {
     native_lib_dir.join(ORT_ANDROID_LIB_NAME)
 }
 
-/// Why [`init`] refuses `library` with `expected_sha256` on Android (`android`): anything but the
-/// APK's own [`ORT_ANDROID_LIB_NAME`] with [`ORT_ANDROID_LIB_SHA256`]. Off Android it refuses
-/// nothing.
+/// Why [`init`] refuses `library` with `expected_sha256` on Android (`android`): a file not named
+/// [`ORT_ANDROID_LIB_NAME`], or a digest other than [`ORT_ANDROID_LIB_SHA256`]. It reads only the
+/// file name, not the folder. Off Android it refuses nothing.
 fn refused_on_android(android: bool, library: &Path, expected_sha256: &str) -> Option<OnnxError> {
     if !android {
         return None;
@@ -88,7 +92,8 @@ fn refused_on_android(android: bool, library: &Path, expected_sha256: &str) -> O
         return None;
     }
     Some(OnnxError::Library(format!(
-        "{} with SHA-256 {expected_sha256}: on Android only the app's own {ORT_ANDROID_LIB_NAME}          with SHA-256 {ORT_ANDROID_LIB_SHA256} is loaded",
+        "{} with SHA-256 {expected_sha256}: on Android only the app's own {ORT_ANDROID_LIB_NAME} \
+         with SHA-256 {ORT_ANDROID_LIB_SHA256} is loaded",
         library.display()
     )))
 }
@@ -618,8 +623,8 @@ fn refused_before_load(bound: Option<&Path>, canonical: &Path) -> Option<OnnxErr
 /// # Errors
 /// [`OnnxError::Library`] if the file is missing (with the fetch instruction), does not match
 /// the pin, cannot be loaded, is older than ONNX Runtime 1.31, or a different library was
-/// loaded already; on Android also for anything but [`android_library`] with
-/// [`ORT_ANDROID_LIB_SHA256`]. A failure is not kept: another library can be tried after it.
+/// loaded already; on Android also for a file not named [`ORT_ANDROID_LIB_NAME`] or a digest
+/// other than [`ORT_ANDROID_LIB_SHA256`] (the folder is not checked). A failure is not kept: another library can be tried after it.
 pub fn init(library: &Path, expected_sha256: &str) -> Result<&'static Environment, OnnxError> {
     if let Some(refused) = refused_on_android(cfg!(target_os = "android"), library, expected_sha256)
     {
@@ -1099,7 +1104,11 @@ mod tests {
         // Any other digest, the Windows builds' included, is refused before anything is read.
         for other in [ORT_CPU_DYLIB_X64_SHA256, ORT_CPU_DYLIB_ARM64_SHA256] {
             let err = refused_on_android(true, &lib, other).expect("refused");
-            assert!(matches!(err, OnnxError::Library(_)), "{err:?}");
+            let OnnxError::Library(message) = err else {
+                panic!("{err:?}")
+            };
+            // One sentence: no run of spaces from a lost string continuation.
+            assert!(!message.contains("  "), "{message}");
         }
         // The pin is compared without regard to case, as `init` compares digests.
         assert_eq!(

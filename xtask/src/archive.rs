@@ -469,6 +469,14 @@ fn copy_entry<R: Read + Seek>(r: &mut R, z: &ZipEntry, out: &mut impl Write) -> 
     Ok(())
 }
 
+/// The names of every entry of the zip archive `r` (an APK, say), in central-directory order.
+///
+/// # Errors
+/// An unreadable or malformed central directory.
+pub fn zip_entry_names<R: Read + Seek>(mut r: R) -> Result<Vec<String>> {
+    Ok(zip_directory(&mut r)?.into_iter().map(|z| z.name).collect())
+}
+
 /// The bytes of the one entry named exactly `name` in the zip archive `r` (an APK, say),
 /// checked as extraction checks them.
 ///

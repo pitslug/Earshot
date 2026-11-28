@@ -37,9 +37,11 @@
 # which the ARM64 app offers as downloads on its Models page (never x64, never ci or desktop).
 # stream-eval = streaming transcription models for the live-preview evaluation (T12.23), under
 # licences agreed for evaluation only; never shipped, never in any other set.
-# android = what the Android APK carries from here (T10.4f): ONNX Runtime's arm64-v8a library
-# from Microsoft's onnxruntime-android AAR on Maven Central, placed in the APK by `cargo xtask
-# android build`; never ci or desktop, never in any other set.
+# android = what the Android APK carries from here (T10.4f), placed in it by `cargo xtask android
+# build`: ONNX Runtime's arm64-v8a library from Microsoft's onnxruntime-android AAR on Maven
+# Central (that artefact in no other set, so ci and desktop never fetch it), and ONNX Runtime
+# 1.31.0's LICENSE and ThirdPartyNotices.txt, pinned members of onnxruntime-win-x64 (the AAR
+# holds neither).
 #
 # Checksum provenance (`publisher_checksum`):
 # - whisper.cpp: sha256 equals the Hugging Face LFS oid of the file at the pinned commit.
@@ -56,6 +58,13 @@ hosts = [
     "github.com",
     "raw.githubusercontent.com",
     "developer.download.nvidia.com",
+]
+
+# Hosts of build-time artefacts only (T10.4f): `cargo xtask fetch-models` fetches from them,
+# but their artefacts belong only to build-only sets (`android`), the app's download allowlist
+# never holds them and the app's catalogue leaves their artefacts out. Maven Central is the
+# source of ONNX Runtime's Android library, approved by the owner (2026-11-29) as a build input.
+build_hosts = [
     "repo1.maven.org",
 ]
 
@@ -212,7 +221,7 @@ attribution = "CAM++ speaker verification model (3D-Speaker, Alibaba DAMO Academ
 
 [[artefact]]
 id = "onnxruntime-win-x64"
-sets = ["ci", "desktop", "helpers-x64"]
+sets = ["ci", "desktop", "helpers-x64", "android"]
 location = "cache"
 url = "https://github.com/microsoft/onnxruntime/releases/download/v1.31.0/onnxruntime-win-x64-1.31.0.zip"
 path = "archives/onnxruntime-win-x64-1.31.0.zip"

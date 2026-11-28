@@ -15,6 +15,10 @@ use serde::Deserialize;
 use crate::archive;
 use crate::download::{self, Expected, Outcome};
 
+/// The sets an artefact on a [`Manifest::build_hosts`] host may belong to: build inputs the app
+/// itself never downloads (earshot-runtime `catalogue::BUILD_ONLY_SETS`, kept equal by a test).
+pub const BUILD_ONLY_SETS: &[&str] = &["android"];
+
 /// A parsed manifest.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -27,6 +31,13 @@ pub struct Manifest {
     /// `*.<domain>` for any host below `<domain>`.
     #[serde(default)]
     pub redirect_hosts: Vec<String>,
+    /// Hosts of build-time artefacts only (T10.4f: Maven Central for ONNX Runtime's Android
+    /// library): `fetch-models` may fetch from them, but an artefact there belongs only to
+    /// [`BUILD_ONLY_SETS`], and the app's download allowlist (earshot-runtime
+    /// `download::manifest_allowlist`, `hosts` and `redirect_hosts` only) never holds them;
+    /// earshot-runtime's `Catalogue` leaves their artefacts out. A rule change edits both parsers.
+    #[serde(default)]
+    pub build_hosts: Vec<String>,
     /// The artefacts.
     #[serde(default, rename = "artefact")]
     pub artefacts: Vec<Artefact>,
@@ -311,6 +322,14 @@ impl Manifest {
                 bail!("`hosts` entry `{h}` must be a lower-case host name");
             }
         }
+        for h in &self.build_hosts {
+            if !is_host_name(h) {
+                bail!("`build_hosts` entry `{h}` must be a lower-case host name");
+            }
+            if self.hosts.contains(h) {
+                bail!("`{h}` is in both `hosts` and `build_hosts`");
+            }
+        }
         for h in &self.redirect_hosts {
             if !is_host_name(h.strip_prefix("*.").unwrap_or(h)) {
                 bail!(
@@ -335,7 +354,19 @@ impl Manifest {
                 }
             }
             let host = https_host(&a.url).with_context(ctx)?;
-            if !self.hosts.iter().any(|h| h == host) {
+            if self.build_hosts.iter().any(|h| h == host) {
+                if let Some(s) = a
+                    .sets
+                    .iter()
+                    .find(|s| !BUILD_ONLY_SETS.contains(&s.as_str()))
+                {
+                    bail!(
+                        "{}: host `{host}` is a build host, but set `{s}` is not build-only ({})",
+                        ctx(),
+                        BUILD_ONLY_SETS.join(", ")
+                    );
+                }
+            } else if !self.hosts.iter().any(|h| h == host) {
                 bail!("{}: host `{host}` is not listed in `hosts`", ctx());
             }
             if !is_sha256(&a.sha256) {
@@ -565,7 +596,13 @@ impl Manifest {
 
     /// The download policy of this manifest (see [`download::Policy`]).
     pub fn policy(&self) -> download::Policy {
-        download::Policy::new(&self.hosts, &self.redirect_hosts)
+        let hosts: Vec<String> = self
+            .hosts
+            .iter()
+            .chain(&self.build_hosts)
+            .cloned()
+            .collect();
+        download::Policy::new(&hosts, &self.redirect_hosts)
     }
 
     /// Artefacts in any of `sets` (`all` selects everything), in manifest order.
@@ -917,6 +954,37 @@ detects_language = false
         assert_eq!(ids(&["all"]), ["x", "y"]);
         assert!(m.select(&["c".to_string()]).is_err());
         assert!(m.select(&[]).is_err());
+    }
+
+    #[test]
+    fn build_hosts_serve_only_build_only_sets_and_widen_only_xtasks_policy() {
+        // T10.4f: an artefact on a build host belongs only to BUILD_ONLY_SETS.
+        let text = |sets: &str, build: &str| {
+            format!(
+                "sets = [\"a\", \"android\"]\nhosts = [\"example.org\"]\nbuild_hosts = [{build}]\n\n[[artefact]]\n{}\n",
+                good()
+                    .replace("https://example.org/", "https://build.example.net/")
+                    .replace("sets = [\"a\"]", sets)
+            )
+        };
+        let m = Manifest::parse(&text("sets = [\"android\"]", "\"build.example.net\"")).unwrap();
+        assert_eq!(m.build_hosts, ["build.example.net"]);
+        // xtask may fetch from it.
+        let policy = m.policy();
+        assert!(policy.check("https://build.example.net/x", 0).is_ok());
+        // In a set the app downloads from: refused.
+        let e = Manifest::parse(&text(
+            "sets = [\"android\", \"a\"]",
+            "\"build.example.net\"",
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("not build-only"), "{e}");
+        // A host in both lists, a bad name, or an artefact host in neither list: refused.
+        assert!(Manifest::parse(&text("sets = [\"android\"]", "\"example.org\"")).is_err());
+        assert!(Manifest::parse(&text("sets = [\"android\"]", "\"BUILD.example.net\"")).is_err());
+        assert!(Manifest::parse(&text("sets = [\"android\"]", "")).is_err());
+        assert_eq!(BUILD_ONLY_SETS, ["android"]);
     }
 
     #[test]

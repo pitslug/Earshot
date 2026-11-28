@@ -80,6 +80,20 @@ pub const HELPERS_SET: &str = if cfg!(target_arch = "aarch64") {
 /// The manifest set of Earshot's own NPU conversions of Parakeet TDT models (T8.4g): one zip
 /// each, extracted into `parakeet-qnn/<model>` (`backends::ParakeetModel::qnn_dir`).
 pub const NPU_SET: &str = "qnn-models";
+/// The sets an artefact on a manifest `build_hosts` host may belong to (T10.4f): build inputs
+/// the app never downloads, so [`Catalogue`] leaves their artefacts out and the download
+/// allowlist never holds their hosts. Equal to xtask's `manifest::BUILD_ONLY_SETS` (a rule
+/// change edits both parsers).
+pub const BUILD_ONLY_SETS: &[&str] = &["android"];
+
+/// The host of an `https://` URL (`None` for anything else).
+fn url_host(url: &str) -> Option<&str> {
+    let host = url
+        .strip_prefix("https://")?
+        .split(['/', '?', '#'])
+        .next()?;
+    (!host.is_empty()).then_some(host)
+}
 
 /// The folder under the models directory that holds the NPU conversions
 /// (`backends::ParakeetModel::qnn_dir` is `<NPU_DIR>/<model>`).
@@ -208,6 +222,8 @@ struct RawManifest {
     #[serde(default)]
     #[allow(dead_code)]
     redirect_hosts: Vec<String>,
+    #[serde(default)]
+    build_hosts: Vec<String>,
     #[serde(default, rename = "artefact")]
     artefacts: Vec<RawArtefact>,
     #[serde(default, rename = "model")]
@@ -622,6 +638,20 @@ impl Catalogue {
                     "artefact `{}` sha256 is not lower-case hex",
                     a.id
                 )));
+            }
+            if url_host(&a.url).is_some_and(|h| raw.build_hosts.iter().any(|b| b == h)) {
+                // A build input (T10.4f): never the app's to download or list.
+                if let Some(set) = a
+                    .sets
+                    .iter()
+                    .find(|s| !BUILD_ONLY_SETS.contains(&s.as_str()))
+                {
+                    return Err(manifest_err(format!(
+                        "artefact `{}` is on a build host but in set `{set}`",
+                        a.id
+                    )));
+                }
+                continue;
             }
             check_path(&a.path)?;
             check_path(&format!("{}.part", a.path))?;

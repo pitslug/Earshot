@@ -879,3 +879,53 @@ fn pins_r8_keeps_the_device_readings_native_and_called_methods() {
         ]
     );
 }
+
+/// Every statement of a Gradle Kotlin script with the blocks it sits in (`android`,
+/// `packaging`, ...), one statement or block opening per line as the committed scripts are
+/// written; comments and blank lines are skipped.
+fn gradle_statements(text: &str) -> Vec<(Vec<String>, String)> {
+    let mut path: Vec<String> = Vec::new();
+    let mut out = Vec::new();
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with("//") {
+            continue;
+        }
+        if line.starts_with('}') {
+            // `}` or `}.files.toTypedArray()`: the block closes either way.
+            path.pop().expect("a `}` closes an open block");
+        } else if let Some(name) = line.strip_suffix('{') {
+            path.push(name.trim().to_owned());
+        } else {
+            out.push((path.clone(), line.to_owned()));
+        }
+    }
+    assert!(path.is_empty(), "unclosed blocks {path:?}");
+    out
+}
+
+#[test]
+fn pins_gradle_extracts_native_libraries_at_install() {
+    // T10.4f: ONNX Runtime must be a file in the app's native library folder, which Android
+    // writes only with legacy JNI packaging; `cargo xtask android build` checks the merged
+    // manifest's `extractNativeLibs="true"` too.
+    let statements = gradle_statements(&read("gen/android/app/build.gradle.kts"));
+    let legacy: Vec<&(Vec<String>, String)> = statements
+        .iter()
+        .filter(|(_, s)| s.contains("useLegacyPackaging"))
+        .collect();
+    assert_eq!(
+        legacy,
+        [&(
+            ["android", "packaging", "jniLibs"]
+                .map(String::from)
+                .to_vec(),
+            "useLegacyPackaging = true".to_owned()
+        )]
+    );
+    // Nothing turns extraction off another way.
+    assert!(
+        !statements
+            .iter()
+            .any(|(_, s)| s.contains("extractNativeLibs"))
+    );
+}

@@ -169,19 +169,25 @@ mod tests {
                 "android"
             ]
         );
-        // What the APK carries from here (T10.4f): ONNX Runtime's Android build only, in no other
-        // set, so ci and desktop never fetch it.
+        // What the APK carries from here (T10.4f): ONNX Runtime's Android build, in no other set
+        // so ci and desktop never fetch it, and the Windows zip whose members are the release's
+        // licence and notices.
         assert_eq!(
             ids(&m, "android"),
-            BTreeSet::from(["onnxruntime-android".to_owned()])
+            BTreeSet::from([
+                "onnxruntime-android".to_owned(),
+                "onnxruntime-win-x64".to_owned()
+            ])
         );
-        for a in m
+        let aar = m
             .artefacts
             .iter()
-            .filter(|a| a.sets.iter().any(|s| s == "android"))
-        {
-            assert_eq!(a.sets, ["android"], "{}", a.id);
-        }
+            .find(|a| a.id == "onnxruntime-android")
+            .unwrap();
+        assert_eq!(aar.sets, ["android"]);
+        // Its host is a build host: never in `hosts`, so never in the app's download allowlist.
+        assert_eq!(m.build_hosts, ["repo1.maven.org"]);
+        assert!(!m.hosts.iter().any(|h| h == "repo1.maven.org"));
         // The streaming models of T12.23 are evaluation only (the owner agreed NVIDIA's Open
         // Model License for evaluation, 2026-11-12): they join no other set.
         assert!(!ids(&m, "stream-eval").is_empty());
@@ -577,12 +583,16 @@ mod tests {
             "https://repo1.maven.org/maven2/com/microsoft/onnxruntime/onnxruntime-android/1.31.0/onnxruntime-android-1.31.0.aar"
         );
         assert_eq!(a.licence, "MIT");
+        let sha1 = a
+            .publisher_checksum
+            .as_deref()
+            .and_then(|c| c.strip_prefix("maven-central-sha1:"))
+            .unwrap_or_else(|| panic!("{:?}", a.publisher_checksum));
+        assert_eq!(sha1.len(), 40, "{sha1}");
         assert!(
-            a.publisher_checksum
-                .as_deref()
-                .is_some_and(|c| c.starts_with("maven-central-sha1:")),
-            "{:?}",
-            a.publisher_checksum
+            sha1.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "{sha1}"
         );
         let x = a.extract.as_ref().expect("extracted");
         assert_eq!(x.format, "zip");

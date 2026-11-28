@@ -57,6 +57,15 @@ android {
     buildFeatures {
         buildConfig = true
     }
+    // T10.4f: Android extracts the native libraries into the app's native library folder at
+    // install, so ONNX Runtime is a file there that earshot-onnx hashes before loading. Pinned by
+    // earshot-android's android_pins; `cargo xtask android build` checks the merged manifest says
+    // extractNativeLibs="true".
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
+    }
 }
 
 kotlin {
