@@ -1,12 +1,13 @@
-//! Pins between the Rust side of recording (T10.3) and of the vault (T10.5bb, in `saf`) and the
-//! files Android reads: the Kotlin service, plugin and documents object, the R8 rules, the
-//! manifest and the window's capabilities. A name that drifts on one side would fail only on the
+//! Pins between the Rust side of recording (T10.3), of the vault (T10.5bb, in `saf`) and of the
+//! vault folder (T10.5bc, in `vault`) and the files Android reads: the Kotlin service, plugins
+//! and documents object, the R8 rules, the manifest and the window's capabilities. A name that drifts on one side would fail only on the
 //! phone (an unlinked native method, a rejected start), so each is parsed and compared here.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 mod saf;
+mod vault;
 
 use earshot_capture_android::{
     FAIL_BUSY, FAIL_FOREGROUND, FAIL_READ, FAIL_RECORDER, FAIL_SERVICE_ENDED, NO_TIMESTAMP,
@@ -312,8 +313,8 @@ fn pins_manifest_permissions_and_the_microphone_service() {
     assert_eq!(s["android:foregroundServiceType"], "microphone");
 }
 
-/// Whether a capability file names any permission of the recorder plugin.
-fn names_recorder(capabilities: &str) -> bool {
+/// Whether a capability file names any permission of the plugin `plugin`.
+fn names_plugin(capabilities: &str, plugin: &str) -> bool {
     let v: serde_json::Value = serde_json::from_str(capabilities).unwrap();
     v["permissions"]
         .as_array()
@@ -324,7 +325,7 @@ fn names_recorder(capabilities: &str) -> bool {
                 .as_str()
                 .or_else(|| p["identifier"].as_str())
                 .unwrap_or_default();
-            id.split(':').next() == Some(crate::recording::PLUGIN_NAME)
+            id.split(':').next() == Some(plugin)
         })
 }
 
@@ -332,15 +333,21 @@ fn names_recorder(capabilities: &str) -> bool {
 fn pins_the_window_cannot_reach_the_recorder_plugin() {
     // Tauri hands an unhandled `plugin:recorder|...` invoke from the web view to the Kotlin
     // plugin; the capability file is the only guard, so it must name no recorder permission.
-    assert!(!names_recorder(&read("capabilities/default.json")));
+    let recorder = crate::recording::PLUGIN_NAME;
+    assert!(!names_plugin(&read("capabilities/default.json"), recorder));
     // The check sees one when it is there (both forms).
-    assert!(names_recorder(
-        r#"{"permissions": ["core:default", "recorder:default"]}"#
+    assert!(names_plugin(
+        r#"{"permissions": ["core:default", "recorder:default"]}"#,
+        recorder
     ));
-    assert!(names_recorder(
-        r#"{"permissions": [{"identifier": "recorder:allow-start-recording"}]}"#
+    assert!(names_plugin(
+        r#"{"permissions": [{"identifier": "recorder:allow-start-recording"}]}"#,
+        recorder
     ));
-    assert!(!names_recorder(r#"{"permissions": ["recorders:default"]}"#));
+    assert!(!names_plugin(
+        r#"{"permissions": ["recorders:default"]}"#,
+        recorder
+    ));
 }
 
 /// The names of the subclasses of the sealed Kotlin class `sealed` declared in `text`.

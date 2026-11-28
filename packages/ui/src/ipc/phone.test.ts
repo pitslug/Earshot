@@ -12,7 +12,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { commands } from "./bindings";
 import { EVENT_METHODS, type Ipc, IpcFailure } from "./ipc";
 import { createMockIpc, sampleMeetings } from "./mock";
-import { NOT_ON_PHONE, PHONE_COMMANDS, phoneIpc } from "./phone";
+import { createMockPhoneVault } from "./mockPhoneVault";
+import { NOT_ON_PHONE, PHONE_COMMANDS, PHONE_ONLY_COMMANDS, phoneIpc } from "./phone";
 import { androidBackButton, createAndroidIpc } from "./tauri";
 import { recordingIpc } from "../test/recordingIpc";
 import androidLib from "../../../../apps/android/src-tauri/src/lib.rs?raw";
@@ -35,13 +36,21 @@ describe("phone ipc", () => {
       // snake_case Rust names as the bindings name them.
       .map((s) => s.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase()));
     expect([...PHONE_COMMANDS].sort()).toEqual(registered.sort());
-    for (const name of PHONE_COMMANDS) expect(Object.keys(commands)).toContain(name);
+    // The desktop's commands by their bindings' names; the phone's own (T10.5bc) are in neither
+    // the bindings nor `Ipc`, and all of them are registered.
+    const only = PHONE_ONLY_COMMANDS as readonly string[];
+    for (const name of PHONE_COMMANDS) {
+      if (only.includes(name)) expect(Object.keys(commands)).not.toContain(name);
+      else expect(Object.keys(commands)).toContain(name);
+    }
+    for (const name of PHONE_ONLY_COMMANDS) expect(PHONE_COMMANDS).toContain(name);
   });
 
   it("phone ipc: passes the phone's commands to its base and nothing else", async () => {
     // A whole mock app behind it: anything that reached it would be recorded.
     const { ipc: base, calls: seen } = recordingIpc(createMockIpc());
-    const ipc = phoneIpc(base);
+    const { ipc: vault, calls: vaultSeen } = recordingIpc(createMockPhoneVault());
+    const ipc = phoneIpc(base, vault);
     const list = await ipc.listMeetings();
     expect(list.meetings.map((m) => m.id)).toEqual(sampleMeetings().map((m) => m.id));
     await ipc.getMeeting(list.meetings[0].id);
@@ -57,6 +66,11 @@ describe("phone ipc", () => {
     await ipc.linkSpeaker(m, voice.id, { kind: "New", name: "Dana Kowal" });
     await ipc.saveVoice(m, voice.id, { kind: "New", name: "Dana Kowal" });
     await ipc.notThisPerson(m, voice.id);
+    // The Obsidian vault folder (T10.5bc) reaches the vault, not the base.
+    await ipc.phoneVault();
+    await ipc.choosePhoneVault();
+    await ipc.clearPhoneVault();
+    expect(vaultSeen).toEqual(["phoneVault", "choosePhoneVault", "clearPhoneVault"]);
     expect(seen).toEqual([
       "listMeetings",
       "getMeeting",
@@ -83,6 +97,7 @@ describe("phone ipc", () => {
       stop();
     }
     expect(seen).toEqual([]);
+    expect(vaultSeen).toEqual(["phoneVault", "choosePhoneVault", "clearPhoneVault"]);
   });
 
   it("phone ipc: the refusal is fixed copy in the app's error shape", () => {
@@ -105,6 +120,9 @@ describe("phone ipc", () => {
     await ipc.unignoreSpeaker(m, s);
     await ipc.notThisPerson(m, s);
     await ipc.speakerSample(m, s);
+    await ipc.phoneVault();
+    await ipc.choosePhoneVault();
+    await ipc.clearPhoneVault();
     for (const name of others) await expect(call(ipc, name)).rejects.toMatchObject({ error: NOT_ON_PHONE });
     for (const name of EVENT_METHODS) (await (call(ipc, name) as Promise<() => void>))();
     expect(invoked.mock.calls.map((c) => c[0])).toEqual([
@@ -118,7 +136,12 @@ describe("phone ipc", () => {
       "unignore_speaker",
       "not_this_person",
       "speaker_sample",
+      "phone_vault",
+      "choose_phone_vault",
+      "clear_phone_vault",
     ]);
+    // The phone's own commands take no arguments.
+    for (const c of invoked.mock.calls.slice(10)) expect(c).toHaveLength(1);
     expect(invoked.mock.calls[1][1]).toEqual({ meeting: "0190f1a2-0000-7000-8000-000000000004" });
     expect(invoked.mock.calls[4][1]).toEqual({ meeting: m, speaker: s, choice: { kind: "New", name: "Dana Kowal" } });
     expect(invoked.mock.calls[9][1]).toEqual({ meeting: m, speaker: s });

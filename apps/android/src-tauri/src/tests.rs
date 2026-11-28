@@ -619,10 +619,12 @@ fn phone_commands_name_whether_they_read_or_change() {
         "ignore_speaker",
         "unignore_speaker",
         "not_this_person",
+        "choose_phone_vault",
+        "clear_phone_vault",
     ] {
         assert!(body(name).contains("Job::Change"), "{name}");
     }
-    for name in ["list_persons", "speaker_sample"] {
+    for name in ["list_persons", "speaker_sample", "phone_vault"] {
         assert!(body(name).contains("Job::Read"), "{name}");
     }
 }

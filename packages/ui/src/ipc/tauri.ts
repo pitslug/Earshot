@@ -2,10 +2,11 @@
 // (and through them `@tauri-apps/api`).
 
 import { onBackButtonPress } from "@tauri-apps/api/app";
+import { invoke } from "@tauri-apps/api/core";
 
 import { commands, events } from "./bindings";
 import { type Ipc, type IpcError, IpcFailure } from "./ipc";
-import { phoneIpc } from "./phone";
+import { type PhoneAppIpc, phoneIpc } from "./phone";
 
 type Result<T> = { status: "ok"; data: T } | { status: "error"; error: IpcError };
 
@@ -19,9 +20,19 @@ export function isTauri(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
+/** A phone-only command (T10.5bc), which the desktop's generated bindings do not hold: its
+ * refusal is the phone's error in the app's shape, as the bindings pass one on. */
+async function phoneCommand<T>(name: string): Promise<T> {
+  try {
+    return await invoke<T>(name);
+  } catch (e) {
+    throw new IpcFailure(e as IpcError);
+  }
+}
+
 /** `Ipc` over the commands `earshot-android` registers (T10.2b2): everything else is refused
  * by `phoneIpc` without reaching Rust. */
-export function createAndroidIpc(): Ipc {
+export function createAndroidIpc(): PhoneAppIpc {
   return phoneIpc({
     listMeetings: async () => unwrap(await commands.listMeetings()),
     getMeeting: async (meeting) => unwrap(await commands.getMeeting(meeting)),
@@ -38,6 +49,11 @@ export function createAndroidIpc(): Ipc {
     },
     notThisPerson: async (meeting, speaker) => unwrap(await commands.notThisPerson(meeting, speaker)),
     speakerSample: async (meeting, speaker) => unwrap(await commands.speakerSample(meeting, speaker)),
+  }, {
+    // The Obsidian vault folder (T10.5bc).
+    phoneVault: () => phoneCommand("phone_vault"),
+    choosePhoneVault: () => phoneCommand("choose_phone_vault"),
+    clearPhoneVault: () => phoneCommand("clear_phone_vault"),
   });
 }
 

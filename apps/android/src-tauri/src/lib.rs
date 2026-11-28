@@ -3,7 +3,8 @@
 //! detail with the desktop's shared builders (`earshot-views`), under the desktop's command
 //! names and result types, so the shared TypeScript bindings work unchanged on the phone. Since
 //! T10.2c it also answers the Speakers panel: play a voice, name or link it, save it, Not <name>,
-//! ignore and stop ignoring, through the same shared views of the runtime's edits.
+//! ignore and stop ignoring, through the same shared views of the runtime's edits. Since
+//! T10.5bc it keeps the Obsidian vault folder chosen with Android's folder picker.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -31,6 +32,11 @@ extern crate earshot_device_android;
 pub mod recorder;
 /// Starting and stopping recordings through that plugin (T10.3).
 pub mod recording;
+/// The Obsidian vault folder: choose, read and clear it (T10.5bc).
+pub mod vault_folder;
+/// The vault folder's plugin (T10.5bc).
+#[cfg(target_os = "android")]
+pub mod vault_plugin;
 /// The Obsidian vault over the Storage Access Framework (T10.5b). Named here so the crate, and
 /// with it the JNI native init `SafDocuments.nativeInit`, is linked into this library before
 /// the vault plugin (T10.5bc) uses it.
@@ -572,6 +578,71 @@ async fn get_meeting(
         .map_err(|_| PhoneError::new("internal", READ_FAILED_COPY, false))?
 }
 
+// ---- the Obsidian vault folder (T10.5bc) ----
+
+/// The vault folder plugin and the tree's documents, registered by the plugin on Android.
+pub struct VaultHost {
+    /// The plugin.
+    pub bridge: Arc<dyn vault_folder::VaultBridge>,
+    /// The tree's documents.
+    pub check: Arc<dyn vault_folder::TreeCheck>,
+}
+
+/// A vault folder step on the store once it has opened, with the plugin; fixed copy on a build
+/// without the plugin.
+async fn with_vault<T: Send + 'static>(
+    app: &tauri::AppHandle,
+    state: &PhoneState,
+    kind: Job,
+    step: impl FnOnce(
+        &Services,
+        &dyn vault_folder::VaultBridge,
+        &dyn vault_folder::TreeCheck,
+    ) -> Result<T, PhoneError>
+    + Send
+    + 'static,
+) -> Result<T, PhoneError> {
+    let Some(host) = app.try_state::<VaultHost>() else {
+        return Err(PhoneError::new(
+            "not_on_phone",
+            vault_folder::NOT_HERE_COPY,
+            false,
+        ));
+    };
+    let (bridge, check) = (Arc::clone(&host.bridge), Arc::clone(&host.check));
+    off_main(state, kind, move |slot| {
+        step(&slot.services(OPEN_WAIT)?, &*bridge, &*check)
+    })
+    .await
+}
+
+/// The vault folder's name and whether it can be written to now.
+#[tauri::command]
+async fn phone_vault(
+    app: tauri::AppHandle,
+    state: State<'_, PhoneState>,
+) -> Result<vault_folder::PhoneVaultView, PhoneError> {
+    with_vault(&app, &state, Job::Read, vault_folder::read).await
+}
+
+/// Opens the folder picker and keeps the folder chosen; `None` when the picker was closed.
+#[tauri::command]
+async fn choose_phone_vault(
+    app: tauri::AppHandle,
+    state: State<'_, PhoneState>,
+) -> Result<Option<vault_folder::PhoneVaultView>, PhoneError> {
+    with_vault(&app, &state, Job::Change, vault_folder::choose).await
+}
+
+/// Forgets the vault folder and releases its grant.
+#[tauri::command]
+async fn clear_phone_vault(
+    app: tauri::AppHandle,
+    state: State<'_, PhoneState>,
+) -> Result<vault_folder::PhoneVaultView, PhoneError> {
+    with_vault(&app, &state, Job::Change, vault_folder::clear).await
+}
+
 /// What the app is and where its data lives: the desktop's `AppInfo` (bindings.ts), field for
 /// field, so the shared `appInfo` binding reads it unchanged (T10.2d).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -605,6 +676,8 @@ pub fn run() {
     let builder = tauri::Builder::default();
     #[cfg(target_os = "android")]
     let builder = builder.plugin(recorder::plugin());
+    #[cfg(target_os = "android")]
+    let builder = builder.plugin(vault_plugin::plugin());
     let built = builder
         .setup(|app| {
             let slot = Arc::new(StoreSlot::default());
@@ -628,7 +701,10 @@ pub fn run() {
             ignore_speaker,
             unignore_speaker,
             not_this_person,
-            speaker_sample
+            speaker_sample,
+            phone_vault,
+            choose_phone_vault,
+            clear_phone_vault
         ])
         .run(tauri::generate_context!());
     if let Err(e) = built {

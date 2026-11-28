@@ -15,7 +15,8 @@ import {
   createMockIpc,
   sampleMeetings,
 } from "../ipc";
-import { NOT_ON_PHONE, PHONE_COMMANDS, phoneIpc } from "../ipc/phone";
+import { NOT_ON_PHONE, PHONE_COMMANDS, type PhoneVaultIpc, phoneIpc } from "../ipc/phone";
+import { MOCK_PICKED_FOLDER, createMockPhoneVault } from "../ipc/mockPhoneVault";
 import { ReadOnlySummary } from "../detail/MeetingDetailView";
 import { DAY_CHECK_MS } from "../meeting/hooks";
 import { secondaryLine } from "../shell/meetings";
@@ -34,6 +35,11 @@ import {
   PHONE_KEPT_LOCAL,
   PHONE_STALE_NAMES,
   PHONE_STALE_TRANSCRIPT,
+  PHONE_VAULT_CHOOSE,
+  PHONE_VAULT_CLEAR,
+  PHONE_VAULT_INTRO,
+  PHONE_VAULT_LOST,
+  PHONE_VAULT_NONE,
   PhoneErrorBoundary,
   PhoneRoot,
   RECORD_COMING,
@@ -45,11 +51,12 @@ import {
 function renderPhone(
   base: Ipc = createMockIpc({ now: SAMPLE_NOW }),
   timer: ManualTimer = createManualTimer(SAMPLE_NOW),
-  props: { backButton?: BackButton } = {},
+  props: { backButton?: BackButton; vault?: PhoneVaultIpc } = {},
 ) {
-  const { ipc, calls } = recordingIpc(phoneIpc(base));
+  const { vault = createMockPhoneVault(), ...rest } = props;
+  const { ipc, calls } = recordingIpc(phoneIpc(base, vault));
   const user = userEvent.setup();
-  render(<PhoneRoot ipc={ipc} timer={timer} {...props} />);
+  render(<PhoneRoot ipc={ipc} timer={timer} {...rest} />);
   return { calls, user, timer };
 }
 
@@ -348,7 +355,7 @@ describe("phone shell", () => {
   it("phone shell: a screen that throws leaves the fixed words and Reload, calling nothing", async () => {
     const quiet = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
-      const { ipc, calls } = recordingIpc(phoneIpc(createMockIpc()));
+      const { ipc, calls } = recordingIpc(phoneIpc(createMockIpc(), createMockPhoneVault()));
       const Throws = (): never => {
         throw new Error("a screen that throws");
       };
@@ -421,6 +428,10 @@ describe("phone shell", () => {
     await user.click(within(nav()).getByRole("button", { name: "Record" }));
     await user.click(within(nav()).getByRole("button", { name: "Settings" }));
     await user.click(within(main()).getByRole("radio", { name: "Dark" }));
+    // The Obsidian vault folder (T10.5bc).
+    await user.click(await within(main()).findByRole("button", { name: PHONE_VAULT_CHOOSE }));
+    await user.click(await within(main()).findByRole("button", { name: PHONE_VAULT_CLEAR }));
+    await within(main()).findByText(PHONE_VAULT_NONE);
     await user.click(within(nav()).getByRole("button", { name: "Meetings" }));
     await listLoaded();
     // Registered for T10.4, which turns Save voice on: the only command no screen reaches yet.
@@ -509,6 +520,93 @@ describe("phone shell", () => {
     const about = within(main()).getByRole("region", { name: "About" });
     expect(await within(about).findByText("Version 9.8.7")).toBeInTheDocument();
     expect(within(about).getByText(PHONE_ABOUT)).toBeInTheDocument();
+  });
+
+  it("phone shell: Settings chooses the Obsidian vault folder, shows its name and clears it", async () => {
+    const { user, calls } = renderPhone();
+    await listLoaded();
+    await user.click(within(nav()).getByRole("button", { name: "Settings" }));
+    const vault = within(main()).getByRole("region", { name: "Obsidian vault" });
+    expect(within(vault).getByText(PHONE_VAULT_INTRO)).toBeInTheDocument();
+    expect(await within(vault).findByText(PHONE_VAULT_NONE)).toBeInTheDocument();
+    expect(within(vault).getAllByRole("button").map((b) => b.textContent)).toEqual([PHONE_VAULT_CHOOSE]);
+    await user.click(within(vault).getByRole("button", { name: PHONE_VAULT_CHOOSE }));
+    expect(await within(vault).findByText(MOCK_PICKED_FOLDER)).toBeInTheDocument();
+    expect(within(vault).queryByText(PHONE_VAULT_NONE)).toBeNull();
+    expect(within(vault).queryByText(PHONE_VAULT_LOST)).toBeNull();
+    expect(within(vault).getAllByRole("button").map((b) => b.textContent)).toEqual([
+      PHONE_VAULT_CHOOSE,
+      PHONE_VAULT_CLEAR,
+    ]);
+    await user.click(within(vault).getByRole("button", { name: PHONE_VAULT_CLEAR }));
+    expect(await within(vault).findByText(PHONE_VAULT_NONE)).toBeInTheDocument();
+    expect(within(vault).queryByText(MOCK_PICKED_FOLDER)).toBeNull();
+    expect(calls.filter((c) => /PhoneVault$|^phoneVault$/.test(c))).toEqual([
+      "phoneVault",
+      "choosePhoneVault",
+      "clearPhoneVault",
+    ]);
+  });
+
+  it("phone shell: a closed folder picker changes nothing", async () => {
+    const { user } = renderPhone(undefined, undefined, {
+      vault: createMockPhoneVault({ chosen: { name: "Notes", usable: true }, picks: null }),
+    });
+    await listLoaded();
+    await user.click(within(nav()).getByRole("button", { name: "Settings" }));
+    const vault = within(main()).getByRole("region", { name: "Obsidian vault" });
+    await user.click(await within(vault).findByRole("button", { name: PHONE_VAULT_CHOOSE }));
+    expect(within(vault).getByText("Notes")).toBeInTheDocument();
+    expect(within(vault).getAllByRole("button").map((b) => b.textContent)).toEqual([
+      PHONE_VAULT_CHOOSE,
+      PHONE_VAULT_CLEAR,
+    ]);
+  });
+
+  it("phone shell: a vault folder that can no longer be written to says so plainly", async () => {
+    const { user } = renderPhone(undefined, undefined, {
+      vault: createMockPhoneVault({ chosen: { name: "Notes", usable: false } }),
+    });
+    await listLoaded();
+    await user.click(within(nav()).getByRole("button", { name: "Settings" }));
+    const vault = within(main()).getByRole("region", { name: "Obsidian vault" });
+    expect(await within(vault).findByText(PHONE_VAULT_LOST)).toBeInTheDocument();
+    expect(within(vault).getByText("Notes")).toBeInTheDocument();
+    // Choosing a folder again clears the note.
+    await user.click(within(vault).getByRole("button", { name: PHONE_VAULT_CHOOSE }));
+    await within(vault).findByText(MOCK_PICKED_FOLDER);
+    expect(within(vault).queryByText(PHONE_VAULT_LOST)).toBeNull();
+  });
+
+  it("phone shell: a refused vault folder shows the phone's words and keeps the folder", async () => {
+    const refusal = { kind: "vault_folder", message: "An invented refusal.", retryable: false };
+    const base = createMockPhoneVault({ chosen: { name: "Notes", usable: true } });
+    const { user } = renderPhone(undefined, undefined, {
+      vault: { ...base, choosePhoneVault: () => Promise.reject(new IpcFailure(refusal)) },
+    });
+    await listLoaded();
+    await user.click(within(nav()).getByRole("button", { name: "Settings" }));
+    const vault = within(main()).getByRole("region", { name: "Obsidian vault" });
+    await user.click(await within(vault).findByRole("button", { name: PHONE_VAULT_CHOOSE }));
+    expect(await within(vault).findByText(refusal.message)).toBeInTheDocument();
+    expect(within(vault).getByText("Notes")).toBeInTheDocument();
+  });
+
+  it("phone shell: the vault part's buttons are 48 px touch targets", async () => {
+    const { user } = renderPhone(undefined, undefined, {
+      vault: createMockPhoneVault({ chosen: { name: "Notes", usable: true } }),
+    });
+    await listLoaded();
+    await user.click(within(nav()).getByRole("button", { name: "Settings" }));
+    const vault = within(main()).getByRole("region", { name: "Obsidian vault" });
+    await within(vault).findByText("Notes");
+    const buttons = within(vault).getAllByRole("button");
+    expect(buttons).toHaveLength(2);
+    for (const button of buttons) {
+      const style = getComputedStyle(button);
+      expect(style.minHeight).toBe("48px");
+      expect(style.minWidth).toBe("48px");
+    }
   });
 
   it("phone shell: the detail says when its summary is out of date or kept private", async () => {
