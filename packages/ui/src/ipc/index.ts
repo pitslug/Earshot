@@ -233,6 +233,7 @@ export { androidBackButton, createAndroidIpc, createTauriIpc, isTauri } from "./
 export { NOT_ON_PHONE, PHONE_COMMANDS, PHONE_ONLY_COMMANDS, PHONE_RECORDING_COMMANDS, phoneIpc } from "./phone";
 export type {
   PhoneAppIpc,
+  PhoneExportDone,
   PhoneIpc,
   PhoneRecordingIpc,
   PhoneRecordingState,

@@ -1,7 +1,8 @@
 //! Obsidian export, on demand only (PLAN.md 3.8, decided by the owner): nothing in the
 //! runtime exports by itself; these are the explicit commands the UI calls.
 //!
-//! - [`export_meeting`]: one meeting.
+//! - [`export_meeting`]: one meeting ([`export_meeting_in`] through another vault backend).
+//! - [`render_note`]: one meeting's note, rendered and written nowhere (the phone's share).
 //! - [`export_meetings`]: "export all" or "export changed" in one batch through
 //!   [`earshot_store::export_notes`] (one vault validation, one shared vault index).
 //!
@@ -59,7 +60,8 @@ use earshot_core::export::{ExportInput, ExportOptions, ExportUser, RenderedExpor
 use earshot_core::identity::{DeviceId, EntityId};
 use earshot_core::model::ExportRepo;
 use earshot_store::{
-    ExportDb, ExportItem, ExportReport, StdVaultFs, Store, StoreError, export_note, export_notes,
+    ExportDb, ExportItem, ExportReport, StdVaultFs, Store, StoreError, VaultFs, export_note,
+    export_notes,
 };
 use rand_core::Rng;
 use sha2::{Digest, Sha256};
@@ -87,6 +89,11 @@ pub enum ExportSelection {
 /// "Cancel"); the CLI prints it and goes ahead. Pinned to
 /// `fixtures/ui/reexport_copy_cases.json`, which the UI reads too.
 pub const REEXPORT_WARNING: &str = "This meeting has already been exported. Exporting again replaces the whole note, including anything you ticked, changed or added there.";
+
+/// The words of the [`RuntimeError::Internal`] that [`export_meeting`], [`export_meeting_in`]
+/// and [`render_note`] give for an unknown or deleted meeting (the phone answers it as not
+/// found, T10.5c).
+pub const NO_SUCH_MEETING: &str = "no such meeting";
 
 /// The button that goes ahead after [`REEXPORT_WARNING`].
 pub const REEXPORT_CONFIRM: &str = "Export again";
@@ -215,6 +222,22 @@ pub fn export_meeting<R: Rng + ?Sized>(
     options: &ExportOptions,
     rng: &mut R,
 ) -> Result<ExportReport, RuntimeError> {
+    export_meeting_in(services, &StdVaultFs, vault, meeting, options, rng)
+}
+
+/// [`export_meeting`] through the vault backend `fs` (T10.5c: the phone's vault is
+/// `earshot_vault_android::SafVaultFs`; the desktop's is [`StdVaultFs`]).
+///
+/// # Errors
+/// As [`export_meeting`].
+pub fn export_meeting_in<R: Rng + ?Sized>(
+    services: &Services,
+    fs: &dyn VaultFs,
+    vault: &Path,
+    meeting: EntityId,
+    options: &ExportOptions,
+    rng: &mut R,
+) -> Result<ExportReport, RuntimeError> {
     let clock = Arc::clone(&services.clock);
     let _lease = services.lease_meeting(meeting)?;
     let (view, device, user_name) = {
@@ -225,24 +248,40 @@ pub fn export_meeting<R: Rng + ?Sized>(
             crate::edit::user_name_in(&**db)?,
         )
     };
-    let view = view.ok_or(RuntimeError::Internal("no such meeting"))?;
+    let view = view.ok_or(RuntimeError::Internal(NO_SUCH_MEETING))?;
     let note = rendered(&view, user_name.as_deref(), options)?;
     let mut locked = LockedStore {
         services,
         on_vault: &mut || {},
     };
-    let report = export_note(
-        &mut locked,
-        &StdVaultFs,
-        vault,
-        device,
-        meeting,
-        &note,
-        &*clock,
-        rng,
-    )?;
+    let report = export_note(&mut locked, fs, vault, device, meeting, &note, &*clock, rng)?;
     record_fingerprint(&mut services.store(), device, meeting, &note)?;
     Ok(report)
+}
+
+/// The note [`export_meeting`] would write for `meeting`, rendered and nothing written: no
+/// vault, no export record and no fingerprint (T10.5c: the phone shares it when no vault
+/// folder is chosen, so no re-export question follows a share).
+///
+/// # Errors
+/// [`RuntimeError::Internal`] for an unknown or deleted meeting;
+/// [`RuntimeError::MeetingBusy`] (retryable) while the meeting is being deleted;
+/// [`RuntimeError::Export`] for unusable options; store errors.
+pub fn render_note(
+    services: &Services,
+    meeting: EntityId,
+    options: &ExportOptions,
+) -> Result<RenderedExport, RuntimeError> {
+    let _lease = services.lease_meeting(meeting)?;
+    let (view, user_name) = {
+        let db = services.store();
+        (
+            MeetingView::load_named(&db, meeting)?,
+            crate::edit::user_name_in(&**db)?,
+        )
+    };
+    let view = view.ok_or(RuntimeError::Internal(NO_SUCH_MEETING))?;
+    rendered(&view, user_name.as_deref(), options)
 }
 
 /// What [`export_meetings`] did.

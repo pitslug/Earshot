@@ -1,8 +1,9 @@
 // The phone's screens (T10.2b2, decided by the owner 2026-11-28): bottom tabs Meetings | Record |
 // Settings with Record in the middle; the meeting list and a meeting's Summary and Transcript,
 // read-only, through the desktop's own pieces, and its Speakers (T10.2c: play, name or link,
-// Save, Not <name>, ignore) through the desktop's Speakers panel. Record starts the phone's
-// recorder and shows the recording screen (T10.4h: elapsed time, the mic level and voice
+// Save, Not <name>, ignore) through the desktop's Speakers panel; Export (T10.5c) writes the note
+// to the vault folder, or hands it to the share sheet when none is chosen. Record starts the
+// phone's recorder and shows the recording screen (T10.4h: elapsed time, the mic level and voice
 // activity, Stop; nothing is kept until T10.4). Everything goes through `usePhoneIpc`, which
 // offers only the commands `earshot-android` registers.
 
@@ -25,9 +26,11 @@ import {
   makeStyles,
   mergeClasses,
   tokens,
+  useFocusFinders,
 } from "@fluentui/react-components";
 import {
   Component,
+  type MutableRefObject,
   type ReactNode,
   createContext,
   useCallback,
@@ -55,7 +58,8 @@ import {
 } from "../ipc";
 import { ReadOnlySummary, ReadOnlyTranscript } from "../detail/MeetingDetailView";
 import { SpeakersPanel } from "../detail/SpeakersPanel";
-import { choiceName, headerLine, personNameOf } from "../detail/detail";
+import { choiceName, exportedText, headerLine, personNameOf } from "../detail/detail";
+import { ReexportQuestion } from "../detail/ReexportQuestion";
 import { useSamplePlayer } from "../detail/samplePlayer";
 import { linkedText, notThisPersonText } from "../detail/voiceSampleCopy";
 import { scrollLineIntoView } from "../detail/scrollLine";
@@ -146,6 +150,10 @@ export function vaultFolderLine(name: string): string {
 /** The vault part's buttons. */
 export const PHONE_VAULT_CHOOSE = "Choose folder";
 export const PHONE_VAULT_CLEAR = "Clear";
+
+/** The meeting page's Export button (T10.5c): to the vault folder, or the share sheet when none
+ * is chosen. */
+export const PHONE_EXPORT = "Export";
 
 /** The phone's whole `Ipc`, with its own commands (`PhoneRoot` provides it). */
 const PhoneIpcContext = createContext<PhoneAppIpc | null>(null);
@@ -414,6 +422,13 @@ const useStyles = makeStyles({
   note: {
     flexShrink: 0,
   },
+  // The re-export question's buttons (T10.5c): the shared dialog takes this class on its surface.
+  dialogTouch: {
+    "& button": {
+      minHeight: TOUCH,
+      minWidth: TOUCH,
+    },
+  },
   // The Speakers panel as a page of its own (T10.2c): no side border or shading, and every
   // control a 48 px touch target (the panel's own buttons and fields are desktop-sized).
   speakers: {
@@ -476,8 +491,15 @@ export function PhoneShell({
   now: () => number;
   backButton?: BackButton;
 }) {
+  // Holds a tabster reference for the life of the shell, as `AppShell` does: the re-export
+  // question unmounts with the meeting page, and without a hold tabster could be disposed with
+  // the page still aria-hidden (T7.3d).
+  useFocusFinders();
   const styles = useStyles();
   const [section, setSection] = useState<Section>("meetings");
+  // What Back closes before the meeting page: the open meeting's question (T10.5c), when one is
+  // open. True when it closed something.
+  const backFirst = useRef<(() => boolean) | null>(null);
   const [open, setOpen] = useState<MeetingListItem | null>(null);
   // The detail's tab, kept while the app runs so a meeting reopens on the one last used.
   const [tab, setTab] = useState<Tab>("summary");
@@ -490,7 +512,10 @@ export function PhoneShell({
   const meetingShown = section === "meetings" && open !== null;
   useEffect(() => {
     if (!meetingShown || backButton === undefined) return;
-    return backButton(() => setOpen(null));
+    return backButton(() => {
+      if (backFirst.current?.() === true) return;
+      setOpen(null);
+    });
   }, [meetingShown, backButton]);
   return (
     <div className={styles.app}>
@@ -499,7 +524,7 @@ export function PhoneShell({
           open === null ? (
             <MeetingsPage timer={timer} now={now} onOpen={setOpen} />
           ) : (
-            <PhoneMeeting item={open} tab={tab} onTab={setTab} onBack={() => setOpen(null)} />
+            <PhoneMeeting item={open} tab={tab} onTab={setTab} onBack={() => setOpen(null)} backFirst={backFirst} />
           )
         ) : section === "record" ? (
           <RecordPage recording={recording} />
@@ -638,11 +663,14 @@ function PhoneMeeting({
   tab,
   onTab,
   onBack,
+  backFirst,
 }: {
   item: MeetingListItem;
   tab: Tab;
   onTab(t: Tab): void;
   onBack(): void;
+  /** Set to what Back closes first while this page shows something above it. */
+  backFirst?: MutableRefObject<(() => boolean) | null>;
 }) {
   const styles = useStyles();
   const ipc = usePhoneIpc();
@@ -683,6 +711,60 @@ function PhoneMeeting({
     setCited(c.segment_id);
     setTab("transcript");
   };
+  // Export (T10.5c). A share sheet opened says nothing more; a note written says where.
+  const [exportNotice, setExportNotice] = useState<{ intent: "success" | "warning"; text: string } | null>(null);
+  const [exporting, setExporting] = useState(false);
+  // Set at once on a tap, before any read, so a second tap cannot start a second run (state
+  // would be read from the render the tap came from).
+  const running = useRef(false);
+  const [askingReexport, setAskingReexport] = useState(false);
+  // Back closes the question first.
+  useEffect(() => {
+    if (backFirst === undefined || !askingReexport) return;
+    backFirst.current = () => {
+      setAskingReexport(false);
+      return true;
+    };
+    return () => {
+      backFirst.current = null;
+    };
+  }, [backFirst, askingReexport]);
+  // This page exported the meeting to a folder since its detail was read (T14.63).
+  const [exportedHere, setExportedHere] = useState(false);
+  const runExport = async () => {
+    running.current = true;
+    setExporting(true);
+    setExportNotice(null);
+    try {
+      const done = await ipc.exportPhoneMeeting(item.id);
+      if (done.note_path !== null) {
+        setExportedHere(true);
+        setExportNotice({ intent: "success", text: exportedText(done.note_path) });
+      }
+    } catch (e) {
+      setExportNotice({ intent: "warning", text: errorText(e) });
+    } finally {
+      running.current = false;
+      setExporting(false);
+    }
+  };
+  // T14.63: exporting again replaces the whole note, so a meeting exported before asks first,
+  // but only when the note goes to a folder: a share replaces nothing. A folder read that fails
+  // asks (the safe way round).
+  const onExport = async () => {
+    if (running.current) return;
+    if (!((detail?.exported ?? false) || exportedHere)) return void runExport();
+    running.current = true;
+    let toFolder = true;
+    try {
+      toFolder = (await ipc.phoneVault()).name !== null;
+    } catch {
+      // Asks.
+    }
+    running.current = false;
+    if (toFolder) setAskingReexport(true);
+    else void runExport();
+  };
   return (
     <>
       <div className={styles.meetingTop} ref={top}>
@@ -693,6 +775,20 @@ function PhoneMeeting({
           <Title2>{displayTitle(item)}</Title2>
         </h1>
         {detail !== null && <Caption1 className={styles.muted}>{headerLine(detail)}</Caption1>}
+        {detail !== null && (
+          <div className={styles.buttons}>
+            {/* Focusable while off, so focus stays on it during a run (a plain `disabled` blurs it). */}
+            <Button className={styles.touchButton} disabledFocusable={exporting} onClick={() => void onExport()}>
+              {PHONE_EXPORT}
+            </Button>
+          </div>
+        )}
+        <ReexportQuestion
+          open={askingReexport}
+          onExport={() => void runExport()}
+          onClose={() => setAskingReexport(false)}
+          surfaceClassName={styles.dialogTouch}
+        />
         <TabList
           selectedValue={tab}
           onTabSelect={(_, d) => {
@@ -720,6 +816,11 @@ function PhoneMeeting({
               Try again
             </Button>
           </MessageBarActions>
+        </MessageBar>
+      )}
+      {exportNotice !== null && (
+        <MessageBar intent={exportNotice.intent} layout="multiline" className={styles.note}>
+          <MessageBarBody>{exportNotice.text}</MessageBarBody>
         </MessageBar>
       )}
       {detail === null && error === null && <Spinner label="Loading the meeting" />}
