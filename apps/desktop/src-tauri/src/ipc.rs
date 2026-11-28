@@ -242,17 +242,9 @@ impl IpcError {
     }
 }
 
-/// What the app says when its database was saved by a newer Earshot (T9.5c): the store is
-/// not touched, and every command fails with kind [`NEWER_DATA_KIND`].
-pub const NEWER_DATA_COPY: &str =
-    "This data was saved by a newer version of Earshot. Install the latest version to open it.";
-
-/// The error kind of a database saved by a newer Earshot; the UI shows its own screen for it.
-pub const NEWER_DATA_KIND: &str = "newer_data";
-
-/// The error kind of a data folder that could not be opened at start (T9.23); the UI shows its
-/// own screen for it, whose Try again restarts the app (the store is opened once, at start).
-pub const DATA_FOLDER_KIND: &str = "data_folder";
+// The kinds the UI chooses a screen by, and the newer-data copy, shared with the phone (T10.2b1a).
+// A data folder's Try again restarts the app (the store is opened once, at start).
+pub use earshot_views::{DATA_FOLDER_KIND, NEWER_DATA_COPY, NEWER_DATA_KIND};
 
 /// What the app says when its data folder could not be opened.
 pub const DATA_FOLDER_COPY: &str = "Earshot could not open its data folder on this computer. \

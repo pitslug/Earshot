@@ -1,6 +1,8 @@
 //! The phone's store and its read commands (T10.2b1a).
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
 use earshot_runtime::RuntimeError;
 use earshot_views::ViewError;
@@ -76,7 +78,11 @@ fn phone_errors_have_the_desktops_shape_and_fixed_copy() {
     let gone = PhoneError::from(ViewError::NotFound);
     assert_eq!(
         (gone.kind.as_str(), gone.message.as_str(), gone.retryable),
-        ("meeting_not_found", NOT_FOUND_COPY, false)
+        (
+            "meeting_not_found",
+            earshot_views::MEETING_NOT_FOUND_COPY,
+            false
+        )
     );
     let e = PhoneError::from(ViewError::Runtime(RuntimeError::Poisoned));
     assert_eq!(
@@ -87,14 +93,94 @@ fn phone_errors_have_the_desktops_shape_and_fixed_copy() {
             RuntimeError::Poisoned.is_retryable()
         )
     );
-    // The UI reads exactly these three fields, as from the desktop's `IpcError`.
-    let json = serde_json::to_value(&gone).unwrap();
-    let mut keys: Vec<&str> = json
-        .as_object()
+    // The UI reads the fields of the shared table, as from the desktop's `IpcError`
+    // (`fixtures/ui/ipc_error_shape.json`, which the desktop's test reads too).
+    let table: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../fixtures/ui/ipc_error_shape.json")).unwrap();
+    let mut want: Vec<&str> = table["fields"]
+        .as_array()
         .unwrap()
-        .keys()
-        .map(String::as_str)
+        .iter()
+        .map(|f| f.as_str().unwrap())
         .collect();
-    keys.sort_unstable();
-    assert_eq!(keys, ["kind", "message", "retryable"]);
+    want.sort_unstable();
+    for e in [gone, e, opening_error()] {
+        let json = serde_json::to_value(&e).unwrap();
+        let mut keys: Vec<&str> = json
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, want);
+    }
+}
+
+#[test]
+fn phone_errors_use_the_kinds_the_desktop_shares() {
+    assert_eq!(
+        PhoneError::from(ViewError::NotFound),
+        PhoneError {
+            kind: earshot_views::MEETING_NOT_FOUND_KIND.into(),
+            message: earshot_views::MEETING_NOT_FOUND_COPY.into(),
+            retryable: false,
+        }
+    );
+    assert_eq!(DATA_FOLDER_KIND, earshot_views::DATA_FOLDER_KIND);
+    assert_eq!(NEWER_DATA_KIND, earshot_views::NEWER_DATA_KIND);
+}
+
+/// T10.2b1a: a command that arrives while the store is still opening waits for the open and
+/// answers from the store it opened, not an error. The command is seen waiting (the slot's own
+/// count of waiters, never a sleep) before the store is put in.
+#[test]
+fn phone_list_before_the_store_has_opened_waits_and_answers() {
+    let dir = TempDir::new("before-open");
+    let slot = Arc::new(StoreSlot::default());
+    let asker = {
+        let slot = Arc::clone(&slot);
+        std::thread::spawn(move || list_from(&slot, Duration::from_secs(600)))
+    };
+    assert!(
+        slot.wait_for_waiters(1, Duration::from_secs(60)),
+        "the command never started waiting"
+    );
+    assert!(!asker.is_finished(), "it answered before the store opened");
+    slot.fill(open_services(&dir.0.join("app-data")));
+    assert_eq!(asker.join().unwrap().unwrap().meetings, []);
+}
+
+/// A store that did not open in time says so (busy, retryable); one that failed to open says
+/// why, to every command.
+#[test]
+fn phone_list_says_when_the_store_is_still_opening_or_failed() {
+    let slot = StoreSlot::default();
+    let e = list_from(&slot, Duration::ZERO).unwrap_err();
+    assert_eq!(e, opening_error());
+    assert!(e.retryable);
+    slot.fill(Err(data_folder_error(None)));
+    for _ in 0..2 {
+        assert_eq!(
+            list_from(&slot, Duration::ZERO).unwrap_err().kind,
+            DATA_FOLDER_KIND
+        );
+    }
+}
+
+/// The open runs on its own thread and fills the slot the commands read.
+#[test]
+fn phone_store_opens_on_its_own_thread_into_the_slot() {
+    let dir = TempDir::new("thread-open");
+    let slot = Arc::new(StoreSlot::default());
+    start_opening(&slot, Ok(dir.0.join("app-data")));
+    let services = slot.services(Duration::from_secs(600)).unwrap();
+    assert_eq!(meeting_list(&services).unwrap().meetings, []);
+    // A folder Android could not name is the data folder error, through the same slot.
+    let none = Arc::new(StoreSlot::default());
+    start_opening(&none, Err(data_folder_error(None)));
+    assert_eq!(
+        none.services(Duration::from_secs(600)).unwrap_err().kind,
+        DATA_FOLDER_KIND
+    );
 }

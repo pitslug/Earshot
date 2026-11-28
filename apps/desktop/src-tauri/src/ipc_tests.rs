@@ -63,6 +63,25 @@ fn ipc_view_errors_say_what_the_commands_said_before() {
     }
 }
 
+/// T10.2b1a: an `IpcError` serialises to exactly the fields of the shared table
+/// (`fixtures/ui/ipc_error_shape.json`), which the phone's `PhoneError` test reads too.
+#[test]
+fn ipc_error_fields_are_the_shared_tables() {
+    let table: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../fixtures/ui/ipc_error_shape.json")).unwrap();
+    let mut want: Vec<&str> = table["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f.as_str().unwrap())
+        .collect();
+    want.sort_unstable();
+    let e = serde_json::to_value(IpcError::busy("Invented reason.")).unwrap();
+    let mut got: Vec<&str> = e.as_object().unwrap().keys().map(String::as_str).collect();
+    got.sort_unstable();
+    assert_eq!(got, want);
+}
+
 /// T10.2b1a: the views' damage reports reach this app's scans under today's scopes.
 #[test]
 fn ipc_view_damage_reports_reach_the_scans_under_the_desktops_scopes() {

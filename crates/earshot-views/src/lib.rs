@@ -17,6 +17,30 @@ pub use meeting::{CaptureMode, backend_label, needs_name};
 
 use earshot_runtime::RuntimeError;
 
+// ---- what both apps' IPC errors share (T10.2b1a) ----
+//
+// Each app has its own IPC error type, with the field names in
+// `fixtures/ui/ipc_error_shape.json` (pinned by a test in each app). The kinds the shared UI
+// chooses a screen or copy by exist only here; so does copy both apps say in the same words.
+
+/// The error kind of an unknown or deleted meeting.
+pub const MEETING_NOT_FOUND_KIND: &str = "meeting_not_found";
+
+/// What both apps say about an unknown or deleted meeting.
+pub const MEETING_NOT_FOUND_COPY: &str = "This meeting no longer exists.";
+
+/// The error kind of a database saved by a newer Earshot; the UI shows its own screen for it.
+pub const NEWER_DATA_KIND: &str = "newer_data";
+
+/// What the app says when its database was saved by a newer Earshot (T9.5c): the store is
+/// not touched, and every command fails with kind [`NEWER_DATA_KIND`].
+pub const NEWER_DATA_COPY: &str =
+    "This data was saved by a newer version of Earshot. Install the latest version to open it.";
+
+/// The error kind of a data folder that could not be opened at start (T9.23); the UI shows its
+/// own screen for it. Each app words its own copy (a computer, a phone).
+pub const DATA_FOLDER_KIND: &str = "data_folder";
+
 /// Why a view could not be built. Each app turns it into its own IPC error.
 #[derive(Debug)]
 pub enum ViewError {

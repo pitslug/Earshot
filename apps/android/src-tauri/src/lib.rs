@@ -1,10 +1,11 @@
 //! Earshot on Android (M10): the Tauri 2 mobile shell. Since T10.2b1a it opens the app's store
-//! in its own files folder and answers the meeting list with the desktop's shared builder
+//! in its own files folder, on a thread of its own, and answers the meeting list with the desktop's shared builder
 //! (`earshot-views`), under the desktop's command name and result type, so the shared
 //! TypeScript bindings work unchanged on the phone.
 
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use earshot_runtime::{RuntimeError, Services, SystemClock};
 use earshot_store::{DataDir, StoreError};
@@ -36,22 +37,12 @@ impl PhoneError {
     }
 }
 
-/// The error kind of a data folder that could not be opened (the desktop's kind).
-pub const DATA_FOLDER_KIND: &str = "data_folder";
+/// The error kinds and the copy the phone shares with the desktop (T10.2b1a).
+pub use earshot_views::{DATA_FOLDER_KIND, NEWER_DATA_COPY, NEWER_DATA_KIND};
 
 /// What the phone says when its data could not be opened.
 pub const DATA_FOLDER_COPY: &str = "Earshot could not open its data on this phone. Check that \
      the phone has free space, then open Earshot again.";
-
-/// The error kind of a database saved by a newer Earshot (the desktop's kind).
-pub const NEWER_DATA_KIND: &str = "newer_data";
-
-/// What the phone says when its database was saved by a newer Earshot.
-pub const NEWER_DATA_COPY: &str =
-    "This data was saved by a newer version of Earshot. Install the latest version to open it.";
-
-/// What the phone says about a meeting that is unknown or deleted.
-pub const NOT_FOUND_COPY: &str = "This meeting no longer exists.";
 
 /// What the phone says when a read failed for any other reason.
 pub const READ_FAILED_COPY: &str = "Earshot could not read its meetings. Try again.";
@@ -66,7 +57,11 @@ fn data_folder_error(e: Option<&RuntimeError>) -> PhoneError {
 impl From<ViewError> for PhoneError {
     fn from(e: ViewError) -> Self {
         match e {
-            ViewError::NotFound => Self::new("meeting_not_found", NOT_FOUND_COPY, false),
+            ViewError::NotFound => Self::new(
+                earshot_views::MEETING_NOT_FOUND_KIND,
+                earshot_views::MEETING_NOT_FOUND_COPY,
+                false,
+            ),
             ViewError::Runtime(e @ RuntimeError::Store(StoreError::SchemaTooNew { .. })) => {
                 data_folder_error(Some(&e))
             }
@@ -105,16 +100,120 @@ pub fn meeting_list(services: &Services) -> Result<MeetingListView, PhoneError> 
     Ok(earshot_views::meeting_list(services, &NoScans)?)
 }
 
-/// The services over the store, or why they could not be opened at start.
-struct PhoneState {
-    services: Result<Services, PhoneError>,
+/// How long a command waits for the store to finish opening before it says so (a judgement: a
+/// large synced store's migration at the first start of a new version).
+pub const OPEN_WAIT: Duration = Duration::from_secs(60);
+
+/// What the phone says to a command that came while the store was still opening.
+pub const OPENING_COPY: &str = "Earshot is still opening its data. Try again in a moment.";
+
+/// The error of a command that waited [`OPEN_WAIT`] for the store: kind `busy`, retryable.
+fn opening_error() -> PhoneError {
+    PhoneError::new("busy", OPENING_COPY, true)
 }
 
-/// The live meetings, newest first (the desktop's `list_meetings`). Runs off the main thread.
+/// The store, opened on its own thread at start ([`start_opening`]): never on the main thread,
+/// where a long migration would freeze the window. Commands wait for it ([`StoreSlot::services`]),
+/// so one that comes before the open has finished still answers from the store.
+#[derive(Default)]
+struct StoreSlot {
+    state: Mutex<SlotState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct SlotState {
+    /// The opened services, or why they could not be opened; `None` while opening.
+    opened: Option<Result<Services, PhoneError>>,
+    /// Commands waiting for the open now (the tests' witness).
+    waiting: usize,
+}
+
+impl StoreSlot {
+    fn lock(&self) -> std::sync::MutexGuard<'_, SlotState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Puts in the result of the open and wakes every waiting command.
+    fn fill(&self, opened: Result<Services, PhoneError>) {
+        self.lock().opened = Some(opened);
+        self.changed.notify_all();
+    }
+
+    /// The services once the open has finished, waiting at most `wait` for it.
+    ///
+    /// # Errors
+    /// Why the store could not be opened, or kind `busy` ([`OPENING_COPY`]) after `wait`.
+    fn services(&self, wait: Duration) -> Result<Services, PhoneError> {
+        let deadline = Instant::now() + wait;
+        let mut state = self.lock();
+        state.waiting += 1;
+        self.changed.notify_all();
+        let answer = loop {
+            if let Some(opened) = &state.opened {
+                break opened.clone();
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break Err(opening_error());
+            }
+            state = self
+                .changed
+                .wait_timeout(state, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        };
+        state.waiting -= 1;
+        answer
+    }
+
+    /// Waits at most `limit` until `n` commands wait for the open; whether they did (tests).
+    #[cfg(test)]
+    fn wait_for_waiters(&self, n: usize, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        let mut state = self.lock();
+        while state.waiting < n {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            state = self
+                .changed
+                .wait_timeout(state, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        true
+    }
+}
+
+/// Opens the store in `root` on a thread of its own and puts the result in `slot`.
+fn start_opening(slot: &Arc<StoreSlot>, root: Result<PathBuf, PhoneError>) {
+    let worker = Arc::clone(slot);
+    let started = std::thread::Builder::new()
+        .name("earshot-store-open".into())
+        .spawn(move || worker.fill(root.and_then(|root| open_services(&root))));
+    if started.is_err() {
+        slot.fill(Err(data_folder_error(None)));
+    }
+}
+
+/// The meeting list once the store has opened, waiting at most `wait` for it.
+fn list_from(slot: &StoreSlot, wait: Duration) -> Result<MeetingListView, PhoneError> {
+    meeting_list(&slot.services(wait)?)
+}
+
+/// The store being opened, or opened, at start.
+struct PhoneState {
+    slot: Arc<StoreSlot>,
+}
+
+/// The live meetings, newest first (the desktop's `list_meetings`). Runs off the main thread;
+/// waits for the store when it is still opening.
 #[tauri::command]
 async fn list_meetings(state: State<'_, PhoneState>) -> Result<MeetingListView, PhoneError> {
-    let services = state.services.clone()?;
-    tauri::async_runtime::spawn_blocking(move || meeting_list(&services))
+    let slot = Arc::clone(&state.slot);
+    tauri::async_runtime::spawn_blocking(move || list_from(&slot, OPEN_WAIT))
         .await
         .map_err(|_| PhoneError::new("internal", READ_FAILED_COPY, false))?
 }
@@ -124,12 +223,15 @@ async fn list_meetings(state: State<'_, PhoneState>) -> Result<MeetingListView, 
 pub fn run() {
     let built = tauri::Builder::default()
         .setup(|app| {
-            let services = app
+            let slot = Arc::new(StoreSlot::default());
+            app.manage(PhoneState {
+                slot: Arc::clone(&slot),
+            });
+            let root = app
                 .path()
                 .app_data_dir()
-                .map_err(|_| data_folder_error(None))
-                .and_then(|root| open_services(&root));
-            app.manage(PhoneState { services });
+                .map_err(|_| data_folder_error(None));
+            start_opening(&slot, root);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![list_meetings])
