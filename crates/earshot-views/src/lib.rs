@@ -35,6 +35,11 @@ pub const MEETING_NOT_FOUND_KIND: &str = "meeting_not_found";
 /// What both apps say about an unknown or deleted meeting.
 pub const MEETING_NOT_FOUND_COPY: &str = "This meeting no longer exists.";
 
+/// What both apps say to a start while a recording is going (the desktop since T14.9, the
+/// phone's recording screen since T10.4h).
+pub const ALREADY_RECORDING_COPY: &str =
+    "A meeting is already recording. Stop it before you start another.";
+
 /// The error kind of an id the app sent that is not one (a hyphenated UUID).
 pub const INVALID_ID_KIND: &str = "invalid_id";
 

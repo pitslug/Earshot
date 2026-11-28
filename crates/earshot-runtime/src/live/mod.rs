@@ -158,8 +158,8 @@ pub use preview::{
 pub use speaker_thread::SPEAKER_MAX_BUFFER;
 use speaker_thread::{SpeakerThread, SpeakerTrack};
 use summary_thread::{Job, SummaryThread};
-use voice::{FarEndChange, FarEndWatch, VoiceTracker};
-pub use voice::{VoiceActivityConfig, transcript_lag};
+use voice::{FarEndChange, FarEndWatch};
+pub use voice::{VoiceActivityConfig, VoiceTracker, transcript_lag};
 use worker::LiveWorker;
 
 /// Version recorded with every recorded track ([`AudioProvenance::pipeline_version`]).

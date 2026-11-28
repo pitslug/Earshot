@@ -628,3 +628,39 @@ fn phone_commands_name_whether_they_read_or_change() {
         assert!(body(name).contains("Job::Read"), "{name}");
     }
 }
+
+/// A recording screen whose start panics outside any catch (the thread the command runs it on
+/// is lost) and that counts `start_lost`.
+#[derive(Default)]
+struct LostStart(std::sync::atomic::AtomicUsize);
+
+impl record_screen::RecordControl for LostStart {
+    fn start(&self) -> Result<record_screen::PhoneRecordingView, PhoneError> {
+        panic!("a start whose thread is lost (test)")
+    }
+    fn stop(&self) -> record_screen::PhoneRecordingView {
+        unreachable!()
+    }
+    fn view(&self) -> record_screen::PhoneRecordingView {
+        unreachable!()
+    }
+    fn start_lost(&self) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn phone_recording_start_whose_thread_is_lost_tells_the_screen_and_fails() {
+    let control = Arc::new(LostStart::default());
+    let answer = tauri::async_runtime::block_on(start_recording_on(Some(
+        Arc::clone(&control) as Arc<dyn record_screen::RecordControl>
+    )));
+    assert_eq!(
+        answer.unwrap_err(),
+        record_screen::start_error(recording::StartError::Failed)
+    );
+    assert_eq!(control.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // Without the plugin the commands say so.
+    let none = tauri::async_runtime::block_on(start_recording_on(None));
+    assert_eq!(none.unwrap_err().kind, "not_on_phone");
+}

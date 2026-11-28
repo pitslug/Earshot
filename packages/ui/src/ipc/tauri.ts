@@ -74,6 +74,11 @@ export function createAndroidIpc(): PhoneAppIpc {
     phoneVault: () => phoneCommand("phone_vault"),
     choosePhoneVault: () => phoneCommand("choose_phone_vault"),
     clearPhoneVault: () => phoneCommand("clear_phone_vault"),
+  }, {
+    // The recording screen (T10.4h).
+    startPhoneRecording: () => phoneCommand("start_phone_recording"),
+    stopPhoneRecording: () => phoneCommand("stop_phone_recording"),
+    phoneRecording: () => phoneCommand("phone_recording"),
   });
 }
 

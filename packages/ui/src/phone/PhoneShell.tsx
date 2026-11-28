@@ -1,9 +1,10 @@
 // The phone's screens (T10.2b2, decided by the owner 2026-11-28): bottom tabs Meetings | Record |
 // Settings with Record in the middle; the meeting list and a meeting's Summary and Transcript,
 // read-only, through the desktop's own pieces, and its Speakers (T10.2c: play, name or link,
-// Save, Not <name>, ignore) through the desktop's Speakers panel. Record waits for T10.3 and
-// T10.4. Everything goes through `usePhoneIpc`, which offers only the commands `earshot-android`
-// registers.
+// Save, Not <name>, ignore) through the desktop's Speakers panel. Record starts the phone's
+// recorder and shows the recording screen (T10.4h: elapsed time, the mic level and voice
+// activity, Stop; nothing is kept until T10.4). Everything goes through `usePhoneIpc`, which
+// offers only the commands `earshot-android` registers.
 
 import {
   Body1,
@@ -15,6 +16,7 @@ import {
   MessageBarBody,
   Radio,
   RadioGroup,
+  ProgressBar,
   Spinner,
   Subtitle2,
   Tab,
@@ -34,6 +36,7 @@ import {
   useId,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 
 import {
@@ -45,6 +48,8 @@ import {
   type PersonItem,
   type PhoneAppIpc,
   type PhoneIpc,
+  type PhoneRecordingState,
+  type PhoneRecordingView,
   type PhoneVaultView,
   errorText,
 } from "../ipc";
@@ -55,13 +60,26 @@ import { useSamplePlayer } from "../detail/samplePlayer";
 import { linkedText, notThisPersonText } from "../detail/voiceSampleCopy";
 import { scrollLineIntoView } from "../detail/scrollLine";
 import { useLocalDay } from "../meeting/hooks";
+import { clock, meterValue } from "../meeting/liveMeeting";
 import { displayTitle, groupByDay, secondaryLine } from "../shell/meetings";
 import { CrashScreen } from "../shell/RootErrorBoundary";
 import { type Timer, realTimer } from "../time";
 import { EarshotThemeProvider, type ThemeChoice, useThemeChoice } from "../theme/EarshotThemeProvider";
 
-/** What Record says until the phone records (T10.3, T10.4). */
-export const RECORD_COMING = "Recording on this phone comes in a later version of Earshot.";
+/** What the recording screen says of what it records (T10.4h: nothing is stored until T10.4). */
+export const RECORD_NOT_KEPT =
+  "Nothing is kept yet: recording meetings on this phone comes in a later version of Earshot.";
+/** The recording screen's words while the recorder starts. */
+export const RECORD_STARTING = "Starting";
+/** What the recording screen says once a recording has ended. */
+export const RECORD_STOPPED = "Recording stopped.";
+/** The button that starts a recording from the recording screen. */
+export const RECORD_START = "Record";
+/** The same button once a recording has ended or a start was refused. */
+export const RECORD_AGAIN = "Record again";
+/** How often the recording screen asks Rust what it shows while a recording is on (a
+ * judgement: the level changes every 100 ms on the Rust side). */
+export const RECORD_POLL_MS = 200;
 
 /** The about line on Settings. */
 export const PHONE_ABOUT =
@@ -348,6 +366,51 @@ const useStyles = makeStyles({
   centreCircleSelected: {
     backgroundColor: tokens.colorBrandBackgroundPressed,
   },
+  // The recording screen (T10.4h): the desktop meeting screen's status line, meter and voice dot.
+  recordStatus: {
+    display: "flex",
+    alignItems: "center",
+    gap: tokens.spacingHorizontalS,
+  },
+  recordingDot: {
+    width: "10px",
+    height: "10px",
+    borderRadius: tokens.borderRadiusCircular,
+    backgroundColor: tokens.colorStatusDangerBackground3,
+    flexShrink: 0,
+  },
+  clock: {
+    marginLeft: "auto",
+    fontVariantNumeric: "tabular-nums",
+  },
+  meter: {
+    display: "grid",
+    gridTemplateColumns: "48px minmax(0, 1fr) 12px",
+    alignItems: "center",
+    columnGap: tokens.spacingHorizontalM,
+  },
+  voiceDot: {
+    width: "10px",
+    height: "10px",
+    borderRadius: tokens.borderRadiusCircular,
+    backgroundColor: tokens.colorNeutralStroke1,
+    justifySelf: "center",
+  },
+  voiceDotOn: {
+    backgroundColor: tokens.colorStatusSuccessBackground3,
+  },
+  danger: {
+    backgroundColor: tokens.colorStatusDangerBackground3,
+    color: tokens.colorNeutralForegroundOnBrand,
+    ":hover": {
+      backgroundColor: tokens.colorStatusDangerBackground3Hover,
+      color: tokens.colorNeutralForegroundOnBrand,
+    },
+    ":hover:active": {
+      backgroundColor: tokens.colorStatusDangerBackground3Pressed,
+      color: tokens.colorNeutralForegroundOnBrand,
+    },
+  },
   note: {
     flexShrink: 0,
   },
@@ -423,6 +486,7 @@ export function PhoneShell({
     if (s === "meetings" && section === "meetings") setOpen(null);
     setSection(s);
   };
+  const recording = usePhoneRecording(timer);
   const meetingShown = section === "meetings" && open !== null;
   useEffect(() => {
     if (!meetingShown || backButton === undefined) return;
@@ -438,14 +502,23 @@ export function PhoneShell({
             <PhoneMeeting item={open} tab={tab} onTab={setTab} onBack={() => setOpen(null)} />
           )
         ) : section === "record" ? (
-          <RecordPage />
+          <RecordPage recording={recording} />
         ) : (
           <SettingsPage />
         )}
       </main>
       <nav aria-label="Sections" className={styles.tabs}>
         <TabButton label="Meetings" icon={<MeetingsIcon />} selected={section === "meetings"} onPress={() => choose("meetings")} />
-        <CentreRecordButton selected={section === "record"} onPress={() => choose("record")} />
+        <CentreRecordButton
+          selected={section === "record"}
+          onPress={() => {
+            // Record starts a recording unless one is on (decided, T10.4h: Record is the only
+            // way into the screen, and the screen offers Stop at once, even while starting);
+            // either way it opens the screen.
+            recording.start();
+            choose("record");
+          }}
+        />
         <TabButton label="Settings" icon={<SettingsIcon />} selected={section === "settings"} onPress={() => choose("settings")} />
       </nav>
     </div>
@@ -827,14 +900,252 @@ export class PhoneErrorBoundary extends Component<{ children: ReactNode; onReloa
   }
 }
 
-function RecordPage() {
+/** Whether a recording is on (starting, recording or stopping). */
+function recordingOn(state: PhoneRecordingState | null): boolean {
+  return state === "starting" || state === "recording" || state === "stopping";
+}
+
+/** What the screen's meter shows: the time heard, the level and the voice dot. */
+type MeterReading = { elapsedMs: number; level: number | null; speaking: boolean };
+
+const NO_READING: MeterReading = { elapsedMs: 0, level: null, speaking: false };
+
+/** The meter's readings, kept apart from the shell's state so a poll renders only the meter's
+ * leaves (the desktop's `createLevels`, T9.24): the shell renders only when the recording's state
+ * or problem changes, never per poll. */
+type RecordingMeter = {
+  get(): MeterReading;
+  set(r: MeterReading): void;
+  subscribe(listener: () => void): () => void;
+};
+
+function createRecordingMeter(): RecordingMeter {
+  let current = NO_READING;
+  const listeners = new Set<() => void>();
+  return {
+    get: () => current,
+    set(r) {
+      if (r.elapsedMs === current.elapsedMs && r.level === current.level && r.speaking === current.speaking) return;
+      current = r;
+      for (const l of [...listeners]) l();
+    },
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+  };
+}
+
+/** The meter's latest reading; renders the caller only when it changes. */
+function useMeterReading(meter: RecordingMeter): MeterReading {
+  return useSyncExternalStore(meter.subscribe, meter.get, meter.get);
+}
+
+/** The recording's state and why it ended, the part of an answer the shell renders. */
+type RecordingStatus = { state: PhoneRecordingState; problem: string | null };
+
+type PhoneRecording = {
+  /** What Rust last said, `null` until the first answer. */
+  status: RecordingStatus | null;
+  /** The time heard, the level and the voice dot. */
+  meter: RecordingMeter;
+  /** Why the last start or stop was refused, in the app's words. */
+  error: string | null;
+  /** Starts a recording unless one is on. */
+  start(): void;
+  /** Stop, while recording or while starting (a start still waiting for the person is given up). */
+  stop(): void;
+};
+
+const STARTING: PhoneRecordingView = { state: "starting", elapsed_ms: 0, level_dbfs: null, speaking: false, problem: null };
+
+/** The recording screen's state, held by the shell so a recording goes on while another tab is
+ * open: asked once at the start (a recording that outlived a reload shows again), then every
+ * `RECORD_POLL_MS` while one is on, a tick skipped while a poll is still unanswered. Its rules:
+ * - an answer is applied only when no request sent after it has been applied (`applied`), so a
+ *   slow answer never takes the screen back;
+ * - while a start is unsettled, an answer saying idle or ended is not applied (it can only be
+ *   Rust's state from before the start, and showing it would leave the mic live under an idle
+ *   screen); a start that answered but whose answer was not applied asks once more;
+ * - Stop settles the start: the start still waiting is Rust's to drop. */
+function usePhoneRecording(timer: Timer): PhoneRecording {
+  const ipc = usePhoneIpc();
+  const [meter] = useState(createRecordingMeter);
+  const [status, setStatus] = useState<RecordingStatus | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const sent = useRef(0);
+  const applied = useRef(0);
+  const live = useRef(true);
+  const statusRef = useRef<RecordingStatus | null>(null);
+  const startUnsettled = useRef(false);
+  const pollInFlight = useRef(false);
+  const apply = useCallback(
+    (n: number, v: PhoneRecordingView): boolean => {
+      if (!live.current || n <= applied.current) return false;
+      if (startUnsettled.current && (v.state === "idle" || v.state === "ended")) return false;
+      applied.current = n;
+      meter.set({ elapsedMs: v.elapsed_ms, level: v.level_dbfs, speaking: v.speaking });
+      const was = statusRef.current;
+      if (was === null || was.state !== v.state || was.problem !== v.problem) {
+        const next = { state: v.state, problem: v.problem };
+        statusRef.current = next;
+        setStatus(next);
+      }
+      return true;
+    },
+    [meter],
+  );
+  const poll = useCallback(() => {
+    if (pollInFlight.current) return;
+    pollInFlight.current = true;
+    const n = ++sent.current;
+    ipc.phoneRecording().then(
+      (v) => {
+        pollInFlight.current = false;
+        apply(n, v);
+      },
+      () => {
+        pollInFlight.current = false;
+      },
+    );
+  }, [ipc, apply]);
+  useEffect(() => {
+    live.current = true;
+    poll();
+    return () => {
+      live.current = false;
+    };
+  }, [poll]);
+  const on = recordingOn(status?.state ?? null);
+  useEffect(() => {
+    if (!on) return;
+    return timer.setInterval(poll, RECORD_POLL_MS);
+  }, [on, timer, poll]);
+  const refused = useCallback(
+    (e: unknown) => {
+      if (!live.current) return;
+      setError(errorText(e));
+      // What Rust holds after a refusal comes with the next answer.
+      poll();
+    },
+    [poll],
+  );
+  const start = useCallback(() => {
+    if (recordingOn(statusRef.current?.state ?? null)) return;
+    setError(null);
+    startUnsettled.current = true;
+    apply(++sent.current, STARTING);
+    const n = ++sent.current;
+    ipc.startPhoneRecording().then(
+      (v) => {
+        const unsettled = startUnsettled.current;
+        startUnsettled.current = false;
+        if (!apply(n, v) && unsettled) poll();
+      },
+      (e: unknown) => {
+        startUnsettled.current = false;
+        refused(e);
+      },
+    );
+  }, [apply, ipc, poll, refused]);
+  const stop = useCallback(() => {
+    startUnsettled.current = false;
+    setError(null);
+    const n = ++sent.current;
+    ipc.stopPhoneRecording().then((v) => apply(n, v), refused);
+  }, [apply, ipc, refused]);
+  return { status, meter, error, start, stop };
+}
+
+/** The time heard: the only part of the screen besides the level a poll renders. */
+function RecordingClock({ meter, className }: { meter: RecordingMeter; className: string }) {
+  const { elapsedMs } = useMeterReading(meter);
+  return (
+    <Subtitle2 className={className} aria-label="Elapsed">
+      {clock(elapsedMs)}
+    </Subtitle2>
+  );
+}
+
+/** The level bar and the voice dot ("You", the desktop meeting screen's meter). */
+function RecordingLevel({ meter }: { meter: RecordingMeter }) {
   const styles = useStyles();
+  const { level, speaking } = useMeterReading(meter);
+  return (
+    <>
+      <ProgressBar aria-label="You level" value={meterValue(level)} max={1} thickness="large" />
+      <span
+        role="img"
+        aria-label={speaking ? "You speaking" : "You quiet"}
+        className={mergeClasses(styles.voiceDot, speaking && styles.voiceDotOn)}
+      />
+    </>
+  );
+}
+
+/** The recording screen (T10.4h): while a recording is on, "Listening", the time heard, the mic's
+ * level and voice dot (the desktop meeting screen's words), and Stop, also while it starts;
+ * afterwards what happened and Record again. */
+function RecordPage({ recording }: { recording: PhoneRecording }) {
+  const styles = useStyles();
+  const { status, meter, error } = recording;
+  const state = status?.state ?? "idle";
+  const on = state === "recording" || state === "stopping";
   return (
     <>
       <h1 className={styles.heading}>
         <Title2>Record</Title2>
       </h1>
-      <Body1>{RECORD_COMING}</Body1>
+      {state === "starting" && <Spinner label={RECORD_STARTING} />}
+      {on && (
+        <>
+          <div className={styles.recordStatus}>
+            <span className={styles.recordingDot} aria-hidden="true" />
+            <Subtitle2>Listening</Subtitle2>
+            <RecordingClock meter={meter} className={styles.clock} />
+          </div>
+          <div className={styles.meter} role="group" aria-label="Levels">
+            <Body1>You</Body1>
+            <RecordingLevel meter={meter} />
+          </div>
+        </>
+      )}
+      {(on || state === "starting") && (
+        <div className={styles.buttons}>
+          <Button
+            appearance="primary"
+            className={mergeClasses(styles.touchButton, styles.danger)}
+            disabled={state === "stopping"}
+            onClick={recording.stop}
+          >
+            Stop
+          </Button>
+        </div>
+      )}
+      {state === "ended" && (
+        <div className={styles.recordStatus}>
+          <Subtitle2>{RECORD_STOPPED}</Subtitle2>
+          <RecordingClock meter={meter} className={styles.clock} />
+        </div>
+      )}
+      {state === "ended" && status !== null && status.problem !== null && (
+        <MessageBar intent="error" className={styles.note}>
+          <MessageBarBody>{status.problem}</MessageBarBody>
+        </MessageBar>
+      )}
+      {error !== null && (
+        <MessageBar intent="error" className={styles.note}>
+          <MessageBarBody>{error}</MessageBarBody>
+        </MessageBar>
+      )}
+      {(state === "idle" || state === "ended") && (
+        <div className={styles.buttons}>
+          <Button className={styles.touchButton} appearance="primary" onClick={recording.start}>
+            {state === "ended" || error !== null ? RECORD_AGAIN : RECORD_START}
+          </Button>
+        </div>
+      )}
+      <Caption1 className={styles.muted}>{RECORD_NOT_KEPT}</Caption1>
     </>
   );
 }
