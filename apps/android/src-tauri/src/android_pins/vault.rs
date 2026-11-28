@@ -4,8 +4,9 @@
 
 use crate::recording::PLUGIN_PACKAGE;
 use crate::vault_folder::{
-    CANCELLED, CHOOSE_FOLDER, FAILED, GRANT_HELD, GrantArgs, Held, IS_READY, PLUGIN_CLASS,
-    PLUGIN_NAME, Picked, RELEASE_GRANT, Ready, SHARE_NOTE, ShareArgs,
+    CANCELLED, CHOOSE_FOLDER, FAILED, GRANT_HELD, GrantArgs, Held, IS_READY, KeepArgs, NOT_KEPT,
+    PLUGIN_CLASS, PLUGIN_NAME, PickRefusal, Picked, RELEASE_GRANT, RELEASE_OTHERS, Ready,
+    SHARE_NOTE, ShareArgs,
 };
 
 use super::{KOTLIN_DIR, commands, kotlin_body, kotlin_consts, kotlin_fields, names_plugin, read};
@@ -29,9 +30,33 @@ fn pins_vault_plugin_names_codes_and_commands_match_vault_folder() {
         .expect("the plugin class");
     assert_eq!(lines[at - 1], "@TauriPlugin", "no permissions of its own");
     let c = kotlin_consts(&plugin);
-    assert_eq!(c.len(), 2, "{c:?}");
+    assert_eq!(c.len(), 3, "{c:?}");
     assert_eq!(c["CANCELLED"], CANCELLED);
+    assert_eq!(c["NOT_KEPT"], NOT_KEPT);
     assert_eq!(c["FAILED"], FAILED);
+    // Each code means what Rust reads it as.
+    assert_eq!(
+        PickRefusal::from_code(Some(CANCELLED)),
+        PickRefusal::Cancelled
+    );
+    assert_eq!(PickRefusal::from_code(Some(NOT_KEPT)), PickRefusal::NotKept);
+    assert_eq!(PickRefusal::from_code(Some(FAILED)), PickRefusal::Failed);
+    // Every rejection with its code, so the copy each code maps to (vault_folder's tests) is
+    // true on each path that raises it.
+    let rejections: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|l| l.starts_with("invoke.reject("))
+        .collect();
+    assert_eq!(
+        rejections,
+        [
+            "invoke.reject(\"the folder picker could not open\", FAILED)",
+            "invoke.reject(\"no folder was chosen\", CANCELLED)",
+            "invoke.reject(\"the folder could not be kept\", NOT_KEPT)",
+            "invoke.reject(\"the share sheet could not open\", FAILED)",
+        ]
+    );
     let mut cmds = commands(&plugin);
     cmds.sort();
     let mut expected = vec![
@@ -39,6 +64,7 @@ fn pins_vault_plugin_names_codes_and_commands_match_vault_folder() {
         CHOOSE_FOLDER,
         GRANT_HELD,
         RELEASE_GRANT,
+        RELEASE_OTHERS,
         SHARE_NOTE,
     ];
     expected.sort_unstable();
@@ -64,21 +90,25 @@ fn pins_vault_plugin_args_and_answers_match_vault_folder() {
         k.sort();
         k
     };
-    let fields = |class: &str| -> Vec<String> {
+    let fields = |class: &str, ty: &str| -> Vec<String> {
         let f = kotlin_fields(&plugin, class);
-        assert!(f.iter().all(|(_, ty)| ty == "String"), "{class}: {f:?}");
+        assert!(f.iter().all(|(_, t)| t == ty), "{class}: {f:?}");
         let mut n: Vec<String> = f.into_iter().map(|f| f.0).collect();
         n.sort();
         n
     };
     let grant = serde_json::to_value(GrantArgs { uri: "x".into() }).unwrap();
-    assert_eq!(fields("GrantArgs"), keys(grant));
+    assert_eq!(fields("GrantArgs", "String"), keys(grant));
+    for keep in [None, Some("x".to_owned())] {
+        let keep = serde_json::to_value(KeepArgs { keep }).unwrap();
+        assert_eq!(fields("KeepArgs", "String?"), keys(keep));
+    }
     let share = serde_json::to_value(ShareArgs {
         title: "t".into(),
         text: "x".into(),
     })
     .unwrap();
-    assert_eq!(fields("ShareArgs"), keys(share));
+    assert_eq!(fields("ShareArgs", "String"), keys(share));
     // The answers' keys, as the bodies below put them, read into Rust's types.
     let picked: Picked = serde_json::from_str(r#"{"uri":"content://a/tree/b"}"#).unwrap();
     assert_eq!(picked.uri, "content://a/tree/b");
@@ -91,7 +121,7 @@ fn pins_vault_plugin_args_and_answers_match_vault_folder() {
 #[test]
 fn pins_vault_plugin_bodies_line_by_line() {
     let plugin = vault_plugin();
-    let bodies: [(&str, &[&str]); 7] = [
+    let bodies: [(&str, &[&str]); 8] = [
         (
             "override fun load(webView: WebView) {",
             &[
@@ -131,7 +161,7 @@ fn pins_vault_plugin_bodies_line_by_line() {
                 "try {",
                 "activity.contentResolver.takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)",
                 "} catch (e: Exception) {",
-                "invoke.reject(\"the folder could not be kept\", FAILED)",
+                "invoke.reject(\"the folder could not be kept\", NOT_KEPT)",
                 "return",
                 "}",
                 "val answer = JSObject()",
@@ -157,6 +187,22 @@ fn pins_vault_plugin_bodies_line_by_line() {
                 "try {",
                 "activity.contentResolver.releasePersistableUriPermission(Uri.parse(args.uri), Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)",
                 "} catch (e: Exception) {",
+                "}",
+                "invoke.resolve()",
+            ],
+        ),
+        (
+            "fun releaseOthers(invoke: Invoke) {",
+            &[
+                "val args = invoke.parseArgs(KeepArgs::class.java)",
+                "val keep = args.keep?.let { Uri.parse(it) }",
+                "for (grant in activity.contentResolver.persistedUriPermissions) {",
+                "if (grant.uri == keep) continue",
+                "val modes = (if (grant.isReadPermission) Intent.FLAG_GRANT_READ_URI_PERMISSION else 0) or (if (grant.isWritePermission) Intent.FLAG_GRANT_WRITE_URI_PERMISSION else 0)",
+                "try {",
+                "activity.contentResolver.releasePersistableUriPermission(grant.uri, modes)",
+                "} catch (e: Exception) {",
+                "}",
                 "}",
                 "invoke.resolve()",
             ],

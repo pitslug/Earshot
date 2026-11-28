@@ -53,7 +53,17 @@ fn phone_vault_refuses_anything_but_a_tree_uri() {
 #[test]
 fn phone_vault_names_are_trimmed_and_checked() {
     assert_eq!(PhoneVault::new(TREE, "  Notes \t").unwrap().name(), "Notes");
-    for name in ["", "   ", "No\ntes", "No\u{7}tes"] {
+    // Control characters, and format (Cf) characters, which are invisible on the page.
+    for name in [
+        "",
+        "   ",
+        "No\ntes",
+        "No\u{7}tes",
+        "No\u{200B}tes",
+        "No\u{202E}tes",
+        "\u{FEFF}Notes",
+        "No\u{AD}tes",
+    ] {
         assert_eq!(
             PhoneVault::new(TREE, name),
             Err(PhoneVaultRefusal::BadName),
@@ -68,9 +78,10 @@ fn phone_vault_names_are_trimmed_and_checked() {
 }
 
 #[test]
-fn phone_vault_debug_leaves_out_the_tree_uri() {
+fn phone_vault_debug_leaves_out_the_tree_uri_and_the_name() {
     let shown = format!("{:?}", vault());
-    assert!(shown.contains("Notes"), "{shown}");
+    assert!(shown.starts_with("PhoneVault"), "{shown}");
+    assert!(!shown.contains("Notes"), "{shown}");
     assert!(!shown.contains("content://"), "{shown}");
     assert!(!shown.contains("primary"), "{shown}");
 }

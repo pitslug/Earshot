@@ -586,16 +586,19 @@ pub struct VaultHost {
     pub bridge: Arc<dyn vault_folder::VaultBridge>,
     /// The tree's documents.
     pub check: Arc<dyn vault_folder::TreeCheck>,
+    /// One choose or clear at a time.
+    pub steps: Arc<vault_folder::VaultSteps>,
 }
 
 /// A vault folder step on the store once it has opened, with the plugin; fixed copy on a build
-/// without the plugin.
+/// without the plugin. A change (choose or clear) runs only while it holds the host's
+/// [`vault_folder::VaultSteps`]; a second one meanwhile is refused `busy`.
 async fn with_vault<T: Send + 'static>(
     app: &tauri::AppHandle,
     state: &PhoneState,
     kind: Job,
     step: impl FnOnce(
-        &Services,
+        &dyn vault_folder::Records,
         &dyn vault_folder::VaultBridge,
         &dyn vault_folder::TreeCheck,
     ) -> Result<T, PhoneError>
@@ -609,8 +612,16 @@ async fn with_vault<T: Send + 'static>(
             false,
         ));
     };
-    let (bridge, check) = (Arc::clone(&host.bridge), Arc::clone(&host.check));
+    let (bridge, check, steps) = (
+        Arc::clone(&host.bridge),
+        Arc::clone(&host.check),
+        Arc::clone(&host.steps),
+    );
     off_main(state, kind, move |slot| {
+        let _step = match kind {
+            Job::Change => Some(steps.begin()?),
+            Job::Read => None,
+        };
         step(&slot.services(OPEN_WAIT)?, &*bridge, &*check)
     })
     .await

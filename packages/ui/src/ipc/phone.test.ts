@@ -17,6 +17,9 @@ import { NOT_ON_PHONE, PHONE_COMMANDS, PHONE_ONLY_COMMANDS, phoneIpc } from "./p
 import { androidBackButton, createAndroidIpc } from "./tauri";
 import { recordingIpc } from "../test/recordingIpc";
 import androidLib from "../../../../apps/android/src-tauri/src/lib.rs?raw";
+import vaultViewTable from "../../../../fixtures/ui/phone_vault_view_cases.json";
+import type { PhoneVaultView } from "./phone";
+import { PHONE_COMMAND_FAILED, phoneRefusal } from "./tauri";
 
 /** Calls method `name` of `ipc` with no arguments. */
 function call(ipc: Ipc, name: string): unknown {
@@ -255,5 +258,34 @@ describe("phone ipc", () => {
     expect(watch.handled).toBe(true);
     stop();
     await new Promise((r) => setTimeout(r, 0));
+  });
+
+  it("phone ipc: the vault folder view has the shape earshot-android serialises", async () => {
+    // The table's cases are the type (checked by tsc) and exactly its two keys.
+    const cases: PhoneVaultView[] = vaultViewTable.cases;
+    const shape = (v: PhoneVaultView) => [
+      Object.keys(v).sort().join(","),
+      v.name === null || typeof v.name,
+      typeof v.usable,
+    ];
+    for (const c of cases) expect(shape(c)).toEqual(["name,usable", c.name === null || "string", "boolean"]);
+    // The mock answers in the same shape.
+    const vault = createMockPhoneVault({ chosen: { name: "Notes", usable: false } });
+    expect(await vault.phoneVault()).toEqual(cases[2]);
+    expect(await vault.clearPhoneVault()).toEqual(cases[0]);
+    expect(await vault.choosePhoneVault()).toEqual({ ...cases[1], name: "Obsidian" });
+  });
+
+  it("phone ipc: a phone command's refusal is the phone's error, an Error as it is, else fixed copy", () => {
+    const phone = { kind: "vault_folder", message: "An invented refusal.", retryable: false };
+    expect(phoneRefusal(phone)).toMatchObject({ error: phone });
+    const thrown = new TypeError("an invented failure");
+    expect(phoneRefusal(thrown)).toBe(thrown);
+    for (const odd of ["text", 3, null, undefined, {}, { kind: "x", message: "", retryable: false }, { message: "m" }]) {
+      const e = phoneRefusal(odd);
+      expect(e).toBeInstanceOf(IpcFailure);
+      expect(e).toMatchObject({ error: PHONE_COMMAND_FAILED });
+      expect(e.message).not.toBe("");
+    }
   });
 });

@@ -4,22 +4,28 @@
 //! Kotlin plugin `VaultPlugin` and the [`TreeCheck`] over the vault's documents.
 //!
 //! The folder is a tree URI with a persisted grant, kept through
-//! [`earshot_runtime::phone_vault`]. Its rules:
+//! [`earshot_runtime::phone_vault`] ([`Records`]). Its rules:
 //!
-//! - **Choose**: the picker takes the grant (`takePersistableUriPermission`, read and write)
-//!   and hands back the tree URI. The folder's name is read through its documents, off the main
-//!   thread. It is kept only when it is a tree URI with a usable name and the grant is held;
-//!   otherwise its new grant is released and the answer is fixed copy. Once it is kept, the
-//!   previous folder's grant is released. Choosing the folder already kept releases nothing.
-//! - **Clear**: the record is removed, then its grant released.
-//! - **Read**: the name, and whether the folder can be used now: the plugin is ready
-//!   (`SafDocuments.nativeInit` ran), the grant is still held, and the export's
-//!   `validate_vault` passes through [`SafVaultFs`](earshot_vault_android::SafVaultFs). The store
-//!   is never locked across a call into Android.
+//! - **Choose** (one at a time, [`VaultSteps`]): refused at once when the plugin is not ready.
+//!   The picker takes the grant (`takePersistableUriPermission`, read and write) and hands back
+//!   the tree URI. The folder is kept only when it is a tree URI, its root reads as a folder
+//!   with a usable name, the grant is held and the export's `validate_vault` passes through
+//!   [`SafVaultFs`](earshot_vault_android::SafVaultFs) (the one step here that writes to the
+//!   vault: a probe, deleted again). Otherwise its new grant is released, unless it is the kept
+//!   folder's own, and the answer is fixed copy. Once it is kept, every other persisted grant is
+//!   released (`releaseOthers`), so a grant left by a crash between the picker and the store is
+//!   gone at the next choose.
+//! - **Clear** (one at a time): the record is removed, then every persisted grant released.
+//! - **Read** never writes to the vault: the name, and whether the folder can be used now: the
+//!   plugin is ready (`SafDocuments.nativeInit` ran), the grant is still held, and the tree's
+//!   root reads as a folder (one read-only query). A folder passed `validate_vault` when it was
+//!   chosen, and the export runs it again first (T10.5).
 //!
-//! The tree URI never leaves Rust and Kotlin: no view, error or log holds it.
+//! The store is never locked across a call into Android. The tree URI never leaves Rust and
+//! Kotlin: no view, error or log holds it.
 
 use std::fmt;
+use std::sync::{Mutex, MutexGuard, TryLockError};
 
 use earshot_runtime::Services;
 use earshot_runtime::phone_vault::{self, PhoneVault};
@@ -41,11 +47,19 @@ pub const GRANT_HELD: &str = "grantHeld";
 /// See [`IS_READY`].
 pub const RELEASE_GRANT: &str = "releaseGrant";
 /// See [`IS_READY`].
+pub const RELEASE_OTHERS: &str = "releaseOthers";
+/// See [`IS_READY`].
 pub const SHARE_NOTE: &str = "shareNote";
 
-/// The plugin's rejection codes (`VaultPlugin.kt`'s companion constants).
+/// The plugin's rejection codes (`VaultPlugin.kt`'s companion constants), each raised on one
+/// path only.
+///
+/// The person closed the picker.
 pub const CANCELLED: &str = "cancelled";
-/// See [`CANCELLED`].
+/// The person chose a folder but its grant could not be kept (`takePersistableUriPermission`
+/// refused it).
+pub const NOT_KEPT: &str = "not_kept";
+/// The picker or the share sheet could not open.
 pub const FAILED: &str = "failed";
 
 /// The path that stands for the tree's root folder in the export's paths (any absolute path
@@ -63,6 +77,22 @@ pub struct GrantArgs {
 impl fmt::Debug for GrantArgs {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("GrantArgs").finish_non_exhaustive()
+    }
+}
+
+/// What `releaseOthers` keeps (`VaultPlugin.kt`'s `KeepArgs`): every other persisted grant goes.
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub struct KeepArgs {
+    /// The tree URI whose grant stays; `None` releases every grant.
+    pub keep: Option<String>,
+}
+
+/// Leaves the tree URI out.
+impl fmt::Debug for KeepArgs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeepArgs")
+            .field("keeps_one", &self.keep.is_some())
+            .finish()
     }
 }
 
@@ -103,12 +133,14 @@ pub struct Held {
     pub held: bool,
 }
 
-/// Why the picker gave no folder.
+/// Why the plugin gave no folder (or no share).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PickRefusal {
-    /// The person closed the picker ([`CANCELLED`]).
+    /// [`CANCELLED`].
     Cancelled,
-    /// The picker could not open or its grant could not be taken (anything else).
+    /// [`NOT_KEPT`].
+    NotKept,
+    /// [`FAILED`], or anything else (an unknown code, a bridge failure).
     Failed,
 }
 
@@ -118,6 +150,7 @@ impl PickRefusal {
     pub fn from_code(code: Option<&str>) -> Self {
         match code {
             Some(CANCELLED) => Self::Cancelled,
+            Some(NOT_KEPT) => Self::NotKept,
             _ => Self::Failed,
         }
     }
@@ -142,6 +175,9 @@ pub trait VaultBridge: Send + Sync + 'static {
     /// Releases the persisted grant of `uri` (nothing when none is held).
     fn release(&self, uri: &str);
 
+    /// Releases every persisted grant but `keep`'s (every one with `None`).
+    fn release_others(&self, keep: Option<&str>);
+
     /// Opens the share sheet with one note as `text/markdown` text (T10.5 shares through it).
     ///
     /// # Errors
@@ -151,22 +187,71 @@ pub trait VaultBridge: Send + Sync + 'static {
 
 /// The tree's documents, as the steps read them (off the main thread).
 pub trait TreeCheck: Send + Sync + 'static {
-    /// The tree's root folder name; `None` when it cannot be read.
-    fn name(&self, uri: &str) -> Option<String>;
+    /// The name of the tree's root when it reads as a folder (one read-only query); `None` when
+    /// it cannot be read or is not a folder.
+    fn folder_name(&self, uri: &str) -> Option<String>;
 
-    /// Whether the export's `validate_vault` passes on the tree.
-    fn usable(&self, uri: &str) -> bool;
+    /// Whether the export's `validate_vault` passes on the tree (it writes and deletes a probe:
+    /// run only when a folder is chosen).
+    fn validates(&self, uri: &str) -> bool;
 }
 
-/// Whether `validate_vault` passes through `SafVaultFs` over `docs` (the [`TreeCheck::usable`]
-/// rule, the same call the export makes first).
-pub fn usable_through<D: earshot_vault_android::Documents>(docs: D) -> bool {
+/// The root's name when it reads as a folder (the [`TreeCheck::folder_name`] rule).
+pub fn folder_name_through<D: earshot_vault_android::Documents>(docs: &D) -> Option<String> {
+    docs.root()
+        .ok()
+        .filter(|doc| doc.is_dir)
+        .map(|doc| doc.name)
+}
+
+/// Whether `validate_vault` passes through `SafVaultFs` over `docs` (the
+/// [`TreeCheck::validates`] rule, the same call the export makes first).
+pub fn validates_through<D: earshot_vault_android::Documents>(docs: D) -> bool {
     let fs = earshot_vault_android::SafVaultFs::new(VAULT_ROOT, docs);
     earshot_store::validate_vault(&fs, std::path::Path::new(VAULT_ROOT)).is_ok()
 }
 
-/// What Settings shows of the vault folder.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// A failure of the store (which one is not told: the phone says only fixed copy).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoreFailed;
+
+/// The kept folder's record ([`earshot_runtime::phone_vault`] on the app's store; a seam, so the
+/// tests can make the store fail).
+pub trait Records {
+    /// The kept folder.
+    ///
+    /// # Errors
+    /// The store failed.
+    fn kept(&self) -> Result<Option<PhoneVault>, StoreFailed>;
+    /// Keeps `vault`.
+    ///
+    /// # Errors
+    /// The store failed.
+    fn keep(&self, vault: &PhoneVault) -> Result<(), StoreFailed>;
+    /// Forgets the kept folder.
+    ///
+    /// # Errors
+    /// The store failed.
+    fn forget(&self) -> Result<(), StoreFailed>;
+}
+
+/// Each step locks the store briefly, never across a call into Android.
+impl Records for Services {
+    fn kept(&self) -> Result<Option<PhoneVault>, StoreFailed> {
+        phone_vault::phone_vault(&self.store()).map_err(|_| StoreFailed)
+    }
+    fn keep(&self, vault: &PhoneVault) -> Result<(), StoreFailed> {
+        phone_vault::set_phone_vault(&mut self.store(), vault).map_err(|_| StoreFailed)
+    }
+    fn forget(&self) -> Result<(), StoreFailed> {
+        phone_vault::clear_phone_vault(&mut self.store()).map_err(|_| StoreFailed)
+    }
+}
+
+/// What Settings shows of the vault folder (shape pinned with the TypeScript type by
+/// `fixtures/ui/phone_vault_view_cases.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PhoneVaultView {
     /// The chosen folder's name; `None` when none is chosen.
     pub name: Option<String>,
@@ -174,7 +259,8 @@ pub struct PhoneVaultView {
     pub usable: bool,
 }
 
-/// What the phone says when a chosen folder cannot be kept.
+/// What the phone says when a chosen folder cannot be kept: not a folder Earshot can write to,
+/// or its grant could not be kept.
 pub const FOLDER_REFUSED_COPY: &str = "Earshot can't use that folder. Choose another one.";
 
 /// What the phone says when the folder picker could not open.
@@ -183,6 +269,14 @@ pub const PICKER_FAILED_COPY: &str = "The folder picker could not open. Try agai
 /// What the phone says when the vault folder could not be read or saved.
 pub const FOLDER_FAILED_COPY: &str = "Earshot could not save the vault folder. Try again.";
 
+/// What the phone says when its vault access did not start (the plugin is not ready).
+pub const NOT_READY_COPY: &str =
+    "Earshot can't reach folders on this phone right now. Close Earshot and open it again.";
+
+/// What the phone says to a second choose or clear while one is still going.
+pub const STEP_BUSY_COPY: &str =
+    "Earshot is still changing the vault folder. Try again in a moment.";
+
 /// What the phone says on a build without the folder picker (a desktop build of this crate).
 pub const NOT_HERE_COPY: &str = "A vault folder can be chosen only on the phone.";
 
@@ -190,12 +284,31 @@ fn store_failed() -> PhoneError {
     PhoneError::new("internal", FOLDER_FAILED_COPY, true)
 }
 
-/// The kept folder, read under a short store lock.
-fn kept(services: &Services) -> Result<Option<PhoneVault>, PhoneError> {
-    phone_vault::phone_vault(&services.store()).map_err(|_| store_failed())
+fn refused() -> PhoneError {
+    PhoneError::new("vault_folder", FOLDER_REFUSED_COPY, false)
 }
 
-/// The view of `vault` (module docs: when it is usable). No store lock is held.
+/// Lets one choose or clear run at a time: Tauri keeps one activity-result slot per plugin, so
+/// a second picker opened while one is showing would leave the first unanswered.
+#[derive(Debug, Default)]
+pub struct VaultSteps(Mutex<()>);
+
+impl VaultSteps {
+    /// The right to run a choose or clear, held until the guard drops.
+    ///
+    /// # Errors
+    /// Kind `busy` ([`STEP_BUSY_COPY`], retryable) while another runs.
+    pub fn begin(&self) -> Result<MutexGuard<'_, ()>, PhoneError> {
+        match self.0.try_lock() {
+            Ok(guard) => Ok(guard),
+            // A step that panicked held nothing a later one depends on.
+            Err(TryLockError::Poisoned(p)) => Ok(p.into_inner()),
+            Err(TryLockError::WouldBlock) => Err(PhoneError::new("busy", STEP_BUSY_COPY, true)),
+        }
+    }
+}
+
+/// The view of `vault` (module docs, Read). No store lock is held.
 fn view_of(
     vault: Option<&PhoneVault>,
     bridge: &dyn VaultBridge,
@@ -208,45 +321,52 @@ fn view_of(
         },
         Some(v) => PhoneVaultView {
             name: Some(v.name().to_owned()),
-            usable: bridge.ready() && bridge.grant_held(v.tree_uri()) && check.usable(v.tree_uri()),
+            usable: bridge.ready()
+                && bridge.grant_held(v.tree_uri())
+                && check.folder_name(v.tree_uri()).is_some(),
         },
     }
 }
 
-/// What Settings shows (module docs, Read).
+/// What Settings shows (module docs, Read). Writes nothing anywhere.
 ///
 /// # Errors
 /// Fixed copy of a store failure.
 pub fn read(
-    services: &Services,
+    records: &dyn Records,
     bridge: &dyn VaultBridge,
     check: &dyn TreeCheck,
 ) -> Result<PhoneVaultView, PhoneError> {
-    let vault = kept(services)?;
+    let vault = records.kept().map_err(|StoreFailed| store_failed())?;
     Ok(view_of(vault.as_ref(), bridge, check))
 }
 
 /// Opens the picker and keeps the folder chosen (module docs, Choose); `None` when the person
-/// closed the picker (nothing changed).
+/// closed the picker (nothing changed). The caller holds [`VaultSteps::begin`].
 ///
 /// # Errors
-/// [`FOLDER_REFUSED_COPY`] for a folder that cannot be kept, [`PICKER_FAILED_COPY`], or fixed
-/// copy of a store failure.
+/// [`NOT_READY_COPY`], [`PICKER_FAILED_COPY`], [`FOLDER_REFUSED_COPY`] for a folder that cannot
+/// be kept, or fixed copy of a store failure.
 pub fn choose(
-    services: &Services,
+    records: &dyn Records,
     bridge: &dyn VaultBridge,
     check: &dyn TreeCheck,
 ) -> Result<Option<PhoneVaultView>, PhoneError> {
+    if !bridge.ready() {
+        return Err(PhoneError::new("vault_not_ready", NOT_READY_COPY, false));
+    }
     let uri = match bridge.choose() {
         Ok(uri) => uri,
         Err(PickRefusal::Cancelled) => return Ok(None),
+        Err(PickRefusal::NotKept) => return Err(refused()),
         Err(PickRefusal::Failed) => {
             return Err(PhoneError::new("vault_picker", PICKER_FAILED_COPY, true));
         }
     };
     // A record that cannot be read keeps the new grant: without it nothing tells whether that
-    // grant is the kept folder's own, and a grant too many is the safe way round.
-    let old = kept(services)?;
+    // grant is the kept folder's own, and a grant too many is the safe way round (the next
+    // choose or clear releases it).
+    let old = records.kept().map_err(|StoreFailed| store_failed())?;
     let is_kept = old.as_ref().is_some_and(|v| v.tree_uri() == uri);
     // The new grant goes back unless it is the kept folder's own.
     let give_back = || {
@@ -255,40 +375,35 @@ pub fn choose(
         }
     };
     let checked = phone_vault::is_tree_uri(&uri)
-        .then(|| check.name(&uri))
+        .then(|| check.folder_name(&uri))
         .flatten()
         .and_then(|name| PhoneVault::new(&uri, &name).ok())
-        .filter(|_| bridge.grant_held(&uri));
+        .filter(|_| bridge.grant_held(&uri))
+        .filter(|_| check.validates(&uri));
     let Some(vault) = checked else {
         give_back();
-        return Err(PhoneError::new("vault_folder", FOLDER_REFUSED_COPY, false));
+        return Err(refused());
     };
-    if phone_vault::set_phone_vault(&mut services.store(), &vault).is_err() {
+    if records.keep(&vault).is_err() {
         give_back();
         return Err(store_failed());
     }
-    if let Some(old) = &old
-        && old.tree_uri() != vault.tree_uri()
-    {
-        bridge.release(old.tree_uri());
-    }
+    bridge.release_others(Some(vault.tree_uri()));
     Ok(Some(view_of(Some(&vault), bridge, check)))
 }
 
-/// Forgets the folder and releases its grant (module docs, Clear).
+/// Forgets the folder and releases every grant (module docs, Clear). The caller holds
+/// [`VaultSteps::begin`].
 ///
 /// # Errors
-/// Fixed copy of a store failure.
+/// Fixed copy of a store failure (nothing is released then).
 pub fn clear(
-    services: &Services,
+    records: &dyn Records,
     bridge: &dyn VaultBridge,
     check: &dyn TreeCheck,
 ) -> Result<PhoneVaultView, PhoneError> {
-    let old = kept(services)?;
-    phone_vault::clear_phone_vault(&mut services.store()).map_err(|_| store_failed())?;
-    if let Some(old) = &old {
-        bridge.release(old.tree_uri());
-    }
+    records.forget().map_err(|StoreFailed| store_failed())?;
+    bridge.release_others(None);
     Ok(view_of(None, bridge, check))
 }
 

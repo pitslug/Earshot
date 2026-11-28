@@ -19,6 +19,12 @@ class GrantArgs {
   var uri: String = ""
 }
 
+/** What Rust keeps when it releases the other grants (earshot-android's `vault_folder::KeepArgs`). */
+@InvokeArg
+class KeepArgs {
+  var keep: String? = null
+}
+
 /** What Rust shares a note with (earshot-android's `vault_folder::ShareArgs`). */
 @InvokeArg
 class ShareArgs {
@@ -36,13 +42,15 @@ class ShareArgs {
  * [load] hands the vault's JNI the context (`SafDocuments.nativeInit`); [isReady] says whether
  * that worked. [chooseFolder] opens the system folder picker and takes a persisted read and write
  * grant on the folder chosen. [grantHeld] and [releaseGrant] ask about and give back such a
- * grant. [shareNote] opens the share sheet with one note as text; no file is written for it.
+ * grant; [releaseOthers] gives back every grant but one. [shareNote] opens the share sheet with
+ * one note as text; no file is written for it. Each rejection code is raised on one path only.
  */
 @TauriPlugin
 class VaultPlugin(private val activity: Activity) : Plugin(activity) {
   companion object {
     /** Rejection codes, the same strings as earshot-android's `vault_folder` (pinned by tests). */
     const val CANCELLED = "cancelled"
+    const val NOT_KEPT = "not_kept"
     const val FAILED = "failed"
   }
 
@@ -82,7 +90,7 @@ class VaultPlugin(private val activity: Activity) : Plugin(activity) {
     try {
       activity.contentResolver.takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
     } catch (e: Exception) {
-      invoke.reject("the folder could not be kept", FAILED)
+      invoke.reject("the folder could not be kept", NOT_KEPT)
       return
     }
     val answer = JSObject()
@@ -107,6 +115,22 @@ class VaultPlugin(private val activity: Activity) : Plugin(activity) {
       activity.contentResolver.releasePersistableUriPermission(Uri.parse(args.uri), Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
     } catch (e: Exception) {
       // No such grant is held: there is nothing to give back.
+    }
+    invoke.resolve()
+  }
+
+  @Command
+  fun releaseOthers(invoke: Invoke) {
+    val args = invoke.parseArgs(KeepArgs::class.java)
+    val keep = args.keep?.let { Uri.parse(it) }
+    for (grant in activity.contentResolver.persistedUriPermissions) {
+      if (grant.uri == keep) continue
+      val modes = (if (grant.isReadPermission) Intent.FLAG_GRANT_READ_URI_PERMISSION else 0) or (if (grant.isWritePermission) Intent.FLAG_GRANT_WRITE_URI_PERMISSION else 0)
+      try {
+        activity.contentResolver.releasePersistableUriPermission(grant.uri, modes)
+      } catch (e: Exception) {
+        // Gone meanwhile: nothing more to give back.
+      }
     }
     invoke.resolve()
   }

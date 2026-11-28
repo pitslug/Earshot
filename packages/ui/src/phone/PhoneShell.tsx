@@ -121,6 +121,10 @@ export const PHONE_VAULT_NONE = "No folder chosen.";
 /** What Settings says when the chosen folder cannot be written to (the grant was taken back, or
  * the folder is gone). */
 export const PHONE_VAULT_LOST = "Earshot can no longer write to this folder. Choose it again.";
+/** The chosen vault folder, as Settings shows it. */
+export function vaultFolderLine(name: string): string {
+  return `Folder: ${name}`;
+}
 /** The vault part's buttons. */
 export const PHONE_VAULT_CHOOSE = "Choose folder";
 export const PHONE_VAULT_CLEAR = "Clear";
@@ -889,11 +893,17 @@ function VaultSection() {
   const [view, setView] = useState<PhoneVaultView | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // The first read failed: Choose folder is still offered, with the error.
+  const [readFailed, setReadFailed] = useState(false);
   useEffect(() => {
     let live = true;
     ipc.phoneVault().then(
       (v) => live && setView(v),
-      (e: unknown) => live && setError(errorText(e)),
+      (e: unknown) => {
+        if (!live) return;
+        setError(errorText(e));
+        setReadFailed(true);
+      },
     );
     return () => {
       live = false;
@@ -925,7 +935,7 @@ function VaultSection() {
         (chosen === null ? (
           <Body1>{PHONE_VAULT_NONE}</Body1>
         ) : (
-          <Body1Strong className={styles.rowTitle}>{chosen}</Body1Strong>
+          <Body1 className={styles.rowTitle}>{vaultFolderLine(chosen)}</Body1>
         ))}
       {view !== null && chosen !== null && !view.usable && (
         <MessageBar intent="warning" className={styles.note}>
@@ -937,7 +947,7 @@ function VaultSection() {
           <MessageBarBody>{error}</MessageBarBody>
         </MessageBar>
       )}
-      {view !== null && (
+      {(view !== null || readFailed) && (
         <div className={styles.buttons}>
           <Button className={styles.touchButton} appearance="primary" onClick={() => run(() => ipc.choosePhoneVault())}>
             {PHONE_VAULT_CHOOSE}

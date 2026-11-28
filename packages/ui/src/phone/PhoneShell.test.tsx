@@ -44,6 +44,7 @@ import {
   PhoneRoot,
   RECORD_COMING,
   SAVE_OFF_REASON,
+  vaultFolderLine,
 } from "./PhoneShell";
 
 /** The phone's app as `main.tsx` renders it, over `base` behind the phone's allow-list, with
@@ -531,7 +532,7 @@ describe("phone shell", () => {
     expect(await within(vault).findByText(PHONE_VAULT_NONE)).toBeInTheDocument();
     expect(within(vault).getAllByRole("button").map((b) => b.textContent)).toEqual([PHONE_VAULT_CHOOSE]);
     await user.click(within(vault).getByRole("button", { name: PHONE_VAULT_CHOOSE }));
-    expect(await within(vault).findByText(MOCK_PICKED_FOLDER)).toBeInTheDocument();
+    expect(await within(vault).findByText(vaultFolderLine(MOCK_PICKED_FOLDER))).toBeInTheDocument();
     expect(within(vault).queryByText(PHONE_VAULT_NONE)).toBeNull();
     expect(within(vault).queryByText(PHONE_VAULT_LOST)).toBeNull();
     expect(within(vault).getAllByRole("button").map((b) => b.textContent)).toEqual([
@@ -540,7 +541,7 @@ describe("phone shell", () => {
     ]);
     await user.click(within(vault).getByRole("button", { name: PHONE_VAULT_CLEAR }));
     expect(await within(vault).findByText(PHONE_VAULT_NONE)).toBeInTheDocument();
-    expect(within(vault).queryByText(MOCK_PICKED_FOLDER)).toBeNull();
+    expect(within(vault).queryByText(vaultFolderLine(MOCK_PICKED_FOLDER))).toBeNull();
     expect(calls.filter((c) => /PhoneVault$|^phoneVault$/.test(c))).toEqual([
       "phoneVault",
       "choosePhoneVault",
@@ -556,7 +557,7 @@ describe("phone shell", () => {
     await user.click(within(nav()).getByRole("button", { name: "Settings" }));
     const vault = within(main()).getByRole("region", { name: "Obsidian vault" });
     await user.click(await within(vault).findByRole("button", { name: PHONE_VAULT_CHOOSE }));
-    expect(within(vault).getByText("Notes")).toBeInTheDocument();
+    expect(within(vault).getByText(vaultFolderLine("Notes"))).toBeInTheDocument();
     expect(within(vault).getAllByRole("button").map((b) => b.textContent)).toEqual([
       PHONE_VAULT_CHOOSE,
       PHONE_VAULT_CLEAR,
@@ -571,10 +572,10 @@ describe("phone shell", () => {
     await user.click(within(nav()).getByRole("button", { name: "Settings" }));
     const vault = within(main()).getByRole("region", { name: "Obsidian vault" });
     expect(await within(vault).findByText(PHONE_VAULT_LOST)).toBeInTheDocument();
-    expect(within(vault).getByText("Notes")).toBeInTheDocument();
+    expect(within(vault).getByText(vaultFolderLine("Notes"))).toBeInTheDocument();
     // Choosing a folder again clears the note.
     await user.click(within(vault).getByRole("button", { name: PHONE_VAULT_CHOOSE }));
-    await within(vault).findByText(MOCK_PICKED_FOLDER);
+    await within(vault).findByText(vaultFolderLine(MOCK_PICKED_FOLDER));
     expect(within(vault).queryByText(PHONE_VAULT_LOST)).toBeNull();
   });
 
@@ -589,7 +590,7 @@ describe("phone shell", () => {
     const vault = within(main()).getByRole("region", { name: "Obsidian vault" });
     await user.click(await within(vault).findByRole("button", { name: PHONE_VAULT_CHOOSE }));
     expect(await within(vault).findByText(refusal.message)).toBeInTheDocument();
-    expect(within(vault).getByText("Notes")).toBeInTheDocument();
+    expect(within(vault).getByText(vaultFolderLine("Notes"))).toBeInTheDocument();
   });
 
   it("phone shell: the vault part's buttons are 48 px touch targets", async () => {
@@ -599,7 +600,7 @@ describe("phone shell", () => {
     await listLoaded();
     await user.click(within(nav()).getByRole("button", { name: "Settings" }));
     const vault = within(main()).getByRole("region", { name: "Obsidian vault" });
-    await within(vault).findByText("Notes");
+    await within(vault).findByText(vaultFolderLine("Notes"));
     const buttons = within(vault).getAllByRole("button");
     expect(buttons).toHaveLength(2);
     for (const button of buttons) {
@@ -607,6 +608,36 @@ describe("phone shell", () => {
       expect(style.minHeight).toBe("48px");
       expect(style.minWidth).toBe("48px");
     }
+  });
+
+  it("phone shell: a vault folder read that fails still offers Choose folder, with the error", async () => {
+    const refusal = { kind: "internal", message: "An invented read failure.", retryable: true };
+    const base = createMockPhoneVault();
+    const { user } = renderPhone(undefined, undefined, {
+      vault: { ...base, phoneVault: () => Promise.reject(new IpcFailure(refusal)) },
+    });
+    await listLoaded();
+    await user.click(within(nav()).getByRole("button", { name: "Settings" }));
+    const vault = within(main()).getByRole("region", { name: "Obsidian vault" });
+    expect(await within(vault).findByText(refusal.message)).toBeInTheDocument();
+    // Nothing is claimed about the folder, and choosing one still works.
+    expect(within(vault).queryByText(PHONE_VAULT_NONE)).toBeNull();
+    expect(within(vault).getAllByRole("button").map((b) => b.textContent)).toEqual([PHONE_VAULT_CHOOSE]);
+    await user.click(within(vault).getByRole("button", { name: PHONE_VAULT_CHOOSE }));
+    expect(await within(vault).findByText(vaultFolderLine(MOCK_PICKED_FOLDER))).toBeInTheDocument();
+    expect(within(vault).queryByText(refusal.message)).toBeNull();
+  });
+
+  it("phone shell: the chosen folder is shown as a value in body text, not as a heading", async () => {
+    const { user } = renderPhone(undefined, undefined, {
+      vault: createMockPhoneVault({ chosen: { name: "Notes", usable: true } }),
+    });
+    await listLoaded();
+    await user.click(within(nav()).getByRole("button", { name: "Settings" }));
+    const vault = within(main()).getByRole("region", { name: "Obsidian vault" });
+    const line = await within(vault).findByText("Folder: Notes");
+    expect(line).toHaveClass("fui-Body1");
+    expect(within(vault).getAllByRole("heading").map((h) => h.textContent)).toEqual(["Obsidian vault"]);
   });
 
   it("phone shell: the detail says when its summary is out of date or kept private", async () => {

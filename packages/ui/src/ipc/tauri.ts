@@ -20,13 +20,33 @@ export function isTauri(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
-/** A phone-only command (T10.5bc), which the desktop's generated bindings do not hold: its
- * refusal is the phone's error in the app's shape, as the bindings pass one on. */
+/** What a phone-only command's refusal becomes when it is not the phone's error shape. */
+export const PHONE_COMMAND_FAILED: IpcError = {
+  kind: "internal",
+  message: "Earshot could not do that. Try again.",
+  retryable: false,
+};
+
+/** A phone-only command's refusal (T10.5bc): an `Error` is passed on as it is, the phone's
+ * error (`kind`, `message`, `retryable`) becomes an `IpcFailure`, and anything else becomes
+ * `PHONE_COMMAND_FAILED`, so no refusal ever reads as an empty message. */
+export function phoneRefusal(e: unknown): Error {
+  if (e instanceof Error) return e;
+  if (typeof e === "object" && e !== null) {
+    const { kind, message, retryable } = e as Record<string, unknown>;
+    if (typeof kind === "string" && typeof message === "string" && message !== "" && typeof retryable === "boolean") {
+      return new IpcFailure({ kind, message, retryable });
+    }
+  }
+  return new IpcFailure(PHONE_COMMAND_FAILED);
+}
+
+/** A phone-only command (T10.5bc), which the desktop's generated bindings do not hold. */
 async function phoneCommand<T>(name: string): Promise<T> {
   try {
     return await invoke<T>(name);
   } catch (e) {
-    throw new IpcFailure(e as IpcError);
+    throw phoneRefusal(e);
   }
 }
 

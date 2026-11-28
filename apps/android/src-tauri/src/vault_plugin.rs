@@ -15,8 +15,9 @@ use tauri::{Manager, Runtime};
 
 use crate::recording::PLUGIN_PACKAGE;
 use crate::vault_folder::{
-    CHOOSE_FOLDER, GRANT_HELD, GrantArgs, Held, IS_READY, PLUGIN_CLASS, PLUGIN_NAME, PickRefusal,
-    Picked, RELEASE_GRANT, Ready, SHARE_NOTE, ShareArgs, TreeCheck, VaultBridge, usable_through,
+    CHOOSE_FOLDER, GRANT_HELD, GrantArgs, Held, IS_READY, KeepArgs, PLUGIN_CLASS, PLUGIN_NAME,
+    PickRefusal, Picked, RELEASE_GRANT, RELEASE_OTHERS, Ready, SHARE_NOTE, ShareArgs, TreeCheck,
+    VaultBridge, VaultSteps, folder_name_through, validates_through,
 };
 
 /// The plugin's commands over its handle.
@@ -55,6 +56,15 @@ impl<R: Runtime> VaultBridge for PluginBridge<R> {
             .run_mobile_plugin::<IgnoredAny>(RELEASE_GRANT, GrantArgs { uri: uri.into() });
     }
 
+    fn release_others(&self, keep: Option<&str>) {
+        let _ = self.0.run_mobile_plugin::<IgnoredAny>(
+            RELEASE_OTHERS,
+            KeepArgs {
+                keep: keep.map(str::to_owned),
+            },
+        );
+    }
+
     fn share(&self, args: ShareArgs) -> Result<(), PickRefusal> {
         self.0
             .run_mobile_plugin::<IgnoredAny>(SHARE_NOTE, args)
@@ -67,20 +77,16 @@ impl<R: Runtime> VaultBridge for PluginBridge<R> {
 pub struct SafTrees;
 
 impl TreeCheck for SafTrees {
-    fn name(&self, uri: &str) -> Option<String> {
-        use earshot_vault_android::Documents;
+    fn folder_name(&self, uri: &str) -> Option<String> {
         let _attached = earshot_vault_android::android::attach().ok()?;
-        earshot_vault_android::android::tree_documents(uri)
-            .root()
-            .ok()
-            .map(|doc| doc.name)
+        folder_name_through(&earshot_vault_android::android::tree_documents(uri))
     }
 
-    fn usable(&self, uri: &str) -> bool {
+    fn validates(&self, uri: &str) -> bool {
         let Ok(_attached) = earshot_vault_android::android::attach() else {
             return false;
         };
-        usable_through(earshot_vault_android::android::tree_documents(uri))
+        validates_through(earshot_vault_android::android::tree_documents(uri))
     }
 }
 
@@ -92,6 +98,7 @@ pub fn plugin<R: Runtime>() -> TauriPlugin<R> {
             app.manage(crate::VaultHost {
                 bridge: Arc::new(PluginBridge(handle)),
                 check: Arc::new(SafTrees),
+                steps: Arc::new(VaultSteps::default()),
             });
             Ok(())
         })

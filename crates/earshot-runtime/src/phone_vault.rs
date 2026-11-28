@@ -4,7 +4,7 @@
 //!
 //! The tree URI is a grant to one folder on this phone: it means nothing on another device and
 //! names the person's own folder, so it is never logged, shown or put into an error, and
-//! [`PhoneVault`]'s `Debug` leaves it out. What is stored is checked first ([`PhoneVault::new`]:
+//! [`PhoneVault`]'s `Debug` leaves it out, and the folder's name with it. What is stored is checked first ([`PhoneVault::new`]:
 //! the shape of a tree URI and a usable name); whether the app still holds the grant is
 //! Android's to answer, so the phone checks it before it stores and every time it reads.
 //!
@@ -39,7 +39,7 @@ pub const MAX_NAME_CHARS: usize = 255;
 pub enum PhoneVaultRefusal {
     /// Not a Storage Access Framework tree URI (`content://<authority>/tree/<document id>`).
     NotATree,
-    /// The name is empty, too long or holds a control character.
+    /// The name is empty, too long or holds a control or format (Unicode Cf) character.
     BadName,
 }
 
@@ -52,10 +52,8 @@ pub struct PhoneVault {
 
 impl fmt::Debug for PhoneVault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // The tree URI is left out (module docs).
-        f.debug_struct("PhoneVault")
-            .field("name", &self.name)
-            .finish_non_exhaustive()
+        // The tree URI and the folder's name are left out (module docs).
+        f.debug_struct("PhoneVault").finish_non_exhaustive()
     }
 }
 
@@ -85,7 +83,8 @@ pub fn is_tree_uri(uri: &str) -> bool {
 
 impl PhoneVault {
     /// A folder to keep, checked: `tree_uri` must be a tree URI ([`is_tree_uri`]) and `name`
-    /// (trimmed) non-empty, at most [`MAX_NAME_CHARS`] characters, with no control character.
+    /// (trimmed) non-empty, at most [`MAX_NAME_CHARS`] characters, with no control or format
+    /// (Unicode Cf, `earshot_core::prompt::has_format_char`) character.
     ///
     /// # Errors
     /// The first rule broken.
@@ -97,6 +96,7 @@ impl PhoneVault {
         if name.is_empty()
             || name.chars().count() > MAX_NAME_CHARS
             || name.chars().any(char::is_control)
+            || earshot_core::prompt::has_format_char(name)
         {
             return Err(PhoneVaultRefusal::BadName);
         }
