@@ -23,6 +23,13 @@ earshot-proc = { path = "../earshot-proc" }
 llama-cpp-sys-2 = { version = "=0.1.160", default-features = false, features = ["dynamic-link"] }
 serde_json = "1"
 
+# Android (T10.4d): the C++ runtime as libc++_shared.so, the one whisper-rs-sys links, so the
+# app carries one libc++. llama-cpp-sys-2's comment says the NDK toolchain file uses
+# c++_shared by default; it uses c++_static (measured: no libc++_shared.so in NEEDED without
+# this), which would put a static libc++ copy in each of llama.cpp's libraries.
+[target.'cfg(target_os = "android")'.dependencies]
+llama-cpp-sys-2 = { version = "=0.1.160", default-features = false, features = ["dynamic-link", "shared-stdcxx"] }
+
 [dev-dependencies]
 # The coexistence test: whisper.cpp (static ggml) and llama.cpp (DLL ggml) in one binary.
 earshot-asr-whisper = { path = "../earshot-asr-whisper" }

@@ -3006,9 +3006,9 @@ Held from the review, with the reason (not done in this batch):
   - deps: T10.3, T10.4b, T10.4e
   - do: the Android wiring of the in-person mode (T10.4b holds the host-side policy and scheduler): the phone's AudioSource from earshot-capture-android, the real thermal reading (PowerManager over JNI) feeding T10.4b's rule and `host::choose_model`, and the Record button starting a real meeting. Turns Save voice on in the phone's Speakers panel (off since T10.2c, the owner 2026-11-29): pass `onSave` through `ipc.saveVoice` with the agreed voice sample copy, and drop `SAVE_OFF_REASON`. Original scope: mic-only pipeline, no AEC, single-track diarisation, thermal/battery-aware model choice. Cleanup follows the T6.8 design (T6.13): during the meeting, best effort (speakers first, re-transcription only with spare capacity and never when the device is hot), never deferred more than 30 minutes after the end.
   - accept: `cargo test -p earshot-runtime in_person`; `cargo xtask android build` produces an APK
-- [~] T10.4d llama.cpp built for Android
+- [x] T10.4d llama.cpp built for Android
   - deps: T10.1, T6.21b
-  - do: split from T10.4a (needs no phone and no model on the phone). D19's CPU fallback starts with a build: `earshot-llm-local` joins `ANDROID_PACKAGES`, llama.cpp built for `aarch64-linux-android` through `cargo xtask build` with the T10.1 rules (CMake's own Android support, Ninja by full path, bindgen at the NDK sysroot), dynamic-link as on the desktop so its ggml never meets whisper.cpp's static copy, and the built `.so` set named and checked the way `llama_dlls` checks the Windows DLLs. Nothing reaches the APK yet and no model is fetched for the phone (models reaching the phone are the owner's).
+  - do: split from T10.4a (needs no phone and no model on the phone). D19's CPU fallback starts with a build: `earshot-llm-local` joins `ANDROID_PACKAGES`, llama.cpp built for `aarch64-linux-android` through `cargo xtask build` with the T10.1 rules where they reach it (Ninja by full path, the forwarded flags; llama-cpp-sys-2 sets the NDK toolchain file and bindgen sysroot itself, found at T10.4d), dynamic-link as on the desktop so its ggml never meets whisper.cpp's static copy, and the built `.so` set named and checked the way `llama_dlls` checks the Windows DLLs. Nothing reaches the APK yet and no model is fetched for the phone (models reaching the phone are the owner's).
   - accept: `cargo xtask build --target aarch64-linux-android` builds `earshot-llm-local`; `cargo test -p xtask build`
 - [ ] T10.4a On-device summaries on the Pixel
   - deps: T10.4, T6.21b, T10.4d
@@ -3022,7 +3022,7 @@ Held from the review, with the reason (not done in this batch):
   - deps: T10.5a, T10.2b2
   - do: split from T10.5b (too large for one task). The SAF `VaultFs` over a `Documents` trait (one DocumentsContract or ContentResolver call per method, no JNI) in a new adapter crate `earshot-vault-android`, with a fake provider that behaves like Android's `FileSystemProvider` (a taken name lands at `name (n)`, names compared ignoring case, a rename gives a new id). DocumentsContract renames and creates rename on a clash instead of failing, so each export invariant SAF cannot keep (no-replace rename, atomic replace, the folder clock, `write_new`/`probe` answering AlreadyExists only when nothing was created) is named in the crate docs and handled, never assumed. No new permission.
   - accept: `cargo test -p earshot-vault-android`; `cargo test -p earshot-store export`
-- [ ] T10.5bb SAF provider over JNI
+- [~] T10.5bb SAF provider over JNI
   - deps: T10.5ba, T10.3
   - do: the real `Documents`: a Kotlin `SafDocuments` object of static DocumentsContract calls and a native init that hands Rust the application context; `src/android.rs` the crate's only `unsafe` file (`jni` at T10.3's pin), Java exceptions mapped to fixed-word io errors; the keep rule and the JNI names pinned in `android_pins`; the crate a dependency of earshot-android.
   - accept: `cargo ndk -t arm64-v8a -P 26 clippy -p earshot-vault-android -- -D warnings`; `cargo test -p earshot-android`; `cargo xtask android build` produces an APK
