@@ -788,7 +788,8 @@ pub fn parse_id(id: &str) -> Result<EntityId, IpcError> {
         .map_err(|_| err("invalid_id", "The app sent an id it cannot read."))
 }
 
-fn not_found() -> IpcError {
+/// An unknown or deleted meeting.
+pub(crate) fn not_found() -> IpcError {
     err("meeting_not_found", "This meeting no longer exists.")
 }
 

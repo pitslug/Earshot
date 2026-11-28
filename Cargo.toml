@@ -17,6 +17,7 @@ members = [
     "crates/earshot-capture-wasapi",
     "crates/earshot-hardware",
     "crates/earshot-runtime",
+    "crates/earshot-views",
     "crates/earshot-cli",
     "apps/desktop/src-tauri",
     "apps/android/src-tauri",
