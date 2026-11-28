@@ -40,13 +40,13 @@
 //!   Both the metric (the owner, 2026-11-29) and its 5 s collar (the coordinator under the
 //!   owner's delegation, 2026-11-29) were chosen after measuring: the metric after the
 //!   per-segment readings below, the collar beside the readings at 0 s and 1 s, which stay
-//!   reported (`tcorc_collar_0`, `tcorc_collar_1`). They read much worse because the
-//!   reference is oracle segments without word times: meeteval estimates each reference word's
-//!   interval inside its segment by characters, hypothesis words are points, and the collar
-//!   widens only the hypothesis, so a tight collar mostly measures that estimate rather than
-//!   recognition (the sources are in [`tcorc::COLLAR_S`]'s docs). `collar_diagnostic` counts
-//!   it: of the words matched as correct at the gated collar, how many have a point outside
-//!   the estimated interval of their reference word at 0 s (`outside_at_0`) and at 1 s. It is an exact port ([`tcorc`], whose docs cite meeteval's files) with meeteval's
+//!   reported (`tcorc_collar_0`, `tcorc_collar_1`). The reference is oracle segments without
+//!   word times, so meeteval estimates each reference word's interval inside its segment by
+//!   characters; hypothesis words are points and the collar widens only the hypothesis (the
+//!   sources are in [`tcorc::COLLAR_S`]'s docs). `collar_diagnostic` gives counts only: of the
+//!   words correct at the gated collar, how many fall outside their character-estimated
+//!   reference interval at 0 s (`outside_at_0`: on or outside it) and at 1 s (`outside_at_1`:
+//!   1 s or more outside it). It does not say why. The metric is an exact port ([`tcorc`], whose docs cite meeteval's files) with meeteval's
 //!   defaults: reference word times estimated from each segment's span (`character_based`),
 //!   hypothesis word times as points (`character_based_points`), both sides sorted by segment
 //!   start, and a collar of [`tcorc::COLLAR_S`] on the hypothesis (meeteval has no default
@@ -55,9 +55,11 @@
 //!   words in a segment are those starting in `[segment start, segment end)`), its text
 //!   through the Whisper normaliser segment by segment; the speakers' words outside every
 //!   segment are deletions added to the counts, as `refs` scores them. The hypothesis is the
-//!   stored Final segments' words (production already dropped non-speech) as one stream, as
-//!   meeteval segments ([`hypothesis_segments`]): each word its own segment with its own span,
-//!   except words the normaliser joins (spoken numbers), which form one segment spanning them.
+//!   stored Final segments' words (production already dropped non-speech) as one stream, in the
+//!   order the store lists the segments, stable-sorted by word start; it is given to meeteval
+//!   as segments by this harness's own rule, written after measuring, not a meeteval default
+//!   ([`hypothesis_segments`]): each word its own segment with its own span, except words the
+//!   normaliser joins (spoken numbers), which form one segment spanning them.
 //!   On both sides the normaliser runs over a segment's text and meeteval's default estimator
 //!   times the tokens within that segment's span, so normalised tokens keep times the same way
 //!   on both sides. S, D, I and N are summed over meetings.
@@ -1650,6 +1652,27 @@ mod tests {
             hypothesis_groups(&words).iter().any(|g| g.len() >= 4),
             "{segs:?}"
         );
+    }
+
+    #[test]
+    fn m2_prod_in_person_hypothesis_grouping_sees_joins_beyond_four_words() {
+        // The normaliser drops fillers before it joins numbers, so "two point" and "five"
+        // join across four fillers: five words of look-ahead from "two" (a window of four
+        // would split it). The fixed point keeps it one segment.
+        let texts = [
+            "red", "two", "point", "um", "um", "um", "um", "five", "green",
+        ];
+        assert_eq!(normalised_tokens(&texts[1..8].join(" ")), ["2.5"]);
+        let words: Vec<Word> = texts
+            .iter()
+            .enumerate()
+            .map(|(i, t)| timed(t, 1_000 + 300 * i as u64, 1_200 + 300 * i as u64))
+            .collect();
+        let segs: Vec<Vec<String>> = hypothesis_segments(&words)
+            .into_iter()
+            .map(|s| s.words)
+            .collect();
+        assert_eq!(segs, [vec!["red"], vec!["2.5"], vec!["green"]]);
     }
 
     #[test]

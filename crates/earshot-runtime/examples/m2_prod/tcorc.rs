@@ -54,20 +54,20 @@ use earshot_core::metrics::wer::WerCounts;
 /// `meeteval.wer.tcpwer(..., collar=5, ...)`). CHiME-8 scored tcpWER, not tcORC-WER; the same
 /// collar is used here for tcORC-WER.
 ///
-/// Why the tighter collars read so much worse (meeteval 0.4.3 source, archive above): the
-/// reference here is oracle segments with no word times, so each reference word's interval is
-/// meeteval's estimate inside its segment, proportional to characters (`character_based`,
-/// `meeteval/wer/wer/time_constrained.py` line 75), while each hypothesis word is a point at
-/// the middle of its own share (`character_based_points`, line 96). The collar widens only the
+/// How meeteval times the two sides (meeteval 0.4.3 source, archive above): the reference here
+/// is oracle segments with no word times, so each reference word's interval is meeteval's
+/// estimate inside its segment, proportional to characters (`character_based`,
+/// `meeteval/wer/wer/time_constrained.py` line 75); each hypothesis word is a point at the
+/// middle of its own share (`character_based_points`, line 96). The collar widens only the
 /// hypothesis (`meeteval/wer/preprocess.py` lines 538 and 549: `collar=None` for the reference;
 /// `apply_collar` at line 499, only when `collar > 0`, line 497), and a word may be correct or
 /// substituted only where the two intervals overlap strictly (`overlaps`,
 /// `meeteval/wer/matching/levenshtein.h` lines 94-95, used at lines 317 and 366). At 0 s a
-/// correctly recognised word therefore counts only if its point falls inside the estimated
-/// interval of the reference word, else it costs a deletion and an insertion; so a tight
-/// collar mostly measures how far the character-proportional estimate is from when the word
-/// was said, not recognition. [`collar_diagnostic`] counts it on the words matched at the
-/// gated collar.
+/// hypothesis word can therefore be correct only if its point lies strictly inside the
+/// estimated interval of the reference word; a pair that cannot match costs at most a
+/// deletion and an insertion (many become substitutions or matches elsewhere instead).
+/// [`collar_diagnostic`] gives the counts on the words matched at the gated collar; it shows
+/// how many fall outside the estimated intervals, not why.
 pub const COLLAR_S: f64 = 5.0;
 
 /// The other collars (seconds) reported beside the gated one as informational readings.
@@ -341,15 +341,17 @@ fn tcorc_with_pairs(
     tc_levenshtein(&r_words, &h_words, &r_times, &h_times, prune)
 }
 
-/// How the words matched as correct at one collar sit against the estimated reference word
-/// intervals (`COLLAR_S` docs): informational only, never a count of the metric.
+/// Where the words matched as correct at one collar sit against the character-estimated
+/// reference word intervals (`COLLAR_S` docs): counts only, informational, never a count of
+/// the metric, and no statement of why a word falls outside.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CollarDiagnostic {
     /// Words matched as correct at the collar given.
     pub correct: usize,
-    /// Of them, how many could not be matched at each tighter collar asked for: the
-    /// hypothesis point, widened by that collar as meeteval widens it, does not overlap the
-    /// estimated interval of the reference word it matched.
+    /// Of them, at each tighter collar asked for, how many have a hypothesis point that,
+    /// widened by that collar as meeteval widens it, does not overlap (strictly) the
+    /// estimated interval of the reference word it was paired with: at 0 s the point lies on
+    /// or outside the interval, at 1 s it lies 1 s or more outside it.
     pub outside: [usize; 2],
 }
 

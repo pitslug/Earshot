@@ -30,13 +30,16 @@ must pass.
   `[segment start, segment end)`. Each segment's text goes through the Whisper normaliser
   (`earshot_core::metrics::normalize::normalize_english`). A speaker's words outside every
   segment are added as deletions (zero in both meetings so far).
-- **Hypothesis:** the pipeline's words as one stream (one speaker), given to the metric as
-  segments (`in_person::hypothesis_segments`). Each word is its own segment with its own span,
-  except where the normaliser joins words (spoken numbers): a boundary is kept only where
-  normalising the current group and the whole rest of the stream apart gives the same tokens as
-  normalising them together. So the segments' tokens, concatenated, are the normaliser's tokens
-  of the whole stream, and a joined segment spans from its earliest start to its latest end.
-  A filler the normaliser removes leaves an empty segment, which the metric drops.
+- **Hypothesis:** the pipeline's words as one stream (one speaker). The stream is the words of
+  every live Final segment, in the order the store lists the segments, stable-sorted by word
+  start time (words with equal starts keep that order). It is given to the metric as segments
+  (`in_person::hypothesis_segments`, this harness's rule, written after measuring; not a
+  meeteval default). Each word is its own segment with its own span, except where the
+  normaliser joins words (spoken numbers): a boundary is kept only where normalising the
+  current group and the whole rest of the stream apart gives the same tokens as normalising
+  them together. So the segments' tokens, concatenated, are the normaliser's tokens of the
+  whole stream, and a joined segment spans from its earliest start to its latest end. A filler
+  the normaliser removes leaves an empty segment, which the metric drops.
 - **Token times:** on both sides meeteval's defaults time the tokens inside their segment's span:
   reference `character_based`, hypothesis `character_based_points`.
 - **Sorting:** meeteval's default, `segment`, on both sides (stable, so equal starts keep input
@@ -63,14 +66,19 @@ the port's test against meeteval's output.
 
 ## Informational readings (never gated)
 
-- **tcORC-WER at collars 0 s and 1 s**, per meeting and in total. They must have the gated N, and
-  errors must not rise with the collar (`errors(0 s) >= errors(1 s) >= errors(5 s)`). They read
-  much worse because the reference has no word times. meeteval estimates each reference word's
-  interval inside its oracle segment in proportion to its characters, each hypothesis word is a
-  point, and the collar widens only the hypothesis. So a tight collar mostly measures that
-  estimate, not recognition. `collar_diagnostic` counts it: of the words matched as correct at
-  5 s, how many have a point outside the estimated interval of their reference word at 0 s and
-  at 1 s.
+- **tcORC-WER at collars 0 s and 1 s**, per meeting and in total. They must have the gated N
+  (per meeting too), and errors must not rise with the collar
+  (`errors(0 s) >= errors(1 s) >= errors(5 s)`).
+- **How meeteval times the two sides** (meeteval 0.4.3 source; the lines are cited in
+  `tcorc.rs`): the reference has no word times, so meeteval estimates each reference word's
+  interval inside its oracle segment in proportion to its characters; each hypothesis word is a
+  point; the collar widens only the hypothesis; a word can be correct or substituted only where
+  the intervals overlap strictly. A pair that cannot match at a tighter collar costs at most a
+  deletion and an insertion (many become substitutions or matches elsewhere instead).
+- **`collar_diagnostic`** gives counts only: of the N words correct at 5 s
+  (`correct_at_gated`, which equals `N - S - D` of the gated reading), X fall outside their
+  character-estimated reference interval at 0 s (on or outside it) and Y are 1 s or more
+  outside it. The counts do not say why a word falls outside.
 - **Per-segment readings** (T10.6a's first rules): membership by where a word starts, a word in
   several segments scored once in the one it overlaps most, ties to the segment that started
   earlier then the earlier speaker, words in no segment as normalised insertions; and the
@@ -81,15 +89,17 @@ the port's test against meeteval's output.
 
 ## How each decision was made
 
-All on 2026-11-29, all after measuring:
+All on 2026-11-29:
 
-| Decision | By |
-|---|---|
-| Model: Parakeet TDT 0.6B v2 on the CPU | the owner |
-| Metric: tcORC-WER (in place of the per-segment rules measured first) | the owner |
-| meeteval built from its pinned source archive (PyPI has no wheel) | the owner |
-| Collar: 5 s | the coordinator, under the owner's delegation |
-| Hypothesis grouping, token timing, and outside words as deletions | this harness, following meeteval's defaults and `refs` |
+| Decision | By | How |
+|---|---|---|
+| Model: Parakeet TDT 0.6B v2 on the CPU | the owner | the owner's choice |
+| Metric: tcORC-WER (in place of the per-segment rules measured first) | the owner | chosen after measuring |
+| Collar: 5 s | the coordinator, under the owner's delegation | chosen after measuring |
+| meeteval built from its pinned source archive (PyPI has no wheel) | the owner | the owner's approval |
+| Token timing and sorting | meeteval's defaults | taken as they are |
+| Hypothesis grouping | this harness | its own rule, written after measuring |
+| Speakers' words outside every segment as deletions | this harness | as `refs` scores them |
 
 ## Where 5 s comes from
 

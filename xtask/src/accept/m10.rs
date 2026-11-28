@@ -433,11 +433,10 @@ fn alternatives_check(wer: &Value, gated: f64) -> Result<Check> {
         format!(
             "informational readings not chosen, never the gated value ({gated:.2}%, tcORC-WER \
              at the {} s collar chosen after measuring): tcORC-WER at collar {} s {}; tcORC-WER \
-             at collar {} s {} (the tighter collars mostly measure meeteval's reference word \
-             times, estimated inside each oracle segment by characters against hypothesis \
-             points, not recognition: of {} words matched as correct at {} s, {} have a point \
-             outside the estimated interval of their reference word at {} s and {} at {} s); \
-             per-segment, membership by where a word starts, ties to the segment that started \
+             at collar {} s {} (meeteval estimates each reference word's interval inside its \
+             oracle segment by characters and widens only the hypothesis points: of {} words \
+             correct at {} s, {} fall outside their character-estimated reference interval at \
+             {} s and {} are {} s or more outside it); per-segment, membership by where a word starts, ties to the segment that started \
              earlier, words in no segment as insertions (T10.6a's first rule) {}; ties to the \
              segment that started later {}; membership by any overlap, words overlapping no \
              segment as insertions {}; every word in every segment its start lies in, words in \
@@ -613,7 +612,11 @@ fn check_collar_readings(json: &Value, wer: &Value) -> Result<()> {
                 bail!("m2_prod --in-person: {what} {key} WER does not match its counts");
             }
         }
-        monotone(zero, one, sdin(&m["score"], &what)?, &what)?;
+        let gated = sdin(&m["score"], &what)?;
+        if zero[3] != gated[3] || one[3] != gated[3] {
+            bail!("m2_prod --in-person: {what} collar readings score other reference words");
+        }
+        monotone(zero, one, gated, &what)?;
         for (sum, c) in sums.iter_mut().zip([zero, one]) {
             for (a, b) in sum.iter_mut().zip(c) {
                 *a += b;
@@ -635,12 +638,24 @@ fn check_collar_readings(json: &Value, wer: &Value) -> Result<()> {
 /// The keys of a collar diagnostic.
 const DIAGNOSTIC_KEYS: [&str; 3] = ["correct_at_gated", "outside_at_0", "outside_at_1"];
 
-/// The collar diagnostic (informational): per meeting and in total, a word a wider collar
-/// loses is lost at the tighter one too (`outside_at_1 <= outside_at_0 <= correct_at_gated`),
-/// and the total is the meetings' sum.
+/// The collar diagnostic (informational): per meeting and in total, the words correct at the
+/// gated collar are the gated reading's `N - S - D`, a word outside at the wider collar is
+/// outside at the tighter one too (`outside_at_1 <= outside_at_0 <= correct_at_gated`), and
+/// the total is the meetings' sum.
 fn check_collar_diagnostic(json: &Value, wer: &Value) -> Result<()> {
     let read = |v: &Value, what: &str| -> Result<[u64; 3]> {
         let d = &v["collar_diagnostic"];
+        let [s, del, _, n] = sdin(&v["score"], what)?;
+        let correct = n.checked_sub(s + del).with_context(|| {
+            format!("m2_prod --in-person: {what} has more substitutions and deletions than words")
+        })?;
+        if uint(d, DIAGNOSTIC_KEYS[0], what)? != correct {
+            bail!(
+                "m2_prod --in-person: {what} collar diagnostic counts {} correct words, but the \
+                 gated counts give N - S - D = {correct}",
+                uint(d, DIAGNOSTIC_KEYS[0], what)?
+            );
+        }
         let [c, o0, o1] = [
             uint(d, DIAGNOSTIC_KEYS[0], what)?,
             uint(d, DIAGNOSTIC_KEYS[1], what)?,
@@ -949,11 +964,11 @@ mod tests {
         });
         // Outside `json!`, whose recursion limit the sample already nears.
         j["metrics"][0]["collar_diagnostic"] =
-            json!({"correct_at_gated": 140, "outside_at_0": 80, "outside_at_1": 20});
+            json!({"correct_at_gated": 160, "outside_at_0": 80, "outside_at_1": 20});
         j["metrics"][0]["joins_across_reference_boundaries"] = json!(2);
         for m in j["meetings"].as_array_mut().unwrap() {
             m["collar_diagnostic"] =
-                json!({"correct_at_gated": 70, "outside_at_0": 40, "outside_at_1": 10});
+                json!({"correct_at_gated": 80, "outside_at_0": 40, "outside_at_1": 10});
             m["joins_across_reference_boundaries"] = json!(1);
             m["tcorc_collar_0"] = wer_counts(45.0, 15, 20, 10, 100);
             m["tcorc_collar_1"] = wer_counts(33.0, 11, 12, 10, 100);
@@ -1138,8 +1153,8 @@ mod tests {
             "5 s collar chosen after measuring",
             "tcORC-WER at collar 0 s 45.00% (S 30, D 40, I 20, N 200)",
             "tcORC-WER at collar 1 s 33.00% (S 22, D 24, I 20, N 200)",
-            "of 140 words matched as correct at 5 s, 80 have a point outside the estimated \
-             interval of their reference word at 0 s and 20 at 1 s",
+            "of 160 words correct at 5 s, 80 fall outside their character-estimated reference \
+             interval at 0 s and 20 are 1 s or more outside it",
             "every placement, words in no segment as insertions 32.50%",
             "each word once, words in no segment unscored 26.00%",
             "ties to the segment that started later 31.00% (S 21, D 21, I 20, N 200)",
@@ -1373,11 +1388,16 @@ mod tests {
             &|j| j["metrics"][0]["collar_diagnostic"]["outside_at_1"] = json!(90)
         ));
         assert!(fails(
-            &|j| j["meetings"][0]["collar_diagnostic"]["outside_at_0"] = json!(71)
+            &|j| j["meetings"][0]["collar_diagnostic"]["outside_at_0"] = json!(81)
         ));
         assert!(fails(
-            &|j| j["metrics"][0]["collar_diagnostic"]["correct_at_gated"] = json!(141)
+            &|j| j["metrics"][0]["collar_diagnostic"]["correct_at_gated"] = json!(161)
         ));
+        // Correct words that are not N - S - D, with the meetings' sum kept.
+        assert!(fails(&|j| {
+            j["meetings"][0]["collar_diagnostic"]["correct_at_gated"] = json!(79);
+            j["meetings"][1]["collar_diagnostic"]["correct_at_gated"] = json!(81);
+        }));
         // A wrong or missing collar.
         assert!(fails(&|j| j["metrics"][0]["collar_s"] = json!(1.0)));
         assert!(fails(&|j| j["metrics"][0]["collar_s"] = json!("5")));
@@ -1410,16 +1430,6 @@ mod tests {
                 "{key} missing"
             );
         }
-        // The Check text prints the reported collars, never a literal.
-        let out = evaluate(&good, "a-model").unwrap();
-        let alt = check(&out, ALTERNATIVES_CHECK).detail.clone().unwrap();
-        assert!(alt.contains("at the 5 s collar"), "{alt}");
-        assert!(
-            alt.contains("collar 0 s") && alt.contains("collar 1 s"),
-            "{alt}"
-        );
-        assert_eq!(COLLAR_S, 5.0);
-        assert_eq!(INFORMATIONAL_COLLARS_S, [0.0, 1.0]);
     }
 
     #[test]
@@ -1459,6 +1469,11 @@ mod tests {
         assert!(fails(
             &|j| j["meetings"][1]["tcorc_collar_0"]["wer_percent"] = json!(44.0)
         ));
+        // A per-meeting reading over other reference words than that meeting's gated N.
+        assert!(fails(&|j| {
+            j["meetings"][0]["tcorc_collar_1"] = wer_counts(30.0, 11, 12, 10, 110);
+            j["meetings"][1]["tcorc_collar_1"] = wer_counts(36.0, 11, 12, 10, 90);
+        }));
         // The counts reach the scoring Check per meeting.
         let out = evaluate(&good, "a-model").unwrap();
         let d = check(&out, SCORING_CHECK).detail.clone().unwrap();
@@ -1473,6 +1488,42 @@ mod tests {
             d.contains("1 of them across a reference segment boundary"),
             "{d}"
         );
+    }
+
+    #[test]
+    fn m10_spec_parameter_table_matches_the_pins() {
+        // docs/m10-scoring.md's "Pinned parameters" table, row by row, against the pins.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let spec = std::fs::read_to_string(root.join("docs/m10-scoring.md")).unwrap();
+        let section = spec
+            .split("## Pinned parameters")
+            .nth(1)
+            .and_then(|rest| rest.split("\n## ").next())
+            .expect("a Pinned parameters section");
+        let rows: Vec<(String, String)> = section
+            .lines()
+            .filter_map(|l| {
+                let cells: Vec<&str> = l.split('|').map(str::trim).collect();
+                let key = cells.get(1)?.strip_prefix('`')?.strip_suffix('`')?;
+                Some((key.to_owned(), cells.get(2)?.to_string()))
+            })
+            .collect();
+        let mut want = vec![
+            ("collar_s".to_owned(), format!("{COLLAR_S:.1}")),
+            (
+                "informational_collars_s".to_owned(),
+                format!(
+                    "[{:.1}, {:.1}]",
+                    INFORMATIONAL_COLLARS_S[0], INFORMATIONAL_COLLARS_S[1]
+                ),
+            ),
+        ];
+        want.extend(
+            SCORING_PARAMETERS
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned())),
+        );
+        assert_eq!(rows, want);
     }
 
     #[test]
@@ -1498,7 +1549,7 @@ mod tests {
             alt.contains("collar 0.25 s") && alt.contains("collar 0.75 s"),
             "{alt}"
         );
-        assert!(alt.contains("matched as correct at 2.5 s"), "{alt}");
+        assert!(alt.contains("words correct at 2.5 s"), "{alt}");
         assert!(
             !alt.contains("the 5 s collar") && !alt.contains("collar 0 s"),
             "{alt}"

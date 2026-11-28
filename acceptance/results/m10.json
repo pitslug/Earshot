@@ -1,9 +1,9 @@
 {
   "milestone": "m10",
   "requested_backend": null,
-  "timestamp": "2026-11-28T22:49:35Z",
+  "timestamp": "2026-11-28T23:05:05Z",
   "host": "x86_64-pc-windows-msvc",
-  "commit": "9f8e578-dirty",
+  "commit": "4bbc7ef-dirty",
   "backends": [
     "cpu"
   ],
@@ -35,7 +35,7 @@
     {
       "name": "informational: alternative WER readings",
       "pass": true,
-      "detail": "informational readings not chosen, never the gated value (29.54%, tcORC-WER at the 5 s collar chosen after measuring): tcORC-WER at collar 0 s 109.36% (S 1734, D 2089, I 1153, N 4550); tcORC-WER at collar 1 s 46.59% (S 590, D 1233, I 297, N 4550) (the tighter collars mostly measure meeteval's reference word times, estimated inside each oracle segment by characters against hypothesis points, not recognition: of 3317 words matched as correct at 5 s, 2644 have a point outside the estimated interval of their reference word at 0 s and 647 at 1 s); per-segment, membership by where a word starts, ties to the segment that started earlier, words in no segment as insertions (T10.6a's first rule) 34.86% (S 248, D 1137, I 201, N 4550); ties to the segment that started later 42.04% (S 361, D 1244, I 308, N 4550); membership by any overlap, words overlapping no segment as insertions 34.35% (S 253, D 1123, I 187, N 4550); every word in every segment its start lies in, words in no segment unscored (T10.6c) 37.85% (S 482, D 738, I 502, N 4550); every placement, words in no segment as insertions 39.41% (S 482, D 738, I 573, N 4550); each word once, words in no segment unscored 33.30% (S 248, D 1137, I 130, N 4550)"
+      "detail": "informational readings not chosen, never the gated value (29.54%, tcORC-WER at the 5 s collar chosen after measuring): tcORC-WER at collar 0 s 109.36% (S 1734, D 2089, I 1153, N 4550); tcORC-WER at collar 1 s 46.59% (S 590, D 1233, I 297, N 4550) (meeteval estimates each reference word's interval inside its oracle segment by characters and widens only the hypothesis points: of 3317 words correct at 5 s, 2644 fall outside their character-estimated reference interval at 0 s and 647 are 1 s or more outside it); per-segment, membership by where a word starts, ties to the segment that started earlier, words in no segment as insertions (T10.6a's first rule) 34.86% (S 248, D 1137, I 201, N 4550); ties to the segment that started later 42.04% (S 361, D 1244, I 308, N 4550); membership by any overlap, words overlapping no segment as insertions 34.35% (S 253, D 1123, I 187, N 4550); every word in every segment its start lies in, words in no segment unscored (T10.6c) 37.85% (S 482, D 738, I 502, N 4550); every placement, words in no segment as insertions 39.41% (S 482, D 738, I 573, N 4550); each word once, words in no segment unscored 33.30% (S 248, D 1137, I 130, N 4550)"
     },
     {
       "name": "in-person pipeline",
