@@ -387,13 +387,18 @@ fn record_screen_a_capture_failure_ends_the_recording_with_fixed_copy() {
     }
 }
 
-#[test]
-fn record_screen_a_stop_while_starting_ends_the_recording_once_it_starts() {
-    let log = Arc::new(SourceLog::default());
-    let capture = FakeCapture::answering(vec![Ok(Arc::clone(&log))]);
+/// A screen whose recorder's start waits for `open` (a prompt the person has not answered).
+fn waiting_start(log: &Arc<SourceLog>) -> (Arc<RecordScreen<FakeCapture>>, mpsc::Sender<()>) {
+    let capture = FakeCapture::answering(vec![Ok(Arc::clone(log))]);
     let (open, gate) = mpsc::channel();
     *capture.gate.lock().unwrap() = Some(gate);
-    let s = Arc::new(screen(capture));
+    (Arc::new(screen(capture)), open)
+}
+
+#[test]
+fn record_screen_stop_while_starting_ends_at_once_and_drops_the_late_source() {
+    let log = Arc::new(SourceLog::default());
+    let (s, open) = waiting_start(&log);
     let starter = {
         let s = Arc::clone(&s);
         std::thread::spawn(move || s.start())
@@ -401,15 +406,110 @@ fn record_screen_a_stop_while_starting_ends_the_recording_once_it_starts() {
     assert!(s.wait_until(GUARD, |v| v.state == ScreenState::Starting));
     // A second start while the first waits for the person starts nothing.
     assert_eq!(s.start().unwrap().state, ScreenState::Starting);
-    assert_eq!(s.stop().state, ScreenState::Starting);
+    // Stop ends the screen's recording now, whatever the prompt does.
+    let stopped = s.stop();
+    assert_eq!(stopped.state, ScreenState::Ended);
+    assert_eq!(stopped.problem, None);
+    assert_eq!(s.view().state, ScreenState::Ended);
+    // The prompt answers late: its source is dropped (which stops the service's session) and
+    // the screen stays ended.
+    open.send(()).unwrap();
+    assert_eq!(starter.join().unwrap().unwrap().state, ScreenState::Ended);
+    assert!(log.dropped.load(Ordering::SeqCst));
+    assert_eq!(s.view().state, ScreenState::Ended);
+    assert_eq!(s.capture.starts.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn record_screen_record_again_while_an_abandoned_start_waits_takes_it_over() {
+    let log = Arc::new(SourceLog::default());
+    let (s, open) = waiting_start(&log);
+    let starter = {
+        let s = Arc::clone(&s);
+        std::thread::spawn(move || s.start())
+    };
+    assert!(s.wait_until(GUARD, |v| v.state == ScreenState::Starting));
+    assert_eq!(s.stop().state, ScreenState::Ended);
+    // Record again while the prompt still waits: the screen is starting again, and the recorder
+    // is not asked a second time.
+    assert_eq!(s.start().unwrap().state, ScreenState::Starting);
+    assert_eq!(s.capture.starts.load(Ordering::SeqCst), 1);
     open.send(()).unwrap();
     assert_eq!(
         starter.join().unwrap().unwrap().state,
-        ScreenState::Stopping
+        ScreenState::Recording
     );
+    assert!(!log.dropped.load(Ordering::SeqCst));
+    s.stop();
     assert!(s.wait_until(GUARD, |v| v.state == ScreenState::Ended));
     assert_eq!(log.stops.load(Ordering::SeqCst), 1);
-    assert_eq!(s.capture.starts.load(Ordering::SeqCst), 1);
+}
+
+fn panicking_thread(_: &'static str, _: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+    panic!("a thread start that panics (test)")
+}
+
+#[test]
+fn record_screen_a_start_that_panics_after_the_recorder_answered_leaves_the_screen_idle() {
+    let log = Arc::new(SourceLog::default());
+    let s = RecordScreen::with_seams(
+        Arc::new(FakeCapture::answering(vec![Ok(Arc::clone(&log))])),
+        panicking_thread,
+        quick(),
+    );
+    assert_eq!(
+        s.start().unwrap_err(),
+        PhoneError::new("internal", START_FAILED_COPY, false)
+    );
+    assert_eq!(s.view().state, ScreenState::Idle);
+    assert!(log.dropped.load(Ordering::SeqCst));
+    // Nothing is left pending: the next start asks the recorder again.
+    s.capture
+        .answers
+        .lock()
+        .unwrap()
+        .push_back(Err(StartError::Busy));
+    assert!(s.start().is_err());
+    assert_eq!(s.capture.starts.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn record_screen_a_lost_start_leaves_the_screen_idle() {
+    let log = Arc::new(SourceLog::default());
+    let (s, open) = waiting_start(&log);
+    let starter = {
+        let s = Arc::clone(&s);
+        std::thread::spawn(move || s.start())
+    };
+    assert!(s.wait_until(GUARD, |v| v.state == ScreenState::Starting));
+    // The caller's thread was lost (lib.rs hears a JoinError): the screen is idle at once.
+    s.start_lost();
+    assert_eq!(s.view().state, ScreenState::Idle);
+    open.send(()).unwrap();
+    starter.join().unwrap().unwrap();
+    assert_eq!(s.view().state, ScreenState::Idle);
+    assert!(log.dropped.load(Ordering::SeqCst));
+}
+
+#[test]
+fn record_screen_level_is_cores_meter_over_whole_windows() {
+    // The same samples through core's meter functions and through the screen's windows.
+    let mut meter = MicMeter::new(ORIGIN, rate()).unwrap();
+    let frame = feed(&mut meter, 400, 0.3, 0);
+    let window = PIPELINE_RATE.frames_for(meter_interval());
+    assert_eq!(window, 1_600);
+    let mut resampler = Resampler::new(rate(), PIPELINE_RATE).unwrap();
+    let mut out = Vec::new();
+    let mut from = 0;
+    while from < frame {
+        resampler.process(&sine(20, 0.3, from), &mut out);
+        from += 48 * 20;
+    }
+    let last = out.len() / window * window;
+    let expected = pipeline::dbfs(pipeline::energy(&out[last - window..last]), window as u64);
+    // Only the order of the f64 sum differs (the window spans chunks).
+    let got = meter.reading().level_dbfs.unwrap();
+    assert!((got - expected).abs() < 1e-4, "{got} {expected}");
 }
 
 fn no_thread(_: &'static str, _: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {

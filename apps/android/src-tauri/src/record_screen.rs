@@ -7,9 +7,8 @@
 //! Nothing is stored and no meeting row is made: the audio is read for the meter and dropped
 //! (T10.4 turns this into a real meeting).
 //!
-//! - The level is the RMS of the mic over each [`METER_INTERVAL`] at the pipeline rate, in dBFS,
-//!   as the desktop's `Levels::mic_dbfs` (core `pipeline`, whose meter interval is the same
-//!   100 ms).
+//! - The level is the desktop's `Levels::mic_dbfs`: core's meter ([`pipeline::energy`],
+//!   [`pipeline::dbfs`]) over each [`meter_interval`] of the mic at the pipeline rate.
 //! - Voice activity is the runtime's [`VoiceTracker`] with [`VoiceActivityConfig`]'s defaults,
 //!   the desktop meeting screen's indicator (core `EnergyVad`, no transcription), fed the mic
 //!   resampled to the pipeline rate with core's [`Resampler`].
@@ -19,6 +18,12 @@
 //!   main thread. A second start while one starts, records or stops changes nothing and answers
 //!   the current view. A refused start answers fixed copy ([`start_error`]); a recording the
 //!   capture ends by itself ends with fixed copy ([`capture_problem`]), never an error's text.
+//! - Stop while starting ends the screen's recording at once ([`ScreenState::Ended`]), even when
+//!   the prompt never answers: the start still waiting is abandoned, and when it does answer its
+//!   source is dropped, which stops the service's session. A start pressed while an abandoned
+//!   one still waits takes it over instead of asking the recorder again.
+//! - A start that panics, or whose thread is lost ([`RecordControl::start_lost`]), leaves the
+//!   screen idle, never stuck starting.
 
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -29,6 +34,7 @@ use earshot_core::audio::{PIPELINE_RATE, Resampler, Sample, SampleRate};
 use earshot_core::capture::{
     AudioSource, CaptureSink, DeviceTime, Discontinuity, EndOfStream, SourceStatus, TrackId,
 };
+use earshot_core::pipeline::{self, PipelineConfig};
 use earshot_runtime::live::{VoiceActivityConfig, VoiceTracker};
 use serde::Serialize;
 
@@ -39,12 +45,15 @@ use crate::recording::{Bridge, Recorder, StartError};
 /// 20 ms chunks and the screen asks a few times a second).
 pub const PUMP_INTERVAL: Duration = Duration::from_millis(50);
 
-/// The span of one level reading: the desktop's meter interval (core `PipelineConfig`).
-pub const METER_INTERVAL: Duration = Duration::from_millis(100);
+/// The span of one level reading: the desktop's meter interval
+/// ([`PipelineConfig::meter_interval`] by default).
+#[must_use]
+pub fn meter_interval() -> Duration {
+    PipelineConfig::default().meter_interval
+}
 
-/// The desktop's words when a recording is already going (`plain_text::ALREADY_RECORDING`).
-pub const ALREADY_RECORDING_COPY: &str =
-    "A meeting is already recording. Stop it before you start another.";
+/// What both apps say to a start while a recording is going (`earshot-views`).
+pub use earshot_views::ALREADY_RECORDING_COPY;
 /// What the phone says when the person did not allow the microphone.
 pub const MIC_PERMISSION_COPY: &str = "Earshot needs the microphone to record. Allow it for Earshot in the phone's settings, then \
      try again.";
@@ -130,7 +139,7 @@ pub struct PhoneRecordingView {
     pub state: ScreenState,
     /// The audio heard so far (ms).
     pub elapsed_ms: u64,
-    /// The mic's level over the last [`METER_INTERVAL`] (dBFS); `None` before the first reading
+    /// The mic's level over the last [`meter_interval`] (dBFS); `None` before the first reading
     /// and once the recording has ended.
     pub level_dbfs: Option<f32>,
     /// Whether the voice-activity indicator is on.
@@ -148,11 +157,6 @@ pub struct Reading {
     pub level_dbfs: Option<f32>,
     /// The voice-activity indicator.
     pub speaking: bool,
-}
-
-/// RMS level in dBFS of `energy` (a sum of squares) over `n` samples, as core's pipeline meter.
-fn dbfs(energy: f64, n: u64) -> f32 {
-    (10.0 * (energy / n.max(1) as f64).max(1e-12).log10()) as f32
 }
 
 /// Reads the mic level and voice activity from a session's mic frames (module docs).
@@ -177,7 +181,7 @@ impl MicMeter {
     pub fn new(origin: DeviceTime, rate: SampleRate) -> Option<Self> {
         let resampler = Resampler::new(rate, PIPELINE_RATE).ok()?;
         let voice = VoiceTracker::new(&VoiceActivityConfig::default()).ok()?;
-        let window_len = (METER_INTERVAL.as_millis() as u64 * u64::from(PIPELINE_RATE.hz())) / 1000;
+        let window_len = (PIPELINE_RATE.frames_for(meter_interval()) as u64).max(1);
         Some(Self {
             origin,
             rate,
@@ -210,14 +214,19 @@ impl CaptureSink for MicMeter {
         }
         self.out.clear();
         self.resampler.process(frames, &mut self.out);
-        for &s in &self.out {
-            self.window_energy += f64::from(s) * f64::from(s);
-            self.window_n += 1;
+        // Whole windows of the meter, as core's pipeline cuts them.
+        let mut rest: &[Sample] = &self.out;
+        while !rest.is_empty() {
+            let room = usize::try_from(self.window_len - self.window_n).unwrap_or(usize::MAX);
+            let (piece, tail) = rest.split_at(room.min(rest.len()));
+            self.window_energy += pipeline::energy(piece);
+            self.window_n += piece.len() as u64;
             if self.window_n == self.window_len {
-                self.reading.level_dbfs = Some(dbfs(self.window_energy, self.window_n));
+                self.reading.level_dbfs = Some(pipeline::dbfs(self.window_energy, self.window_n));
                 self.window_energy = 0.0;
                 self.window_n = 0;
             }
+            rest = tail;
         }
         if let Some(&(speaking, _)) = self.voice.push(self.next, &self.out).last() {
             self.reading.speaking = speaking;
@@ -242,6 +251,10 @@ struct Inner {
     problem: Option<&'static str>,
     /// Stop was pressed for the current recording.
     stop: bool,
+    /// A call to the recorder's start has not returned yet (the screen may have given it up).
+    start_pending: bool,
+    /// The current recording's pump thread has run (it owns the source and the end).
+    pumping: bool,
 }
 
 impl Inner {
@@ -307,6 +320,8 @@ impl<C: Capture> RecordScreen<C> {
                     reading: Reading::default(),
                     problem: None,
                     stop: false,
+                    start_pending: false,
+                    pumping: false,
                 }),
                 changed: Condvar::new(),
             }),
@@ -337,39 +352,67 @@ impl<C: Capture> RecordScreen<C> {
                     inner.reading = Reading::default();
                     inner.problem = None;
                     inner.stop = false;
+                    inner.pumping = false;
+                    if inner.start_pending {
+                        // An abandoned start still waits for the person: it is this one now.
+                        let view = inner.view();
+                        drop(inner);
+                        self.shared.changed.notify_all();
+                        return Ok(view);
+                    }
+                    inner.start_pending = true;
                 }
             }
         }
         self.shared.changed.notify_all();
+        let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.begin()));
+        started.unwrap_or_else(|_| {
+            // Anything that panicked was dropped while unwinding, the source included.
+            self.start_lost();
+            Err(start_error(StartError::Failed))
+        })
+    }
+
+    /// The start after the screen claimed it: asks the recorder, then starts the pump thread.
+    fn begin(&self) -> Result<PhoneRecordingView, PhoneError> {
         let capture = Arc::clone(&self.capture);
         let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| capture.start()))
             .unwrap_or(Err(StartError::Failed));
+        let mut inner = self.shared.lock();
+        inner.start_pending = false;
+        if inner.state != ScreenState::Starting {
+            // Stop came first: the source (if any) is dropped below, stopping its session.
+            let view = inner.view();
+            drop(inner);
+            drop(started);
+            self.shared.changed.notify_all();
+            return Ok(view);
+        }
         let source = match started {
             Ok(source) => source,
             Err(e) => {
-                self.shared.update(|i| i.state = ScreenState::Idle);
+                inner.state = ScreenState::Idle;
+                drop(inner);
+                self.shared.changed.notify_all();
                 return Err(start_error(e));
             }
         };
         let Some(meter) = MicMeter::new(source.session().origin, source.session().mic.rate) else {
+            inner.state = ScreenState::Idle;
+            drop(inner);
             // Dropping the source stops the service's session.
             drop(source);
-            self.shared.update(|i| i.state = ScreenState::Idle);
+            self.shared.changed.notify_all();
             return Err(start_error(StartError::Failed));
         };
-        let view = {
-            let mut inner = self.shared.lock();
-            inner.state = if inner.stop {
-                ScreenState::Stopping
-            } else {
-                ScreenState::Recording
-            };
-            inner.view()
-        };
+        inner.state = ScreenState::Recording;
+        let view = inner.view();
+        drop(inner);
         self.shared.changed.notify_all();
         let shared = Arc::clone(&self.shared);
         let pause = Arc::clone(&self.pause);
         let body = Box::new(move || {
+            shared.update(|i| i.pumping = true);
             let worker = Arc::clone(&shared);
             let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                 pump(source, meter, &worker, &*pause)
@@ -387,13 +430,27 @@ impl<C: Capture> RecordScreen<C> {
         Ok(view)
     }
 
+    /// A start whose caller never heard how it ended (it panicked, or the thread running it was
+    /// lost): a screen still starting, or recording with no pump thread run (its source went
+    /// with the panic), is idle again, so the next Record starts afresh.
+    pub fn start_lost(&self) {
+        self.shared.update(|i| {
+            i.start_pending = false;
+            let orphan = i.state == ScreenState::Recording && !i.pumping;
+            if i.state == ScreenState::Starting || orphan {
+                i.state = ScreenState::Idle;
+            }
+        });
+    }
+
     /// Stop: the recording ends once what was captured is read. Changes nothing when nothing
     /// is recording.
     pub fn stop(&self) -> PhoneRecordingView {
         let view = {
             let mut inner = self.shared.lock();
             match inner.state {
-                ScreenState::Starting => inner.stop = true,
+                // The start still waiting is given up; its source is dropped when it answers.
+                ScreenState::Starting => end(&mut inner, None),
                 ScreenState::Recording => {
                     inner.stop = true;
                     inner.state = ScreenState::Stopping;
@@ -440,6 +497,8 @@ pub trait RecordControl: Send + Sync + 'static {
     fn stop(&self) -> PhoneRecordingView;
     /// [`RecordScreen::view`].
     fn view(&self) -> PhoneRecordingView;
+    /// [`RecordScreen::start_lost`].
+    fn start_lost(&self);
 }
 
 impl<C: Capture> RecordControl for RecordScreen<C> {
@@ -453,6 +512,10 @@ impl<C: Capture> RecordControl for RecordScreen<C> {
 
     fn view(&self) -> PhoneRecordingView {
         RecordScreen::view(self)
+    }
+
+    fn start_lost(&self) {
+        RecordScreen::start_lost(self);
     }
 }
 

@@ -15,7 +15,15 @@ import {
   createMockIpc,
   sampleMeetings,
 } from "../ipc";
-import { NOT_ON_PHONE, PHONE_COMMANDS, type PhoneRecordingIpc, type PhoneVaultIpc, phoneIpc } from "../ipc/phone";
+import {
+  NOT_ON_PHONE,
+  PHONE_COMMANDS,
+  type PhoneRecordingIpc,
+  type PhoneRecordingState,
+  type PhoneRecordingView,
+  type PhoneVaultIpc,
+  phoneIpc,
+} from "../ipc/phone";
 import { MOCK_PICKED_FOLDER, createMockPhoneVault } from "../ipc/mockPhoneVault";
 import { createMockPhoneRecorder } from "../ipc/mockPhoneRecorder";
 import { ReadOnlySummary } from "../detail/MeetingDetailView";
@@ -46,6 +54,7 @@ import {
   RECORD_AGAIN,
   RECORD_NOT_KEPT,
   RECORD_POLL_MS,
+  RECORD_STARTING,
   RECORD_STOPPED,
   SAVE_OFF_REASON,
   vaultFolderLine,
@@ -196,6 +205,45 @@ function busyMeetings(): [MeetingListItem, string][] {
   ];
 }
 
+/** Moves `timer` on by `ms` one poll interval at a time, letting each poll's answer land: the
+ * screen skips a tick while a poll is unanswered, so one big step would send one poll. */
+async function inPolls(timer: ManualTimer, ms: number) {
+  for (let left = ms; left > 0; left -= RECORD_POLL_MS) {
+    await act(async () => timer.advance(Math.min(RECORD_POLL_MS, left)));
+  }
+}
+
+/** A recording view in `state` (`elapsed` ms heard). */
+function recView(state: PhoneRecordingState, elapsed = 0): PhoneRecordingView {
+  return { state, elapsed_ms: elapsed, level_dbfs: null, speaking: false, problem: null };
+}
+
+type Waiting = { method: "start" | "stop" | "poll"; answer(v: PhoneRecordingView): void };
+
+/** A recorder whose every call waits until the test answers it. */
+function deferredRecorder() {
+  const waiting: Waiting[] = [];
+  const call = (method: Waiting["method"]) => () =>
+    new Promise<PhoneRecordingView>((answer) => {
+      waiting.push({ method, answer });
+    });
+  const recorder: PhoneRecordingIpc = {
+    startPhoneRecording: call("start"),
+    stopPhoneRecording: call("stop"),
+    phoneRecording: call("poll"),
+  };
+  return {
+    recorder,
+    /** The oldest unanswered call of `method`. */
+    take(method: Waiting["method"]): Waiting {
+      const i = waiting.findIndex((w) => w.method === method);
+      if (i < 0) throw new Error(`no unanswered ${method}`);
+      return waiting.splice(i, 1)[0];
+    },
+    pending: (method: Waiting["method"]) => waiting.filter((w) => w.method === method).length,
+  };
+}
+
 describe("phone shell", () => {
   it("phone shell: the tabs are Meetings, Record and Settings, Record in the middle", async () => {
     renderPhone();
@@ -266,12 +314,12 @@ describe("phone shell", () => {
     expect(within(main()).getByLabelText("Elapsed")).toHaveTextContent("0:00");
     expect(within(main()).getByText(RECORD_NOT_KEPT)).toBeInTheDocument();
     // The mock speaks for 2 s, then is quiet for 1 s; the screen asks every RECORD_POLL_MS.
-    await act(async () => timer.advance(1_000));
+    await inPolls(timer, 1_000);
     await waitFor(() => expect(within(main()).getByLabelText("Elapsed")).toHaveTextContent("0:01"));
     expect(within(main()).getByRole("img", { name: "You speaking" })).toBeInTheDocument();
     const level = within(main()).getByRole("progressbar", { name: "You level" });
     expect(Number(level.getAttribute("aria-valuenow"))).toBeGreaterThan(0.5);
-    await act(async () => timer.advance(1_400));
+    await inPolls(timer, 1_400);
     await waitFor(() => expect(within(main()).getByRole("img", { name: "You quiet" })).toBeInTheDocument());
     expect(Number(within(main()).getByRole("progressbar", { name: "You level" }).getAttribute("aria-valuenow"))).toBeLessThan(0.2);
 
@@ -283,7 +331,7 @@ describe("phone shell", () => {
     expect(within(main()).getByRole("button", { name: RECORD_AGAIN })).toBeInTheDocument();
     // Once it ended the screen stops asking.
     const asked = calls.filter((c) => c === "phoneRecording").length;
-    await act(async () => timer.advance(10 * RECORD_POLL_MS));
+    await inPolls(timer, 10 * RECORD_POLL_MS);
     expect(calls.filter((c) => c === "phoneRecording").length).toBe(asked);
     expect(calls.filter((c) => c === "startPhoneRecording")).toHaveLength(1);
     expect(calls.filter((c) => c === "stopPhoneRecording")).toHaveLength(1);
@@ -301,7 +349,7 @@ describe("phone shell", () => {
     await user.click(within(nav()).getByRole("button", { name: "Record" }));
     await within(main()).findByText("Listening");
     await user.click(within(nav()).getByRole("button", { name: "Settings" }));
-    await act(async () => timer.advance(5_000));
+    await inPolls(timer, 5_000);
     await user.click(within(nav()).getByRole("button", { name: "Record" }));
     await waitFor(() => expect(within(main()).getByLabelText("Elapsed")).toHaveTextContent("0:05"));
     expect(calls.filter((c) => c === "startPhoneRecording")).toHaveLength(1);
@@ -334,11 +382,89 @@ describe("phone shell", () => {
     await listLoaded();
     await user.click(within(nav()).getByRole("button", { name: "Record" }));
     await within(main()).findByText("Listening");
-    await act(async () => timer.advance(2_000));
+    await inPolls(timer, 2_000);
     expect(await within(main()).findByText(problem)).toBeInTheDocument();
     expect(within(main()).getByText(RECORD_STOPPED)).toBeInTheDocument();
     expect(within(main()).getByLabelText("Elapsed")).toHaveTextContent("0:01");
     expect(within(main()).getByRole("button", { name: RECORD_AGAIN })).toBeInTheDocument();
+  });
+
+  it("phone shell: while a start is unsettled an idle answer is not shown, and Stop is offered", async () => {
+    const d = deferredRecorder();
+    const { user, timer } = renderPhone(undefined, undefined, { recorder: d.recorder });
+    await listLoaded();
+    await act(async () => d.take("poll").answer(recView("idle")));
+    await user.click(within(nav()).getByRole("button", { name: "Record" }));
+    expect(within(main()).getByRole("progressbar", { name: RECORD_STARTING })).toBeInTheDocument();
+    expect(within(main()).getByRole("button", { name: "Stop" })).toBeEnabled();
+    // A poll answered with Rust's state from before the start (idle) is not shown.
+    await act(async () => timer.advance(RECORD_POLL_MS));
+    await act(async () => d.take("poll").answer(recView("idle")));
+    expect(within(main()).getByRole("progressbar", { name: RECORD_STARTING })).toBeInTheDocument();
+    expect(within(main()).queryByRole("button", { name: RECORD_AGAIN })).toBeNull();
+    expect(within(main()).queryByRole("button", { name: "Record" })).toBeNull();
+    await act(async () => d.take("start").answer(recView("recording", 400)));
+    expect(within(main()).getByText("Listening")).toBeInTheDocument();
+    expect(within(main()).getByLabelText("Elapsed")).toHaveTextContent("0:00");
+  });
+
+  it("phone shell: a start whose answer came after a newer poll asks once more", async () => {
+    const d = deferredRecorder();
+    const { user, timer } = renderPhone(undefined, undefined, { recorder: d.recorder });
+    await listLoaded();
+    await act(async () => d.take("poll").answer(recView("idle")));
+    await user.click(within(nav()).getByRole("button", { name: "Record" }));
+    await act(async () => timer.advance(RECORD_POLL_MS));
+    await act(async () => d.take("poll").answer(recView("starting")));
+    // The start's own answer is older than the poll just shown, so it is dropped, and the
+    // screen asks again at once (no tick needed).
+    expect(d.pending("poll")).toBe(0);
+    await act(async () => d.take("start").answer(recView("recording", 1_200)));
+    expect(d.pending("poll")).toBe(1);
+    await act(async () => d.take("poll").answer(recView("recording", 1_300)));
+    expect(within(main()).getByText("Listening")).toBeInTheDocument();
+    expect(within(main()).getByLabelText("Elapsed")).toHaveTextContent("0:01");
+  });
+
+  it("phone shell: an older poll answered after Stop never takes the screen back, and polls never overlap", async () => {
+    const d = deferredRecorder();
+    const { user, timer } = renderPhone(undefined, undefined, { recorder: d.recorder });
+    await listLoaded();
+    await act(async () => d.take("poll").answer(recView("idle")));
+    await user.click(within(nav()).getByRole("button", { name: "Record" }));
+    await act(async () => d.take("start").answer(recView("recording")));
+    // A poll goes out and is not answered: further ticks send nothing while it is in flight.
+    await act(async () => timer.advance(RECORD_POLL_MS));
+    expect(d.pending("poll")).toBe(1);
+    await act(async () => timer.advance(5 * RECORD_POLL_MS));
+    expect(d.pending("poll")).toBe(1);
+    const older = d.take("poll");
+    await user.click(within(main()).getByRole("button", { name: "Stop" }));
+    await act(async () => d.take("stop").answer(recView("stopping", 2_000)));
+    expect(within(main()).getByRole("button", { name: "Stop" })).toBeDisabled();
+    // The poll sent before Stop answers "recording" late: the screen stays stopping.
+    await act(async () => older.answer(recView("recording", 1_000)));
+    expect(within(main()).getByRole("button", { name: "Stop" })).toBeDisabled();
+    expect(within(main()).getByLabelText("Elapsed")).toHaveTextContent("0:02");
+    // Polling goes on once nothing is in flight.
+    await act(async () => timer.advance(RECORD_POLL_MS));
+    expect(d.pending("poll")).toBe(1);
+  });
+
+  it("phone shell: Stop while starting ends the screen's recording, and the late start is not shown", async () => {
+    const d = deferredRecorder();
+    const { user } = renderPhone(undefined, undefined, { recorder: d.recorder });
+    await listLoaded();
+    await act(async () => d.take("poll").answer(recView("idle")));
+    await user.click(within(nav()).getByRole("button", { name: "Record" }));
+    await user.click(within(main()).getByRole("button", { name: "Stop" }));
+    await act(async () => d.take("stop").answer(recView("ended")));
+    expect(within(main()).getByText(RECORD_STOPPED)).toBeInTheDocument();
+    expect(within(main()).getByRole("button", { name: RECORD_AGAIN })).toBeInTheDocument();
+    // The prompt answers late; Rust dropped that start and says ended.
+    await act(async () => d.take("start").answer(recView("ended")));
+    expect(within(main()).getByText(RECORD_STOPPED)).toBeInTheDocument();
+    expect(within(main()).queryByText("Listening")).toBeNull();
   });
 
   it("phone shell: a recording already on when the app opens shows on Record without a new start", async () => {

@@ -275,9 +275,9 @@ pub fn library_fallback_copy(
     }
 }
 
-/// What a start is told while a meeting records (T14.9).
-pub const ALREADY_RECORDING: &str =
-    "A meeting is already recording. Stop it before you start another.";
+/// What a start is told while a meeting records (T14.9); the phone says the same
+/// ([`earshot_views::ALREADY_RECORDING_COPY`]).
+pub const ALREADY_RECORDING: &str = earshot_views::ALREADY_RECORDING_COPY;
 
 /// What a stop is told when nothing records (the meeting has just ended by itself).
 pub const NOT_RECORDING: &str = "No meeting is recording.";

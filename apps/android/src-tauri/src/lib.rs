@@ -674,14 +674,20 @@ fn record_host(app: &tauri::AppHandle) -> Option<Arc<dyn record_screen::RecordCo
 }
 
 /// Starts a start on `control` off the main thread (it waits for the person's answer to the
-/// microphone prompt); a thread that panicked or was cancelled is a failed start.
+/// microphone prompt); a thread that panicked or was cancelled is a failed start, and the screen
+/// is told so ([`record_screen::RecordControl::start_lost`]), never left starting.
 async fn start_recording_on(
     control: Option<Arc<dyn record_screen::RecordControl>>,
 ) -> Result<record_screen::PhoneRecordingView, PhoneError> {
     let control = control.ok_or_else(record_not_here)?;
-    tauri::async_runtime::spawn_blocking(move || control.start())
-        .await
-        .map_err(|_| record_screen::start_error(recording::StartError::Failed))?
+    let worker = Arc::clone(&control);
+    match tauri::async_runtime::spawn_blocking(move || worker.start()).await {
+        Ok(answer) => answer,
+        Err(_) => {
+            control.start_lost();
+            Err(record_screen::start_error(recording::StartError::Failed))
+        }
+    }
 }
 
 /// Starts recording for the recording screen; answers once the recording runs (T10.4h).
