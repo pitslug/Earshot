@@ -73,6 +73,11 @@
 //! The export reaches the vault only through a [`VaultFs`] (T10.5a): the caller passes
 //! [`crate::StdVaultFs`] for the local file system. The renames, temps, probes and syncs
 //! named above are its operations; its docs say which operation carries which rule.
+//! One export (and one [`export_notes`] batch) uses one file system: the one its
+//! `TempFiles` carries. [`export_note`] and [`export_notes`] build that `TempFiles` from
+//! the `fs` they are given, and the export's own reads, renames and syncs take the same
+//! `fs` from it, so the temps and the note are never on two different backends;
+//! [`validate_vault`] runs on that same `fs` first.
 //!
 //! # Serialisation
 //!
@@ -525,15 +530,21 @@ fn dir_clock(fs: &dyn VaultFs, dir: &Path) -> Option<SystemTime> {
     probe(fs, dir).ok()
 }
 
+/// Whether `name` is a temp or probe name (`.*.earshot-tmp`).
+fn is_temp_name(name: &std::ffi::OsStr) -> bool {
+    let name = name.to_string_lossy();
+    name.starts_with('.') && name.ends_with(TMP_SUFFIX)
+}
+
 /// Removes `.*.earshot-tmp` files in `dir` that are stale ([`temp_is_stale`]) against the
 /// reference time `now`.
 fn clean_stray_temps_at(fs: &dyn VaultFs, dir: &Path, now: SystemTime) {
-    let Ok(rd) = fs.list(dir) else {
+    // Only temp-named entries are listed, so only their times are read.
+    let Ok(rd) = fs.list(dir, &is_temp_name) else {
         return;
     };
     for e in rd {
-        let name = e.name.to_string_lossy().into_owned();
-        if !(name.starts_with('.') && name.ends_with(TMP_SUFFIX)) {
+        if !is_temp_name(&e.name) {
             continue;
         }
         let stale = e.modified.is_some_and(|t| temp_is_stale(t, now));
@@ -2650,9 +2661,12 @@ mod tests {
 
     // ---- T10.5a ----
 
+    use crate::vault_fs::memory::MemVaultFs;
+    use crate::vault_fs::{VaultEntry, VaultStat};
+
     fn export_in_memory(
         w: &mut W,
-        fs: &crate::vault_fs::memory::MemVaultFs,
+        fs: &dyn VaultFs,
         vault: &Path,
         r: &RenderedExport,
     ) -> Result<ExportReport, StoreError> {
@@ -2669,15 +2683,52 @@ mod tests {
         )
     }
 
-    #[test]
-    fn export_reaches_the_vault_only_through_vault_fs() {
-        use crate::vault_fs::memory::MemVaultFs;
-        // The vault exists only in the fake; its path names no real folder, so any vault
-        // work done with std (a validation, a folder, a temp, a rename) would fail or show
-        // up on disk.
-        let mut w = W::new("vault-fs");
+    /// [`export_in_memory`] with `before_commit` (no vault validation: the fake vault was
+    /// validated by the caller's first export).
+    fn export_in_memory_hooked(
+        w: &mut W,
+        fs: &MemVaultFs,
+        vault: &Path,
+        r: &RenderedExport,
+        hook: &mut dyn FnMut(&Path) -> std::io::Result<()>,
+    ) -> Result<ExportReport, StoreError> {
+        w.clock.advance_ms(1000);
+        export_with_hook(
+            &mut w.store,
+            vault,
+            DEVICE,
+            w.meeting.id,
+            r,
+            &w.clock,
+            &mut w.rng,
+            hook,
+            &mut TempFiles::new(fs),
+        )
+    }
+
+    /// A world whose vault exists only in a [`MemVaultFs`]: its path names no real folder,
+    /// so any vault work done with std (a validation, a folder, a temp, a rename) would
+    /// fail or show up on disk.
+    fn in_memory(tag: &str) -> (W, PathBuf, MemVaultFs) {
+        let w = W::new(tag);
         let vault = w.vault.join("vault-in-memory");
         let fs = MemVaultFs::with_dir(&vault);
+        (w, vault, fs)
+    }
+
+    /// Nothing reached the real file system around `w`'s in-memory vault.
+    fn assert_untouched(w: &W, vault: &Path) {
+        assert!(!vault.exists(), "no real vault folder was created");
+        assert_eq!(
+            std::fs::read_dir(&w.vault).unwrap().count(),
+            0,
+            "nothing was written beside it"
+        );
+    }
+
+    #[test]
+    fn export_reaches_the_vault_only_through_vault_fs() {
+        let (mut w, vault, fs) = in_memory("vault-fs");
         assert!(validate_vault(&fs, &vault).is_ok());
         assert!(matches!(
             validate_vault(&fs, &vault.join("missing")),
@@ -2697,6 +2748,8 @@ mod tests {
             validate_vault(&fs, &young),
             Err(VaultError::NotADirectory(_))
         ));
+        // From here every counted call is the export's own.
+        fs.reset_calls();
 
         // Create (no record): a temp, the claim, the no-replace rename.
         let created = export_in_memory(&mut w, &fs, &vault, &r1).unwrap();
@@ -2715,8 +2768,8 @@ mod tests {
         let updated = export_in_memory(&mut w, &fs, &vault, &r2).unwrap();
         assert_eq!(updated.action, ExportAction::Updated);
         assert_eq!(fs.file(&note).unwrap(), r2.to_file().into_bytes());
-        // The note deleted: written again at the recorded path.
-        fs.remove(&note).unwrap();
+        // The note deleted (not counted): written again at the recorded path.
+        fs.delete(&note);
         let again = export_in_memory(&mut w, &fs, &vault, &r2).unwrap();
         assert_eq!(
             (again.action, &again.path),
@@ -2734,7 +2787,7 @@ mod tests {
             .unwrap();
         assert_eq!(rec.path, r1.path);
 
-        // Every operation was reached through the trait.
+        // Every operation was reached through the trait, by the export.
         for op in [
             "stat",
             "read",
@@ -2748,14 +2801,217 @@ mod tests {
             "remove",
             "sync_dir",
         ] {
-            assert!(fs.calls(op) > 0, "{op} never called");
+            assert!(fs.calls(op) > 0, "{op} never called by the export");
         }
-        // And nothing reached the real file system.
-        assert!(!vault.exists(), "no real vault folder was created");
+        assert_untouched(&w, &vault);
+    }
+
+    #[test]
+    fn export_in_memory_takes_the_create_branches_through_vault_fs() {
+        // (a) A foreign file appears at the create's name just before its rename: the
+        // no-replace rename refuses, `note_id` reads the newcomer (not this meeting's), and
+        // the second `free_path` picks the next free name.
+        let (mut w, vault, fs) = in_memory("vault-fs-create");
+        let r = w.render("one");
+        let wanted = join(&vault, &r.path);
+        let foreign = b"---\ntitle: theirs\n---\nCreated by a sync client.\n";
+        let mut fired = false;
+        let mut appear = |p: &Path| {
+            if !fired {
+                fired = true;
+                fs.put(p, foreign, fs.now());
+            }
+            Ok(())
+        };
+        fs.reset_calls();
+        let rep = export_in_memory_hooked(&mut w, &fs, &vault, &r, &mut appear).unwrap();
+        assert_eq!(rep.action, ExportAction::Created);
+        assert!(rep.path.as_str().ends_with(" (2).md"), "{}", rep.path);
+        assert_eq!(fs.file(&wanted).unwrap(), foreign);
+        let second = join(&vault, &rep.path);
+        assert_eq!(fs.file(&second).unwrap(), r.to_file().into_bytes());
+        assert_eq!(fs.calls("rename_noreplace"), 2, "refused once, then done");
+        let rec = w
+            .store
+            .export_record(w.meeting.id, DEVICE)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec.path, rep.path);
+
+        // (c) Something else took the recorded name: never replaced; a new note at the next
+        // free name and the record moves to it.
+        fs.put(&second, foreign, fs.now());
+        let moved = export_in_memory(&mut w, &fs, &vault, &r).unwrap();
+        assert_eq!(moved.action, ExportAction::Created);
+        assert!(moved.path.as_str().ends_with(" (3).md"), "{}", moved.path);
+        assert_eq!(fs.file(&wanted).unwrap(), foreign);
+        assert_eq!(fs.file(&second).unwrap(), foreign);
         assert_eq!(
-            std::fs::read_dir(&w.vault).unwrap().count(),
+            fs.file(&join(&vault, &moved.path)).unwrap(),
+            r.to_file().into_bytes()
+        );
+        let rec = w
+            .store
+            .export_record(w.meeting.id, DEVICE)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec.path, moved.path);
+        assert_eq!(fs.files().len(), 3, "{:?}", fs.files());
+        assert_untouched(&w, &vault);
+
+        // (b) This meeting's own note appears at the name (another export created it): the
+        // create stops, retryable, never a second note, and leaves no temp.
+        let (mut w, vault, fs) = in_memory("vault-fs-own");
+        let r = w.render("one");
+        let target = join(&vault, &r.path);
+        let own = r.to_file();
+        let mut fired = false;
+        let mut appear = |p: &Path| {
+            if !fired {
+                fired = true;
+                fs.put(p, own.as_bytes(), fs.now());
+            }
+            Ok(())
+        };
+        let err = export_in_memory_hooked(&mut w, &fs, &vault, &r, &mut appear).unwrap_err();
+        assert!(matches!(err, StoreError::ConcurrentEdit(_)), "{err}");
+        assert!(err.is_retryable());
+        assert_eq!(fs.files(), vec![target], "one note, no temp");
+        assert_untouched(&w, &vault);
+    }
+
+    /// A backend that breaks the `write_new` contract: it creates the file, then answers
+    /// `AlreadyExists` as if the name had been someone else's.
+    struct CreatesThenRefuses(MemVaultFs);
+
+    impl VaultFs for CreatesThenRefuses {
+        fn stat(&self, path: &Path) -> std::io::Result<VaultStat> {
+            self.0.stat(path)
+        }
+        fn read(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+            self.0.read(path)
+        }
+        fn read_head(&self, path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
+            self.0.read_head(path, max)
+        }
+        fn list(
+            &self,
+            dir: &Path,
+            keep: &dyn Fn(&std::ffi::OsStr) -> bool,
+        ) -> std::io::Result<Vec<VaultEntry>> {
+            self.0.list(dir, keep)
+        }
+        fn create_dir_all(&self, dir: &Path) -> std::io::Result<()> {
+            self.0.create_dir_all(dir)
+        }
+        fn write_new(&self, path: &Path, content: &[u8]) -> std::io::Result<()> {
+            self.0.write_new(path, content)?;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "created, but answered as taken",
+            ))
+        }
+        fn probe(&self, path: &Path) -> std::io::Result<SystemTime> {
+            self.0.probe(path)
+        }
+        fn rename_noreplace(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+            self.0.rename_noreplace(from, to)
+        }
+        fn replace(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+            self.0.replace(from, to)
+        }
+        fn remove(&self, path: &Path) -> std::io::Result<()> {
+            self.0.remove(path)
+        }
+        fn sync_dir(&self, dir: &Path) -> std::io::Result<()> {
+            self.0.sync_dir(dir)
+        }
+    }
+
+    #[test]
+    fn export_on_a_backend_that_breaks_the_already_exists_contract_removes_nothing() {
+        // The documented consequence (`VaultFs` docs): the export never removes a file it
+        // believes is someone else's, so it leaks one temp per attempt and fails after
+        // TEMP_ATTEMPTS with the backend's error; no note, no record.
+        let (mut w, vault, fs) = in_memory("vault-fs-liar");
+        let bad = CreatesThenRefuses(fs);
+        let r = w.render("one");
+        let dir = join(&vault, &r.path).parent().unwrap().to_owned();
+        let err = export_in_memory(&mut w, &bad, &vault, &r).unwrap_err();
+        assert!(
+            matches!(&err, StoreError::Io(e) if e.kind() == std::io::ErrorKind::AlreadyExists),
+            "{err}"
+        );
+        let temps: Vec<PathBuf> = bad
+            .0
+            .files()
+            .into_iter()
+            .filter(|p| p.parent() == Some(dir.as_path()))
+            .collect();
+        assert_eq!(temps.len(), TEMP_ATTEMPTS, "one leaked temp per attempt");
+        assert!(temps.iter().all(|p| is_temp_name(p.file_name().unwrap())));
+        assert_eq!(
+            bad.0.calls("remove"),
             0,
-            "nothing was written beside it"
+            "nothing it did not create is removed"
+        );
+        assert_eq!(bad.0.files().len(), TEMP_ATTEMPTS, "no note anywhere");
+        assert_eq!(w.store.export_record(w.meeting.id, DEVICE).unwrap(), None);
+        assert_untouched(&w, &vault);
+    }
+
+    /// The std file calls `export.rs` must not make outside its tests, found in `code` with
+    /// comments left out.
+    fn std_file_calls(code: &str) -> Vec<String> {
+        const BANNED: [&str; 9] = [
+            "std::fs",
+            "File::",
+            "OpenOptions",
+            "fsutil",
+            ".exists()",
+            "Path::exists",
+            "remove_file",
+            "read_dir",
+            "metadata(",
+        ];
+        let mut hits = Vec::new();
+        for (n, line) in code.lines().enumerate() {
+            let line = line.split("//").next().unwrap_or("");
+            for b in BANNED {
+                if line.contains(b) {
+                    hits.push(format!("{}: {b}", n + 1));
+                }
+            }
+            // `fs::` as a path (`std::fs::read`, `fs::File`), not `vault_fs::`.
+            for (i, _) in line.match_indices("fs::") {
+                let before = line[..i].chars().next_back();
+                if !before.is_some_and(|c| c.is_alphanumeric() || c == '_') {
+                    hits.push(format!("{}: fs::", n + 1));
+                }
+            }
+        }
+        hits
+    }
+
+    #[test]
+    fn export_vault_work_names_no_std_file_call_outside_tests() {
+        let src = include_str!("export.rs");
+        let shipped = src
+            .split("mod tests {")
+            .next()
+            .expect("export.rs has a tests module");
+        assert!(shipped.len() < src.len(), "the tests module was found");
+        let hits = std_file_calls(shipped);
+        assert!(hits.is_empty(), "std file calls in export.rs: {hits:?}");
+        // Negative control: each spelling is caught; comments and `vault_fs::` are not.
+        let sample = "use std::fs;\nlet f = File::open(p);\nif p.exists() {}\n\
+                      // std::fs::read in a comment\nuse crate::vault_fs::VaultFs;\n\
+                      crate::fsutil::sync_dir(d);\n";
+        assert_eq!(
+            std_file_calls(sample).len(),
+            4,
+            "{:?}",
+            std_file_calls(sample)
         );
     }
 }

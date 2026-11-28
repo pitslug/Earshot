@@ -7,7 +7,7 @@
 //! vault-relative components; a backend that has no file system paths treats the vault path
 //! as an opaque root and the rest as names below it.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::Path;
 use std::time::SystemTime;
@@ -57,14 +57,19 @@ pub struct VaultEntry {
 ///   catches a same-length edit inside the time stamp's resolution.
 /// - **An export reads exactly one existing file, the target's `earshot_id`**:
 ///   [`VaultFs::read_head`] (the first 64 KiB of one file). The vault is never searched, so
-///   [`VaultFs::list`] is used for temp sweeping only.
+///   [`VaultFs::list`] is used for temp sweeping only, and asks for temp-named entries only
+///   (a backend never has to report the time of anything else).
 /// - **Free names (`<stem> (n).md`), "moved or deleted" and "is something at the recorded
 ///   path"**: [`VaultFs::stat`] (an entry exists when `stat` succeeds). A race with a file
 ///   appearing afterwards is caught by `rename_noreplace`, not by `stat`.
 /// - **Two exports never truncate or delete each other's temp; a taken temp or probe name is
 ///   skipped, never removed**: [`VaultFs::write_new`] and [`VaultFs::probe`] create
 ///   exclusively and answer [`io::ErrorKind::AlreadyExists`] only when the name was taken
-///   and nothing was created.
+///   and nothing was created. A backend that breaks this (creates, then answers
+///   `AlreadyExists`) never makes the export remove a file it did not create, but it leaks:
+///   each note write leaves up to `TEMP_ATTEMPTS` (16) temps and then fails with that error,
+///   and a broken `probe` leaves up to 16 probes per folder clock read. The leaked files are
+///   named like temps, so a later export sweeps them once they are stale.
 /// - **Only a file this export created is removed** (its own temp on every early return, a
 ///   stale temp by the sweep): [`VaultFs::remove`], called only on names the export created
 ///   or judged stale. A failed `write_new` leaves nothing behind (the backend removes what it
@@ -104,11 +109,14 @@ pub trait VaultFs {
     /// I/O errors.
     fn read_head(&self, path: &Path, max: u64) -> io::Result<Vec<u8>>;
 
-    /// The entries of the folder `dir` (entries that cannot be read are left out).
+    /// The entries of the folder `dir` whose name `keep` accepts, each with its
+    /// modification time; entries that cannot be read are left out. `keep` is asked before
+    /// any time is read, so only the entries the caller wants are looked at (the export asks
+    /// for temp-named entries only).
     ///
     /// # Errors
     /// The folder cannot be listed.
-    fn list(&self, dir: &Path) -> io::Result<Vec<VaultEntry>>;
+    fn list(&self, dir: &Path, keep: &dyn Fn(&OsStr) -> bool) -> io::Result<Vec<VaultEntry>>;
 
     /// Creates the folder `dir` and any missing parents.
     ///
@@ -185,9 +193,10 @@ impl VaultFs for StdVaultFs {
         Ok(buf)
     }
 
-    fn list(&self, dir: &Path) -> io::Result<Vec<VaultEntry>> {
+    fn list(&self, dir: &Path, keep: &dyn Fn(&OsStr) -> bool) -> io::Result<Vec<VaultEntry>> {
         Ok(std::fs::read_dir(dir)?
             .filter_map(Result::ok)
+            .filter(|e| keep(&e.file_name()))
             .map(|e| VaultEntry {
                 name: e.file_name(),
                 modified: e.metadata().and_then(|m| m.modified()).ok(),
@@ -315,6 +324,16 @@ pub(crate) mod memory {
             *self.calls.borrow_mut().entry(op).or_insert(0) += 1;
         }
 
+        /// Forgets every count (set-up done by a test before this is not counted).
+        pub(crate) fn reset_calls(&self) {
+            self.calls.borrow_mut().clear();
+        }
+
+        /// Deletes `path` without counting a call (a test's own change, not the export's).
+        pub(crate) fn delete(&self, path: &Path) {
+            self.nodes.borrow_mut().remove(path);
+        }
+
         /// How often `op` was called.
         pub(crate) fn calls(&self, op: &str) -> usize {
             self.calls.borrow().get(op).copied().unwrap_or(0)
@@ -398,7 +417,11 @@ pub(crate) mod memory {
             Ok(b)
         }
 
-        fn list(&self, dir: &Path) -> io::Result<Vec<VaultEntry>> {
+        fn list(
+            &self,
+            dir: &Path,
+            keep: &dyn Fn(&std::ffi::OsStr) -> bool,
+        ) -> io::Result<Vec<VaultEntry>> {
             self.count("list");
             let nodes = self.nodes.borrow();
             if !matches!(nodes.get(dir), Some(Node::Dir)) {
@@ -407,6 +430,7 @@ pub(crate) mod memory {
             Ok(nodes
                 .iter()
                 .filter(|(p, _)| p.parent() == Some(dir))
+                .filter(|(p, _)| keep(p.file_name().unwrap_or_default()))
                 .map(|(p, n)| VaultEntry {
                     name: p.file_name().unwrap_or_default().to_owned(),
                     modified: match n {

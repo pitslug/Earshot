@@ -9,9 +9,9 @@
 //!   re-transcription inputs; both tolerate rows whose file is missing.
 //! - [`Store::delete_meeting`]: deletes a meeting (files before rows, tombstones, export
 //!   records, device-local records the caller names, a truncating checkpoint).
-//! - [`export_note`], [`validate_vault`]: atomic Obsidian export with re-export merge and
-//!   find-by-`earshot_id`, reaching the vault only through a [`VaultFs`] ([`StdVaultFs`]
-//!   for the local file system).
+//! - [`export_note`], [`validate_vault`]: atomic Obsidian export of the whole rendered note
+//!   to its recorded path (T14.63: no merge, the vault is never searched), reaching the
+//!   vault only through a [`VaultFs`] ([`StdVaultFs`] for the local file system).
 //! - [`encode_versioned`], [`split_version`]: the `version u32 LE | JSON` framing of the
 //!   device-local records.
 
