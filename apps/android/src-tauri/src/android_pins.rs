@@ -145,20 +145,7 @@ fn pins_service_failure_codes_and_no_timestamp_match_the_crate() {
 fn pins_service_loads_this_crates_library() {
     let c = kotlin_consts(&service());
     assert!(service().contains("System.loadLibrary(LIBRARY)"));
-    let manifest = read("Cargo.toml");
-    let lib = manifest
-        .split("\n[lib]")
-        .nth(1)
-        .expect("[lib] section")
-        .split("\n[")
-        .next()
-        .unwrap();
-    let name = lib
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("name = "))
-        .expect("[lib] name")
-        .trim_matches('"');
-    assert_eq!(c["LIBRARY"], name);
+    assert_eq!(c["LIBRARY"], lib_name());
 }
 
 #[test]
@@ -453,7 +440,11 @@ fn pins_the_service_applies_every_lifecycle_action_and_decides_nothing_itself() 
         ),
         (
             "override fun onCreate() {",
-            &["super.onCreate()", "live = this"],
+            &[
+                "super.onCreate()",
+                "live = this",
+                "DeviceReadings.start(this)",
+            ],
         ),
         (
             "override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {",
@@ -699,6 +690,183 @@ fn pins_a_session_is_started_at_most_once_and_a_running_one_can_always_be_stoppe
             "}",
             "if (finish && recording == 0L) actions.add(CaptureAction.Finish)",
             "return CaptureTransition(CaptureState(requested, recording, cancelled), actions)",
+        ]
+    );
+}
+
+fn readings() -> String {
+    read(&format!("{KOTLIN_DIR}/DeviceReadings.kt"))
+}
+
+/// The `[lib] name` of this crate's Cargo.toml: the library the Kotlin side loads.
+fn lib_name() -> String {
+    let manifest = read("Cargo.toml");
+    let lib = manifest
+        .split("\n[lib]")
+        .nth(1)
+        .expect("[lib] section")
+        .split("\n[")
+        .next()
+        .unwrap()
+        .to_owned();
+    lib.lines()
+        .find_map(|l| l.trim().strip_prefix("name = "))
+        .expect("[lib] name")
+        .trim_matches('"')
+        .to_owned()
+}
+
+#[test]
+fn pins_device_readings_jni_names_and_bodies() {
+    use earshot_device_android::{
+        NO_BATTERY, NO_READING, PLUGGED_METHOD, READ_SIGNATURE, READINGS_CLASS, THERMAL_METHOD,
+    };
+    let readings = readings();
+    let lines: Vec<&str> = readings.lines().map(str::trim).collect();
+    // The class Rust names is the Kotlin object.
+    let (package, class) = READINGS_CLASS.rsplit_once('/').unwrap();
+    assert!(
+        readings
+            .lines()
+            .any(|l| l == format!("package {}", package.replace('/', ".")))
+    );
+    assert!(readings.lines().any(|l| l == format!("object {class} {{")));
+    // One native method, static (the JNI entry takes the class), and nothing else external.
+    let externals: Vec<usize> = (0..lines.len())
+        .filter(|&i| lines[i].contains("external fun"))
+        .collect();
+    assert_eq!(externals.len(), 1, "one native method");
+    assert_eq!(
+        lines[externals[0]],
+        "private external fun nativeInit(context: Context): Boolean"
+    );
+    assert_eq!(lines[externals[0] - 1], "@JvmStatic");
+    let android = read("../../../crates/earshot-device-android/src/android.rs");
+    let exported: Vec<String> = android
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("pub extern \"system\" fn "))
+        .map(|l| l[..l.find('<').or_else(|| l.find('(')).unwrap()].to_owned())
+        .collect();
+    assert_eq!(
+        exported,
+        [format!(
+            "Java_{}_nativeInit",
+            READINGS_CLASS.replace('/', "_")
+        )]
+    );
+    // The two functions Rust calls by name: static, `(context: Context): Int`, as the
+    // signature Rust passes.
+    assert_eq!(READ_SIGNATURE, "(Landroid/content/Context;)I");
+    for method in [THERMAL_METHOD, PLUGGED_METHOD] {
+        let declaration = format!("fun {method}(context: Context): Int {{");
+        let at = lines
+            .iter()
+            .position(|l| *l == declaration)
+            .unwrap_or_else(|| panic!("{declaration}"));
+        assert_eq!(lines[at - 1], "@JvmStatic", "{method} is static");
+    }
+    // The numbers the Kotlin side returns for no reading, and the library it loads.
+    let c = kotlin_consts(&readings);
+    assert_eq!(int(&c, "NO_READING"), i64::from(NO_READING));
+    assert_eq!(int(&c, "NO_BATTERY"), i64::from(NO_BATTERY));
+    assert_eq!(c["LIBRARY"], lib_name());
+    assert_eq!(c["LOG_TAG"], "earshot-device");
+    // The failure is logged once: the flag starts false and only `start` sets it.
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|l| l.contains("failureLogged = "))
+            .collect::<Vec<_>>(),
+        [
+            &"private var failureLogged = false",
+            &"failureLogged = true"
+        ]
+    );
+    // Every body, line by line: the reads return Android's own number or a sentinel and decide
+    // nothing (the meaning is earshot-device-android's, host-tested), and neither needs a
+    // permission (the manifest pin above lists exactly the recording's five).
+    let bodies: [(&str, &[&str]); 3] = [
+        (
+            "fun start(context: Context) {",
+            &[
+                "val started = try {",
+                "System.loadLibrary(LIBRARY)",
+                "nativeInit(context.applicationContext)",
+                "} catch (e: Throwable) {",
+                "false",
+                "}",
+                "if (!started && !failureLogged) {",
+                "failureLogged = true",
+                "Log.e(LOG_TAG, \"device readings unavailable: they could not be started\")",
+                "}",
+            ],
+        ),
+        (
+            "fun thermalStatus(context: Context): Int {",
+            &[
+                "if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {",
+                "val power = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return NO_READING",
+                "return try {",
+                "power.currentThermalStatus",
+                "} catch (e: Exception) {",
+                "NO_READING",
+                "}",
+                "}",
+                "return NO_READING",
+            ],
+        ),
+        (
+            "fun plugged(context: Context): Int {",
+            &[
+                "val battery = try {",
+                "context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))",
+                "} catch (e: Exception) {",
+                "null",
+                "} ?: return NO_READING",
+                "if (!battery.getBooleanExtra(BatteryManager.EXTRA_PRESENT, true)) return NO_BATTERY",
+                "return battery.getIntExtra(BatteryManager.EXTRA_PLUGGED, NO_READING)",
+            ],
+        ),
+    ];
+    for (signature, expected) in bodies {
+        assert_eq!(
+            kotlin_body(&readings, signature),
+            expected,
+            "the body of `{signature}`"
+        );
+    }
+    // The activity hands over the context at each start and does nothing else new.
+    assert_eq!(
+        kotlin_body(
+            &read(&format!("{KOTLIN_DIR}/MainActivity.kt")),
+            "override fun onCreate(savedInstanceState: Bundle?) {"
+        ),
+        [
+            "enableEdgeToEdge()",
+            "super.onCreate(savedInstanceState)",
+            "DeviceReadings.start(this)",
+        ]
+    );
+}
+
+#[test]
+fn pins_r8_keeps_the_device_readings_native_and_called_methods() {
+    use earshot_device_android::{PLUGGED_METHOD, READINGS_CLASS, THERMAL_METHOD};
+    let rules = read("gen/android/app/proguard-rules.pro");
+    let lines: Vec<&str> = rules
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#') && !l.is_empty())
+        .collect();
+    let keep = format!("-keep class {} {{", READINGS_CLASS.replace('/', "."));
+    let at = lines.iter().position(|l| *l == keep).expect("keep rule");
+    assert_eq!(
+        &lines[at + 1..at + 5],
+        [
+            "native <methods>;".to_owned(),
+            format!("public static int {THERMAL_METHOD}(android.content.Context);"),
+            format!("public static int {PLUGGED_METHOD}(android.content.Context);"),
+            "}".to_owned(),
         ]
     );
 }

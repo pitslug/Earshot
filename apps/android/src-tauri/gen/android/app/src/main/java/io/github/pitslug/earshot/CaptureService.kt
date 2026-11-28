@@ -162,6 +162,7 @@ class CaptureService : Service() {
   override fun onCreate() {
     super.onCreate()
     live = this
+    DeviceReadings.start(this)
   }
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {

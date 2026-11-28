@@ -25,3 +25,12 @@
 -keep class io.github.pitslug.earshot.CaptureService {
     native <methods>;
 }
+
+# Thermal and power readings (T10.4e): the JVM finds DeviceReadings.nativeInit by name, and
+# earshot-device-android's android.rs calls thermalStatus and plugged by name, so R8 keeps all
+# three and the class name.
+-keep class io.github.pitslug.earshot.DeviceReadings {
+    native <methods>;
+    public static int thermalStatus(android.content.Context);
+    public static int plugged(android.content.Context);
+}

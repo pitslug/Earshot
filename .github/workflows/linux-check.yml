@@ -242,6 +242,24 @@ jobs:
         working-directory: src
         run: cargo clippy --locked -p earshot-vault-android --all-targets -- -D warnings
 
+      # The phone's thermal and power readings (T10.4e), over the runtime without its engines:
+      # its JNI file is Android only, so this builds and tests the mapping and the cache.
+      - name: Build earshot-device-android
+        id: build_device
+        continue-on-error: true
+        working-directory: src
+        run: cargo build --locked -p earshot-device-android
+      - name: Test earshot-device-android
+        id: test_device
+        continue-on-error: true
+        working-directory: src
+        run: cargo test --locked -p earshot-device-android
+      - name: Clippy earshot-device-android
+        id: clippy_device
+        continue-on-error: true
+        working-directory: src
+        run: cargo clippy --locked -p earshot-device-android --all-targets -- -D warnings
+
       # Last, because core's debug echo-canceller tests run for a long time, and bounded; core
       # is already checked for wasm32 by `cargo xtask purity`. Its fixture tests fail here by
       # design (no fetched fixtures).
@@ -284,6 +302,9 @@ jobs:
           echo "build earshot-vault-android: ${{ steps.build_vault_android.outcome }}"
           echo "test earshot-vault-android: ${{ steps.test_vault_android.outcome }}"
           echo "clippy earshot-vault-android: ${{ steps.clippy_vault_android.outcome }}"
+          echo "build earshot-device-android: ${{ steps.build_device.outcome }}"
+          echo "test earshot-device-android: ${{ steps.test_device.outcome }}"
+          echo "clippy earshot-device-android: ${{ steps.clippy_device.outcome }}"
 
       # Every step above may fail without stopping the next, so the run's own result comes from
       # here: it fails when a build, or a test step that is not marked informational, failed.
@@ -307,7 +328,9 @@ jobs:
             "${{ steps.build_views.outcome }}" "${{ steps.test_views.outcome }}" \
             "${{ steps.clippy_views.outcome }}" \
             "${{ steps.build_vault_android.outcome }}" "${{ steps.test_vault_android.outcome }}" \
-            "${{ steps.clippy_vault_android.outcome }}"; do
+            "${{ steps.clippy_vault_android.outcome }}" \
+            "${{ steps.build_device.outcome }}" "${{ steps.test_device.outcome }}" \
+            "${{ steps.clippy_device.outcome }}"; do
             if [ "${outcome}" != "success" ]; then failed=1; fi
           done
           exit "${failed}"
