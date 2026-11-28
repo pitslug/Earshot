@@ -94,6 +94,8 @@ pub mod my_voice;
 pub mod npu_compiled;
 pub mod offload;
 pub mod pass_backend;
+#[cfg(feature = "engines")]
+pub mod phone_models;
 pub mod phone_vault;
 pub mod post;
 pub mod power;

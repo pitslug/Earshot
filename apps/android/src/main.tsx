@@ -14,13 +14,15 @@ import { createRoot } from "react-dom/client";
 // `?vault=<name>` starts with that Obsidian vault folder chosen, and `?vaultLost=1` with it no
 // longer writable (T10.5bc). The recording screen (T10.4h) runs on a mock recorder that records
 // nothing; `?recordFails=1` makes its recordings end by themselves after 5 s, with the phone's
-// words for a microphone that could not be used.
+// words for a microphone that could not be used. The models page (T10.4g) runs on a mock that
+// downloads nothing (its bytes follow the clock); `?modelsHeld=1` starts with the speech helpers
+// downloaded and Parakeet 110M partly, and `?modelFails=1` makes every Whisper base.en download
+// fail with the phone's words for a network problem.
 const params = new URLSearchParams(window.location.search);
 
 async function previewIpc(): Promise<PhoneAppIpc> {
-  const { createMockIpc, createMockPhoneRecorder, createMockPhoneVault, sampleDetail, sampleMeetings } = await import(
-    "@earshot/ui/preview"
-  );
+  const { createMockIpc, createMockPhoneModels, createMockPhoneRecorder, createMockPhoneVault, sampleDetail, sampleMeetings } =
+    await import("@earshot/ui/preview");
   const now = Date.now();
   const samples = sampleMeetings(now);
   const older =
@@ -53,6 +55,16 @@ async function previewIpc(): Promise<PhoneAppIpc> {
           }
         : {},
     ),
+    createMockPhoneModels({
+      held: params.get("modelsHeld") === "1" ? { "speech-helpers": 38_882_946, "parakeet-tdt-110m": 120_000_000 } : {},
+      fail:
+        params.get("modelFails") === "1"
+          ? {
+              "base.en":
+                "The download stopped because of a network problem. Try again: it carries on from where it stopped.",
+            }
+          : {},
+    }),
   );
 }
 

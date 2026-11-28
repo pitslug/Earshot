@@ -49,7 +49,7 @@ So whisper.cpp and the core run on the device. ONNX Runtime itself was not loade
 
 - **`libonnxruntime.so`** from Microsoft's official `com.microsoft.onnxruntime:onnxruntime-android` AAR on Maven Central (MIT). Version 1.31.0 is published and matches the desktop's pinned 1.31.0 and ort's `api-31`. Carried since T10.4f (below).
 - **`libc++_shared.so`** from the NDK (`sysroot/usr/lib/aarch64-linux-android`). whisper-rs-sys links `c++_shared` on Android (and llama.cpp since T10.4d), so the app's `jniLibs/arm64-v8a` needs it beside the Rust library. Carried since T10.4f.
-- **Models** come from the models folder as on Windows. Nothing here bundles them.
+- **Models** come from the models folder as on Windows. Nothing here bundles them: the phone downloads them (T10.4g, "Models on the phone").
 
 ## Engines in the APK (T10.4f)
 
@@ -61,29 +61,33 @@ So whisper.cpp and the core run on the device. ONNX Runtime itself was not loade
 - **How the files get in:** `cargo xtask android build` builds through the Tauri CLI with the native environment of `cargo xtask build --target aarch64-linux-android` (`build::apply_android_native_env`, the non-MSVC release flags, and `CARGO_TARGET_DIR` at that build's folder, so both share one build), and passes `-- -p llama-cpp-sys-2` to cargo so its dep-info names the llama.cpp build the app was linked against. That dep-info and Gradle's merged release manifest are deleted before each APK build and must exist after it, because cargo and an up-to-date Gradle task leave a file untouched and its time proves nothing. The manifests' artefacts are fetched and verified once per `android build`. Before Gradle packs the APK, xtask requires `jniLibs`, `jniLibs/arm64-v8a`, `assets` and `assets/licences` under `gen/android/app/src/main` to be real folders (not links or junctions), removes every other ABI folder under `jniLibs`, removes anything else from `jniLibs/arm64-v8a` (the app's own library, which the Tauri CLI links there, stays), empties `assets/licences/`, and copies in ONNX Runtime and its notices (from the verified extractions, re-checked against their member pins), the NDK's `libc++_shared.so` and llama.cpp's `.so` set (all ignored by git). llama.cpp's set is known only after the Rust build inside Gradle, so the previous build's set goes in first; when the APK then holds other bytes (a first build, or llama.cpp rebuilt), the files are placed again and the APK built once more.
 - **Checked in the built APK:** the entries under `lib/` and `assets/licences/` must be exactly `android::expected_entries()`: the app's library, `libonnxruntime.so`, `libllama.so`, `libggml.so`, `libggml-base.so`, `libggml-cpu.so` and `libc++_shared.so` in `lib/arm64-v8a/` only, and the two notices. Each carried file must have exactly the bytes of its source (read with `archive::read_zip_entry`). Every entry under `lib/` must be deflated (legacy packaging; a stored library would be mapped from the APK, not extracted). The merged manifest must extract native libraries. `llvm-nm -D --defined-only` must show no `ggml_*` or `gguf_*` export from the app's library or ONNX Runtime, and no export of any carried library (the app's included) that `libc++_shared.so` also exports (one libc++).
 
-## Models on the phone (development)
+## Models on the phone (T10.4g)
 
-The phone's models folder is the app's private files folder (`Context.getFilesDir()`, `/data/data/io.github.pitslug.earshot/files`), laid out as `EARSHOT_MODELS` is on Windows. How models reach it for a user is not decided (T10.4 asks the owner): the app downloads nothing and has no `INTERNET` permission. ONNX Runtime is not a model here: it comes in the APK.
+The phone's models folder is the `models` folder of the app's data folder (Tauri's `app_data_dir`, Android's `dataDir`, `/data/data/io.github.pitslug.earshot/models`), laid out as `EARSHOT_MODELS` is on Windows. The one rule for it is `earshot_android_lib::models::models_dir`, which is `earshot_store::DataDir::models_dir` of the store's root (the store creates the folder at start). ONNX Runtime is not a model here: it comes in the APK.
 
-For development, push a model with `adb` and copy it in with `run-as`, which works only on a debuggable build (`tauri android build --debug`, or `tauri android dev`), not on the release APK:
+- **What the phone needs:** Settings, Models lists the speech helpers of the Android build (manifest set `helpers-android`: Silero, segmentation and CAM++, never a Windows library) and the in-person ladder on the CPU (English): Parakeet 0.6B v2, Parakeet 110M and Whisper base.en (`earshot_runtime::phone_models::model_names`). Each shows its size and state, Download (Continue download when bytes are held), Stop while it downloads (the `.part` is kept) and Remove (never the speech helpers or Whisper base.en, never while it downloads or a meeting uses it).
+- **How they arrive:** in-app download (the owner, 2026-11-29, PLAN D26). The release APK holds `INTERNET` for this alone. Each download runs on a thread of its own (`models::ModelJobs`), builds its own downloader for the manifest (`earshot-net` over `download::manifest_allowlist()`: the manifest's hosts on hop 0, its redirect hosts after) and goes through `Catalogue::download` with the desktop's `.part`, resume, size and SHA-256 rules, progress throttle and extraction (`android_models.rs`). Refusals are fixed copy in the phone's words (`phone_models::download_refusal`, `catalogue_refusal`).
+- **Nothing else connects:** `network_scan` in `earshot-android` fails if the phone's Rust builds any other network client or names a runtime service that connects, if the app's Kotlin opens a connection, or if the page's CSP lets it reach anything but Tauri's IPC.
+
+For development a model can still be pushed with `adb` and copied in with `run-as`, which works only on a debuggable build (`tauri android build --debug`, or `tauri android dev`), not on the release APK:
 
 ```powershell
 adb push "$env:LOCALAPPDATA\Earshot\models\silero\silero_vad.onnx" /data/local/tmp/
 ```
 
 ```powershell
-adb shell run-as io.github.pitslug.earshot mkdir -p files/models/silero
+adb shell run-as io.github.pitslug.earshot mkdir -p models/silero
 ```
 
 ```powershell
-adb shell run-as io.github.pitslug.earshot cp /data/local/tmp/silero_vad.onnx files/models/silero/
+adb shell run-as io.github.pitslug.earshot cp /data/local/tmp/silero_vad.onnx models/silero/
 ```
 
 ```powershell
 adb shell rm /data/local/tmp/silero_vad.onnx
 ```
 
-`/data/local/tmp` is readable by the app's `run-as` shell. Check with `adb shell run-as io.github.pitslug.earshot ls -l files/models/silero`.
+`/data/local/tmp` is readable by the app's `run-as` shell. Check with `adb shell run-as io.github.pitslug.earshot ls -l models/silero`.
 
 ## The app's APK (T10.2a)
 
@@ -95,7 +99,7 @@ It runs `tauri android build --apk --target aarch64` in `apps/android` (the `@ea
 
 - **Prerequisites:** GATE-05's, plus `JAVA_HOME` (Android Studio's `jbr`) and Windows **Developer Mode**. The Tauri CLI symlinks the built library into `jniLibs`, and without Developer Mode Windows refuses ("Creation symbolic link is not allowed").
 - **The Gradle project is committed** (`apps/android/src-tauri/gen/android`, from `tauri android init`). Its wrapper is pinned by `distributionSha256Sum` (Gradle 9.6.1, checked by `android_gradle_wrapper_is_pinned_by_sha256`). The Android Gradle plugin, Kotlin and AndroidX versions are fixed in its build files. A first build downloads them from services.gradle.org, Google's Maven and Maven Central, for the build only.
-- **No internet permission in release builds:** the generated manifest asked for `INTERNET` in every build. It now sits only in `src/debug/AndroidManifest.xml`, for `tauri android dev`'s dev server, and `android_release_manifest_asks_for_no_internet` pins that. `aapt2 dump permissions` on the release APK lists only AndroidX's own `DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION`. The Android TV launcher entries were removed too.
+- **Internet only for model downloads:** until T10.4g the release manifest held no `INTERNET` (only `src/debug/AndroidManifest.xml` did, for `tauri android dev`'s dev server). Since T10.4g it holds `INTERNET` for the in-app model downloads alone (above, "Models on the phone"), and `android_release_manifest_asks_for_internet_and_nothing_new` pins exactly the recording permissions plus `INTERNET`, and plain http off in release builds (`usesCleartextTraffic` false). The Android TV launcher entries were removed too.
 - **reqwest:** Tauri depends on it on Android and calls it only under `cfg(all(dev, mobile))`, its dev-server proxy. The net guard allows it in `earshot-android`'s Android graph only as a direct dependency of `tauri` (`net_guard::ALLOWED_BENEATH`, D26). Tauri's `dev` cfg means "no `custom-protocol` feature", not the debug profile. So `earshot-android` turns `custom-protocol` on by default, and no build of it compiles the proxy unless default features are turned off for a dev build against the Vite server.
 - **Unsigned:** installing on the phone needs a signing key. That and the app's version (the APK says `1.0` until `tauri.conf.json` gets one) are open.
 
@@ -105,7 +109,7 @@ It runs `tauri android build --apk --target aarch64` in `apps/android` (the `@ea
 - **Session rules:** which session records and what each start or stop does is one pure Kotlin function, `CaptureLifecycle.transition` (state and command in, state and actions out, no Android types); `CaptureService` only applies its actions, so a JVM test can drive the rules (no test framework is added yet: its licence is the owner's question).
 - **Start and stop:** the Kotlin `RecorderPlugin`, registered by `earshot-android`'s `recorder` module and called only from Rust (no capability names it). `earshot-android`'s `recording::Recorder` waits for earlier stops to reach the plugin, asks for the microphone (and notifications on Android 13+), only then reads the clock and begins the session, and starts the service with the session id. Every stop names its session and the service ignores a stop for another; a start for another session while one records is refused (`busy`, or `FAIL_BUSY` from the service). Every `onStartCommand` calls `startForeground` first, because Android ends an app that does not answer `startForegroundService`. Nothing calls `Recorder::start` yet: T10.4 makes meetings.
 - **Stamping** is the shared rule (`earshot_core::capture::PacketStamper`, also used by the WASAPI live source and raw replay), with the clock read at the JNI entry as the horizon: a chunk stamped later than its arrival is stamped at the previous end. The service picks one timestamp source per session at its first chunk.
-- **Manifest:** `RECORD_AUDIO`, `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_MICROPHONE`, `POST_NOTIFICATIONS`, `WAKE_LOCK`, and the service with `foregroundServiceType="microphone"`. Still no `INTERNET` in release builds.
+- **Manifest:** `RECORD_AUDIO`, `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_MICROPHONE`, `POST_NOTIFICATIONS`, `WAKE_LOCK`, and the service with `foregroundServiceType="microphone"`. (`INTERNET` joined in T10.4g, for model downloads only.)
 - **Release builds:** R8 keeps `CaptureService`'s class name and native methods (`proguard-rules.pro`); the JNI symbols must be in the library's dynamic symbol table (`llvm-readelf --dyn-symbols` on `libearshot_android_lib.so` lists `Java_io_github_pitslug_earshot_CaptureService_nativeChunk` and `_nativeFailed`).
 - **Timestamps** are the monotonic clock: `AudioRecord.getTimestamp(TIMEBASE_MONOTONIC)` or `System.nanoTime()` on the Kotlin side, `CLOCK_MONOTONIC` for the session origin in Rust.
 
@@ -131,7 +135,7 @@ These need the phone and a build that can start a recording (T10.4). None has ru
 - **Init:** Rust needs the Java VM, the `SafDocuments` class and the application context, from `SafDocuments.nativeInit(context)`, which answers whether Rust is ready. Its caller is the vault plugin's `load` (T10.5bc); until then nothing calls it and every call answers "not ready".
 - **Threads:** every call is a blocking binder call into the provider, so an export never runs on Android's main thread. A call attaches its thread to the Java VM for its own duration; a caller running a whole export holds one `android::Attachment` (`android::attach`) instead.
 - **Errors:** a Java exception is cleared and only its class is read (`EXCEPTION_KINDS`: `FileNotFoundException` -> not found, `SecurityException` -> permission denied, `UnsupportedOperationException` -> unsupported, `IllegalArgumentException` -> invalid input, `OutOfMemoryError` -> out of memory, any other `IOException` or anything else -> other). Messages, which can hold a note's name, are never read.
-- **Permissions:** none. A SAF grant is per tree URI, taken by the picker (T10.5bc). Still no `INTERNET` in release builds.
+- **Permissions:** none. A SAF grant is per tree URI, taken by the picker (T10.5bc).
 - **Release builds:** R8 keeps `SafDocuments` and its static functions (`proguard-rules.pro`); `llvm-readelf --dyn-symbols` on `libearshot_android_lib.so` lists `Java_io_github_pitslug_earshot_SafDocuments_nativeInit`.
 
 ### Phone checks for the vault

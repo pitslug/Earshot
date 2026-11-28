@@ -299,11 +299,12 @@ fn pins_manifest_permissions_and_the_microphone_service() {
         [
             "android.permission.FOREGROUND_SERVICE",
             "android.permission.FOREGROUND_SERVICE_MICROPHONE",
+            "android.permission.INTERNET",
             "android.permission.POST_NOTIFICATIONS",
             "android.permission.RECORD_AUDIO",
             "android.permission.WAKE_LOCK",
         ],
-        "exactly these, and never INTERNET"
+        "exactly these: INTERNET only for model downloads (T10.4g)"
     );
     let services = elements(&manifest, "service");
     assert_eq!(services.len(), 1);

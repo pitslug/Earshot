@@ -993,15 +993,49 @@ mod tests {
     }
 
     #[test]
-    fn android_release_manifest_asks_for_no_internet() {
+    fn android_release_manifest_asks_for_internet_and_nothing_new() {
+        // Exactly the recording permissions (T10.3) plus INTERNET, used only for model
+        // downloads through `earshot-net` over the manifest's hosts (T10.4g, PLAN D26).
         let main = crate::repo_root()
             .join(r"apps\android\src-tauri\gen\android\app\src\main\AndroidManifest.xml");
         let text = std::fs::read_to_string(&main).unwrap();
         assert!(text.contains("<application"), "{}", main.display());
-        assert!(
-            !text.contains("<uses-permission android:name=\"android.permission.INTERNET\""),
-            "{} asks for INTERNET in every build",
+        let mut permissions: Vec<&str> = text
+            .split("<uses-permission")
+            .skip(1)
+            .map(|e| {
+                let at = e.find("android:name=\"").expect("a named permission") + 14;
+                &e[at..at + e[at..].find('"').unwrap()]
+            })
+            .collect();
+        permissions.sort_unstable();
+        assert_eq!(
+            permissions,
+            [
+                "android.permission.FOREGROUND_SERVICE",
+                "android.permission.FOREGROUND_SERVICE_MICROPHONE",
+                "android.permission.INTERNET",
+                "android.permission.POST_NOTIFICATIONS",
+                "android.permission.RECORD_AUDIO",
+                "android.permission.WAKE_LOCK",
+            ],
+            "{}",
             main.display()
+        );
+        // No other kind of permission element (a `uses-permission-sdk-23` would add one).
+        assert_eq!(text.matches("uses-permission").count(), permissions.len());
+        // Plain http stays off in release builds (the debug build's dev server only).
+        let gradle = std::fs::read_to_string(
+            crate::repo_root().join(r"apps\android\src-tauri\gen\android\app\build.gradle.kts"),
+        )
+        .unwrap();
+        assert!(gradle.contains("manifestPlaceholders[\"usesCleartextTraffic\"] = \"false\""));
+        let release = &gradle[gradle
+            .find("getByName(\"release\")")
+            .expect("a release block")..];
+        assert!(
+            !release.contains("usesCleartextTraffic\"] = \"true\""),
+            "release builds allow plain http"
         );
         // Debug builds keep it, for the dev server.
         let debug = crate::repo_root()

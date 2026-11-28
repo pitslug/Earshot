@@ -1,0 +1,43 @@
+{
+  "about": "The phone's models page (T10.4g): earshot-android's `PhoneModelsView` serialised (apps/android/src-tauri/src/models_tests.rs builds the first view and compares it with `views[0]`), and packages/ui/src/ipc/phone.test.ts reads every view as the UI's `PhoneModelsView`. `installed` lists every word of `Installed`, in its order. Sizes and copy are examples.",
+  "installed": ["yes", "partly", "no"],
+  "views": [
+    {
+      "models": [
+        {
+          "name": "speech-helpers",
+          "title": "Speech helpers",
+          "size": 38883346,
+          "installed": "yes",
+          "held": 38883346,
+          "removable": false,
+          "downloading": false,
+          "problem": null
+        },
+        {
+          "name": "parakeet-tdt-110m",
+          "title": "Parakeet 110M",
+          "size": 478000000,
+          "installed": "partly",
+          "held": 1000000,
+          "removable": false,
+          "downloading": true,
+          "problem": null
+        },
+        {
+          "name": "base.en",
+          "title": "Whisper base.en",
+          "size": 147964211,
+          "installed": "no",
+          "held": 0,
+          "removable": false,
+          "downloading": false,
+          "problem": "The download stopped because of a network problem. Try again: it carries on from where it stopped."
+        }
+      ]
+    },
+    {
+      "models": []
+    }
+  ]
+}

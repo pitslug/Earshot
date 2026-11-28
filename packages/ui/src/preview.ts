@@ -5,3 +5,4 @@ export { createMockIpc, sampleMeetings } from "./ipc/mock";
 export { sampleDetail, samplePersons } from "./ipc/mockDetail";
 export { createMockPhoneVault } from "./ipc/mockPhoneVault";
 export { createMockPhoneRecorder } from "./ipc/mockPhoneRecorder";
+export { createMockPhoneModels } from "./ipc/mockPhoneModels";

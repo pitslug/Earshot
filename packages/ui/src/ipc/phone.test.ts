@@ -14,13 +14,28 @@ import { EVENT_METHODS, type Ipc, IpcFailure } from "./ipc";
 import { createMockIpc, sampleMeetings } from "./mock";
 import { createMockPhoneVault } from "./mockPhoneVault";
 import { createMockPhoneRecorder } from "./mockPhoneRecorder";
-import { NOT_ON_PHONE, PHONE_COMMANDS, PHONE_ONLY_COMMANDS, PHONE_RECORDING_COMMANDS, phoneIpc } from "./phone";
+import { MOCK_NOT_OFFERED, MOCK_PHONE_MODELS, MOCK_REMOVE_WHILE_DOWNLOADING, createMockPhoneModels } from "./mockPhoneModels";
+import {
+  NOT_ON_PHONE,
+  PHONE_COMMANDS,
+  PHONE_MODEL_COMMANDS,
+  PHONE_ONLY_COMMANDS,
+  PHONE_RECORDING_COMMANDS,
+  phoneIpc,
+} from "./phone";
 import { androidBackButton, createAndroidIpc } from "./tauri";
 import { recordingIpc } from "../test/recordingIpc";
 import androidLib from "../../../../apps/android/src-tauri/src/lib.rs?raw";
 import vaultViewTable from "../../../../fixtures/ui/phone_vault_view_cases.json";
 import recordingViewTable from "../../../../fixtures/ui/phone_recording_view_cases.json";
-import type { PhoneRecordingState, PhoneRecordingView, PhoneVaultView } from "./phone";
+import modelsViewTable from "../../../../fixtures/ui/phone_models_view_cases.json";
+import type {
+  PhoneModelInstalled,
+  PhoneModelsView,
+  PhoneRecordingState,
+  PhoneRecordingView,
+  PhoneVaultView,
+} from "./phone";
 import { PHONE_COMMAND_FAILED, phoneRefusal } from "./tauri";
 
 /** Calls method `name` of `ipc` with no arguments. */
@@ -56,7 +71,8 @@ describe("phone ipc", () => {
     const { ipc: base, calls: seen } = recordingIpc(createMockIpc());
     const { ipc: vault, calls: vaultSeen } = recordingIpc(createMockPhoneVault());
     const { ipc: recorder, calls: recorderSeen } = recordingIpc(createMockPhoneRecorder());
-    const ipc = phoneIpc(base, vault, recorder);
+    const { ipc: models, calls: modelsSeen } = recordingIpc(createMockPhoneModels());
+    const ipc = phoneIpc(base, vault, recorder, models);
     const list = await ipc.listMeetings();
     expect(list.meetings.map((m) => m.id)).toEqual(sampleMeetings().map((m) => m.id));
     await ipc.getMeeting(list.meetings[0].id);
@@ -83,6 +99,14 @@ describe("phone ipc", () => {
     await ipc.stopPhoneRecording();
     expect(recorderSeen).toEqual(["startPhoneRecording", "phoneRecording", "stopPhoneRecording"]);
     expect([...PHONE_RECORDING_COMMANDS].sort()).toEqual([...recorderSeen].sort());
+    // The models page (T10.4g) reaches the models, not the base.
+    await ipc.phoneModels();
+    await ipc.downloadPhoneModel("parakeet-tdt-110m");
+    await ipc.stopPhoneModelDownload("parakeet-tdt-110m");
+    await ipc.removePhoneModel("parakeet-tdt-110m");
+    const modelCalls = ["phoneModels", "downloadPhoneModel", "stopPhoneModelDownload", "removePhoneModel"];
+    expect(modelsSeen).toEqual(modelCalls);
+    expect([...PHONE_MODEL_COMMANDS]).toEqual(modelCalls);
     expect(seen).toEqual([
       "listMeetings",
       "getMeeting",
@@ -111,6 +135,14 @@ describe("phone ipc", () => {
     expect(seen).toEqual([]);
     expect(vaultSeen).toEqual(["phoneVault", "choosePhoneVault", "clearPhoneVault"]);
     expect(recorderSeen).toEqual(["startPhoneRecording", "phoneRecording", "stopPhoneRecording"]);
+    expect(modelsSeen).toEqual(modelCalls);
+  });
+
+  it("phone ipc: without models the model commands are refused like any unregistered command", async () => {
+    const ipc = phoneIpc(createMockIpc(), createMockPhoneVault(), createMockPhoneRecorder());
+    for (const name of PHONE_MODEL_COMMANDS) {
+      await expect(call(ipc, name)).rejects.toMatchObject({ error: NOT_ON_PHONE });
+    }
   });
 
   it("phone ipc: the refusal is fixed copy in the app's error shape", () => {
@@ -139,6 +171,10 @@ describe("phone ipc", () => {
     await ipc.startPhoneRecording();
     await ipc.stopPhoneRecording();
     await ipc.phoneRecording();
+    await ipc.phoneModels();
+    await ipc.downloadPhoneModel("base.en");
+    await ipc.stopPhoneModelDownload("base.en");
+    await ipc.removePhoneModel("base.en");
     for (const name of others) await expect(call(ipc, name)).rejects.toMatchObject({ error: NOT_ON_PHONE });
     for (const name of EVENT_METHODS) (await (call(ipc, name) as Promise<() => void>))();
     expect(invoked.mock.calls.map((c) => c[0])).toEqual([
@@ -158,9 +194,14 @@ describe("phone ipc", () => {
       "start_phone_recording",
       "stop_phone_recording",
       "phone_recording",
+      "phone_models",
+      "download_phone_model",
+      "stop_phone_model_download",
+      "remove_phone_model",
     ]);
-    // The phone's own commands take no arguments.
-    for (const c of invoked.mock.calls.slice(10)) expect(c).toHaveLength(1);
+    // The phone's own commands take no arguments, but the model's (T10.4g), which take its name.
+    for (const c of invoked.mock.calls.slice(10, 17)) expect(c).toHaveLength(1);
+    for (const c of invoked.mock.calls.slice(17)) expect(c[1]).toEqual({ model: "base.en" });
     expect(invoked.mock.calls[1][1]).toEqual({ meeting: "0190f1a2-0000-7000-8000-000000000004" });
     expect(invoked.mock.calls[4][1]).toEqual({ meeting: m, speaker: s, choice: { kind: "New", name: "Dana Kowal" } });
     expect(invoked.mock.calls[9][1]).toEqual({ meeting: m, speaker: s });
@@ -314,6 +355,54 @@ describe("phone ipc", () => {
     const on = await recorder.phoneRecording();
     expect(Object.keys(on).sort()).toEqual(Object.keys(cases[1]).sort());
     expect(on).toMatchObject({ state: "recording", elapsed_ms: 61_250, problem: null });
+  });
+
+  it("phone ipc: the models view has the shape earshot-android serialises", async () => {
+    // The table's views are the type (checked by tsc) and exactly its keys.
+    const views: PhoneModelsView[] = modelsViewTable.views as PhoneModelsView[];
+    const installed: PhoneModelInstalled[] = modelsViewTable.installed as PhoneModelInstalled[];
+    expect(installed).toEqual(["yes", "partly", "no"]);
+    const keys = ["downloading", "held", "installed", "name", "problem", "removable", "size", "title"];
+    const check = (v: PhoneModelsView) => {
+      expect(Object.keys(v)).toEqual(["models"]);
+      for (const m of v.models) {
+        expect(Object.keys(m).sort()).toEqual(keys);
+        expect(installed).toContain(m.installed);
+        expect(m.problem === null || typeof m.problem === "string").toBe(true);
+        for (const k of ["size", "held"] as const) expect(typeof m[k]).toBe("number");
+        for (const k of ["removable", "downloading"] as const) expect(typeof m[k]).toBe("boolean");
+      }
+    };
+    for (const v of views) check(v);
+    // The mock answers in the same shape, listing what earshot-runtime's phone_models lists.
+    let now = 0;
+    const models = createMockPhoneModels({ now: () => now });
+    const first = await models.phoneModels();
+    check(first);
+    expect(first.models.map((m) => m.name)).toEqual([
+      "speech-helpers",
+      "parakeet-tdt-0.6b-v2",
+      "parakeet-tdt-110m",
+      "base.en",
+    ]);
+    expect(first.models.map((m) => m.title)).toEqual(MOCK_PHONE_MODELS.map((m) => m.title));
+    // A download moves with the clock, Remove waits for it to stop, and an unlisted model is
+    // refused.
+    const on = await models.downloadPhoneModel("parakeet-tdt-110m");
+    expect(on.models[2]).toMatchObject({ downloading: true, held: 0, removable: false });
+    now = 1_000;
+    expect((await models.phoneModels()).models[2].held).toBe(20_000_000);
+    await expect(models.removePhoneModel("parakeet-tdt-110m")).rejects.toMatchObject({
+      error: MOCK_REMOVE_WHILE_DOWNLOADING,
+    });
+    const stopped = await models.stopPhoneModelDownload("parakeet-tdt-110m");
+    expect(stopped.models[2]).toMatchObject({ downloading: false, installed: "partly", removable: true });
+    await expect(models.downloadPhoneModel("small.en")).rejects.toMatchObject({ error: MOCK_NOT_OFFERED });
+    // The speech helpers and Whisper base.en are always kept.
+    const all = createMockPhoneModels({ held: { "speech-helpers": 38_882_946, "base.en": 147_964_211 } });
+    const kept = (await all.phoneModels()).models;
+    expect(kept[0]).toMatchObject({ installed: "yes", removable: false });
+    expect(kept[3]).toMatchObject({ installed: "yes", removable: false });
   });
 
   it("phone ipc: a phone command's refusal is the phone's error, an Error as it is, else fixed copy", () => {

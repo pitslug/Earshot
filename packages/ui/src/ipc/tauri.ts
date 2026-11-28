@@ -42,9 +42,10 @@ export function phoneRefusal(e: unknown): Error {
 }
 
 /** A phone-only command (T10.5bc), which the desktop's generated bindings do not hold. */
-async function phoneCommand<T>(name: string): Promise<T> {
+async function phoneCommand<T>(name: string, args?: Record<string, unknown>): Promise<T> {
   try {
-    return await invoke<T>(name);
+    // Commands without arguments are invoked with none, as before (T10.5bc).
+    return await (args === undefined ? invoke<T>(name) : invoke<T>(name, args));
   } catch (e) {
     throw phoneRefusal(e);
   }
@@ -79,6 +80,12 @@ export function createAndroidIpc(): PhoneAppIpc {
     startPhoneRecording: () => phoneCommand("start_phone_recording"),
     stopPhoneRecording: () => phoneCommand("stop_phone_recording"),
     phoneRecording: () => phoneCommand("phone_recording"),
+  }, {
+    // The models page (T10.4g).
+    phoneModels: () => phoneCommand("phone_models"),
+    downloadPhoneModel: (model) => phoneCommand("download_phone_model", { model }),
+    stopPhoneModelDownload: (model) => phoneCommand("stop_phone_model_download", { model }),
+    removePhoneModel: (model) => phoneCommand("remove_phone_model", { model }),
   });
 }
 
