@@ -429,6 +429,13 @@ fn record_screen_record_again_while_an_abandoned_start_waits_takes_it_over() {
         std::thread::spawn(move || s.start())
     };
     assert!(s.wait_until(GUARD, |v| v.state == ScreenState::Starting));
+    // The screen reads Starting before the starter thread reaches the recorder: wait (bounded)
+    // until the recorder was asked, or the count below races the thread under load.
+    let asked = std::time::Instant::now();
+    while s.capture.starts.load(Ordering::SeqCst) == 0 && asked.elapsed() < GUARD {
+        std::thread::yield_now();
+    }
+    assert_eq!(s.capture.starts.load(Ordering::SeqCst), 1);
     assert_eq!(s.stop().state, ScreenState::Ended);
     // Record again while the prompt still waits: the screen is starting again, and the recorder
     // is not asked a second time.
