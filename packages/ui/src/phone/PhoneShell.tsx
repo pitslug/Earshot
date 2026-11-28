@@ -101,6 +101,12 @@ function usePhoneIpc(): PhoneIpc {
 /** The smallest touch target (Android's 48 dp guidance, at least 44 px). */
 const TOUCH = "48px";
 
+/** The round Record button's size, and how far it rises above the bar. Every scrolling page
+ * keeps `CIRCLE_RISE` of extra room at its end, so its last line can scroll clear of the circle
+ * (a tap there would press Record). */
+export const CIRCLE_SIZE = "64px";
+export const CIRCLE_RISE = "28px";
+
 const useStyles = makeStyles({
   app: {
     height: "100%",
@@ -117,7 +123,7 @@ const useStyles = makeStyles({
     paddingTop: `max(${tokens.spacingVerticalL}, env(safe-area-inset-top))`,
     paddingLeft: `max(${tokens.spacingHorizontalL}, env(safe-area-inset-left))`,
     paddingRight: `max(${tokens.spacingHorizontalL}, env(safe-area-inset-right))`,
-    paddingBottom: tokens.spacingVerticalL,
+    paddingBottom: `calc(${tokens.spacingVerticalL} + ${CIRCLE_RISE})`,
     display: "flex",
     flexDirection: "column",
     gap: tokens.spacingVerticalM,
@@ -274,11 +280,11 @@ const useStyles = makeStyles({
   },
   centreCircle: {
     position: "absolute",
-    top: "-28px",
+    top: `-${CIRCLE_RISE}`,
     left: "50%",
     transform: "translateX(-50%)",
-    width: "64px",
-    height: "64px",
+    width: CIRCLE_SIZE,
+    height: CIRCLE_SIZE,
     borderRadius: tokens.borderRadiusCircular,
     display: "flex",
     alignItems: "center",

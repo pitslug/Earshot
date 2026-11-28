@@ -111,4 +111,82 @@ describe("phone ipc", () => {
     registered?.();
     await vi.waitFor(() => expect(unregister).toHaveBeenCalledTimes(1));
   });
+
+  /** A refused promise that records whether anyone handles its rejection: `catch`, or `then`
+   * with a rejection handler. (An unhandled rejection does not reliably fail a jsdom run.) */
+  function watchedRefusal<T>() {
+    const refused = Promise.reject<T>(new Error("refused"));
+    refused.catch(() => {}); // the test's own handle, so the run never sees it
+    const watch = { handled: false };
+    const promise = {
+      then(ok?: (v: T) => unknown, fail?: (e: unknown) => unknown) {
+        if (fail !== undefined) watch.handled = true;
+        return refused.then(ok, fail);
+      },
+      catch(fail: (e: unknown) => unknown) {
+        watch.handled = true;
+        return refused.catch(fail);
+      },
+    } as unknown as Promise<T>;
+    return { promise, watch };
+  }
+  /** A fake registration: the handler Tauri would call, and the listener's unregister. */
+  function fakeRegistration(unregister: () => Promise<void>) {
+    const press: { handler?: () => void } = {};
+    vi.mocked(onBackButtonPress).mockImplementation(async (h) => {
+      press.handler = () => h({ canGoBack: false });
+      return { unregister } as unknown as Awaited<ReturnType<typeof onBackButtonPress>>;
+    });
+    return press;
+  }
+
+  it("phone ipc: a page that goes away releases its back-button listener", async () => {
+    const unregister = vi.fn(async () => {});
+    const press = fakeRegistration(unregister);
+    const stop = androidBackButton(() => {});
+    await vi.waitFor(() => expect(press.handler).toBeDefined());
+    window.dispatchEvent(new Event("pagehide"));
+    await vi.waitFor(() => expect(unregister).toHaveBeenCalledTimes(1));
+    // A stop after the page went away asks nothing more.
+    stop();
+    await Promise.resolve();
+    expect(unregister).toHaveBeenCalledTimes(1);
+  });
+
+  it("phone ipc: a refused unregister is caught, and a later press retries it without acting", async () => {
+    let refusals: { handled: boolean }[] = [];
+    let refuse = true;
+    const unregister = vi.fn(() => {
+      if (!refuse) return Promise.resolve();
+      const { promise, watch } = watchedRefusal<void>();
+      refusals.push(watch);
+      return promise;
+    });
+    const press = fakeRegistration(unregister);
+    const pressed = vi.fn();
+    const stop = androidBackButton(pressed);
+    await vi.waitFor(() => expect(press.handler).toBeDefined());
+    stop();
+    await vi.waitFor(() => expect(unregister).toHaveBeenCalledTimes(1));
+    expect(refusals.map((r) => r.handled)).toEqual([true]);
+    // The channel is still registered: the press reaches the handler, which asks again and does
+    // not act on it.
+    press.handler?.();
+    await vi.waitFor(() => expect(unregister).toHaveBeenCalledTimes(2));
+    expect(refusals.map((r) => r.handled)).toEqual([true, true]);
+    refuse = false;
+    refusals = [];
+    press.handler?.();
+    await vi.waitFor(() => expect(unregister).toHaveBeenCalledTimes(3));
+    expect(pressed).not.toHaveBeenCalled();
+  });
+
+  it("phone ipc: a refused registration is caught and its stop asks nothing", async () => {
+    const { promise, watch } = watchedRefusal<Awaited<ReturnType<typeof onBackButtonPress>>>();
+    vi.mocked(onBackButtonPress).mockImplementation(() => promise);
+    const stop = androidBackButton(() => {});
+    expect(watch.handled).toBe(true);
+    stop();
+    await new Promise((r) => setTimeout(r, 0));
+  });
 });

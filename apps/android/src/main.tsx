@@ -8,20 +8,32 @@ import { createRoot } from "react-dom/client";
 // the same allow-list (`phoneIpc`), so the preview reaches only what the phone reaches. The mock
 // is loaded only here, with a dynamic import, so the app's own bundle starts without it.
 //
-// Preview-only option (T10.2d): `?notes=1` marks the second sample meeting's summary out of date and kept
-// on the user's computers, so the detail's notes can be seen.
+// Preview-only options (T10.2d): `?notes=1` marks the second sample meeting's summary out of
+// date and kept private, so the detail's notes can be seen; `?many=1` adds older meetings, a
+// week apart, so the list scrolls (to check its end clears the raised Record button).
 const params = new URLSearchParams(window.location.search);
 
 async function previewIpc(): Promise<Ipc> {
   const { createMockIpc, sampleDetail, sampleMeetings } = await import("@earshot/ui/preview");
   const now = Date.now();
-  if (params.get("notes") !== "1") return phoneIpc(createMockIpc({ now }));
-  const item = sampleMeetings(now)[1];
+  const samples = sampleMeetings(now);
+  const older =
+    params.get("many") === "1"
+      ? Array.from({ length: 16 }, (_, i) => ({
+          ...samples[i % samples.length],
+          id: `0190f1a2-0000-7000-8000-${String(900 + i).padStart(12, "0")}`,
+          started_at_ms: now - (i + 2) * 7 * 24 * 3_600_000,
+          state: "Ready" as const,
+        }))
+      : [];
+  const item = samples[1];
+  const notes = params.get("notes") === "1";
   return phoneIpc(
     createMockIpc({
       now,
-      details: { [item.id]: { ...sampleDetail(item), summary_stale: true } },
-      keptLocal: [item.id],
+      meetings: [...samples, ...older],
+      details: notes ? { [item.id]: { ...sampleDetail(item), summary_stale: true } } : {},
+      keptLocal: notes ? [item.id] : [],
     }),
   );
 }

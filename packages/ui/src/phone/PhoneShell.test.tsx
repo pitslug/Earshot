@@ -2,6 +2,8 @@
 // meeting's read-only Summary and Transcript, over only the commands `earshot-android` registers.
 import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { webLightTheme } from "@fluentui/react-components";
+import phoneShellSource from "./PhoneShell.tsx?raw";
 import { describe, expect, it, vi } from "vitest";
 
 import {
@@ -23,6 +25,8 @@ import { type ManualTimer, createManualTimer } from "../time";
 import { sampleDetail } from "../ipc/mockDetail";
 import {
   type BackButton,
+  CIRCLE_RISE,
+  CIRCLE_SIZE,
   PHONE_ABOUT,
   PHONE_KEPT_LOCAL,
   PHONE_STALE_NAMES,
@@ -102,10 +106,20 @@ function hitArea(el: Element): {
   return out;
 }
 
-/** The declarations the page's style sheets give `el` for `position`, `top`, `width`, `height`
- * and `min-height` (the last matching rule wins). */
-function ruleStyles(el: Element): { position: string; top: string; width: string; height: string; minHeight: string } {
-  const out = { position: "", top: "", width: "", height: "", minHeight: "" };
+/** What the page's style sheets declare for `el` (the last matching rule wins), as written:
+ * token values stay `var(--name)`. */
+function ruleStyles(el: Element) {
+  const out = {
+    position: "",
+    top: "",
+    width: "",
+    height: "",
+    minHeight: "",
+    paddingBottom: "",
+    paddingLeft: "",
+    paddingRight: "",
+    lineHeight: "",
+  };
   for (const sheet of Array.from(document.styleSheets)) {
     for (const rule of Array.from(sheet.cssRules)) {
       if (!(rule instanceof CSSStyleRule)) continue;
@@ -122,9 +136,19 @@ function ruleStyles(el: Element): { position: string; top: string; width: string
       if (s.width !== "") out.width = s.width;
       if (s.height !== "") out.height = s.height;
       if (s.minHeight !== "") out.minHeight = s.minHeight;
+      if (s.paddingBottom !== "") out.paddingBottom = s.paddingBottom;
+      if (s.paddingLeft !== "") out.paddingLeft = s.paddingLeft;
+      if (s.paddingRight !== "") out.paddingRight = s.paddingRight;
+      if (s.lineHeight !== "") out.lineHeight = s.lineHeight;
     }
   }
   return out;
+}
+
+/** A token's value in the light theme (`var(--lineHeightBase200)` -> "16px"); a plain value as is. */
+function themeValue(v: string): string {
+  const name = /^var\(--([A-Za-z0-9]+)\)$/.exec(v)?.[1];
+  return name === undefined ? v : String((webLightTheme as unknown as Record<string, string>)[name]);
 }
 
 const nav = () => screen.getByRole("navigation", { name: "Sections" });
@@ -509,16 +533,60 @@ describe("phone shell", () => {
     expect(record).toHaveAttribute("data-centre", "true");
     const round = record.querySelector("[data-centre-circle]");
     if (round === null) throw new Error("Record has no round button");
-    // The circle is raised above the bar and at least the 48 px touch target; the column under
-    // it is the bar's 56 px.
+    // The circle is the designed 64 px (above the 48 px touch target), raised by the rise.
     const rules = ruleStyles(round);
     expect(rules.position).toBe("absolute");
-    expect(parseFloat(rules.top)).toBeLessThan(0);
-    expect(parseFloat(rules.width)).toBeGreaterThanOrEqual(48);
-    expect(parseFloat(rules.height)).toBeGreaterThanOrEqual(48);
-    expect(parseFloat(ruleStyles(record).minHeight)).toBeGreaterThanOrEqual(48);
-    await user.click(record);
+    expect(rules.width).toBe(CIRCLE_SIZE);
+    expect(rules.height).toBe(CIRCLE_SIZE);
+    expect(rules.top).toBe(`-${CIRCLE_RISE}`);
+    // The label fits in what the column keeps under the circle: 56 px less the circle's
+    // 64 - 28 inside it leaves 20 px for its line and the bottom padding.
+    const button = ruleStyles(record);
+    expect(button.minHeight).toBe("56px");
+    const label = record.lastElementChild;
+    if (label === null) throw new Error("Record has no label");
+    const lineHeight = parseFloat(themeValue(button.lineHeight));
+    const padding = parseFloat(themeValue(button.paddingBottom));
+    expect(lineHeight + padding).toBeLessThanOrEqual(56 - (parseFloat(CIRCLE_SIZE) - parseFloat(CIRCLE_RISE)));
+    // The bar keeps clear of the phone's gesture area and rounded edges. jsdom's CSSOM drops
+    // `env()` values, so the bar's own style block is read from the source.
+    const tabsBlock = /\n  tabs: \{([^}]*)\}/.exec(phoneShellSource)?.[1] ?? "";
+    expect(tabsBlock).toContain('paddingBottom: "env(safe-area-inset-bottom)"');
+    expect(tabsBlock).toContain('paddingLeft: "env(safe-area-inset-left)"');
+    expect(tabsBlock).toContain('paddingRight: "env(safe-area-inset-right)"');    await user.click(record);
     expect(record).toHaveAttribute("aria-current", "page");
     expect(within(main()).getByText(RECORD_COMING)).toBeInTheDocument();
+  });
+
+  it("phone shell: every scrolling page keeps the circle's rise of room at its end", async () => {
+    renderPhone();
+    await listLoaded();
+    const page = ruleStyles(main()).paddingBottom;
+    expect(page).toContain(CIRCLE_RISE);
+    expect(page).toMatch(/^calc\(.+\+ 28px\)$/);
+  });
+
+  it("phone shell: the kept note waits while another computer writes the summary, and shows beside the stale one", async () => {
+    const item = sampleMeetings(SAMPLE_NOW)[1];
+    const open = async (data: Parameters<typeof createMockIpc>[0]) => {
+      const { user } = renderPhone(createMockIpc({ now: SAMPLE_NOW, ...data }));
+      await listLoaded();
+      await user.click(within(main()).getByRole("button", { name: new RegExp(`^${item.title}`) }));
+      await screen.findByRole("heading", { name: "TL;DR" });
+      const text = main().textContent ?? "";
+      cleanup();
+      return text;
+    };
+    const waiting = await open({
+      keptLocal: [item.id],
+      details: { [item.id]: { ...sampleDetail(item), kept_local: { writer: null }, waiting_for: "Your other computer" } },
+    });
+    expect(waiting).not.toContain(PHONE_KEPT_LOCAL);
+    const both = await open({
+      keptLocal: [item.id],
+      details: { [item.id]: { ...sampleDetail(item), summary_stale: true } },
+    });
+    expect(both).toContain(PHONE_STALE_TRANSCRIPT);
+    expect(both).toContain("Kept private: summarised only on your own devices.");
   });
 });
