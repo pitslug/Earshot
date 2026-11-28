@@ -63,6 +63,8 @@ pub use builder::{
     reply_tokens, segment_numbers,
 };
 pub use chunks::{TimeChunkError, time_chunks};
+/// The Cf rule, also used for the phone's vault folder name (earshot-runtime `phone_vault`).
+pub use format_chars::{has_format_char, is_format_char};
 pub use people::{MAX_PEOPLE_PER_REQUEST, MAX_PERSON_NAME_CHARS, PEOPLE_LINE_PREFIX, People};
 pub use select::{
     SELECT_REPLY_BASE_TOKENS, SELECT_REPLY_PER_ITEM_TOKENS, select_prompt, selection_repair_message,

@@ -1,4 +1,4 @@
-import { type Ipc, PhoneRoot, androidBackButton, createAndroidIpc, isTauri, phoneIpc } from "@earshot/ui";
+import { type PhoneAppIpc, PhoneRoot, androidBackButton, createAndroidIpc, isTauri, phoneIpc } from "@earshot/ui";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 
@@ -11,10 +11,12 @@ import { createRoot } from "react-dom/client";
 // Preview-only options (T10.2d): `?notes=1` marks the second sample meeting's summary out of
 // date and kept private, so the detail's notes can be seen; `?many=1` adds older meetings, a
 // week apart, so the list scrolls (to check its end clears the raised Record button).
+// `?vault=<name>` starts with that Obsidian vault folder chosen, and `?vaultLost=1` with it no
+// longer writable (T10.5bc).
 const params = new URLSearchParams(window.location.search);
 
-async function previewIpc(): Promise<Ipc> {
-  const { createMockIpc, sampleDetail, sampleMeetings } = await import("@earshot/ui/preview");
+async function previewIpc(): Promise<PhoneAppIpc> {
+  const { createMockIpc, createMockPhoneVault, sampleDetail, sampleMeetings } = await import("@earshot/ui/preview");
   const now = Date.now();
   const samples = sampleMeetings(now);
   const older =
@@ -28,6 +30,7 @@ async function previewIpc(): Promise<Ipc> {
       : [];
   const item = samples[1];
   const notes = params.get("notes") === "1";
+  const vault = params.get("vault");
   return phoneIpc(
     createMockIpc({
       now,
@@ -35,6 +38,7 @@ async function previewIpc(): Promise<Ipc> {
       details: notes ? { [item.id]: { ...sampleDetail(item), summary_stale: true } } : {},
       keptLocal: notes ? [item.id] : [],
     }),
+    createMockPhoneVault({ chosen: vault === null ? undefined : { name: vault, usable: params.get("vaultLost") !== "1" } }),
   );
 }
 

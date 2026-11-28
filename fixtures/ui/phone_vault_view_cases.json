@@ -1,0 +1,8 @@
+{
+  "about": "The shape of earshot-android's PhoneVaultView (vault_folder.rs) and the UI's PhoneVaultView type (packages/ui/src/ipc/phone.ts), T10.5bc. Both suites read every case: Rust serialises its views to exactly these values and reads them back; the UI's mock answers only in this shape. A field change edits both types and this table.",
+  "cases": [
+    { "name": null, "usable": false },
+    { "name": "Notes", "usable": true },
+    { "name": "Notes", "usable": false }
+  ]
+}

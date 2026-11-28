@@ -217,6 +217,9 @@ pub(crate) enum DeviceRecord {
     ObsidianVault,
     /// `settings/obsidian-folder`: the subfolder inside the vault (T7.4h).
     ObsidianFolder,
+    /// `settings/phone-vault`: the phone's vault folder, a tree URI and its name (T10.5bc;
+    /// [`crate::phone_vault`]).
+    PhoneVault,
     /// `settings/microphone`: the chosen microphone's endpoint id or `default` (T7.4i).
     Microphone,
     /// `settings/microphone-name`: the chosen microphone's name (T7.4i).
@@ -359,6 +362,7 @@ impl DeviceRecord {
         DeviceRecord::AudioRetention,
         DeviceRecord::ObsidianVault,
         DeviceRecord::ObsidianFolder,
+        DeviceRecord::PhoneVault,
         DeviceRecord::Microphone,
         DeviceRecord::MicrophoneName,
         DeviceRecord::Output,
@@ -440,6 +444,7 @@ impl DeviceRecord {
                 DeviceRecord::AudioRetention => crate::retention::AUDIO_RETENTION_KEY,
                 DeviceRecord::ObsidianVault => crate::export_settings::VAULT_KEY,
                 DeviceRecord::ObsidianFolder => crate::export_settings::FOLDER_KEY,
+                DeviceRecord::PhoneVault => crate::phone_vault::PHONE_VAULT_KEY,
                 DeviceRecord::Microphone => crate::audio_settings::MICROPHONE_KEY,
                 DeviceRecord::MicrophoneName => crate::audio_settings::MICROPHONE_NAME_KEY,
                 DeviceRecord::Output => crate::audio_settings::OUTPUT_KEY,

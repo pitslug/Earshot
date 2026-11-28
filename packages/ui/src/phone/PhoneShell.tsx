@@ -24,19 +24,29 @@ import {
   mergeClasses,
   tokens,
 } from "@fluentui/react-components";
-import { Component, type ReactNode, useCallback, useEffect, useId, useRef, useState } from "react";
+import {
+  Component,
+  type ReactNode,
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+} from "react";
 
 import {
   type Citation,
-  type Ipc,
   IpcProvider,
   type LinkChoice,
   type MeetingDetail,
   type MeetingListItem,
   type PersonItem,
+  type PhoneAppIpc,
   type PhoneIpc,
+  type PhoneVaultView,
   errorText,
-  useIpc,
 } from "../ipc";
 import { ReadOnlySummary, ReadOnlyTranscript } from "../detail/MeetingDetailView";
 import { SpeakersPanel } from "../detail/SpeakersPanel";
@@ -104,9 +114,29 @@ export function phoneLine(m: MeetingListItem, timeOnly = false): string {
 /** The groups whose heading already says the day, so their rows show only the time (T10.2d). */
 const DAY_GROUPS = new Set(["today", "yesterday"]);
 
+/** What Settings says of the Obsidian vault folder (T10.5bc). */
+export const PHONE_VAULT_INTRO = "The folder of your Obsidian vault on this phone.";
+/** What Settings says while no vault folder is chosen. */
+export const PHONE_VAULT_NONE = "No folder chosen.";
+/** What Settings says when the chosen folder cannot be written to (the grant was taken back, or
+ * the folder is gone). */
+export const PHONE_VAULT_LOST = "Earshot can no longer write to this folder. Choose it again.";
+/** The chosen vault folder, as Settings shows it. */
+export function vaultFolderLine(name: string): string {
+  return `Folder: ${name}`;
+}
+/** The vault part's buttons. */
+export const PHONE_VAULT_CHOOSE = "Choose folder";
+export const PHONE_VAULT_CLEAR = "Clear";
+
+/** The phone's whole `Ipc`, with its own commands (`PhoneRoot` provides it). */
+const PhoneIpcContext = createContext<PhoneAppIpc | null>(null);
+
 /** The phone's `Ipc`: only what `earshot-android` registers can be called from here. */
 function usePhoneIpc(): PhoneIpc {
-  return useIpc();
+  const ipc = useContext(PhoneIpcContext);
+  if (ipc === null) throw new Error("usePhoneIpc needs a PhoneRoot above it");
+  return ipc;
 }
 
 /** The smallest touch target (Android's 48 dp guidance, at least 44 px). */
@@ -220,6 +250,15 @@ const useStyles = makeStyles({
   },
   touch: {
     minHeight: TOUCH,
+  },
+  touchButton: {
+    minHeight: TOUCH,
+    minWidth: TOUCH,
+  },
+  buttons: {
+    display: "flex",
+    flexWrap: "wrap",
+    gap: tokens.spacingHorizontalS,
   },
   // Citations ("[3]") lay out exactly as the desktop's (their own inline width) and get a 48 px
   // touch target from a 48 x 48 `::after` centred on the link, which adds no width or line height.
@@ -343,7 +382,7 @@ export function PhoneRoot({
   backButton,
   children,
 }: {
-  ipc: Ipc;
+  ipc: PhoneAppIpc;
   timer?: Timer;
   now?: () => number;
   backButton?: BackButton;
@@ -353,7 +392,9 @@ export function PhoneRoot({
     <EarshotThemeProvider>
       <PhoneErrorBoundary>
         <IpcProvider ipc={ipc}>
-          {children ?? <PhoneShell timer={timer} now={now} backButton={backButton} />}
+          <PhoneIpcContext.Provider value={ipc}>
+            {children ?? <PhoneShell timer={timer} now={now} backButton={backButton} />}
+          </PhoneIpcContext.Provider>
         </IpcProvider>
       </PhoneErrorBoundary>
     </EarshotThemeProvider>
@@ -831,6 +872,7 @@ function SettingsPage() {
         </RadioGroup>
         <Caption1 className={styles.muted}>{PHONE_THEME_SYSTEM}</Caption1>
       </section>
+      <VaultSection />
       <section className={styles.section} aria-label="About">
         <Subtitle2 as="h2" className={styles.heading}>
           About
@@ -839,6 +881,85 @@ function SettingsPage() {
         {version !== null && <Caption1 className={styles.muted}>{versionLine(version)}</Caption1>}
       </section>
     </>
+  );
+}
+
+/** The Obsidian vault folder (T10.5bc): choose it with Android's folder picker, see its name,
+ * clear it, and a note when it can no longer be written to. Nothing is shown until it is read. */
+function VaultSection() {
+  const styles = useStyles();
+  const ipc = usePhoneIpc();
+  const headingId = useId();
+  const [view, setView] = useState<PhoneVaultView | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  // The first read failed: Choose folder is still offered, with the error.
+  const [readFailed, setReadFailed] = useState(false);
+  useEffect(() => {
+    let live = true;
+    ipc.phoneVault().then(
+      (v) => live && setView(v),
+      (e: unknown) => {
+        if (!live) return;
+        setError(errorText(e));
+        setReadFailed(true);
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [ipc]);
+  const run = (step: () => Promise<PhoneVaultView | null>) => {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    step().then(
+      (v) => {
+        if (v !== null) setView(v);
+        setBusy(false);
+      },
+      (e: unknown) => {
+        setError(errorText(e));
+        setBusy(false);
+      },
+    );
+  };
+  const chosen = view?.name ?? null;
+  return (
+    <section className={styles.section} aria-labelledby={headingId}>
+      <Subtitle2 as="h2" id={headingId} className={styles.heading}>
+        Obsidian vault
+      </Subtitle2>
+      <Caption1 className={styles.muted}>{PHONE_VAULT_INTRO}</Caption1>
+      {view !== null &&
+        (chosen === null ? (
+          <Body1>{PHONE_VAULT_NONE}</Body1>
+        ) : (
+          <Body1 className={styles.rowTitle}>{vaultFolderLine(chosen)}</Body1>
+        ))}
+      {view !== null && chosen !== null && !view.usable && (
+        <MessageBar intent="warning" className={styles.note}>
+          <MessageBarBody>{PHONE_VAULT_LOST}</MessageBarBody>
+        </MessageBar>
+      )}
+      {error !== null && (
+        <MessageBar intent="error" className={styles.note}>
+          <MessageBarBody>{error}</MessageBarBody>
+        </MessageBar>
+      )}
+      {(view !== null || readFailed) && (
+        <div className={styles.buttons}>
+          <Button className={styles.touchButton} appearance="primary" onClick={() => run(() => ipc.choosePhoneVault())}>
+            {PHONE_VAULT_CHOOSE}
+          </Button>
+          {chosen !== null && (
+            <Button className={styles.touchButton} onClick={() => run(() => ipc.clearPhoneVault())}>
+              {PHONE_VAULT_CLEAR}
+            </Button>
+          )}
+        </div>
+      )}
+    </section>
   );
 }
 
