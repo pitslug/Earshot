@@ -134,9 +134,10 @@ impl StoreSlot {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Puts in the result of the open and wakes every waiting command.
+    /// Puts in the result of the open, once (a later fill changes nothing), and wakes every
+    /// waiting command.
     fn fill(&self, opened: Result<Services, PhoneError>) {
-        self.lock().opened = Some(opened);
+        self.lock().opened.get_or_insert(opened);
         self.changed.notify_all();
     }
 
@@ -187,13 +188,41 @@ impl StoreSlot {
     }
 }
 
+/// What opens the store (a seam: tests block or panic in it).
+type Opener = Box<dyn FnOnce() -> Result<Services, PhoneError> + Send>;
+
+/// How the open's thread is started (a seam: tests make it fail), as the desktop's
+/// `slot_job::Spawn`.
+type Spawn = fn(&'static str, Box<dyn FnOnce() + Send>) -> std::io::Result<()>;
+
+/// The production [`Spawn`]: a thread named `name`.
+fn spawn_named(name: &'static str, body: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(body)
+        .map(drop)
+}
+
 /// Opens the store in `root` on a thread of its own and puts the result in `slot`.
 fn start_opening(slot: &Arc<StoreSlot>, root: Result<PathBuf, PhoneError>) {
+    start_opening_with(
+        slot,
+        Box::new(move || root.and_then(|root| open_services(&root))),
+        spawn_named,
+    );
+}
+
+/// Runs `open` on a thread started by `spawn` and puts its result in `slot`, always exactly
+/// once: a panicking open, or a thread that cannot start, is the data folder error, so no
+/// command waits for an open that will never finish.
+fn start_opening_with(slot: &Arc<StoreSlot>, open: Opener, spawn: Spawn) {
     let worker = Arc::clone(slot);
-    let started = std::thread::Builder::new()
-        .name("earshot-store-open".into())
-        .spawn(move || worker.fill(root.and_then(|root| open_services(&root))));
-    if started.is_err() {
+    let body = Box::new(move || {
+        let opened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(open))
+            .unwrap_or_else(|_| Err(data_folder_error(None)));
+        worker.fill(opened);
+    });
+    if spawn("earshot-store-open", body).is_err() {
         slot.fill(Err(data_folder_error(None)));
     }
 }

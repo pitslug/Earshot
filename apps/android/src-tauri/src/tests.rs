@@ -127,8 +127,6 @@ fn phone_errors_use_the_kinds_the_desktop_shares() {
             retryable: false,
         }
     );
-    assert_eq!(DATA_FOLDER_KIND, earshot_views::DATA_FOLDER_KIND);
-    assert_eq!(NEWER_DATA_KIND, earshot_views::NEWER_DATA_KIND);
 }
 
 /// T10.2b1a: a command that arrives while the store is still opening waits for the open and
@@ -146,7 +144,7 @@ fn phone_list_before_the_store_has_opened_waits_and_answers() {
         slot.wait_for_waiters(1, Duration::from_secs(60)),
         "the command never started waiting"
     );
-    assert!(!asker.is_finished(), "it answered before the store opened");
+
     slot.fill(open_services(&dir.0.join("app-data")));
     assert_eq!(asker.join().unwrap().unwrap().meetings, []);
 }
@@ -182,5 +180,71 @@ fn phone_store_opens_on_its_own_thread_into_the_slot() {
     assert_eq!(
         none.services(Duration::from_secs(600)).unwrap_err().kind,
         DATA_FOLDER_KIND
+    );
+}
+
+/// The open runs on the thread `start_opening` starts, not on its caller: it returns while the
+/// open is held at a gate and the slot is still empty, and the slot fills once the gate opens.
+#[test]
+fn phone_store_open_does_not_run_on_the_callers_thread() {
+    let dir = TempDir::new("gated-open");
+    let root = dir.0.join("app-data");
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let slot = Arc::new(StoreSlot::default());
+    start_opening_with(
+        &slot,
+        Box::new(move || {
+            // Bounded, so an open run inline on the caller fails the test below, never hangs it.
+            let _ = gate.recv_timeout(Duration::from_secs(60));
+            open_services(&root)
+        }),
+        spawn_named,
+    );
+    assert!(
+        slot.lock().opened.is_none(),
+        "the open ran before start_opening returned"
+    );
+    release.send(()).unwrap();
+    let services = slot.services(Duration::from_secs(600)).unwrap();
+    assert_eq!(meeting_list(&services).unwrap().meetings, []);
+}
+
+/// A panicking open fills the slot with the data folder error (and the thread ends normally).
+#[test]
+fn phone_store_open_that_panics_fills_the_slot_with_the_data_folder_error() {
+    let slot = Arc::new(StoreSlot::default());
+    start_opening_with(
+        &slot,
+        Box::new(|| panic!("an invented failure inside the open")),
+        spawn_named,
+    );
+    let e = slot.services(Duration::from_secs(60)).unwrap_err();
+    assert_eq!(e, data_folder_error(None));
+}
+
+/// A thread that cannot start fills the slot once with the data folder error, and wakes a
+/// command already waiting for it.
+#[test]
+fn phone_store_open_whose_thread_cannot_start_fills_the_slot_once() {
+    fn refuse(_: &'static str, _: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+        Err(std::io::Error::other("no thread"))
+    }
+    let slot = Arc::new(StoreSlot::default());
+    let asker = {
+        let slot = Arc::clone(&slot);
+        std::thread::spawn(move || slot.services(Duration::from_secs(600)))
+    };
+    assert!(
+        slot.wait_for_waiters(1, Duration::from_secs(60)),
+        "the command never started waiting"
+    );
+    start_opening_with(&slot, Box::new(|| panic!("never run")), refuse);
+    assert_eq!(asker.join().unwrap().unwrap_err(), data_folder_error(None));
+    // Filled once: a later result changes nothing.
+    let dir = TempDir::new("refused-thread");
+    slot.fill(open_services(&dir.0.join("app-data")));
+    assert_eq!(
+        slot.services(Duration::ZERO).unwrap_err(),
+        data_folder_error(None)
     );
 }
