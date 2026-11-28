@@ -94,7 +94,7 @@ pub const DAMAGED_COPY: &str = "This can't be done because some items on this ph
 
 /// A speaker command's failure (T10.2c): an edit refusal in the words both apps share
 /// ([`earshot_views::speakers::edit_refusal`]), a busy meeting, else fixed phone copy; never an
-/// error's own text. allback: the copy for any other failure.
+/// error's own text. `fallback`: the copy for any other failure.
 fn speaker_error(e: ViewError, fallback: &'static str) -> PhoneError {
     use earshot_views::speakers::{EditRefusal, edit_refusal};
     match e {
@@ -415,21 +415,43 @@ struct PhoneState {
     slot: Arc<StoreSlot>,
 }
 
-/// Runs `job` with the store's slot off the main thread.
+/// What a speaker command does, for the words of a failure no error describes (a panic in its
+/// thread).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Job {
+    /// Reads ([`READ_FAILED_COPY`]).
+    Read,
+    /// Changes something ([`CHANGE_FAILED_COPY`]).
+    Change,
+}
+
+impl Job {
+    fn failed(self) -> PhoneError {
+        let copy = match self {
+            Self::Read => READ_FAILED_COPY,
+            Self::Change => CHANGE_FAILED_COPY,
+        };
+        PhoneError::new("internal", copy, false)
+    }
+}
+
+/// Runs `job` with the store's slot off the main thread; a thread that panicked or was cancelled
+/// is `kind`'s fixed failure.
 async fn off_main<T: Send + 'static>(
     state: &PhoneState,
+    kind: Job,
     job: impl FnOnce(&StoreSlot) -> Result<T, PhoneError> + Send + 'static,
 ) -> Result<T, PhoneError> {
     let slot = Arc::clone(&state.slot);
     tauri::async_runtime::spawn_blocking(move || job(&slot))
         .await
-        .map_err(|_| PhoneError::new("internal", READ_FAILED_COPY, false))?
+        .map_err(|_| kind.failed())?
 }
 
 /// Every live person, by name (the desktop's `list_persons`).
 #[tauri::command]
 async fn list_persons(state: State<'_, PhoneState>) -> Result<PersonListView, PhoneError> {
-    off_main(&state, |slot| persons_from(slot, OPEN_WAIT)).await
+    off_main(&state, Job::Read, |slot| persons_from(slot, OPEN_WAIT)).await
 }
 
 /// Links a speaker to an existing or a new person (the desktop's `link_speaker`).
@@ -440,7 +462,7 @@ async fn link_speaker(
     speaker: String,
     choice: LinkChoice,
 ) -> Result<LinkResult, PhoneError> {
-    off_main(&state, move |slot| {
+    off_main(&state, Job::Change, move |slot| {
         link_from(slot, &meeting, &speaker, &choice, OPEN_WAIT)
     })
     .await
@@ -454,7 +476,7 @@ async fn save_voice(
     speaker: String,
     choice: LinkChoice,
 ) -> Result<SavedVoiceResult, PhoneError> {
-    off_main(&state, move |slot| {
+    off_main(&state, Job::Change, move |slot| {
         save_from(slot, &meeting, &speaker, &choice, OPEN_WAIT)
     })
     .await
@@ -467,7 +489,7 @@ async fn ignore_speaker(
     meeting: String,
     speaker: String,
 ) -> Result<(), PhoneError> {
-    off_main(&state, move |slot| {
+    off_main(&state, Job::Change, move |slot| {
         ignore_from(slot, &meeting, &speaker, true, OPEN_WAIT)
     })
     .await
@@ -480,7 +502,7 @@ async fn unignore_speaker(
     meeting: String,
     speaker: String,
 ) -> Result<(), PhoneError> {
-    off_main(&state, move |slot| {
+    off_main(&state, Job::Change, move |slot| {
         ignore_from(slot, &meeting, &speaker, false, OPEN_WAIT)
     })
     .await
@@ -493,7 +515,7 @@ async fn not_this_person(
     meeting: String,
     speaker: String,
 ) -> Result<NotThisPersonResult, PhoneError> {
-    off_main(&state, move |slot| {
+    off_main(&state, Job::Change, move |slot| {
         not_this_person_from(slot, &meeting, &speaker, OPEN_WAIT)
     })
     .await
@@ -506,7 +528,7 @@ async fn speaker_sample(
     meeting: String,
     speaker: String,
 ) -> Result<Option<String>, PhoneError> {
-    off_main(&state, move |slot| {
+    off_main(&state, Job::Read, move |slot| {
         sample_from(slot, &meeting, &speaker, OPEN_WAIT)
     })
     .await

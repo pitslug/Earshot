@@ -449,21 +449,28 @@ fn phone_save_voice_links_and_says_what_remembering_did() {
         earshot_views::speakers::RememberOutcome::NoStoredVoice
     );
     assert_eq!(card_of(&slot, &m, f.unnamed).0, "Priya Shah");
-    // The user's own row is never saved here.
-    let e = save_from(
-        &slot,
-        &m,
-        &f.me.to_string(),
-        &LinkChoice::New {
-            name: "Anyone".into(),
-        },
-        Duration::ZERO,
-    )
-    .unwrap_err();
-    assert!(!e.retryable);
-    assert_ne!(e.kind, "internal");
+    // The user's own row is never saved here. With no user person stored (as on a phone before
+    // "Your voice" is set up) every name is someone else, so the link itself is refused.
+    for name in ["Me", "Anyone"] {
+        let e = save_from(
+            &slot,
+            &m,
+            &f.me.to_string(),
+            &LinkChoice::New { name: name.into() },
+            Duration::ZERO,
+        )
+        .unwrap_err();
+        assert_eq!(
+            (e.kind.as_str(), e.message.as_str(), e.retryable),
+            (
+                "me_is_the_user",
+                "Your own row can only be linked to you.",
+                false
+            ),
+            "{name}"
+        );
+    }
 }
-
 #[test]
 fn phone_ignore_and_unignore_a_voice() {
     let dir = TempDir::new("ignore");
@@ -573,4 +580,49 @@ fn phone_csp_allows_blob_media_for_the_sample_only() {
         .filter(|d| d.starts_with("media-src"))
         .collect();
     assert_eq!(media, ["media-src blob:"]);
+}
+
+/// A command whose thread panics answers fixed copy for what it does: a read says it could
+/// not read, a change that it could not save.
+#[test]
+fn phone_a_panicking_command_thread_is_its_kinds_fixed_copy() {
+    let state = PhoneState {
+        slot: Arc::new(StoreSlot::default()),
+    };
+    for (job, copy) in [
+        (Job::Read, READ_FAILED_COPY),
+        (Job::Change, CHANGE_FAILED_COPY),
+    ] {
+        let e =
+            tauri::async_runtime::block_on(off_main(&state, job, |_| -> Result<(), PhoneError> {
+                panic!("an invented failure in a command")
+            }))
+            .unwrap_err();
+        assert_eq!((e.kind.as_str(), e.message.as_str()), ("internal", copy));
+    }
+}
+
+/// Every command that changes something runs as a change, every read as a read.
+#[test]
+fn phone_commands_name_whether_they_read_or_change() {
+    let source = include_str!("lib.rs");
+    let body = |name: &str| {
+        let start = source
+            .find(&format!("async fn {name}("))
+            .unwrap_or_else(|| panic!("no command {name}"));
+        let end = source[start..].find("\n}\n").unwrap() + start;
+        &source[start..end]
+    };
+    for name in [
+        "link_speaker",
+        "save_voice",
+        "ignore_speaker",
+        "unignore_speaker",
+        "not_this_person",
+    ] {
+        assert!(body(name).contains("Job::Change"), "{name}");
+    }
+    for name in ["list_persons", "speaker_sample"] {
+        assert!(body(name).contains("Job::Read"), "{name}");
+    }
 }

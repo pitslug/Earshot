@@ -534,13 +534,10 @@ function PhoneMeeting({
   const [cited, setCited] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
   const rows = useRef(new Map<string, HTMLDivElement>());
-  // Read again after a speaker change; a failed read keeps what is shown.
+  // Read again after a speaker change; a failure is the caller's to show (the change itself was
+  // made).
   const reload = useCallback(async () => {
-    try {
-      setDetail(await ipc.getMeeting(item.id));
-    } catch {
-      // The change itself succeeded; the next open reads the meeting again.
-    }
+    setDetail(await ipc.getMeeting(item.id));
   }, [ipc, item.id]);
   useEffect(() => {
     let live = true;
@@ -618,7 +615,7 @@ function PhoneMeeting({
           ) : tab === "transcript" ? (
             <ReadOnlyTranscript detail={detail} cited={cited} rowRef={rowRef} />
           ) : (
-            <PhoneSpeakers detail={detail} onChanged={reload} />
+            <PhoneSpeakers detail={detail} state={item.state} onChanged={reload} />
           )}
         </div>
       )}
@@ -633,20 +630,27 @@ type SpeakerNotice = { intent: "success" | "info" | "error"; title?: string; tex
  * phone's commands. Play reads the voice's clip from the meeting's own recording on this phone;
  * Save is the per-voice consent, as on the desktop. "This is me", merging two voices and Manage
  * people stay desktop-only, so a name here always links (or saves). */
-function PhoneSpeakers({ detail, onChanged }: { detail: MeetingDetail; onChanged(): Promise<void> }) {
+function PhoneSpeakers({
+  detail,
+  state,
+  onChanged,
+}: {
+  detail: MeetingDetail;
+  state: MeetingListItem["state"];
+  onChanged(): Promise<void>;
+}) {
   const styles = useStyles();
   const ipc = usePhoneIpc();
   const [persons, setPersons] = useState<PersonItem[]>([]);
   const [notice, setNotice] = useState<SpeakerNotice | null>(null);
   const readPersons = useCallback(async () => {
-    try {
-      setPersons((await ipc.listPersons()).persons);
-    } catch {
-      // Without the list a name makes a new person; the next change reads it again.
-    }
+    setPersons((await ipc.listPersons()).persons);
   }, [ipc]);
+  // A read that failed says so with the read's own refusal: the cards and the name list may be
+  // out of date until the next read.
+  const readFailed = (e: unknown) => setNotice({ intent: "error", text: errorText(e) });
   useEffect(() => {
-    void readPersons();
+    readPersons().catch(readFailed);
   }, [readPersons]);
   const sample = useSamplePlayer(
     (speaker) => ipc.speakerSample(detail.id, speaker),
@@ -662,9 +666,19 @@ function PhoneSpeakers({ detail, onChanged }: { detail: MeetingDetail; onChanged
       return false;
     }
     setNotice(said);
-    await Promise.all([onChanged(), readPersons()]);
+    try {
+      await Promise.all([onChanged(), readPersons()]);
+    } catch (e) {
+      readFailed(e);
+    }
     return true;
   };
+  // The desktop locks edits while the meeting finishes (its final pass may change who is who)
+  // and "Not <name>" while it records or finishes. The phone has no finishing signal yet: it locks
+  // both while the list said the meeting records or waits for or runs its work after recording,
+  // as read when the meeting was opened. T10.4 must wire the finishing signal, as the desktop's.
+  // Interrupted and Unprocessed meetings are settled, as on the desktop, and stay editable.
+  const locked = state === "Recording" || state === "Processing" || state === "Waiting";
   const success = (text: string | null): SpeakerNotice | null => (text === null ? null : { intent: "success", text });
   return (
     <div className={styles.speakers}>
@@ -681,6 +695,8 @@ function PhoneSpeakers({ detail, onChanged }: { detail: MeetingDetail; onChanged
         detail={detail}
         persons={persons}
         noAudio={sample.noAudio}
+        locked={locked}
+        linesLocked={locked}
         onPlay={(s) => void sample.play(s)}
         onLink={(s, choice: LinkChoice) =>
           run(async () => {
@@ -692,6 +708,9 @@ function PhoneSpeakers({ detail, onChanged }: { detail: MeetingDetail; onChanged
         onSave={(s, choice, name) =>
           run(async () => {
             const was = personNameOf(detail, s);
+            // A voice is remembered only from what the final pass stored on this device. Every
+            // phone meeting is recorded here today (T10.4), so "no stored voice" means the pass
+            // kept none; revisit these words before the phone shows meetings recorded elsewhere.
             const saved = await ipc.saveVoice(detail.id, s, choice);
             return { intent: voiceKept(saved.outcome) ? "success" : "info", text: savedVoiceText(was, name, saved) };
           }, "The voice was not saved")

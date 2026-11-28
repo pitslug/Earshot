@@ -396,6 +396,9 @@ function RowFacts({ card, detail, noAudio }: RowProps) {
       {card.sample_line !== "" && (
         <Caption1 className={styles.muted}>&quot;{card.sample_line}&quot;</Caption1>
       )}
+      {/* `audio_kept` false (and a `null` sample) means no recording on this device. Audio never
+          syncs, so on a computer or phone showing a meeting recorded elsewhere "no longer kept"
+          is wrong: revisit the wording before the phone shows such meetings (T10.2c review). */}
       {(noAudio.has(card.id) || recordingsGone(detail)) && (
         <Caption1 className={styles.muted}>Audio no longer kept</Caption1>
       )}

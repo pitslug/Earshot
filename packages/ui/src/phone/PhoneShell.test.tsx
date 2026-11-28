@@ -25,7 +25,7 @@ import { EarshotThemeProvider } from "../theme/EarshotThemeProvider";
 import { type ManualTimer, createManualTimer } from "../time";
 import { SAMPLE_SPEAKERS, sampleDetail, samplePersons } from "../ipc/mockDetail";
 import { VOICE_SAMPLE_COPY } from "../detail/voiceSampleCopy";
-import { ownNameHint } from "../detail/SpeakersPanel";
+import { SPEAKERS_LOCKED_NOTE, ownNameHint } from "../detail/SpeakersPanel";
 import {
   type BackButton,
   CIRCLE_RISE,
@@ -426,6 +426,7 @@ describe("phone shell", () => {
     await listLoaded();
     expect(new Set(calls)).toEqual(new Set(PHONE_COMMANDS));
   });
+
   it("phone shell: Today and Yesterday rows show the time only, older groups keep the date", async () => {
     const [a, b, c] = sampleMeetings(SAMPLE_NOW);
     const meetings: MeetingListItem[] = [
@@ -700,6 +701,7 @@ describe("phone shell", () => {
     expect(screen.getByText(ownNameHint(samplePersons()[0], false))).toBeInTheDocument();
     expect(screen.queryByText(/This is me/)).toBeNull();
   });
+
   it("phone speakers: Ignore, then Stop ignoring", async () => {
     const { user, spies, meeting } = await openSpeakers();
     const row = screen.getByRole("listitem", { name: "Speaker 2" });
@@ -764,9 +766,71 @@ describe("phone shell", () => {
     expect(fields.length).toBe(2);
     for (const c of fields) expect(phoneMinHeight(c)).toBe("48px");
   });
+
   it("phone speakers: the touch rules are the phone's, the shared panel draws its own size", () => {
     // The shared panel exposes no phone sizes (AGENTS: touch rules stay in PhoneShell.tsx).
-    expect(phoneShellSource).toContain("PhoneSpeakers");
-    expect(speakersPanelSource).not.toContain("48px");
+    expect(speakersPanelSource).not.toMatch(/48px|TOUCH/);
+  });
+
+  it("phone speakers: changes wait while the meeting records or its work after recording runs", async () => {
+    // The list says Processing; the detail is the settled sample's, so only the state differs.
+    const samples = sampleMeetings(SAMPLE_NOW);
+    const meetings = samples.map((m, i) => (i === 1 ? { ...m, state: "Processing" as const } : m));
+    const details = { [samples[1].id]: sampleDetail(samples[1]) };
+    const { user } = renderPhone(createMockIpc({ now: SAMPLE_NOW, meetings, details }));
+    await listLoaded();
+    await user.click(within(main()).getAllByRole("button")[1]);
+    await user.click(await screen.findByRole("tab", { name: "Speakers" }));
+    const row = await screen.findByRole("listitem", { name: "Speaker 2" });
+    expect(screen.getByText(SPEAKERS_LOCKED_NOTE)).toBeInTheDocument();
+    expect(within(row).getByRole("button", { name: "Ignore" })).toBeDisabled();
+    expect(within(row).getByRole("combobox", { name: "Name of Speaker 2" })).toBeDisabled();
+    // Playing a voice never waits.
+    expect(within(row).getByRole("button", { name: "Play a sample of Speaker 2" })).toBeEnabled();
+    await user.click(screen.getByRole("button", { name: /^Named/ }));
+    expect(await screen.findByRole("button", { name: "Not Priya Shah" })).toBeDisabled();
+  });
+
+  it("phone speakers: a meeting that did not finish recording stays editable, as on the desktop", async () => {
+    // The list says Interrupted; the detail is the settled sample's, so only the state differs.
+    const samples = sampleMeetings(SAMPLE_NOW);
+    const meetings = samples.map((m, i) => (i === 1 ? { ...m, state: "Interrupted" as const } : m));
+    const details = { [samples[1].id]: sampleDetail(samples[1]) };
+    const { user } = renderPhone(createMockIpc({ now: SAMPLE_NOW, meetings, details }));
+    await listLoaded();
+    await user.click(within(main()).getAllByRole("button")[1]);
+    await user.click(await screen.findByRole("tab", { name: "Speakers" }));
+    const row = await screen.findByRole("listitem", { name: "Speaker 2" });
+    expect(within(row).getByRole("button", { name: "Ignore" })).toBeEnabled();
+    expect(screen.queryByText(SPEAKERS_LOCKED_NOTE)).toBeNull();
+  });
+
+  it("phone speakers: a read that fails after a change says so instead of leaving old cards silently", async () => {
+    const base = createMockIpc({ now: SAMPLE_NOW });
+    const refused = { kind: "internal", message: "Earshot could not read its meetings. Try again.", retryable: false };
+    const getMeeting = base.getMeeting.bind(base);
+    let reads = 0;
+    vi.spyOn(base, "getMeeting").mockImplementation((m) => {
+      reads += 1;
+      return reads === 1 ? getMeeting(m) : Promise.reject(new IpcFailure(refused));
+    });
+    const { user } = renderPhone(base);
+    await listLoaded();
+    await user.click(within(main()).getAllByRole("button")[1]);
+    await user.click(await screen.findByRole("tab", { name: "Speakers" }));
+    const row = await screen.findByRole("listitem", { name: "Speaker 2" });
+    await user.click(within(row).getByRole("button", { name: "Ignore" }));
+    expect(await screen.findByText(refused.message)).toBeInTheDocument();
+  });
+
+  it("phone speakers: a persons list that cannot be read says so", async () => {
+    const base = createMockIpc({ now: SAMPLE_NOW });
+    const refused = { kind: "internal", message: "Earshot could not read its meetings. Try again.", retryable: false };
+    vi.spyOn(base, "listPersons").mockRejectedValue(new IpcFailure(refused));
+    const { user } = renderPhone(base);
+    await listLoaded();
+    await user.click(within(main()).getAllByRole("button")[1]);
+    await user.click(await screen.findByRole("tab", { name: "Speakers" }));
+    expect(await screen.findByText(refused.message)).toBeInTheDocument();
   });
 });
