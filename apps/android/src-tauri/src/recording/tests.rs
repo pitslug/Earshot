@@ -1,0 +1,272 @@
+//! The recording steps against a fake plugin: their order, the sessions they name, and the wait
+//! for earlier stops.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use earshot_capture_android::{AndroidSource, Registry};
+use earshot_core::capture::{AudioSource, DeviceTime};
+
+use super::*;
+
+/// Bounds a failing case only (a passing one never waits this long).
+const GUARD: Duration = Duration::from_secs(600);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Step {
+    Permissions,
+    Clock,
+    Start(StartArgs),
+    Stop(StopArgs),
+}
+
+type Done = Box<dyn FnOnce() + Send>;
+
+struct Inner {
+    log: Mutex<Vec<Step>>,
+    permissions: Mutex<Result<(), Refusal>>,
+    start: Mutex<Result<(), Refusal>>,
+    /// Stops' answers are held back until `release` (else answered at once).
+    hold_stops: AtomicBool,
+    held: Mutex<Vec<Done>>,
+}
+
+#[derive(Clone)]
+struct Fake(Arc<Inner>);
+
+impl Fake {
+    fn new() -> Self {
+        Self(Arc::new(Inner {
+            log: Mutex::new(Vec::new()),
+            permissions: Mutex::new(Ok(())),
+            start: Mutex::new(Ok(())),
+            hold_stops: AtomicBool::new(false),
+            held: Mutex::new(Vec::new()),
+        }))
+    }
+
+    fn log(&self) -> Vec<Step> {
+        self.0.log.lock().unwrap().clone()
+    }
+
+    fn push(&self, step: Step) {
+        self.0.log.lock().unwrap().push(step);
+    }
+
+    fn release(&self) {
+        let held: Vec<Done> = std::mem::take(&mut *self.0.held.lock().unwrap());
+        for done in held {
+            done();
+        }
+    }
+}
+
+impl Bridge for Fake {
+    fn ensure_permissions(&self) -> Result<(), Refusal> {
+        self.push(Step::Permissions);
+        *self.0.permissions.lock().unwrap()
+    }
+
+    fn start(&self, args: StartArgs) -> Result<(), Refusal> {
+        self.push(Step::Start(args));
+        *self.0.start.lock().unwrap()
+    }
+
+    fn stop(&self, args: StopArgs, done: Done) {
+        self.push(Step::Stop(args));
+        if self.0.hold_stops.load(Ordering::SeqCst) {
+            self.0.held.lock().unwrap().push(done);
+        } else {
+            done();
+        }
+    }
+}
+
+const ORIGIN: DeviceTime = DeviceTime::from_ticks(123_456_789);
+
+fn recorder(fake: &Fake, registry: &Registry) -> Recorder<Fake> {
+    let clock_log = fake.clone();
+    Recorder::new(
+        fake.clone(),
+        registry.clone(),
+        Arc::new(move || {
+            clock_log.push(Step::Clock);
+            Some(ORIGIN)
+        }),
+    )
+}
+
+fn started(fake: &Fake) -> Vec<i64> {
+    fake.log()
+        .into_iter()
+        .filter_map(|s| match s {
+            Step::Start(a) => Some(a.session),
+            _ => None,
+        })
+        .collect()
+}
+
+fn stopped(fake: &Fake) -> Vec<i64> {
+    fake.log()
+        .into_iter()
+        .filter_map(|s| match s {
+            Step::Stop(a) => Some(a.session),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn recording_asks_permission_before_the_origin_and_starts_with_the_session() {
+    let fake = Fake::new();
+    let registry = Registry::new();
+    let source = recorder(&fake, &registry).start().unwrap();
+    let id = source.id().raw();
+    assert_eq!(
+        fake.log(),
+        vec![
+            Step::Permissions,
+            Step::Clock,
+            Step::Start(StartArgs {
+                session: id,
+                sample_rate: 48_000
+            })
+        ],
+        "the origin is read only after the person answered the prompt"
+    );
+    assert_eq!(source.session().origin, ORIGIN);
+    assert!(id > 0);
+}
+
+#[test]
+fn recording_without_the_microphone_begins_nothing() {
+    let fake = Fake::new();
+    *fake.0.permissions.lock().unwrap() = Err(Refusal::PermissionDenied);
+    let registry = Registry::new();
+    let err = recorder(&fake, &registry).start().unwrap_err();
+    assert_eq!(err, StartError::PermissionDenied);
+    assert_eq!(fake.log(), vec![Step::Permissions], "no clock, no start");
+    assert!(registry.begin(rate48(), ORIGIN).is_ok(), "no session left");
+}
+
+fn rate48() -> SampleRate {
+    SampleRate::new(48_000).unwrap()
+}
+
+#[test]
+fn recording_a_refused_start_ends_its_session_and_stops_only_that_session() {
+    for (refusal, expected) in [
+        (Refusal::PermissionDenied, StartError::PermissionDenied),
+        (Refusal::NotAllowed, StartError::NotAllowed),
+        (Refusal::Busy, StartError::Busy),
+        (Refusal::Failed, StartError::Failed),
+    ] {
+        let fake = Fake::new();
+        *fake.0.start.lock().unwrap() = Err(refusal);
+        let registry = Registry::new();
+        let err = recorder(&fake, &registry).start().unwrap_err();
+        assert_eq!(err, expected);
+        assert_eq!(
+            stopped(&fake),
+            started(&fake),
+            "the stop names the refused session"
+        );
+        assert!(registry.begin(rate48(), ORIGIN).is_ok(), "no session left");
+    }
+}
+
+#[test]
+fn recording_each_stop_names_its_own_session() {
+    let fake = Fake::new();
+    let registry = Registry::new();
+    let rec = recorder(&fake, &registry);
+    let a: AndroidSource = rec.start().unwrap();
+    // The registry holds one session: a second start while A runs is busy, and sends nothing.
+    assert_eq!(rec.start().unwrap_err(), StartError::Busy);
+    let mut a = a;
+    a.stop();
+    a.stop();
+    drop(a);
+    let b = rec.start().unwrap();
+    drop(b);
+    let starts = started(&fake);
+    assert_eq!(starts.len(), 2);
+    assert_ne!(starts[0], starts[1]);
+    assert_eq!(stopped(&fake), starts, "one stop per session, naming it");
+}
+
+#[test]
+fn recording_a_start_waits_for_the_previous_stop_to_reach_the_plugin() {
+    let fake = Fake::new();
+    fake.0.hold_stops.store(true, Ordering::SeqCst);
+    let registry = Registry::new();
+    let rec = Arc::new(recorder(&fake, &registry).with_stop_wait(GUARD));
+    drop(rec.start().unwrap());
+    let before = fake.log().len();
+    let second = {
+        let rec = Arc::clone(&rec);
+        std::thread::spawn(move || rec.start().map(|s| s.id().raw()))
+    };
+    assert!(rec.wait_for_start_waiting(1, GUARD), "the start waits");
+    assert_eq!(
+        fake.log().len(),
+        before,
+        "nothing sent while the stop is pending"
+    );
+    fake.release();
+    let b = second.join().unwrap().unwrap();
+    let log = fake.log();
+    let stop_at = log.iter().position(|s| matches!(s, Step::Stop(_))).unwrap();
+    let start_b = log
+        .iter()
+        .position(|s| {
+            *s == Step::Start(StartArgs {
+                session: b,
+                sample_rate: 48_000,
+            })
+        })
+        .unwrap();
+    assert!(stop_at < start_b, "{log:?}");
+}
+
+#[test]
+fn recording_the_wait_for_earlier_stops_is_bounded() {
+    let fake = Fake::new();
+    fake.0.hold_stops.store(true, Ordering::SeqCst);
+    let registry = Registry::new();
+    let rec = recorder(&fake, &registry).with_stop_wait(Duration::ZERO);
+    drop(rec.start().unwrap());
+    // The stop never answers, yet the next start goes on (the service refuses it loudly if
+    // the old session still runs).
+    assert!(rec.start().is_ok());
+    assert_eq!(started(&fake).len(), 2);
+}
+
+#[test]
+fn recording_refusal_codes_map_to_refusals() {
+    assert_eq!(
+        Refusal::from_code(Some(PERMISSION_DENIED)),
+        Refusal::PermissionDenied
+    );
+    assert_eq!(Refusal::from_code(Some(NOT_ALLOWED)), Refusal::NotAllowed);
+    assert_eq!(Refusal::from_code(Some(BUSY)), Refusal::Busy);
+    assert_eq!(Refusal::from_code(Some(INVALID_ARGS)), Refusal::Failed);
+    assert_eq!(Refusal::from_code(Some("other")), Refusal::Failed);
+    assert_eq!(Refusal::from_code(None), Refusal::Failed);
+}
+
+#[test]
+fn recording_args_serialise_with_the_kotlin_field_names() {
+    let start = serde_json::to_value(StartArgs {
+        session: 7,
+        sample_rate: 48_000,
+    })
+    .unwrap();
+    assert_eq!(
+        start,
+        serde_json::json!({"session": 7, "sampleRate": 48000})
+    );
+    let stop = serde_json::to_value(StopArgs { session: 7 }).unwrap();
+    assert_eq!(stop, serde_json::json!({"session": 7}));
+}

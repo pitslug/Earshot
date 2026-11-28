@@ -12,13 +12,15 @@
 //! - [`AndroidSource`]: the consumer's side, an [`AudioSource`] with one mono mic track.
 //!
 //! The source keeps the contracts of the WASAPI live source (`earshot-capture-wasapi`'s `live`
-//! module), so the pipeline cannot tell them apart:
+//! module) and uses the same stamping and drop rules (`earshot_core::capture::PacketStamper` and
+//! `QueueCap`), so the pipeline cannot tell them apart:
 //! - frames are delivered at the recorder's rate, one `f32` sample per frame (mono), converted
 //!   from PCM16 with [`earshot_core::audio::i16_to_f32`];
 //! - timestamps are [`DeviceTime`] from the monotonic clock's nanoseconds (`System.nanoTime()` /
 //!   `AudioTimestamp.TIMEBASE_MONOTONIC` on the Kotlin side, `CLOCK_MONOTONIC` here);
 //! - frame 0 is the session origin: frames stamped before it are trimmed, a later first chunk is
-//!   a legal gap; a chunk with no usable timestamp, or one starting at or before the previous
+//!   a legal gap; a chunk with no usable timestamp (none, or one later than the clock when it
+//!   reached the JNI entry), or one starting at or before the previous
 //!   chunk's start, is stamped at the previous chunk's end; one starting inside the previous chunk
 //!   keeps its stamp and every frame (timestamp jitter, never repeated audio);
 //! - [`AudioSource::pump`] only takes what is queued and never waits;
@@ -81,6 +83,22 @@ pub const FAIL_READ: i32 = 2;
 pub const FAIL_SERVICE_ENDED: i32 = 3;
 /// Android refused to make the service a foreground service (the service's `FAIL_FOREGROUND`).
 pub const FAIL_FOREGROUND: i32 = 4;
+/// The service was already recording another session when asked to start this one (the
+/// service's `FAIL_BUSY`).
+pub const FAIL_BUSY: i32 = 5;
+
+/// Most frames one chunk may carry: 10 s at 48 kHz, far above the service's 20 ms reads.
+pub const MAX_CHUNK_FRAMES: usize = 480_000;
+
+/// How many samples the JNI entry copies from a Java array of `array_len` samples when the
+/// service says it holds `frames`: never past the array, never negative, at most
+/// [`MAX_CHUNK_FRAMES`]; 0 means nothing is copied.
+#[must_use]
+pub fn copy_len(frames: i32, array_len: i32) -> usize {
+    usize::try_from(frames.min(array_len))
+        .unwrap_or(0)
+        .min(MAX_CHUNK_FRAMES)
+}
 
 /// Why the service stopped capturing on its own. Reported once by [`AudioSource::pump`], before
 /// the failed end.
@@ -94,6 +112,8 @@ pub enum CaptureError {
     ServiceEnded,
     /// [`FAIL_FOREGROUND`]: Android did not allow the foreground service.
     ForegroundRefused,
+    /// [`FAIL_BUSY`]: the service was still recording another session.
+    ServiceBusy,
     /// A code this build does not know.
     Unknown(i32),
 }
@@ -107,6 +127,7 @@ impl CaptureError {
             FAIL_READ => Self::ReadFailed,
             FAIL_SERVICE_ENDED => Self::ServiceEnded,
             FAIL_FOREGROUND => Self::ForegroundRefused,
+            FAIL_BUSY => Self::ServiceBusy,
             other => Self::Unknown(other),
         }
     }
@@ -119,6 +140,7 @@ impl fmt::Display for CaptureError {
             Self::ReadFailed => f.write_str("reading the microphone failed"),
             Self::ServiceEnded => f.write_str("the recording service was ended by the system"),
             Self::ForegroundRefused => f.write_str("the recording service was not allowed"),
+            Self::ServiceBusy => f.write_str("the recording service was busy with another session"),
             Self::Unknown(code) => write!(f, "capture failed (code {code})"),
         }
     }

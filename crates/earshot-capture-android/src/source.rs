@@ -1,12 +1,14 @@
-//! The queue between the service and the consumer, both its sides, and the stamping rules.
+//! The queue between the service and the consumer and both its sides. Stamping and the queue's
+//! drop rule are the shared ones in `earshot_core::capture` ([`PacketStamper`], [`QueueCap`]).
 
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use earshot_core::audio::{Sample, SampleRate, i16_to_f32};
+use earshot_core::audio::{Sample, i16_to_f32};
 use earshot_core::capture::{
-    AudioSource, CaptureSession, CaptureSink, DeviceTime, Discontinuity, DiscontinuityKind,
-    EndOfStream, EndReason, SourceStatus, TrackId,
+    Admission, AudioSource, CaptureSession, CaptureSink, DeviceTime, Discontinuity,
+    DiscontinuityKind, EndOfStream, EndReason, PacketStamper, Placed, QueueCap, SourceStatus,
+    TrackId,
 };
 
 use crate::CaptureError;
@@ -17,6 +19,8 @@ use crate::registry::{Registry, SessionId};
 struct Chunk {
     /// Device time of its first frame; `None` when the service could not stamp it.
     time: Option<DeviceTime>,
+    /// The clock when the chunk arrived: a stamp past it cannot be real (the horizon).
+    horizon: Option<DeviceTime>,
     samples: Vec<Sample>,
     /// Chunks were dropped right before this one (the queue was full).
     after_loss: bool,
@@ -27,8 +31,8 @@ struct Inner {
     queue: Vec<Chunk>,
     /// Samples in `queue`.
     queued: u64,
-    /// Chunks are being dropped until the queue has drained to half the limit.
-    dropping: bool,
+    /// The shared drop rule.
+    cap: QueueCap,
     /// No more chunks are taken: the source stopped or was dropped, or the service failed.
     closed: bool,
     /// What the service reported, the first time.
@@ -87,9 +91,11 @@ impl Producer {
 
     /// Queues one chunk of PCM16 mono frames whose first frame was captured at `time_nanos` on
     /// the monotonic clock (negative: no timestamp, see [`NO_TIMESTAMP`](crate::NO_TIMESTAMP)).
+    /// `horizon` is the clock read when the chunk arrived (the JNI entry reads it): a stamp later
+    /// than it is treated as no timestamp, so one bad stamp cannot move the rest of the meeting.
     /// Returns whether it was kept: an empty chunk, a chunk after the session closed and a chunk
     /// past the queue's cap are dropped (see [`crate::QUEUE_CAP`]).
-    pub fn chunk(&self, pcm: &[i16], time_nanos: i64) -> bool {
+    pub fn chunk(&self, pcm: &[i16], time_nanos: i64, horizon: Option<DeviceTime>) -> bool {
         if pcm.is_empty() {
             return false;
         }
@@ -102,20 +108,16 @@ impl Producer {
         if inner.closed {
             return false;
         }
-        let mut after_loss = false;
-        if inner.dropping {
-            if inner.queued + n > limit / 2 {
-                return false;
-            }
-            inner.dropping = false;
-            after_loss = true;
-        } else if inner.queued + n > limit {
-            inner.dropping = true;
-            return false;
-        }
+        let queued = inner.queued;
+        let after_loss = match inner.cap.admit(queued, n, limit) {
+            Admission::Drop => return false,
+            Admission::Keep => false,
+            Admission::KeepAfterLoss => true,
+        };
         inner.queued += n;
         inner.queue.push(Chunk {
             time,
+            horizon,
             samples,
             after_loss,
         });
@@ -135,71 +137,19 @@ impl Producer {
     }
 }
 
-/// Where the frames of each chunk go: the WASAPI live emitter's rules (crate docs).
-#[derive(Debug)]
-struct Placer {
-    rate: SampleRate,
-    origin: DeviceTime,
-    /// Until the first kept frame: frames stamped before the origin are trimmed.
-    anchor: Option<DeviceTime>,
-    /// Start and end of the last delivered frames.
-    last: Option<(DeviceTime, DeviceTime)>,
-}
-
-impl Placer {
-    fn new(rate: SampleRate, origin: DeviceTime) -> Self {
-        Self {
-            rate,
-            origin,
-            anchor: Some(origin),
-            last: None,
-        }
-    }
-
-    fn end(&self) -> DeviceTime {
-        self.last.map_or(self.origin, |(_, end)| end)
-    }
-
-    /// The device time of a chunk of `frames` stamped `time`, and how many leading frames to
-    /// drop; `None` when every frame predates the origin.
-    fn place(&mut self, time: Option<DeviceTime>, frames: u64) -> Option<(DeviceTime, u64)> {
-        let mut ts = time.unwrap_or_else(|| self.end());
-        let mut trim = 0;
-        if let Some(anchor) = self.anchor
-            && ts < anchor
-        {
-            trim = DeviceTime::frames_in_ticks(anchor.ticks() - ts.ticks(), self.rate);
-            if trim >= frames {
-                return None;
-            }
-            ts = ts.after_frames(trim, self.rate).max(anchor);
-        }
-        // A chunk starting at or before the previous one's start has no usable timestamp; one
-        // starting inside the previous chunk keeps its stamp and every frame (jitter).
-        if let Some((start, end)) = self.last
-            && ts <= start
-        {
-            ts = end;
-        }
-        self.last = Some((ts, ts.after_frames(frames - trim, self.rate)));
-        self.anchor = None;
-        Some((ts, trim))
-    }
-}
-
 type Stopper = Box<dyn FnOnce() + Send>;
 
 /// The consumer's side of a session: an [`AudioSource`] with one mono mic track (crate docs).
 ///
 /// [`stop`](AudioSource::stop) closes the queue at once (a chunk the service sends afterwards is
 /// dropped whole; one queued before is delivered whole) and runs the stopper, which tells the
-/// service to stop; the next pump delivers what was queued and the end. Dropping the source
-/// does the same and ends the session.
+/// service to stop this session; the next pump delivers what was queued and the end. Dropping
+/// the source does the same and ends the session.
 pub struct AndroidSource {
     session: CaptureSession,
     shared: Arc<Shared>,
     registry: Registry,
-    placer: Placer,
+    stamper: PacketStamper,
     /// Called once, on the first stop or on drop.
     stopper: Option<Stopper>,
     /// A loss marker waiting for the next kept frames (the chunk it came with was trimmed away).
@@ -221,12 +171,12 @@ impl fmt::Debug for AndroidSource {
 
 impl AndroidSource {
     pub(crate) fn new(session: CaptureSession, shared: Arc<Shared>, registry: Registry) -> Self {
-        let placer = Placer::new(session.mic.rate, session.origin);
+        let stamper = PacketStamper::new(session.mic.rate, session.origin);
         Self {
             session,
             shared,
             registry,
-            placer,
+            stamper,
             stopper: None,
             pending_loss: false,
             reported: false,
@@ -235,8 +185,8 @@ impl AndroidSource {
     }
 
     /// The same source calling `stopper` once, on the first [`stop`](AudioSource::stop) or on
-    /// drop, to tell the service to stop. It must not wait for the service (a stop may come
-    /// from any thread, the main thread included).
+    /// drop, to tell the service to stop this session. It must not wait for the service (a stop
+    /// may come from any thread, the main thread included).
     #[must_use]
     pub fn with_stopper(mut self, stopper: impl FnOnce() + Send + 'static) -> Self {
         self.stopper = Some(Box::new(stopper));
@@ -280,7 +230,10 @@ impl AudioSource for AndroidSource {
         let mut delivered = false;
         for chunk in chunks {
             let lost = self.pending_loss || chunk.after_loss;
-            let Some((ts, trim)) = self.placer.place(chunk.time, chunk.samples.len() as u64) else {
+            self.stamper.set_horizon(chunk.horizon);
+            let Some(Placed { at, trim, .. }) =
+                self.stamper.place(chunk.time, chunk.samples.len() as u64)
+            else {
                 self.pending_loss = lost;
                 continue;
             };
@@ -289,12 +242,12 @@ impl AudioSource for AndroidSource {
                 sink.discontinuity(
                     TrackId::Mic,
                     Discontinuity {
-                        at: ts,
+                        at,
                         kind: DiscontinuityKind::DataLost,
                     },
                 );
             }
-            sink.frames(TrackId::Mic, &chunk.samples[trim as usize..], ts);
+            sink.frames(TrackId::Mic, &chunk.samples[trim as usize..], at);
             delivered = true;
         }
         if !closed {
@@ -312,7 +265,7 @@ impl AudioSource for AndroidSource {
         }
         self.ended = true;
         sink.end(EndOfStream {
-            at: self.placer.end(),
+            at: self.stamper.end_or_origin(),
             reason: if failure.is_some() {
                 EndReason::Failed
             } else {

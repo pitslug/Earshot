@@ -25,11 +25,8 @@ use jni::JNIEnv;
 use jni::objects::{JObject, JShortArray};
 use jni::sys::{jint, jlong};
 
+use crate::copy_len;
 use crate::registry::{Registry, SessionId};
-
-/// Most frames one chunk may carry: 10 s at 48 kHz, far above the service's 20 ms reads. A
-/// larger `frames` from a bug is clamped to the array, and this bounds the copy.
-const MAX_CHUNK_FRAMES: usize = 480_000;
 
 /// `CaptureService.nativeChunk(session, pcm, frames, timeNanos)`: the first `frames` samples of
 /// `pcm` (PCM16 mono), the first captured at `timeNanos` on the monotonic clock (negative: no
@@ -59,15 +56,15 @@ pub extern "system" fn Java_io_github_pitslug_earshot_CaptureService_nativeChunk
 }
 
 fn chunk(env: &mut JNIEnv<'_>, session: jlong, pcm: &JShortArray<'_>, frames: jint, time: jlong) {
+    // The horizon: no real stamp of this chunk can be later than now.
+    let horizon = monotonic_now();
     let Some(producer) = Registry::global().producer(SessionId::from_raw(session)) else {
         return;
     };
     let Ok(len) = env.get_array_length(pcm) else {
         return;
     };
-    let n = usize::try_from(frames.min(len))
-        .unwrap_or(0)
-        .min(MAX_CHUNK_FRAMES);
+    let n = copy_len(frames, len);
     if n == 0 {
         return;
     }
@@ -76,7 +73,7 @@ fn chunk(env: &mut JNIEnv<'_>, session: jlong, pcm: &JShortArray<'_>, frames: ji
     if env.get_short_array_region(pcm, 0, &mut buf).is_err() {
         return;
     }
-    producer.chunk(&buf, time);
+    producer.chunk(&buf, time, horizon);
 }
 
 /// `CaptureService.nativeFailed(session, code)`: the service stopped capturing on its own.

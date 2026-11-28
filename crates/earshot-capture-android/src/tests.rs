@@ -37,6 +37,11 @@ fn as_f32(pcm: &[i16]) -> Vec<f32> {
     pcm.iter().copied().map(i16_to_f32).collect()
 }
 
+/// A chunk with no horizon (the JNI entry passes the clock; host tests choose).
+fn send(p: &Producer, pcm: &[i16], time_nanos: i64) -> bool {
+    p.chunk(pcm, time_nanos, None)
+}
+
 fn fresh() -> (Registry, AndroidSource, Producer) {
     let reg = Registry::new();
     let (source, id) = reg.begin(rate(), origin()).unwrap();
@@ -118,7 +123,7 @@ fn capture_chunks_arrive_at_their_timestamps_as_mono_frames() {
     let mut sent = Vec::new();
     for i in 0..3 {
         let chunk = pcm(i as i16 * 1000, PF);
-        assert!(p.chunk(&chunk, T0 + i * PN));
+        assert!(send(&p, &chunk, T0 + i * PN));
         sent.push(chunk);
     }
     let (events, errors, status) = drain(&mut source);
@@ -149,10 +154,10 @@ fn capture_pump_with_nothing_queued_is_idle_and_delivers_nothing() {
 fn capture_first_chunk_is_trimmed_to_the_origin() {
     let (_reg, mut source, p) = fresh();
     // Wholly before the origin: dropped.
-    p.chunk(&pcm(0, PF), T0 - 2 * PN);
+    send(&p, &pcm(0, PF), T0 - 2 * PN);
     // Straddles the origin by 5 ms (240 frames).
     let straddle = pcm(0, PF);
-    p.chunk(&straddle, T0 - PN / 2);
+    send(&p, &straddle, T0 - PN / 2);
     let (events, _, _) = drain(&mut source);
     let f = frames(&events);
     assert_eq!(f.len(), 1);
@@ -163,7 +168,7 @@ fn capture_first_chunk_is_trimmed_to_the_origin() {
 #[test]
 fn capture_late_first_chunk_keeps_its_timestamp() {
     let (_reg, mut source, p) = fresh();
-    p.chunk(&pcm(0, PF), T0 + 100 * PN);
+    send(&p, &pcm(0, PF), T0 + 100 * PN);
     let (events, _, _) = drain(&mut source);
     assert_eq!(frames(&events)[0].0, at(T0 + 100 * PN), "a gap is legal");
 }
@@ -171,9 +176,9 @@ fn capture_late_first_chunk_keeps_its_timestamp() {
 #[test]
 fn capture_chunk_without_a_timestamp_goes_to_the_previous_end() {
     let (_reg, mut source, p) = fresh();
-    p.chunk(&pcm(0, PF), NO_TIMESTAMP);
-    p.chunk(&pcm(0, PF), T0 + 3 * PN);
-    p.chunk(&pcm(0, PF), NO_TIMESTAMP);
+    send(&p, &pcm(0, PF), NO_TIMESTAMP);
+    send(&p, &pcm(0, PF), T0 + 3 * PN);
+    send(&p, &pcm(0, PF), NO_TIMESTAMP);
     let (events, _, _) = drain(&mut source);
     let ts: Vec<_> = frames(&events).iter().map(|f| f.0).collect();
     assert_eq!(ts, vec![origin(), at(T0 + 3 * PN), at(T0 + 4 * PN)]);
@@ -182,12 +187,12 @@ fn capture_chunk_without_a_timestamp_goes_to_the_previous_end() {
 #[test]
 fn capture_timestamps_never_go_backwards() {
     let (_reg, mut source, p) = fresh();
-    p.chunk(&pcm(0, PF), T0 + 5 * PN);
-    p.chunk(&pcm(0, PF), T0 + PN); // before the previous start
-    p.chunk(&pcm(0, PF), T0 + 6 * PN); // exactly at the previous (restamped) start
+    send(&p, &pcm(0, PF), T0 + 5 * PN);
+    send(&p, &pcm(0, PF), T0 + PN); // before the previous start
+    send(&p, &pcm(0, PF), T0 + 6 * PN); // exactly at the previous (restamped) start
     // 0.1 ms before the previous chunk's end, after its start: timestamp jitter, not repeated
     // audio, so it keeps its stamp and every frame (the WASAPI emitter's rule).
-    p.chunk(&pcm(0, PF), T0 + 8 * PN - 100_000);
+    send(&p, &pcm(0, PF), T0 + 8 * PN - 100_000);
     let (events, _, _) = drain(&mut source);
     let f = frames(&events);
     let ts: Vec<_> = f.iter().map(|f| f.0).collect();
@@ -210,7 +215,7 @@ fn capture_timestamps_never_go_backwards() {
 #[test]
 fn capture_empty_chunks_are_ignored() {
     let (_reg, mut source, p) = fresh();
-    assert!(!p.chunk(&[], T0));
+    assert!(!send(&p, &[], T0));
     let (events, _, status) = drain(&mut source);
     assert!(events.is_empty());
     assert_eq!(status, SourceStatus::Idle);
@@ -225,11 +230,11 @@ fn capture_queue_past_its_cap_drops_frames_then_marks_the_loss() {
     let second = SR as usize;
     let mut t = T0;
     for _ in 0..QUEUE_CAP.as_secs() {
-        assert!(p.chunk(&pcm(0, second), t));
+        assert!(send(&p, &pcm(0, second), t));
         t += 1_000_000_000;
     }
     // One more chunk passes the cap: dropped, and so is everything until the queue halves.
-    assert!(!p.chunk(&pcm(0, PF), t), "past the cap");
+    assert!(!send(&p, &pcm(0, PF), t), "past the cap");
     t += PN;
     let (events, errors, _) = drain(&mut source);
     assert!(errors.is_empty());
@@ -240,8 +245,8 @@ fn capture_queue_past_its_cap_drops_frames_then_marks_the_loss() {
     );
     // The consumer drained the queue: the next chunk is kept, preceded by one DataLost at its
     // own time.
-    assert!(p.chunk(&pcm(0, PF), t));
-    assert!(p.chunk(&pcm(0, PF), t + PN));
+    assert!(send(&p, &pcm(0, PF), t));
+    assert!(send(&p, &pcm(0, PF), t + PN));
     let (events, _, _) = drain(&mut source);
     assert_eq!(data_lost(&events), vec![at(t)]);
     assert!(matches!(
@@ -259,22 +264,22 @@ fn capture_queue_resumes_only_below_half_its_cap() {
     let (_reg, mut source, p) = fresh();
     let half = (queue_limit(rate()) / 2) as usize;
     // Just over half, then enough to pass the cap.
-    assert!(p.chunk(&pcm(0, half + 1), T0));
-    assert!(!p.chunk(&pcm(0, half), T0 + 1));
+    assert!(send(&p, &pcm(0, half + 1), T0));
+    assert!(!send(&p, &pcm(0, half), T0 + 1));
     // Still above half: dropped although the cap itself would allow it.
-    assert!(!p.chunk(&pcm(0, PF), T0 + 2));
+    assert!(!send(&p, &pcm(0, PF), T0 + 2));
     let (events, _, _) = drain(&mut source);
     assert_eq!(frames(&events).len(), 1);
-    assert!(p.chunk(&pcm(0, PF), T0 + 3_000_000_000_000));
+    assert!(send(&p, &pcm(0, PF), T0 + 3_000_000_000_000));
 }
 
 #[test]
 fn capture_stop_flushes_what_was_captured_then_ends_once() {
     let (reg, mut source, p) = fresh();
-    p.chunk(&pcm(0, PF), T0);
+    send(&p, &pcm(0, PF), T0);
     source.stop();
     // A chunk that comes after the stop (the service had not seen it yet) is dropped.
-    assert!(!p.chunk(&pcm(0, PF), T0 + PN));
+    assert!(!send(&p, &pcm(0, PF), T0 + PN));
     let (events, errors, status) = drain(&mut source);
     assert!(errors.is_empty());
     assert_eq!(status, SourceStatus::Ended);
@@ -318,11 +323,19 @@ fn capture_stop_before_any_audio_ends_at_the_origin() {
 fn capture_stop_during_a_chunk_keeps_the_chunk_whole_or_drops_it_whole() {
     // The producer copies a chunk and queues it under the queue's lock, and the stop closes the
     // queue under the same lock: a chunk racing a stop is either all in before the end or all
-    // out. Run the race many times on two threads.
-    for _ in 0..200 {
+    // out. Both sides start together on a barrier; the race runs until both outcomes were seen
+    // (a bound for a failing case only).
+    const N: usize = 48;
+    let (mut kept_seen, mut dropped_seen) = (false, false);
+    for _ in 0..100_000 {
         let (_reg, mut source, p) = fresh();
-        let chunk = pcm(7, PF);
-        let sender = std::thread::spawn(move || p.chunk(&chunk, T0));
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let theirs = std::sync::Arc::clone(&barrier);
+        let sender = std::thread::spawn(move || {
+            theirs.wait();
+            send(&p, &pcm(7, N), T0)
+        });
+        barrier.wait();
         source.stop();
         let kept = sender.join().unwrap();
         let (events, _, status) = drain(&mut source);
@@ -330,21 +343,27 @@ fn capture_stop_during_a_chunk_keeps_the_chunk_whole_or_drops_it_whole() {
         let f = frames(&events);
         if kept {
             assert_eq!(f.len(), 1);
-            assert_eq!(f[0].1, as_f32(&pcm(7, PF)), "whole");
+            assert_eq!(f[0].1, as_f32(&pcm(7, N)), "whole");
+            kept_seen = true;
         } else {
             assert!(f.is_empty());
+            dropped_seen = true;
         }
         assert_eq!(ends(&events).len(), 1);
+        if kept_seen && dropped_seen {
+            return;
+        }
     }
+    panic!("the race never showed both outcomes: kept {kept_seen}, dropped {dropped_seen}");
 }
 
 #[test]
 fn capture_failure_is_reported_once_then_the_end_follows() {
     let (_reg, mut source, p) = fresh();
-    p.chunk(&pcm(0, PF), T0);
+    send(&p, &pcm(0, PF), T0);
     p.failed(FAIL_READ);
     // Nothing after the failure is kept.
-    assert!(!p.chunk(&pcm(0, PF), T0 + PN));
+    assert!(!send(&p, &pcm(0, PF), T0 + PN));
     let (events, errors, status) = drain(&mut source);
     assert_eq!(errors, vec![CaptureError::ReadFailed]);
     assert_eq!(status, SourceStatus::Ended);
@@ -391,7 +410,7 @@ fn capture_only_the_first_failure_counts() {
 }
 
 #[test]
-fn capture_failure_codes_match_the_service() {
+fn capture_failure_codes_map_to_errors() {
     assert_eq!(
         CaptureError::from_code(FAIL_RECORDER),
         CaptureError::RecorderUnavailable
@@ -405,54 +424,14 @@ fn capture_failure_codes_match_the_service() {
         CaptureError::from_code(FAIL_FOREGROUND),
         CaptureError::ForegroundRefused
     );
+    assert_eq!(
+        CaptureError::from_code(FAIL_BUSY),
+        CaptureError::ServiceBusy
+    );
     assert_eq!(CaptureError::from_code(99), CaptureError::Unknown(99));
-    // The Kotlin service's constants (CaptureService.kt) carry the same numbers.
-    let kotlin = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../apps/android/src-tauri/gen/android/app/src/main/java/io/github/pitslug/earshot/CaptureService.kt"
-    ))
-    .unwrap();
-    for (name, code) in [
-        ("FAIL_RECORDER", FAIL_RECORDER),
-        ("FAIL_READ", FAIL_READ),
-        ("FAIL_SERVICE_ENDED", FAIL_SERVICE_ENDED),
-        ("FAIL_FOREGROUND", FAIL_FOREGROUND),
-    ] {
-        assert!(
-            kotlin.contains(&format!("const val {name} = {code}")),
-            "CaptureService.kt names {name} = {code}"
-        );
-    }
+    // The Kotlin service's constants are pinned against these by earshot-android's
+    // `android_pins` tests.
 }
-
-#[test]
-fn capture_jni_names_match_the_service_class() {
-    // The JNI symbols in src/android.rs are derived from the Kotlin class and method names; a
-    // rename on either side would leave the native methods unlinked (UnsatisfiedLinkError).
-    let kotlin = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../apps/android/src-tauri/gen/android/app/src/main/java/io/github/pitslug/earshot/CaptureService.kt"
-    ))
-    .unwrap();
-    let android = include_str!("android.rs");
-    assert!(kotlin.contains("package io.github.pitslug.earshot"));
-    assert!(kotlin.contains("class CaptureService : Service()"));
-    assert!(kotlin.contains(
-        "external fun nativeChunk(session: Long, pcm: ShortArray, frames: Int, timeNanos: Long)"
-    ));
-    assert!(kotlin.contains("external fun nativeFailed(session: Long, code: Int)"));
-    assert!(android.contains("fn Java_io_github_pitslug_earshot_CaptureService_nativeChunk"));
-    assert!(android.contains("fn Java_io_github_pitslug_earshot_CaptureService_nativeFailed"));
-    // R8 must keep the class name and its native methods in the release APK.
-    let rules = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../apps/android/src-tauri/gen/android/app/proguard-rules.pro"
-    ))
-    .unwrap();
-    assert!(rules.contains("-keep class io.github.pitslug.earshot.CaptureService"));
-    assert!(rules.contains("native <methods>;"));
-}
-
 #[test]
 fn capture_registry_holds_one_session_at_a_time() {
     let reg = Registry::new();
@@ -477,7 +456,7 @@ fn capture_registry_holds_one_session_at_a_time() {
 fn capture_a_stale_producer_reaches_nothing_after_the_source_is_gone() {
     let (_reg, source, p) = fresh();
     drop(source);
-    assert!(!p.chunk(&pcm(0, PF), T0), "closed on drop");
+    assert!(!send(&p, &pcm(0, PF), T0), "closed on drop");
 }
 
 #[test]
@@ -514,4 +493,83 @@ fn capture_stopper_runs_once_on_stop_or_drop() {
     let _ = drain(&mut source);
     drop(source);
     assert_eq!(calls.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn capture_a_stamp_past_the_horizon_is_no_timestamp() {
+    // One bad stamp (later than the clock when the chunk arrived) must not move the rest of
+    // the meeting: it goes to the previous end, and the next good stamp is believed again.
+    let (_reg, mut source, p) = fresh();
+    assert!(p.chunk(&pcm(0, PF), T0, Some(at(T0 + PN))));
+    let bogus = T0 + 3_600 * 1_000_000_000;
+    assert!(p.chunk(&pcm(0, PF), bogus, Some(at(T0 + 2 * PN))));
+    assert!(p.chunk(&pcm(0, PF), T0 + 2 * PN, Some(at(T0 + 3 * PN))));
+    // A stamp exactly at the horizon is believed.
+    assert!(p.chunk(&pcm(0, PF), T0 + 5 * PN, Some(at(T0 + 5 * PN))));
+    let (events, _, _) = drain(&mut source);
+    let ts: Vec<_> = frames(&events).iter().map(|f| f.0).collect();
+    assert_eq!(
+        ts,
+        vec![at(T0), at(T0 + PN), at(T0 + 2 * PN), at(T0 + 5 * PN)]
+    );
+}
+
+#[test]
+fn capture_a_loss_whose_chunk_was_trimmed_away_marks_the_next_kept_frames() {
+    // Fill the queue with chunks stamped before the origin, pass the cap, drain, and send a
+    // chunk that is still before the origin: its loss waits for the first kept frames.
+    let (_reg, mut source, p) = fresh();
+    let second = SR as usize;
+    // 4 s before the origin: a one-second chunk there is wholly trimmed.
+    let early = T0 - 4 * 1_000_000_000;
+    for _ in 0..QUEUE_CAP.as_secs() {
+        assert!(send(&p, &pcm(0, second), early));
+    }
+    assert!(!send(&p, &pcm(0, PF), early), "past the cap");
+    let (events, _, _) = drain(&mut source);
+    assert!(events.is_empty(), "everything predates the origin");
+    assert!(
+        send(&p, &pcm(0, PF), early),
+        "kept after the drain, after a loss"
+    );
+    let (events, _, _) = drain(&mut source);
+    assert!(events.is_empty(), "trimmed away: the loss waits");
+    assert!(send(&p, &pcm(0, PF), T0 + PN));
+    let (events, _, _) = drain(&mut source);
+    assert_eq!(data_lost(&events), vec![at(T0 + PN)]);
+    assert_eq!(frames(&events).len(), 1);
+    // Only once.
+    assert!(send(&p, &pcm(0, PF), T0 + 2 * PN));
+    let (events, _, _) = drain(&mut source);
+    assert!(data_lost(&events).is_empty());
+}
+
+#[test]
+fn capture_a_chunk_without_a_timestamp_right_after_a_loss_marks_the_loss_at_the_previous_end() {
+    let (_reg, mut source, p) = fresh();
+    let second = SR as usize;
+    let mut t = T0;
+    for _ in 0..QUEUE_CAP.as_secs() {
+        assert!(send(&p, &pcm(0, second), t));
+        t += 1_000_000_000;
+    }
+    assert!(!send(&p, &pcm(0, PF), t), "past the cap");
+    let _ = drain(&mut source);
+    assert!(send(&p, &pcm(0, PF), NO_TIMESTAMP));
+    let (events, _, _) = drain(&mut source);
+    let end = at(t);
+    assert_eq!(data_lost(&events), vec![end]);
+    assert_eq!(frames(&events)[0].0, end);
+}
+
+#[test]
+fn capture_copy_length_is_clamped_to_the_array_and_the_bound() {
+    assert_eq!(copy_len(960, 960), 960);
+    assert_eq!(copy_len(480, 960), 480, "the frames the service read");
+    assert_eq!(copy_len(2_000, 960), 960, "never past the array");
+    assert_eq!(copy_len(-1, 960), 0, "negative");
+    assert_eq!(copy_len(960, -1), 0, "a negative length");
+    assert_eq!(copy_len(0, 960), 0, "zero");
+    assert_eq!(copy_len(i32::MAX, i32::MAX), MAX_CHUNK_FRAMES, "oversize");
+    assert_eq!(copy_len(i32::MIN, i32::MAX), 0);
 }

@@ -19,6 +19,8 @@ use tauri::{Manager, State};
 /// The microphone foreground service's plugin (T10.3).
 #[cfg(target_os = "android")]
 pub mod recorder;
+/// Starting and stopping recordings through that plugin (T10.3).
+pub mod recording;
 
 /// An IPC failure as the phone's UI sees it: the shape of the desktop's `IpcError` (`kind`,
 /// `message`, `retryable`), so the shared UI reads it the same way. Its messages are coarse
@@ -362,3 +364,6 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod android_pins;

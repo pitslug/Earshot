@@ -12,23 +12,30 @@ import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.Plugin
 
-/** What Rust starts a recording with (earshot-android's `recorder::StartArgs`). */
+/** What Rust starts a recording with (earshot-android's `recording::StartArgs`). */
 @InvokeArg
 class StartArgs {
   var session: Long = 0
   var sampleRate: Int = 0
 }
 
+/** What Rust stops a recording with (earshot-android's `recording::StopArgs`). */
+@InvokeArg
+class StopArgs {
+  var session: Long = 0
+}
+
 /**
  * Starts and stops [CaptureService] for Rust (T10.3). Registered by earshot-android's
- * `recorder` plugin and called only from Rust (`run_mobile_plugin`): the window has no
- * permission to call it. Only these two commands cross the plugin bridge; the audio itself goes
- * to Rust over JNI from the service.
+ * `recorder` plugin and called only from Rust (`run_mobile_plugin`): the window's capabilities
+ * do not name it. Only these commands cross the plugin bridge; the audio itself goes to Rust
+ * over JNI from the service.
  *
- * Starting asks for the microphone (and, on Android 13 and later, notifications) first when they
- * are not granted; the person answers the system's prompts. Without the microphone the start is
- * rejected with code [PERMISSION_DENIED]. Without notifications the recording still runs (the
- * system then lists it only in its task manager).
+ * Rust asks for permissions first ([ensurePermissions]: the person answers the system's
+ * prompts), then begins its session and starts it ([startRecording]), so the session's clock
+ * starts after the prompts. Without the microphone both reject with [PERMISSION_DENIED].
+ * Without notifications the recording still runs (the system then lists it only in its task
+ * manager).
  */
 @TauriPlugin(
   permissions = [
@@ -41,14 +48,15 @@ class RecorderPlugin(private val activity: Activity) : Plugin(activity) {
     const val MICROPHONE = "microphone"
     const val NOTIFICATIONS = "notifications"
 
-    /** Rejection codes, read by earshot-android's `recorder::StartError`. */
+    /** Rejection codes, the same strings as earshot-android's `recording` (pinned by tests). */
     const val PERMISSION_DENIED = "permission_denied"
     const val NOT_ALLOWED = "not_allowed"
+    const val BUSY = "busy"
     const val INVALID_ARGS = "invalid_args"
   }
 
   @Command
-  fun startRecording(invoke: Invoke) {
+  fun ensurePermissions(invoke: Invoke) {
     val wanted = mutableListOf<String>()
     if (getPermissionState(MICROPHONE) != PermissionState.GRANTED) {
       wanted.add(MICROPHONE)
@@ -57,7 +65,7 @@ class RecorderPlugin(private val activity: Activity) : Plugin(activity) {
       wanted.add(NOTIFICATIONS)
     }
     if (wanted.isEmpty()) {
-      begin(invoke)
+      invoke.resolve()
     } else {
       requestPermissionForAliases(wanted.toTypedArray(), invoke, "permissionsAnswered")
     }
@@ -66,28 +74,26 @@ class RecorderPlugin(private val activity: Activity) : Plugin(activity) {
   @PermissionCallback
   fun permissionsAnswered(invoke: Invoke) {
     if (getPermissionState(MICROPHONE) == PermissionState.GRANTED) {
-      begin(invoke)
+      invoke.resolve()
     } else {
       invoke.reject("microphone permission not granted", PERMISSION_DENIED)
     }
   }
 
   @Command
-  fun stopRecording(invoke: Invoke) {
-    CaptureService.stop(activity)
-    invoke.resolve()
-  }
-
-  /** Whether the system would still show a prompt for `alias`. */
-  private fun askable(alias: String): Boolean {
-    val state = getPermissionState(alias)
-    return state == PermissionState.PROMPT || state == PermissionState.PROMPT_WITH_RATIONALE
-  }
-
-  private fun begin(invoke: Invoke) {
+  fun startRecording(invoke: Invoke) {
     val args = invoke.parseArgs(StartArgs::class.java)
     if (args.session <= 0L || args.sampleRate <= 0) {
       invoke.reject("invalid start arguments", INVALID_ARGS)
+      return
+    }
+    if (getPermissionState(MICROPHONE) != PermissionState.GRANTED) {
+      invoke.reject("microphone permission not granted", PERMISSION_DENIED)
+      return
+    }
+    val running = CaptureService.requestedSession
+    if (running != 0L && running != args.session) {
+      invoke.reject("another recording is still running", BUSY)
       return
     }
     try {
@@ -98,5 +104,18 @@ class RecorderPlugin(private val activity: Activity) : Plugin(activity) {
       return
     }
     invoke.resolve()
+  }
+
+  @Command
+  fun stopRecording(invoke: Invoke) {
+    val args = invoke.parseArgs(StopArgs::class.java)
+    CaptureService.stop(activity, args.session)
+    invoke.resolve()
+  }
+
+  /** Whether the system would still show a prompt for `alias`. */
+  private fun askable(alias: String): Boolean {
+    val state = getPermissionState(alias)
+    return state == PermissionState.PROMPT || state == PermissionState.PROMPT_WITH_RATIONALE
   }
 }

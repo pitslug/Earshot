@@ -40,9 +40,9 @@ use std::time::Duration;
 
 use earshot_core::audio::{Sample, SampleRate};
 use earshot_core::capture::{
-    AudioSource, CaptureEvent, CaptureSession, CaptureSink, DeviceTime, Discontinuity,
-    DiscontinuityKind, EndOfStream, EndReason, EndpointWarning, MONO, SourceStatus, TrackId,
-    TrackInfo,
+    Admission, AudioSource, CaptureEvent, CaptureSession, CaptureSink, DeviceTime, Discontinuity,
+    DiscontinuityKind, EndOfStream, EndReason, EndpointWarning, MONO, PacketStamper, Placed,
+    QueueCap, SourceStatus, TrackId, TrackInfo,
 };
 
 use crate::endpoint::{EndpointProperties, HandsFreeFollower};
@@ -54,17 +54,11 @@ use crate::timeline::PacketInfo;
 #[derive(Clone, Debug)]
 pub struct TrackEmitter {
     track: TrackId,
-    rate: SampleRate,
     /// Samples per frame of the packets and the emitted frames.
     channels: NonZeroU16,
-    origin: DeviceTime,
-    /// While set, leading frames stamped before it are trimmed: the origin until the
-    /// first kept frame, the previous packet's end after a re-open.
-    anchor: Option<DeviceTime>,
-    /// Start and end device time of the last delivered frames.
-    last: Option<(DeviceTime, DeviceTime)>,
-    /// Packets stamped later than this are treated as timestamp errors.
-    horizon: Option<DeviceTime>,
+    /// Where each packet's frames go: the shared rule (rate, origin and re-open anchor, the
+    /// previous packet, the horizon past which a stamp is a timestamp error).
+    stamper: PacketStamper,
     /// For a mic track: when a re-open lands on a Bluetooth hands-free mic (T6.24).
     hands_free: Option<HandsFreeFollower>,
     zeros: Vec<Sample>,
@@ -75,12 +69,8 @@ impl TrackEmitter {
     pub fn new(track: TrackId, rate: SampleRate, origin: DeviceTime) -> Self {
         Self {
             track,
-            rate,
             channels: MONO,
-            origin,
-            anchor: Some(origin),
-            last: None,
-            horizon: None,
+            stamper: PacketStamper::new(rate, origin),
             hands_free: None,
             zeros: Vec::new(),
         }
@@ -104,17 +94,17 @@ impl TrackEmitter {
 
     /// Packets stamped after `qpc` are bogus (see [`TrackObserver::set_horizon`]).
     pub fn set_horizon(&mut self, qpc: u64) {
-        self.horizon = Some(DeviceTime::from_ticks(qpc));
+        self.stamper.set_horizon(Some(DeviceTime::from_ticks(qpc)));
     }
 
     /// Current rate of the track's frames.
     pub fn rate(&self) -> SampleRate {
-        self.rate
+        self.stamper.rate()
     }
 
     /// Device time just after the last delivered frame.
     pub fn end(&self) -> Option<DeviceTime> {
-        self.last.map(|(_, end)| end)
+        self.stamper.end()
     }
 
     /// Delivers one packet into `sink`: a `DataLost` marker first when the packet is
@@ -139,37 +129,22 @@ impl TrackEmitter {
         if frames == 0 {
             return;
         }
-        let bogus = info.timestamp_error || self.horizon.is_some_and(|h| info.qpc > h.ticks());
-        let mut ts = if bogus {
-            self.end().unwrap_or(self.origin)
-        } else {
-            DeviceTime::from_ticks(info.qpc)
+        // The shared stamping rule (`earshot_core::capture::PacketStamper`): a timestamp
+        // error or a stamp past the horizon goes to the previous end, frames before the
+        // anchor are trimmed, a stamp at or before the previous start goes to the previous
+        // end, and one inside the previous packet is jitter (up to 1 ms on USB) and kept.
+        let stamp = (!info.timestamp_error).then(|| DeviceTime::from_ticks(info.qpc));
+        let Some(Placed {
+            at: ts,
+            trim,
+            first_of_stream,
+        }) = self.stamper.place(stamp, frames)
+        else {
+            return;
         };
-        let mut trim = 0;
-        if let Some(anchor) = self.anchor
-            && ts < anchor
-        {
-            // Frames before the anchor predate the origin (or overlap the previous
-            // stream); the first kept frame sits exactly at the anchor.
-            trim = DeviceTime::frames_in_ticks(anchor.ticks() - ts.ticks(), self.rate);
-            if trim >= frames {
-                return;
-            }
-            ts = ts.after_frames(trim, self.rate).max(anchor);
-        }
-        // A packet starting at or before the previous one's start has no usable
-        // timestamp. One starting inside the previous packet keeps its stamp and every
-        // frame: within one stream that is timestamp jitter (up to 1 ms on USB), never
-        // repeated audio, and replay of a raw recording places it the same way.
-        if let Some((start, end)) = self.last
-            && ts <= start
-        {
-            ts = end;
-        }
         // WASAPI flags the first packet after a stream starts as a discontinuity; nothing
         // was lost then (the anchor already places the stream), so that flag is not a
         // DataLost. The first packet of a stream is the one that clears the anchor.
-        let first_of_stream = self.anchor.is_some();
         if info.discontinuity && !first_of_stream {
             sink.discontinuity(
                 self.track,
@@ -186,8 +161,6 @@ impl TrackEmitter {
         } else {
             sink.frames(self.track, &samples[trim as usize * ch..], ts);
         }
-        self.last = Some((ts, ts.after_frames(kept, self.rate)));
-        self.anchor = None;
     }
 
     /// The stream was closed at `qpc` and re-opened (or not): the next packet is trimmed
@@ -202,7 +175,7 @@ impl TrackEmitter {
         outcome: ReopenOutcome<'_>,
         sink: &mut dyn CaptureSink,
     ) {
-        self.anchor = Some(self.end().unwrap_or(self.origin));
+        self.stamper.reopened();
         let (device_name, warning) = match outcome {
             ReopenOutcome::Opened {
                 device_name,
@@ -212,7 +185,7 @@ impl TrackEmitter {
                 ..
             } => {
                 if let Some(rate) = SampleRate::new(rate) {
-                    self.rate = rate;
+                    self.stamper.set_rate(rate);
                 }
                 let hands_free = self
                     .hands_free
@@ -241,7 +214,7 @@ impl TrackEmitter {
                     at: DeviceTime::from_ticks(qpc),
                     kind: DiscontinuityKind::DeviceChanged {
                         device_name,
-                        rate: self.rate,
+                        rate: self.stamper.rate(),
                         warning,
                     },
                 },
@@ -365,7 +338,7 @@ impl QueueGauge {
 
 /// A queue limit shared by the sinks of one channel.
 #[derive(Debug, Clone)]
-struct QueueCap {
+struct CapLimit {
     gauge: QueueGauge,
     /// Most samples queued at once.
     limit: u64,
@@ -385,9 +358,9 @@ struct QueueCap {
 pub struct ChannelSink<E> {
     tx: Sender<LiveMsg<E>>,
     closed: bool,
-    cap: Option<QueueCap>,
-    /// Frames are being dropped (until the queue halves).
-    dropping: bool,
+    cap: Option<CapLimit>,
+    /// The shared drop rule: frames are dropped until the queue halves.
+    rule: QueueCap,
 }
 
 impl<E> ChannelSink<E> {
@@ -397,7 +370,7 @@ impl<E> ChannelSink<E> {
             tx,
             closed: false,
             cap: None,
-            dropping: false,
+            rule: QueueCap::new(),
         }
     }
 
@@ -406,7 +379,7 @@ impl<E> ChannelSink<E> {
     /// share the gauge.
     pub fn with_cap(tx: Sender<LiveMsg<E>>, gauge: QueueGauge, limit: u64) -> Self {
         Self {
-            cap: Some(QueueCap { gauge, limit }),
+            cap: Some(CapLimit { gauge, limit }),
             ..Self::new(tx)
         }
     }
@@ -428,22 +401,18 @@ impl<E> CaptureSink for ChannelSink<E> {
     fn frames(&mut self, track: TrackId, frames: &[Sample], device_ts: DeviceTime) {
         if let Some(cap) = self.cap.clone() {
             let n = frames.len() as u64;
-            let queued = cap.gauge.queued();
-            if self.dropping {
-                if queued + n > cap.limit / 2 {
-                    return;
+            match self.rule.admit(cap.gauge.queued(), n, cap.limit) {
+                Admission::Drop => return,
+                Admission::KeepAfterLoss => {
+                    self.send(LiveMsg::Event(CaptureEvent::Discontinuity {
+                        track,
+                        discontinuity: Discontinuity {
+                            at: device_ts,
+                            kind: DiscontinuityKind::DataLost,
+                        },
+                    }));
                 }
-                self.dropping = false;
-                self.send(LiveMsg::Event(CaptureEvent::Discontinuity {
-                    track,
-                    discontinuity: Discontinuity {
-                        at: device_ts,
-                        kind: DiscontinuityKind::DataLost,
-                    },
-                }));
-            } else if queued + n > cap.limit {
-                self.dropping = true;
-                return;
+                Admission::Keep => {}
             }
             cap.gauge.add(n);
         }

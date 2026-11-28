@@ -15,10 +15,13 @@
 //!   ([`TrackBuffer`]), optionally following a raw recording's packet log
 //!   ([`RawTimeline`]), with injected gaps and discontinuities. Opening files is left
 //!   to the CLI, runtime or tests.
+//! - [`PacketStamper`] / [`follow_previous`] / [`QueueCap`]: the live stamping rule and the
+//!   live queue's drop rule, the one copy every capture adapter uses.
 
 mod raw;
 mod replay;
 mod source;
+mod stamp;
 mod time;
 
 #[cfg(test)]
@@ -34,4 +37,5 @@ pub use source::{
     AudioSource, CaptureEvent, CaptureSession, CaptureSink, Discontinuity, DiscontinuityKind,
     EndOfStream, EndReason, EndpointWarning, MONO, SourceStatus, TrackId, TrackInfo, mix_to_mono,
 };
+pub use stamp::{Admission, PacketStamper, Placed, QueueCap, follow_previous};
 pub use time::DeviceTime;
