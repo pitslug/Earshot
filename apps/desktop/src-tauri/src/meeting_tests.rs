@@ -3013,82 +3013,6 @@ fn meeting_after_watch_counts_time_awake_not_time_asleep() {
 }
 
 #[test]
-fn meeting_after_watch_rule_is_no_sign_of_life_for_the_phase_bound() {
-    // T9.22b, clock-free: the bound of the phase the work is in, counted from its last step or
-    // token poll; the summary is watched elsewhere.
-    let s = Duration::from_secs;
-    let bounds = AfterBounds::default();
-    assert_eq!((bounds.load, bounds.step), (s(600), s(120)));
-    let mut w = AfterWatch::new(bounds);
-    assert!(!w.stalled(AfterPhase::Loading, 0, 0, s(0), None));
-    assert!(!w.stalled(AfterPhase::Loading, 0, 0, s(599), None));
-    assert!(
-        w.stalled(AfterPhase::Loading, 0, 0, s(600), None),
-        "a load that never returns"
-    );
-    // A step starts the step bound afresh, whatever time it came at.
-    assert!(!w.stalled(AfterPhase::Steps, 1, 0, s(700), None));
-    assert!(!w.stalled(AfterPhase::Steps, 1, 0, s(819), None));
-    assert!(
-        w.stalled(AfterPhase::Steps, 1, 0, s(820), None),
-        "a step that never returns"
-    );
-    // Any sign of life starts it again: a poll of the token, a step.
-    let mut w = AfterWatch::new(bounds);
-    for (k, (steps, polls)) in [(1, 0), (1, 1), (2, 1)].into_iter().enumerate() {
-        let at = s(1000 * k as u64);
-        assert!(!w.stalled(AfterPhase::Steps, steps, polls, at, None));
-        assert!(!w.stalled(AfterPhase::Steps, steps, polls, at + s(119), None));
-    }
-    // A decode that polls slowly but steadily is never cut, however long it takes.
-    let mut slow = AfterWatch::new(bounds);
-    for minute in 0..600u64 {
-        assert!(!slow.stalled(AfterPhase::Steps, 1, minute, s(60 * minute), None));
-    }
-    // Nor is a summary, whatever it does: its own watch decides.
-    let mut summary = AfterWatch::new(bounds);
-    assert!(!summary.stalled(AfterPhase::Summary, 3, 0, s(0), None));
-    assert!(!summary.stalled(AfterPhase::Summary, 3, 0, s(86_400), None));
-}
-
-#[test]
-fn meeting_after_watch_gives_cancelled_work_a_short_grace() {
-    // Clock-free: the grace applies only to a step that polled its token after the cancel (so it
-    // has seen it), counted from its last sign of life. A load, and a step that has not polled
-    // since the cancel, keep their phase's bound.
-    let s = Duration::from_secs;
-    let bounds = AfterBounds::default();
-    assert_eq!(bounds.cancelled, s(30));
-    // A cancelled load that polls nothing: only the load bound.
-    let mut w = AfterWatch::new(bounds);
-    assert!(!w.stalled(AfterPhase::Loading, 0, 0, s(0), Some(0)));
-    assert!(!w.stalled(AfterPhase::Loading, 0, 0, s(599), Some(0)));
-    assert!(w.stalled(AfterPhase::Loading, 0, 0, s(600), Some(0)));
-    // Nor does a poll shorten a load's bound.
-    let mut w = AfterWatch::new(bounds);
-    assert!(!w.stalled(AfterPhase::Loading, 0, 0, s(0), Some(0)));
-    assert!(!w.stalled(AfterPhase::Loading, 0, 1, s(10), Some(0)));
-    assert!(!w.stalled(AfterPhase::Loading, 0, 1, s(609), Some(0)));
-    assert!(w.stalled(AfterPhase::Loading, 0, 1, s(610), Some(0)));
-    // A cancelled step inside one long engine call (no poll since the cancel): the step bound.
-    let mut w = AfterWatch::new(bounds);
-    assert!(!w.stalled(AfterPhase::Steps, 1, 3, s(0), None));
-    assert!(!w.stalled(AfterPhase::Steps, 1, 3, s(50), Some(3)));
-    assert!(!w.stalled(AfterPhase::Steps, 1, 3, s(119), Some(3)));
-    assert!(w.stalled(AfterPhase::Steps, 1, 3, s(120), Some(3)));
-    // A step that polled after the cancel and then went silent: the grace, from that poll.
-    let mut w = AfterWatch::new(bounds);
-    assert!(!w.stalled(AfterPhase::Steps, 1, 3, s(0), Some(3)));
-    assert!(!w.stalled(AfterPhase::Steps, 1, 4, s(20), Some(3)));
-    assert!(!w.stalled(AfterPhase::Steps, 1, 4, s(49), Some(3)));
-    assert!(w.stalled(AfterPhase::Steps, 1, 4, s(50), Some(3)));
-    // The summary keeps its own watch, cancelled or not.
-    let mut summary = AfterWatch::new(bounds);
-    assert!(!summary.stalled(AfterPhase::Summary, 3, 0, s(0), Some(0)));
-    assert!(!summary.stalled(AfterPhase::Summary, 3, 0, s(86_400), Some(0)));
-}
-
-#[test]
 fn meeting_cancel_on_after_work_that_stopped_answering_leaves_it_after_the_grace() {
     // A Cancel on a step that polls once after it and then hangs does not wait for the step bound
     // (an hour here).
@@ -3158,35 +3082,6 @@ fn meeting_cancel_during_a_slow_load_waits_for_it_and_ends_cancelled() {
     let events = events_until(&rx, |e| is_summary_of(&meeting, e));
     d.join();
     assert_eq!(result_of(&events, &meeting), SummaryEvent::PostCancelled);
-}
-
-#[test]
-fn meeting_after_phase_follows_the_host_steps() {
-    let post = Ok(HostPost::Skipped);
-    assert_eq!(
-        AfterPhase::of(&HostStep::PostLoaded { missing: &[] }),
-        AfterPhase::Loading
-    );
-    let starting = HostStep::PostStarting {
-        fallbacks: &[],
-        work: &[],
-        asr_backend: BackendKind::Fake,
-    };
-    assert_eq!(AfterPhase::of(&starting), AfterPhase::Steps);
-    assert_eq!(
-        AfterPhase::of(&HostStep::Post(PostStage::EchoChecked {
-            elapsed: Duration::ZERO
-        })),
-        AfterPhase::Steps
-    );
-    assert_eq!(
-        AfterPhase::of(&HostStep::PostFinished(&post)),
-        AfterPhase::Summary
-    );
-    assert_eq!(
-        AfterPhase::of(&HostStep::SummaryStarting),
-        AfterPhase::Summary
-    );
 }
 
 #[test]

@@ -48,8 +48,10 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use earshot_core::asr::CancelToken;
 use earshot_core::capture::TrackId;
+use earshot_runtime::after_watch::{
+    self, AfterBounds, LeftUnprocessed, MeetingCancel, run_after_watched,
+};
 use earshot_runtime::backends::ModelDir;
 use earshot_runtime::call_end::{CallEndChange, CallEndConfig, CallEndWatch, CallSignal};
 use earshot_runtime::claude_code::ClaudeCodeProbe;
@@ -99,13 +101,9 @@ impl StartRequest {
 /// Starts the live session (runs on the meeting thread).
 pub type StartFn = Box<dyn FnOnce(&Services) -> Result<LiveSession, RuntimeError>>;
 
-/// The work after the meeting: the host's post-meeting runner, with the token that cancels both its
-/// final pass and its summary and its progress callback. It runs on a thread of its own, watched
-/// by the meeting's thread ([`AfterBounds`]), so it can be left if it stops answering.
-pub type AfterFn = Box<
-    dyn FnOnce(&Services, &LiveOutcome, &CancelToken, &mut dyn FnMut(HostStep<'_>)) -> HostOutcome
-        + Send,
->;
+/// The work after the meeting ([`after_watch::AfterWork`]): it runs on a thread of its own,
+/// watched by the meeting's thread ([`AfterBounds`]), so it can be left if it stops answering.
+pub type AfterFn = after_watch::AfterWork;
 
 /// A meeting ready to start: everything the pre-flight checked.
 pub struct Prepared {
@@ -742,136 +740,12 @@ pub const POST_STALLED_BANNER: &str = "Finishing the transcript stopped answerin
 /// The banner key of [`POST_STALLED_BANNER`].
 pub const POST_STALLED_KEY: &str = "post-stalled";
 
-/// Why the session's outcome leaves the meeting unprocessed before its turn (T9.22): a live
-/// catch-up or a live model load that stopped answering may hang the final pass too. `None`: it
-/// takes its turn.
+/// The desktop's copy for a meeting [`after_watch::left_unprocessed`] leaves before its turn.
 fn left_unprocessed(outcome: &LiveOutcome) -> Option<&'static str> {
-    use earshot_runtime::live::RuntimeWarning;
-    outcome.problems.iter().find_map(|p| match p {
-        RuntimeWarning::LiveCatchUpStalled { .. } => Some(CATCH_UP_STALLED_MESSAGE),
-        RuntimeWarning::LiveLoadStalled => Some(LIVE_LOAD_STALLED_MESSAGE),
-        _ => None,
+    after_watch::left_unprocessed(outcome).map(|left| match left {
+        LeftUnprocessed::CatchUpStalled => CATCH_UP_STALLED_MESSAGE,
+        LeftUnprocessed::LiveLoadStalled => LIVE_LOAD_STALLED_MESSAGE,
     })
-}
-
-/// When the work after a meeting is given up (T9.22b): no sign of life (a [`HostStep`], or a poll
-/// of the meeting's cancel token, which every shipped decode makes between engine calls) for the
-/// bound of the phase it is in, counted in time awake (T14.8, `earshot_proc::AwakeClock`): work
-/// that was going when the computer went to sleep has not stalled for the hours it slept. Then the meeting's turn passes to the next, the meeting is left
-/// unprocessed with a banner, and the thread is left to end on its own, never joined, as a stalled
-/// GPU summary is (T8.4ab). Nothing here cuts work that is merely slow. The summary is not watched
-/// here: a local model's load and run have their own watch (`summary::attempt_local`, the GPU
-/// child), a remote request its timeout, an agent CLI its deadline.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AfterBounds {
-    /// Up to the final pass's first step: the recordings read and its models loaded, which poll
-    /// nothing. 10 minutes, a judgement: as a GPU summary's load (`summary::GPU_LOAD_LIMIT`), it
-    /// may first read gigabytes from a slow disk.
-    pub load: Duration,
-    /// The final pass's steps. 2 minutes, a judgement: the live catch-up's
-    /// (`LiveConfig::catch_up_stall`), since every decode polls its token many times a minute and
-    /// no single engine call may take that long.
-    pub step: Duration,
-    /// Once the meeting is cancelled and a step has polled its token since (so it has seen the
-    /// cancel): work that answers then returns, so silence this long after that poll is a stall,
-    /// without waiting for the step bound. Never in `load`: a model load polls nothing and cannot
-    /// be interrupted, and a step that has not polled since the cancel may be inside one long
-    /// engine call; both keep their phase's bound. 30 seconds, a judgement: the grace a cancelled
-    /// local summary gets (`summary::STALL_CANCEL_GRACE`).
-    pub cancelled: Duration,
-}
-
-impl Default for AfterBounds {
-    fn default() -> Self {
-        Self {
-            load: Duration::from_secs(600),
-            step: Duration::from_secs(120),
-            cancelled: Duration::from_secs(30),
-        }
-    }
-}
-
-/// Where the work after a meeting is, for [`AfterWatch`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AfterPhase {
-    /// Before the final pass's steps: reading the recordings, loading its models.
-    Loading,
-    /// The final pass's steps.
-    Steps,
-    /// The summary (not watched here, [`AfterBounds`]).
-    Summary,
-}
-
-impl AfterPhase {
-    /// The phase a step begins.
-    fn of(step: &HostStep<'_>) -> Self {
-        match step {
-            HostStep::PostLoaded { .. } => Self::Loading,
-            HostStep::PostStarting { .. } | HostStep::Post(_) => Self::Steps,
-            HostStep::PostFinished(_) | HostStep::SummaryStarting | HostStep::SummaryRunChanged => {
-                Self::Summary
-            }
-        }
-    }
-}
-
-/// The rule of [`AfterBounds`], clock-free: fed the steps heard and the token's polls, with the
-/// time since the watch began.
-struct AfterWatch {
-    bounds: AfterBounds,
-    sign: Option<[u64; 2]>,
-    since: Duration,
-}
-
-impl AfterWatch {
-    fn new(bounds: AfterBounds) -> Self {
-        Self {
-            bounds,
-            sign: None,
-            since: Duration::ZERO,
-        }
-    }
-
-    /// Whether the work in `phase` has stalled at `now`, given `steps` heard and `polls` of its
-    /// token, and the token's polls right after the user's Cancel (`None`: not cancelled). Every
-    /// step changes the count, so a new phase always starts its bound afresh.
-    fn stalled(
-        &mut self,
-        phase: AfterPhase,
-        steps: u64,
-        polls: u64,
-        now: Duration,
-        polls_at_cancel: Option<u64>,
-    ) -> bool {
-        let sign = [steps, polls];
-        if self.sign != Some(sign) {
-            self.sign = Some(sign);
-            self.since = now;
-            return false;
-        }
-        let bound = match phase {
-            AfterPhase::Loading => self.bounds.load,
-            AfterPhase::Steps => self.bounds.step,
-            AfterPhase::Summary => return false,
-        };
-        // Counted from the last sign of life, which is that poll or later.
-        let polled_since_cancel = polls_at_cancel.is_some_and(|at| polls > at);
-        let graced = phase == AfterPhase::Steps
-            && polled_since_cancel
-            && now.saturating_sub(self.since) >= self.bounds.cancelled;
-        graced || now.saturating_sub(self.since) >= bound
-    }
-}
-
-/// How often the meeting's thread looks at the work after the meeting.
-const AFTER_WATCH_POLL: Duration = Duration::from_millis(50);
-
-/// What the thread of the work after the meeting tells the meeting's thread.
-enum FromAfter {
-    /// A step, the phase it begins and what the UI hears of it.
-    Step(AfterPhase, Option<MeetingEvent>),
-    /// The work is over.
-    Done(Box<HostOutcome>),
 }
 
 /// `after` holding `pass` until it returns: a thread running it that is left behind still counts as
@@ -881,107 +755,6 @@ fn with_pass(after: AfterFn, pass: crate::activity::WorkPass) -> AfterFn {
         let _pass = pass;
         after(svc, outcome, cancel, progress)
     })
-}
-
-/// What cancels a meeting past its recording: its token, and the token's poll count right after
-/// the user's Cancel, so the watch of the work after the meeting can tell polls made after the
-/// Cancel (the work has seen it) without polling the token itself.
-#[derive(Clone)]
-struct MeetingCancel {
-    token: CancelToken,
-    polls_at_cancel: Arc<OnceLock<u64>>,
-}
-
-impl MeetingCancel {
-    fn new() -> Self {
-        Self {
-            token: CancelToken::new(),
-            polls_at_cancel: Arc::new(OnceLock::new()),
-        }
-    }
-
-    /// The user's Cancel. The count is read after the cancel, so a poll it misses came after the
-    /// cancel too: the watch then keeps the phase's own bound, never a shorter one.
-    fn cancel(&self) {
-        self.token.cancel();
-        let _ = self.polls_at_cancel.set(self.token.polls());
-    }
-}
-
-/// Runs `after` on a thread of its own and watches it ([`AfterBounds`]); forwards what the UI
-/// hears of each step through `send`. `None`: it stopped answering and was left, its token
-/// cancelled, so it stops if its call ever returns (its result then goes nowhere). The meeting's
-/// thread never polls the token here: its polls are the work's sign of life, and the user's
-/// Cancel is read from `cancel.polls_at_cancel`. The caller
-/// hands `after` a pass of its own ([`with_pass`]), so a thread left behind keeps the model check
-/// and the benchmark out until it ends.
-fn run_after_watched(
-    after: AfterFn,
-    svc: &Services,
-    outcome: &LiveOutcome,
-    meeting_cancel: &MeetingCancel,
-    ticket: &Arc<QueueTicket>,
-    (bounds, awake): (AfterBounds, &earshot_proc::AwakeClock),
-    send: &dyn Fn(MeetingEvent),
-) -> Option<HostOutcome> {
-    let cancel = &meeting_cancel.token;
-    let (tx, rx) = mpsc::channel();
-    let work = {
-        let (svc, outcome, cancel) = (svc.clone(), outcome.clone(), cancel.clone());
-        let ticket = Arc::clone(ticket);
-        let mut progress = PostProgressMapper::of(outcome.meeting.to_string());
-        move || {
-            let host = after(&svc, &outcome, &cancel, &mut |step| {
-                if matches!(step, HostStep::PostFinished(_)) {
-                    ticket.final_pass_done();
-                }
-                let _ = tx.send(FromAfter::Step(AfterPhase::of(&step), progress.step(&step)));
-            });
-            let _ = tx.send(FromAfter::Done(Box::new(host)));
-        }
-    };
-    let worker = match std::thread::Builder::new()
-        .name("earshot-after-meeting".into())
-        .spawn(work)
-    {
-        Ok(w) => w,
-        Err(e) => return Some(HostOutcome::not_started(RuntimeError::Spawn(e))),
-    };
-    let mut watch = AfterWatch::new(bounds);
-    let started = awake.now();
-    let (mut phase, mut steps) = (AfterPhase::Loading, 0u64);
-    loop {
-        match rx.recv_timeout(AFTER_WATCH_POLL) {
-            Ok(FromAfter::Step(p, event)) => {
-                phase = p;
-                steps += 1;
-                if let Some(e) = event {
-                    send(e);
-                }
-            }
-            Ok(FromAfter::Done(host)) => {
-                let _ = worker.join();
-                return Some(*host);
-            }
-            Err(RecvTimeoutError::Timeout) => {}
-            // It ended without a result: a panic, which goes on as it did on this thread.
-            Err(RecvTimeoutError::Disconnected) => {
-                return match worker.join() {
-                    Err(panic) => std::panic::resume_unwind(panic),
-                    Ok(()) => Some(HostOutcome::not_started(RuntimeError::Internal(
-                        "the work after the meeting sent no result",
-                    ))),
-                };
-            }
-        }
-        let at_cancel = meeting_cancel.polls_at_cancel.get().copied();
-        let now = awake.since(started);
-        if watch.stalled(phase, steps, cancel.polls(), now, at_cancel) {
-            cancel.cancel();
-            drop(worker);
-            return None;
-        }
-    }
 }
 
 /// Ends the meeting's place in the queue on every way off its thread, a panic's unwind included,
@@ -1269,7 +1042,7 @@ fn run(
     let _ = started.send(Ok(id.to_string()));
 
     let meeting_cancel = MeetingCancel::new();
-    let cancel = meeting_cancel.token.clone();
+    let cancel = meeting_cancel.token().clone();
     let finishing = Finishing {
         inner,
         meeting: id.to_string(),
@@ -1408,12 +1181,19 @@ fn run(
         // Out of its turn, so it runs nothing; a newer meeting's turn comes when the ticket ends.
         HostOutcome::cancelled(svc, id)
     } else {
+        let mut progress = PostProgressMapper::of(outcome.meeting.to_string());
+        let stepped = Arc::clone(&ticket);
         let watched = run_after_watched(
             with_pass(prepared.after, flags.pass.after_meeting_beside()),
             svc,
             &outcome,
             &meeting_cancel,
-            &ticket,
+            move |step| {
+                if matches!(step, HostStep::PostFinished(_)) {
+                    stepped.final_pass_done();
+                }
+                progress.step(step)
+            },
             (inner.after_bounds, &inner.awake),
             &send,
         );
