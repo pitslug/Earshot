@@ -48,9 +48,14 @@
 //!   back it keeps its aside name. A crash leaves the old note under its aside name, which is
 //!   not a temp name, so the temp sweep never removes it; instead the export's
 //!   `recover_note` (under the meeting's lease, on the note's own path, before it looks at
-//!   it) puts it back: with no note there the newest aside copy is renamed back, and beside
-//!   a note every aside copy is a leftover of a crash after the second rename and is
-//!   deleted. Every other operation, `stat` and `read` included, changes nothing.
+//!   it) puts it back: with no note there the newest of this meeting's aside copies is
+//!   renamed back, and beside this meeting's note its aside copies are leftovers and are
+//!   deleted. Only copies holding this meeting's note are touched, and nothing beside another
+//!   meeting's note. Every other operation, `stat` and `read` included, changes nothing.
+//!
+//!   Recovery happens only when this device exports that meeting again, at its recorded path
+//!   (or at the render's path with no record). A note whose record was lost and that sits at
+//!   `<stem> (n).md` is never recovered: the accepted limit of a lost record.
 //! - **Folder clock** (`probe`, `list`): the provider's own `COLUMN_LAST_MODIFIED` of a file
 //!   created now, against the same column of the listed temps. A provider that gives no time
 //!   (null, or 0) has no clock: `probe` fails, so `validate_vault` refuses the vault.

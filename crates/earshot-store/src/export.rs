@@ -708,7 +708,10 @@ fn stamp_of(fs: &dyn VaultFs, path: &Path) -> std::io::Result<(u64, SystemTime)>
 /// [`StoreError::Vault`] for an unusable vault; [`StoreError::Repo`] if the meeting does not
 /// exist or is deleted (also when it is deleted while the export runs: no record is written);
 /// [`StoreError::ConcurrentEdit`] (retryable) when the note changed while it was being
-/// replaced. In every error case the user's note is left as it was. I/O and SQLite errors.
+/// replaced. In every error case the user's note is left as it was, with one exception: on a
+/// backend whose replace takes several steps (Android's documents), a failed replace that
+/// also cannot put the old note back leaves it under another name until this meeting's next
+/// export restores or removes it ([`VaultFs::recover_note`]). I/O and SQLite errors.
 #[allow(clippy::too_many_arguments)]
 pub fn export_note<D: ExportDb + ?Sized, C: Clock + ?Sized, R: Rng + ?Sized>(
     store: &mut D,
@@ -896,7 +899,10 @@ fn export_leased<D: ExportDb + ?Sized, C: Clock + ?Sized, R: Rng + ?Sized>(
     // back first, under this meeting's lease, on the one path about to be treated as this
     // meeting's note: the recorded path, else the render's (`VaultFs::recover_note`).
     let candidate = record.as_ref().map_or(&rendered.path, |r| &r.path);
-    fs.recover_note(&join(vault, candidate))?;
+    // Only copies holding this meeting's note: the lease covers nothing else.
+    fs.recover_note(&join(vault, candidate), &|p| {
+        note_id(fs, p) == Some(meeting)
+    })?;
     let ours = |rel: &VaultPath| note_id(fs, &join(vault, rel)) == Some(meeting);
     let found = match &record {
         Some(r) if !exists(fs, &join(vault, &r.path)) || ours(&r.path) => Some(r.path.clone()),
@@ -2957,8 +2963,8 @@ mod tests {
         fn sync_dir(&self, dir: &Path) -> std::io::Result<()> {
             self.0.sync_dir(dir)
         }
-        fn recover_note(&self, path: &Path) -> std::io::Result<()> {
-            self.0.recover_note(path)
+        fn recover_note(&self, path: &Path, ours: &dyn Fn(&Path) -> bool) -> std::io::Result<()> {
+            self.0.recover_note(path, ours)
         }
     }
 

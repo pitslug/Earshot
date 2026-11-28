@@ -18,6 +18,33 @@ use crate::{ASIDE_SUFFIX, SafVaultFs};
 const DEVICE: DeviceId = DeviceId::from_bytes([0xde; 16]);
 const VAULT: &str = "saf-vault";
 
+fn render_for(meeting: &Meeting, tldr: &str) -> RenderedExport {
+    let summary = SummaryV1 {
+        title: "Weekly".into(),
+        tldr: tldr.into(),
+        enhanced_notes: vec![],
+        decisions: vec![],
+        action_items: vec![],
+        open_questions: vec![],
+        topics: vec![],
+    };
+    render(
+        &ExportInput {
+            transcript: None,
+            meeting,
+            attendees: &["Ada".to_owned()],
+            speakers: &[],
+            segments: &[],
+            notes: &[],
+            summary: Some(&summary),
+            unknown_speaker_lines: &[],
+            user: None,
+        },
+        &ExportOptions::default(),
+    )
+    .unwrap()
+}
+
 struct World {
     fs: SafVaultFs<FakeDocs>,
     store: Store,
@@ -59,30 +86,28 @@ impl World {
     }
 
     fn render(&self, tldr: &str) -> RenderedExport {
-        let summary = SummaryV1 {
-            title: "Weekly".into(),
-            tldr: tldr.into(),
-            enhanced_notes: vec![],
-            decisions: vec![],
-            action_items: vec![],
-            open_questions: vec![],
-            topics: vec![],
-        };
-        render(
-            &ExportInput {
-                transcript: None,
-                meeting: &self.meeting,
-                attendees: &["Ada".to_owned()],
-                speakers: &[],
-                segments: &[],
-                notes: &[],
-                summary: Some(&summary),
-                unknown_speaker_lines: &[],
-                user: None,
+        render_for(&self.meeting, tldr)
+    }
+
+    /// The note of another meeting with this one's title and start (so the same render path).
+    fn other_meeting_note(&self, tldr: &str) -> RenderedExport {
+        let clock = ManualClock::new(1_792_209_900_000);
+        let mut rng = ChaCha8Rng::seed_from_u64(99);
+        let mut hlc = Hlc::new(DEVICE);
+        let mut other = Meeting::new(
+            "Weekly sync",
+            1_792_209_900_000,
+            600,
+            Template::General,
+            &mut Stamp {
+                clock: &clock,
+                hlc: &mut hlc,
+                rng: &mut rng,
             },
-            &ExportOptions::default(),
-        )
-        .unwrap()
+        );
+        other.duration_ms = Some(600_000);
+        assert_ne!(other.id, self.meeting.id);
+        render_for(&other, tldr)
     }
 
     fn export(&mut self, r: &RenderedExport) -> Result<ExportReport, StoreError> {
@@ -224,22 +249,28 @@ fn saf_export_recovers_a_replace_stopped_between_its_renames() {
 #[test]
 fn saf_export_deletes_aside_copies_left_beside_the_note_whatever_their_age() {
     // A crash after the second rename: the new note is in place and the old copy is a
-    // leftover. A rename keeps a document's time, so no age tells it apart; one that only
-    // looks like an aside of this note (another note's) is left alone.
+    // leftover. A rename keeps a document's time, so no age tells it apart. Left alone: a
+    // name that only looks like an aside of this note (another note's), and an aside copy
+    // that does not hold this meeting's note.
     let mut w = World::new();
     let r1 = w.render("First.");
     w.export(&r1).unwrap();
     let (dir, file) = w.folder_and_file(&r1);
+    let mine = r1.to_file();
     let old = format!(".{file}.1-0{ASIDE_SUFFIX}");
     let new = format!(".{file}.1-1{ASIDE_SUFFIX}");
-    let other = format!(".{file}.B.md.1-0{ASIDE_SUFFIX}");
+    let other_note = format!(".{file}.B.md.1-0{ASIDE_SUFFIX}");
+    let not_mine = format!(".{file}.1-2{ASIDE_SUFFIX}");
     let now = w.docs().now_ms();
-    w.docs().put_file(&dir, &old, b"old", now - 10 * 60 * 1000);
-    w.docs().put_file(&dir, &new, b"just now", now);
-    w.docs().put_file(&dir, &other, b"another note's", now);
+    w.docs()
+        .put_file(&dir, &old, mine.as_bytes(), now - 10 * 60 * 1000);
+    w.docs().put_file(&dir, &new, mine.as_bytes(), now);
+    w.docs().put_file(&dir, &other_note, mine.as_bytes(), now);
+    w.docs()
+        .put_file(&dir, &not_mine, b"another meeting's", now);
     let r2 = w.render("Second.");
     w.export(&r2).unwrap();
-    assert_eq!(w.docs().names(&dir), [other, file]);
+    assert_eq!(w.docs().names(&dir), [not_mine, other_note, file]);
 }
 
 #[test]
@@ -269,4 +300,51 @@ fn saf_export_recovers_a_synced_note_with_no_record_stopped_between_its_renames(
         w.docs().content(&dir, &file).unwrap(),
         r2.to_file().into_bytes()
     );
+}
+
+#[test]
+fn saf_export_without_a_record_leaves_another_meetings_aside_alone() {
+    // Another meeting's note sits at the render's path, its replace stopped between the
+    // renames by that meeting's export: not this lease's to recover.
+    let mut w = World::new();
+    let r = w.render("First.");
+    let theirs = w.other_meeting_note("Theirs, new.");
+    assert_eq!(theirs.path, r.path);
+    let (dir, file) = w.folder_and_file(&r);
+    let aside = format!(".{file}.4-2{ASIDE_SUFFIX}");
+    w.docs()
+        .put_file(&dir, &file, theirs.to_file().as_bytes(), 1);
+    let old = w.other_meeting_note("Theirs, old.").to_file();
+    w.docs().put_file(&dir, &aside, old.as_bytes(), 1);
+    let report = w.export(&r).unwrap();
+    assert_eq!(report.action, ExportAction::Created);
+    assert_ne!(report.path, r.path);
+    assert_eq!(
+        w.docs().content(&dir, &file).unwrap(),
+        theirs.to_file().into_bytes()
+    );
+    assert_eq!(w.docs().content(&dir, &aside).unwrap(), old.into_bytes());
+}
+
+#[test]
+fn saf_export_whose_recorded_name_another_meeting_took_leaves_its_aside_alone() {
+    let mut w = World::new();
+    let r1 = w.render("First.");
+    w.export(&r1).unwrap();
+    let (dir, file) = w.folder_and_file(&r1);
+    // The person moved this meeting's note; another meeting's note took the name, with an
+    // aside copy of its own.
+    w.docs().rename_raw(&dir, &file, "moved.md");
+    let theirs = w.other_meeting_note("Theirs, new.").to_file();
+    let old = w.other_meeting_note("Theirs, old.").to_file();
+    let aside = format!(".{file}.4-2{ASIDE_SUFFIX}");
+    w.docs().put_file(&dir, &file, theirs.as_bytes(), 1);
+    w.docs().put_file(&dir, &aside, old.as_bytes(), 1);
+    let r2 = w.render("Second.");
+    let report = w.export(&r2).unwrap();
+    assert_eq!(report.action, ExportAction::Created);
+    assert_ne!(report.path, r1.path);
+    assert_eq!(w.docs().content(&dir, &file).unwrap(), theirs.into_bytes());
+    assert_eq!(w.docs().content(&dir, &aside).unwrap(), old.into_bytes());
+    assert!(w.docs().content(&dir, "moved.md").is_some());
 }

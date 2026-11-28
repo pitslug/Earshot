@@ -89,7 +89,11 @@ pub struct VaultEntry {
 ///   (a backend whose `replace` is not one step, such as Android's documents):
 ///   [`VaultFs::recover_note`], called once per export under the meeting's lease, on the one
 ///   path the export is about to treat as this meeting's note (the recorded path, or the
-///   render's path when there is no record), before anything stats or reads it. Every other
+///   render's path when there is no record), before anything stats or reads it. The lease
+///   covers only this meeting, so the backend restores or deletes only copies that hold this
+///   meeting's note (the export's `ours` test, which reads their head through
+///   [`VaultFs::read_head`]: besides the target, these copies are the only files an export
+///   reads), and touches nothing beside a note that is not this meeting's. Every other
 ///   operation, `stat` and `read` included, changes nothing. A backend whose `replace` is
 ///   atomic has nothing to recover.
 ///
@@ -172,15 +176,17 @@ pub trait VaultFs {
     /// I/O errors.
     fn sync_dir(&self, dir: &Path) -> io::Result<()>;
 
-    /// Puts back the note at `path` if a [`VaultFs::replace`] of it was stopped by a crash
-    /// part way (only a backend whose replace takes more than one step can leave one), and
-    /// removes what such a replace left beside a live note. The export calls it under the
-    /// meeting's lease, before it looks at `path`; nothing else does. A missing folder is
-    /// nothing to recover.
+    /// Puts back the note at `path` if a [`VaultFs::replace`] of it was stopped part way
+    /// (only a backend whose replace takes more than one step can leave one), and removes what
+    /// such a replace left beside a live note. `ours(p)` says whether the file at `p` holds
+    /// this meeting's note: only copies it accepts are restored or deleted, and nothing is
+    /// touched beside a note at `path` that it refuses (another meeting's export owns that
+    /// note and may be replacing it). The export calls it under the meeting's lease, before it
+    /// looks at `path`; nothing else does. A missing folder is nothing to recover.
     ///
     /// # Errors
     /// The folder cannot be read.
-    fn recover_note(&self, path: &Path) -> io::Result<()>;
+    fn recover_note(&self, path: &Path, ours: &dyn Fn(&Path) -> bool) -> io::Result<()>;
 }
 
 /// [`VaultFs`] over the local file system: `std::fs`, with
@@ -268,7 +274,7 @@ impl VaultFs for StdVaultFs {
         crate::fsutil::sync_dir(dir)
     }
 
-    fn recover_note(&self, _path: &Path) -> io::Result<()> {
+    fn recover_note(&self, _path: &Path, _ours: &dyn Fn(&Path) -> bool) -> io::Result<()> {
         // `replace` is one rename: no crash leaves a note half replaced.
         Ok(())
     }
@@ -553,7 +559,7 @@ pub(crate) mod memory {
             }
         }
 
-        fn recover_note(&self, path: &Path) -> io::Result<()> {
+        fn recover_note(&self, path: &Path, _ours: &dyn Fn(&Path) -> bool) -> io::Result<()> {
             // Its `replace` is one step: nothing to recover.
             self.look("recover_note", path);
             Ok(())

@@ -698,7 +698,7 @@ fn saf_recover_note_puts_the_newest_aside_back_and_deletes_the_rest() {
         .put_file(&dir, &older, b"older", 1_792_000_000_000);
     fs.documents()
         .put_file(&dir, &newer, b"newer", 1_792_000_001_000);
-    fs.recover_note(&at("Meetings/A.md")).unwrap();
+    fs.recover_note(&at("Meetings/A.md"), &|_| true).unwrap();
     assert_eq!(names(&fs, &dir), ["A.md"]);
     assert_eq!(fs.documents().content(&dir, "A.md").unwrap(), b"newer");
 }
@@ -713,7 +713,7 @@ fn saf_recover_note_whose_aside_lands_elsewhere_keeps_every_copy() {
     fs.documents()
         .put_file(&dir, &newer, b"newer", 1_792_000_001_000);
     fs.documents().land_elsewhere(1);
-    fs.recover_note(&at("Meetings/A.md")).unwrap();
+    fs.recover_note(&at("Meetings/A.md"), &|_| true).unwrap();
     assert_eq!(fs.documents().calls("delete"), 0);
     assert_eq!(names(&fs, &dir).len(), 2);
 }
@@ -725,7 +725,7 @@ fn saf_recover_note_beside_a_note_deletes_every_aside_and_creates_nothing() {
     fs.documents()
         .put_file(&dir, &format!(".A.md.1-0{ASIDE_SUFFIX}"), b"old", 1);
     fs.documents().fail_delete.set(true);
-    fs.recover_note(&at("Meetings/A.md")).unwrap();
+    fs.recover_note(&at("Meetings/A.md"), &|_| true).unwrap();
     assert_eq!(
         names(&fs, &dir).len(),
         2,
@@ -733,7 +733,7 @@ fn saf_recover_note_beside_a_note_deletes_every_aside_and_creates_nothing() {
     );
     assert_eq!(fs.documents().calls("create"), 0, "no probe, no clock");
     fs.documents().fail_delete.set(false);
-    fs.recover_note(&at("Meetings/A.md")).unwrap();
+    fs.recover_note(&at("Meetings/A.md"), &|_| true).unwrap();
     assert_eq!(names(&fs, &dir), ["A.md"]);
     assert_eq!(fs.documents().calls("create"), 0);
     assert_eq!(fs.documents().content(&dir, "A.md").unwrap(), b"new");
@@ -751,7 +751,7 @@ fn saf_recover_note_takes_only_its_own_aside_copies() {
     for o in &others {
         fs.documents().put_file(&dir, o, b"not A's", 1);
     }
-    fs.recover_note(&at("Meetings/A.md")).unwrap();
+    fs.recover_note(&at("Meetings/A.md"), &|_| true).unwrap();
     let mut want: Vec<String> = others.to_vec();
     want.sort();
     assert_eq!(names(&fs, &dir), want);
@@ -763,6 +763,89 @@ fn saf_recover_note_takes_only_its_own_aside_copies() {
 #[test]
 fn saf_recover_note_in_a_missing_folder_is_nothing_to_recover() {
     let (fs, _) = vault();
-    fs.recover_note(&at("Missing/A.md")).unwrap();
-    fs.recover_note(&at(&format!("Meetings/{TEMP}"))).unwrap();
+    fs.recover_note(&at("Missing/A.md"), &|_| true).unwrap();
+}
+
+#[test]
+fn saf_recover_note_on_a_temp_or_aside_path_moves_nothing() {
+    // Names shaped like asides of a temp or of an aside: the guard alone keeps them still.
+    let (fs, dir) = vault();
+    let aside = format!(".A.md.1-0{ASIDE_SUFFIX}");
+    let of_temp = format!(".{TEMP}.2-0{ASIDE_SUFFIX}");
+    let of_aside = format!(".{aside}.3-0{ASIDE_SUFFIX}");
+    fs.documents()
+        .put_file(&dir, &of_temp, b"x", 1_792_000_000_000);
+    fs.documents()
+        .put_file(&dir, &of_aside, b"y", 1_792_000_000_000);
+    fs.recover_note(&at(&format!("Meetings/{TEMP}")), &|_| true)
+        .unwrap();
+    fs.recover_note(&at(&format!("Meetings/{aside}")), &|_| true)
+        .unwrap();
+    for op in ["rename", "delete"] {
+        assert_eq!(fs.documents().calls(op), 0, "{op}");
+    }
+}
+
+/// The export's test: the file at `p` starts with "mine".
+fn mine(fs: &SafVaultFs<FakeDocs>) -> impl Fn(&Path) -> bool + '_ {
+    move |p| fs.read_head(p, 4).is_ok_and(|b| b == b"mine")
+}
+
+#[test]
+fn saf_recover_note_beside_another_meetings_note_touches_nothing() {
+    let (fs, dir) = vault();
+    fs.documents().put_file(&dir, "A.md", b"theirs, new", 1);
+    fs.documents()
+        .put_file(&dir, &format!(".A.md.1-0{ASIDE_SUFFIX}"), b"theirs, old", 1);
+    fs.documents()
+        .put_file(&dir, &format!(".A.md.1-1{ASIDE_SUFFIX}"), b"mine, old", 1);
+    fs.recover_note(&at("Meetings/A.md"), &mine(&fs)).unwrap();
+    assert_eq!(names(&fs, &dir).len(), 3);
+    for op in ["rename", "delete"] {
+        assert_eq!(fs.documents().calls(op), 0, "{op}");
+    }
+}
+
+#[test]
+fn saf_recover_note_takes_only_this_meetings_aside_copies() {
+    let (fs, dir) = vault();
+    let theirs = format!(".A.md.1-0{ASIDE_SUFFIX}");
+    let ours = format!(".A.md.1-1{ASIDE_SUFFIX}");
+    fs.documents()
+        .put_file(&dir, &theirs, b"theirs", 1_792_000_009_000);
+    fs.documents()
+        .put_file(&dir, &ours, b"mine, old", 1_792_000_001_000);
+    // No note: this meeting's copy comes back although another meeting's is newer.
+    fs.recover_note(&at("Meetings/A.md"), &mine(&fs)).unwrap();
+    assert_eq!(fs.documents().content(&dir, "A.md").unwrap(), b"mine, old");
+    assert_eq!(fs.documents().content(&dir, &theirs).unwrap(), b"theirs");
+    // Beside this meeting's note: another meeting's copy is still not deleted.
+    fs.recover_note(&at("Meetings/A.md"), &mine(&fs)).unwrap();
+    assert_eq!(names(&fs, &dir), [theirs, "A.md".to_owned()]);
+}
+
+#[test]
+fn saf_recover_note_with_times_missing_or_tied_restores_one_and_keeps_the_rest() {
+    for (a, b) in [
+        (None, None),
+        (Some(5), Some(5)),
+        (Some(0), None),
+        (Some(7), None),
+    ] {
+        let (fs, dir) = vault();
+        let first = format!(".A.md.1-0{ASIDE_SUFFIX}");
+        let second = format!(".A.md.1-1{ASIDE_SUFFIX}");
+        let at_ms =
+            |t: Option<i64>| t.map_or(0, |t| if t == 0 { 0 } else { 1_792_000_000_000 + t });
+        fs.documents().put_file(&dir, &first, b"first", at_ms(a));
+        fs.documents().put_file(&dir, &second, b"second", at_ms(b));
+        fs.recover_note(&at("Meetings/A.md"), &|_| true).unwrap();
+        let all = names(&fs, &dir);
+        assert!(all.contains(&"A.md".to_owned()), "{a:?} {b:?}: {all:?}");
+        let kept = if a == Some(7) { 1 } else { 2 };
+        assert_eq!(all.len(), kept, "{a:?} {b:?}: {all:?}");
+        if a == Some(7) {
+            assert_eq!(fs.documents().content(&dir, "A.md").unwrap(), b"first");
+        }
+    }
 }

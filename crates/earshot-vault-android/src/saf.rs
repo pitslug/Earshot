@@ -484,46 +484,80 @@ impl<D: Documents> VaultFs for SafVaultFs<D> {
         self.p_delete(&self.file(path)?.id)
     }
 
-    /// A replace stopped by a crash left the old note at its aside name
-    /// (`.<note>.<pid>-<n>.earshot-old`). Called by the export under the meeting's lease on
-    /// the note's own path, so no replace of that note is in flight:
+    /// The old note of a replace that did not finish sits at its aside name
+    /// (`.<note>.<pid>-<n>.earshot-old`): after a crash between or after the two renames,
+    /// and also, with no crash, after a second rename that failed and a restore that failed
+    /// too (`replace` then answers with an error and the old note stays aside). Called by the
+    /// export under this meeting's lease on the note's own path. The lease covers this
+    /// meeting only, so only aside copies `ours` accepts (they hold this meeting's note) are
+    /// touched:
     ///
-    /// - no note at the name: the newest aside copy is renamed back (if it lands exactly, any
-    ///   other aside copy is deleted as below);
-    /// - a note at the name: every aside copy is a leftover of a crash after the second
-    ///   rename (the new note is in place) and is deleted. If something else took the name
-    ///   after a crash between the renames, the old note is lost with its aside copy; the
-    ///   export then writes this meeting's note afresh at a free name.
+    /// - a note at the name that is not this meeting's (another meeting's note, or a name two
+    ///   documents share): nothing is touched, as that meeting's export may be replacing it;
+    /// - this meeting's note at the name: each of its aside copies is a leftover of a replace
+    ///   whose new note is in place, and is deleted;
+    /// - no note at the name: the newest of its aside copies is renamed back. The others are
+    ///   deleted only when that copy has a time and it is strictly later than each other's;
+    ///   with a time missing or tied, every copy is kept (a later export finds the note in
+    ///   place and deletes them then). If the rename lands elsewhere, every copy is kept.
     ///
-    /// Nothing is created (no probe, no clock); a delete that fails leaves the copy for the
-    /// next export.
-    fn recover_note(&self, path: &Path) -> io::Result<()> {
+    /// If something else took the name after a crash between the renames, the old copy stays
+    /// aside, untouched; the export writes this meeting's note afresh at a free name. Nothing
+    /// is created (no probe, no clock); a delete that fails leaves the copy for the next
+    /// export.
+    fn recover_note(&self, path: &Path, ours: &dyn Fn(&Path) -> bool) -> io::Result<()> {
         let (dir, name) = match self.parent_and_name(path) {
             Ok(found) => found,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e),
         };
+        // A temp or an aside copy is never a note to recover.
         if name.ends_with(ASIDE_SUFFIX) || name.ends_with(TEMP_SUFFIX) {
             return Ok(());
         }
         let kids = self.p_children(&dir.id)?;
-        let mut asides: Vec<&Doc> = kids.iter().filter(|d| is_aside_of(&d.name, name)).collect();
-        if asides.is_empty() {
+        let note_here = match lookup(&kids, name) {
+            Found::None => false,
+            Found::One(_) if ours(path) => true,
+            // Another meeting's note, or a shared name: not this lease's to touch.
+            Found::One(_) | Found::Many => return Ok(()),
+        };
+        let asides: Vec<&Doc> = kids
+            .iter()
+            .filter(|d| is_aside_of(&d.name, name) && ours(&path.with_file_name(&d.name)))
+            .collect();
+        if note_here {
+            for a in asides {
+                let _ = self.p_delete(&a.id);
+            }
             return Ok(());
         }
-        if matches!(lookup(&kids, name), Found::None) {
-            asides.sort_by_key(|d| d.modified_ms.unwrap_or(i64::MIN));
-            let Some(newest) = asides.pop() else {
-                return Ok(());
-            };
-            match self.p_rename(&newest.id, name) {
-                Ok(d) if d.name == name => {}
-                // Kept wherever it landed, and every other copy kept with it.
-                _ => return Ok(()),
-            }
+        let Some(pick) = asides
+            .iter()
+            .max_by(|a, b| {
+                time_of(a.modified_ms)
+                    .cmp(&time_of(b.modified_ms))
+                    .then_with(|| a.name.cmp(&b.name))
+            })
+            .copied()
+        else {
+            return Ok(());
+        };
+        let pick_time = time_of(pick.modified_ms);
+        let clearly_newest = pick_time.is_some()
+            && asides
+                .iter()
+                .filter(|d| d.id != pick.id)
+                .all(|d| time_of(d.modified_ms) < pick_time);
+        match self.p_rename(&pick.id, name) {
+            Ok(d) if d.name == name => {}
+            // Kept wherever it landed, and every other copy kept with it.
+            _ => return Ok(()),
         }
-        for a in asides {
-            let _ = self.p_delete(&a.id);
+        if clearly_newest {
+            for a in asides.iter().filter(|d| d.id != pick.id) {
+                let _ = self.p_delete(&a.id);
+            }
         }
         Ok(())
     }
