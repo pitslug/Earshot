@@ -8,19 +8,30 @@
 //! from that directory, found from cargo's `--message-format=json` build messages, next to
 //! the built exe. Nothing else is copied: whisper.cpp builds no DLL, and only llama.cpp's
 //! build output is read, so its ggml and whisper's never mix.
+//!
+//! The Android build (T10.4d) has the same set as `.so` files: [`android_libs`] names and
+//! checks it after `cargo xtask build --target aarch64-linux-android`, and copies nothing.
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::Value;
 
 /// The DLLs every llama.cpp build has (a GPU build adds its backend's `ggml-<gpu>.dll`).
 pub const REQUIRED: &[&str] = &["llama.dll", "ggml.dll", "ggml-base.dll", "ggml-cpu.dll"];
 
-/// llama-cpp-sys-2's `<out_dir>/bin` directories named in cargo's JSON build messages, in
-/// order, without repeats.
-#[must_use]
-pub fn bin_dirs(messages: &str) -> Vec<PathBuf> {
+/// The shared libraries every Android llama.cpp build has (T10.4d): the `.so` names of
+/// [`REQUIRED`]. llama-cpp-sys-2 installs them in `<out_dir>/lib`.
+pub const ANDROID_REQUIRED: &[&str] = &[
+    "libllama.so",
+    "libggml.so",
+    "libggml-base.so",
+    "libggml-cpu.so",
+];
+
+/// llama-cpp-sys-2's `<out_dir>` directories named in cargo's JSON build messages, in order,
+/// without repeats.
+fn out_dirs(messages: &str) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     for m in messages
         .lines()
@@ -31,13 +42,128 @@ pub fn bin_dirs(messages: &str) -> Vec<PathBuf> {
                 .as_str()
                 .is_some_and(|p| p.contains("llama-cpp-sys-2"));
         if let (true, Some(out)) = (is_llama, m["out_dir"].as_str()) {
-            let dir = PathBuf::from(out).join("bin");
+            let dir = PathBuf::from(out);
             if !dirs.contains(&dir) {
                 dirs.push(dir);
             }
         }
     }
     dirs
+}
+
+/// The one llama-cpp-sys-2 `<out_dir>` of the build in `messages`.
+///
+/// # Errors
+/// None, or more than one (two llama.cpp builds cannot both be beside one binary).
+fn one_out_dir(messages: &str) -> Result<PathBuf> {
+    let dirs = out_dirs(messages);
+    match dirs.as_slice() {
+        [one] => Ok(one.clone()),
+        [] => bail!("cargo reported no llama-cpp-sys-2 build output (no llama.cpp libraries)"),
+        many => bail!("cargo reported several llama-cpp-sys-2 builds: {many:?}"),
+    }
+}
+
+/// llama-cpp-sys-2's `<out_dir>/bin` directories named in cargo's JSON build messages, in
+/// order, without repeats.
+#[must_use]
+pub fn bin_dirs(messages: &str) -> Vec<PathBuf> {
+    out_dirs(messages)
+        .into_iter()
+        .map(|d| d.join("bin"))
+        .collect()
+}
+
+/// Whether `name` is one of llama.cpp's Android shared libraries (`libllama.so`,
+/// `libggml*.so`; case-sensitive, as on Linux). CMake writes no versioned names on Android.
+#[must_use]
+pub fn is_llama_so(name: &str) -> bool {
+    name == "libllama.so"
+        || name
+            .strip_prefix("libggml")
+            .is_some_and(|rest| rest.ends_with(".so"))
+}
+
+/// llama.cpp's Android libraries among `names`, sorted.
+///
+/// # Errors
+/// A [`ANDROID_REQUIRED`] library missing from `names`.
+pub fn so_set(names: &[&str]) -> Result<Vec<String>> {
+    let mut found: Vec<String> = names
+        .iter()
+        .filter(|n| is_llama_so(n))
+        .map(|n| (*n).to_owned())
+        .collect();
+    found.sort();
+    found.dedup();
+    for want in ANDROID_REQUIRED {
+        ensure!(
+            found.iter().any(|n| n == want),
+            "no {want} in llama-cpp-sys-2's Android build output"
+        );
+    }
+    Ok(found)
+}
+
+/// llama.cpp's Android shared libraries of the Android build in `profile`
+/// (`<target-dir>\aarch64-linux-android\release`, T10.4d), sorted by name.
+///
+/// cargo-ndk 4.1.2 reads cargo's JSON messages itself and passes on only compiler messages,
+/// so the build's `out_dir` is not in what xtask captures: the set is found on disk instead.
+/// Exactly one `build/llama-cpp-sys-2-*/out/lib` holding `libllama.so` must exist (the
+/// Android build always has one package set and no features, so a second is another build's
+/// output), its `.so` set is checked by [`so_set`], and each library's link in `profile`
+/// itself (written by llama-cpp-sys-2's build script, which never replaces one that exists)
+/// must have the same bytes.
+///
+/// # Errors
+/// No llama-cpp-sys-2 build, more than one, an unreadable folder, a missing required
+/// library, or a link in `profile` that is missing or differs from the build's library.
+pub fn android_libs(profile: &Path) -> Result<Vec<PathBuf>> {
+    let build = profile.join("build");
+    let mut libs = Vec::new();
+    for e in
+        std::fs::read_dir(&build).with_context(|| format!("cannot read {}", build.display()))?
+    {
+        let e = e?;
+        let lib = e.path().join("out").join("lib");
+        if e.file_name()
+            .to_string_lossy()
+            .starts_with("llama-cpp-sys-2-")
+            && lib.join("libllama.so").is_file()
+        {
+            libs.push(lib);
+        }
+    }
+    libs.sort();
+    let lib = match libs.as_slice() {
+        [one] => one,
+        [] => bail!("no llama-cpp-sys-2 Android build under {}", build.display()),
+        many => bail!(
+            "several llama-cpp-sys-2 Android builds: {many:?}; run `cargo clean --release \
+             --target aarch64-linux-android -p llama-cpp-sys-2` with the same target folder"
+        ),
+    };
+    let mut names = Vec::new();
+    for e in std::fs::read_dir(lib).with_context(|| format!("cannot read {}", lib.display()))? {
+        let e = e?;
+        if e.file_type()?.is_file() {
+            names.push(e.file_name().to_string_lossy().into_owned());
+        }
+    }
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let set = so_set(&names).map_err(|e| anyhow!("{e} ({})", lib.display()))?;
+    for n in &set {
+        ensure!(
+            same_bytes(&lib.join(n), &profile.join(n))?,
+            "{} is missing or differs from llama-cpp-sys-2's build ({}): llama-cpp-sys-2 never \
+             replaces a link that exists, so delete {n} from {} and build again",
+            profile.join(n).display(),
+            lib.display(),
+            profile.display()
+        );
+    }
+    Ok(set.into_iter().map(|n| lib.join(n)).collect())
 }
 
 /// Whether `name` is one of llama.cpp's DLLs (`llama.dll`, `ggml*.dll`; ASCII case is
@@ -82,12 +208,7 @@ pub fn dlls_in(dir: &Path) -> Result<Vec<PathBuf>> {
 /// No llama-cpp-sys-2 build in `messages`, more than one (two llama.cpp builds cannot both
 /// be beside one exe), a build without its DLLs, or a failed copy.
 pub fn install_beside(messages: &str, exe: &Path) -> Result<Vec<String>> {
-    let dirs = bin_dirs(messages);
-    let src = match dirs.as_slice() {
-        [one] => one,
-        [] => bail!("cargo reported no llama-cpp-sys-2 build output (no llama.cpp DLLs to copy)"),
-        many => bail!("cargo reported several llama-cpp-sys-2 builds: {many:?}"),
-    };
+    let src = &one_out_dir(messages)?.join("bin");
     let dest = exe
         .parent()
         .with_context(|| format!("{} has no directory", exe.display()))?;
@@ -258,6 +379,130 @@ mod tests {
         std::fs::remove_file(bin.join("ggml-base.dll")).unwrap();
         let e = install_beside(&msgs, &exe).unwrap_err();
         assert!(format!("{e}").contains("ggml-base.dll"), "{e}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_llama_android_so_names_are_llamas_own() {
+        for yes in [
+            "libllama.so",
+            "libggml.so",
+            "libggml-base.so",
+            "libggml-cpu.so",
+        ] {
+            assert!(is_llama_so(yes), "{yes}");
+        }
+        // Linux names are case-sensitive; static archives, Windows DLLs and other libraries
+        // are not llama.cpp's shared set.
+        for no in [
+            "LIBLLAMA.SO",
+            "libllama.a",
+            "libggml.a",
+            "llama.dll",
+            "libwhisper.so",
+            "libc++_shared.so",
+            "libxggml.so",
+            "libllama.so.1",
+        ] {
+            assert!(!is_llama_so(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn build_llama_android_so_set_needs_every_required_library() {
+        let names = [
+            "libggml-cpu.so",
+            "libllama.so",
+            "libggml.a",
+            "libggml.so",
+            "libggml-base.so",
+            "libwhisper.so",
+        ];
+        assert_eq!(
+            so_set(&names).unwrap(),
+            [
+                "libggml-base.so",
+                "libggml-cpu.so",
+                "libggml.so",
+                "libllama.so"
+            ]
+        );
+        for gone in ANDROID_REQUIRED {
+            let short: Vec<&str> = names.iter().copied().filter(|n| n != gone).collect();
+            let e = so_set(&short).unwrap_err();
+            assert!(format!("{e}").contains(gone), "{gone}: {e}");
+        }
+    }
+
+    #[test]
+    fn build_llama_android_libs_come_from_one_build() {
+        // A profile folder as cargo leaves it: llama-cpp-sys-2's out dir under `build`, and
+        // its build script's links to the libraries in the profile itself.
+        let root = tmp("android");
+        let profile = root.join("release");
+        let lib = profile
+            .join("build")
+            .join("llama-cpp-sys-2-abc")
+            .join("out")
+            .join("lib");
+        std::fs::create_dir_all(lib.join("cmake")).unwrap();
+        for n in ANDROID_REQUIRED {
+            std::fs::write(lib.join(n), n).unwrap();
+            std::fs::write(profile.join(n), n).unwrap();
+        }
+        std::fs::write(lib.join("libggml.a"), "a").unwrap();
+        // The build script's own folder (no `out/lib`) and other packages never count.
+        std::fs::create_dir_all(profile.join("build").join("llama-cpp-sys-2-0f0f")).unwrap();
+        std::fs::create_dir_all(
+            profile
+                .join("build")
+                .join("whisper-rs-sys-1")
+                .join("out")
+                .join("lib"),
+        )
+        .unwrap();
+        let libs = android_libs(&profile).unwrap();
+        let names: Vec<String> = libs
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "libggml-base.so",
+                "libggml-cpu.so",
+                "libggml.so",
+                "libllama.so"
+            ]
+        );
+        assert!(libs.iter().all(|p| p.parent() == Some(lib.as_path())));
+
+        // A link in the profile left from an earlier build (llama-cpp-sys-2 never replaces
+        // one that exists): refused, by name.
+        std::fs::write(profile.join("libggml.so"), "older").unwrap();
+        let e = android_libs(&profile).unwrap_err();
+        assert!(format!("{e}").contains("libggml.so"), "{e}");
+        std::fs::remove_file(profile.join("libggml.so")).unwrap();
+        let e = android_libs(&profile).unwrap_err();
+        assert!(format!("{e}").contains("libggml.so"), "{e}");
+        std::fs::write(profile.join("libggml.so"), "libggml.so").unwrap();
+        android_libs(&profile).unwrap();
+
+        // Two llama.cpp builds, no build, or a build missing a library: errors.
+        let other = profile
+            .join("build")
+            .join("llama-cpp-sys-2-def")
+            .join("out")
+            .join("lib");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("libllama.so"), "x").unwrap();
+        let e = android_libs(&profile).unwrap_err();
+        assert!(format!("{e}").contains("several"), "{e}");
+        std::fs::remove_dir_all(profile.join("build").join("llama-cpp-sys-2-def")).unwrap();
+        assert!(android_libs(&root.join("nothing")).is_err());
+        std::fs::remove_file(lib.join("libggml-cpu.so")).unwrap();
+        let e = android_libs(&profile).unwrap_err();
+        assert!(format!("{e}").contains("libggml-cpu.so"), "{e}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

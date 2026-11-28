@@ -61,10 +61,16 @@ pub const ANDROID_ABI: &str = "arm64-v8a";
 /// `minSdkVersion` 24; whisper.cpp and the core build, link and run at it (docs/android-build.md).
 /// ONNX Runtime's own floor is read from its AAR in T10.2.
 pub const ANDROID_API: u32 = 26;
-/// The packages an Android build compiles: the core and the two recogniser engines (T10.1).
-/// The workspace also holds Windows-only crates (WASAPI capture, the desktop app), so an
-/// Android build never builds all of it.
-pub const ANDROID_PACKAGES: [&str; 3] = ["earshot-core", "earshot-asr-whisper", "earshot-onnx"];
+/// The packages an Android build compiles: the core, the two recogniser engines (T10.1) and
+/// llama.cpp for D19's on-device fallback (T10.4d, its ggml as `.so` files beside whisper.cpp's
+/// static copy). The workspace also holds Windows-only crates (WASAPI capture, the desktop
+/// app), so an Android build never builds all of it.
+pub const ANDROID_PACKAGES: [&str; 4] = [
+    "earshot-core",
+    "earshot-asr-whisper",
+    "earshot-onnx",
+    "earshot-llm-local",
+];
 /// Features the CLI can be built with.
 pub const FEATURES: [&str; 5] = ["cuda", "onnx-cuda", "vulkan", "vulkan-summaries", "qnn"];
 /// Longest profile root (`<target-dir>`, or `<target-dir>\<triple>` for a cross target;
@@ -842,6 +848,12 @@ fn cmake_path(p: &Path) -> String {
 /// are defined so the `cmake` crate adds none of its own: whisper-rs-sys 0.15.0 adds `/utf-8`
 /// whenever its build script runs on Windows, which clang reads as a file. `clang_version` is
 /// the folder under the NDK's `lib/clang` ([`ndk_clang_version`]).
+///
+/// llama-cpp-sys-2 (T10.4d) uses the NDK's own toolchain file with `ANDROID_ABI` and
+/// `ANDROID_PLATFORM` it sets itself (it defines `CMAKE_TOOLCHAIN_FILE` after forwarding the
+/// `CMAKE_*` variables, so its value wins) and finds the NDK and API level from `ANDROID_NDK`
+/// and `ANDROID_API_LEVEL`, set here so both C++ builds use one NDK and one API level (its
+/// default API is 28). It reads the NDK sysroot for bindgen itself.
 #[must_use]
 pub fn android_env(ndk: &Path, ninja: &Path, clang_version: &str) -> Vec<(String, String)> {
     let ndk = cmake_path(ndk);
@@ -851,6 +863,8 @@ pub fn android_env(ndk: &Path, ninja: &Path, clang_version: &str) -> Vec<(String
         ("CMAKE_MAKE_PROGRAM", cmake_path(ninja)),
         ("CMAKE_ANDROID_NDK", ndk.clone()),
         ("CMAKE_SYSTEM_VERSION", ANDROID_API.to_string()),
+        ("ANDROID_NDK", ndk.clone()),
+        ("ANDROID_API_LEVEL", ANDROID_API.to_string()),
         ("CMAKE_C_FLAGS", "-fPIC".to_owned()),
         ("CMAKE_CXX_FLAGS", "-fPIC".to_owned()),
         (
@@ -1155,11 +1169,25 @@ fn built(
         &crate::native_flags::clean_args(target, custom_dir),
     )?;
     if is_android(target) {
-        // Libraries only (T10.1): no executable and no llama.cpp; the app is T10.2.
+        // Libraries only (T10.1): no executable; the app is T10.2 and nothing here reaches
+        // its APK. llama.cpp's `.so` set is read from the profile folder (T10.4d): cargo-ndk
+        // passes on no build-script messages.
+        let libs = crate::llama_dlls::android_libs(&profile)?;
         eprintln!(
             "xtask build: {} built for {ANDROID_ARM64} (API {ANDROID_API}) in {}",
             ANDROID_PACKAGES.join(", "),
             profile.display()
+        );
+        let names: Vec<String> = libs
+            .iter()
+            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .collect();
+        eprintln!(
+            "xtask build: llama.cpp's libraries in {}: {}",
+            libs.first()
+                .and_then(|p| p.parent())
+                .map_or_else(String::new, |d| d.display().to_string()),
+            names.join(", ")
         );
         eprintln!("xtask build: ok ({n} C/C++ builds optimised)");
         return Ok(profile);
@@ -1745,6 +1773,8 @@ mod tests {
         assert!(args.iter().any(|a| a == "--release"));
         // The workspace holds Windows-only crates (WASAPI, the desktop app): never all of it.
         assert!(!args.iter().any(|a| a == "--workspace"));
+        // llama.cpp for D19's on-device fallback (T10.4d).
+        assert!(ANDROID_PACKAGES.contains(&"earshot-llm-local"));
         assert!(build_args(Some(ANDROID_ARM64), &["vulkan".into()]).is_err());
         assert!(is_android(Some(ANDROID_ARM64)));
         assert!(!is_android(Some(ARM64_WINDOWS)));
@@ -1769,6 +1799,10 @@ mod tests {
         assert_eq!(get("CMAKE_ANDROID_NDK"), "C:/Sdk/ndk/30.0.1");
         assert_eq!(get("CMAKE_MAKE_PROGRAM"), "C:/tools/ninja.exe");
         assert_eq!(get("CMAKE_SYSTEM_VERSION"), "26");
+        // llama-cpp-sys-2 finds the NDK and API level itself (its default API is 28): the same
+        // NDK and API as whisper.cpp (T10.4d).
+        assert_eq!(get("ANDROID_NDK"), "C:/Sdk/ndk/30.0.1");
+        assert_eq!(get("ANDROID_API_LEVEL"), "26");
         // Defining the flags keeps the cmake crate's own (with whisper-rs-sys's host-only
         // `/utf-8`) out of the clang command lines.
         assert_eq!(get("CMAKE_C_FLAGS"), "-fPIC");
