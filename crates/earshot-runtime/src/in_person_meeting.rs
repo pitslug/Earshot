@@ -8,45 +8,59 @@
 //!    over the backend's installed ladder, with the core count from
 //!    [`std::thread::available_parallelism`]. A model the plan needs and does not find is a typed
 //!    refusal ([`is_models_refusal`]); nothing records.
-//! 2. **The recording** ([`start_in_person`], [`run_session`]): `start_live` on a mic-only source
-//!    (the room: no reference track, so no canceller), the plan's model and threads reaching the
-//!    live factory ([`live_factory_with_threads`]), no provisional words (the owner, 2026-11-28:
-//!    no live words while recording on the phone), then the host loop to `Ended`.
+//! 2. **The recording** ([`start_meeting`], [`run_session`]): ONNX Runtime loaded for the plan's
+//!    model ([`crate::host::init_onnx_for`], as every host does before a session), then
+//!    `start_live` on a mic-only source (the room: no reference track, so no canceller) with the
+//!    plan's live model and threads in the live factory ([`live_factory_for`]), no provisional
+//!    words (the owner, 2026-11-28: no live words while recording on the phone), then the host
+//!    loop to `Ended`.
 //! 3. **The cleanup** ([`cleanup`]): T10.4b's [`CleanupScheduler`] over the device's
-//!    [`Capacity`], each step under T10.4i's watch ([`run_after_watched`]): speakers first (the
-//!    final pass through [`crate::host::after_meeting`] with no summary; summaries on the phone
-//!    are T10.4a), then a re-transcription only when the live words came from a model the rule
-//!    stepped down from the chosen one, and then with the chosen model ([`Retranscription`]).
-//!    When the live model is the chosen model it is skipped, because D20 makes a same-model
-//!    re-decode identical (decided by the coordinator under the owner's delegation,
-//!    2026-11-29). A meeting whose live work already stalled is left before any step
-//!    ([`left_unprocessed`]). A step that stops answering is left and its thread never joined,
-//!    so the next meeting is never held back by it.
+//!    [`Capacity`], each step on a thread of its own under T10.4i's watch
+//!    ([`run_after_watched`]):
+//!    - Speakers first: the final pass through [`crate::host::after_meeting`] with no summary
+//!      (summaries on the phone are T10.4a), in the meeting's turn of the queue (T9.1l: it waits
+//!      for older meetings' tickets, and marks its final pass done for newer ones).
+//!    - Then, out of the queue (the meeting's place ends after the final pass), a
+//!      re-transcription only when the live words came from a model the rule stepped down from
+//!      the chosen one, and then with the chosen model ([`Retranscription`]): it is the desktop's
+//!      Re-transcribe job run by the scheduler, and meeting jobs stay outside the queue, so a
+//!      pending one never holds the next meeting's final pass for its 30 minutes. When the live
+//!      model is the chosen model it is skipped, because D20 makes a same-model re-decode
+//!      identical (decided by the coordinator under the owner's delegation, 2026-11-29).
+//!    - A meeting whose live work already stalled is left before any step
+//!      ([`left_unprocessed`]). A step that stops answering is left and its thread never joined;
+//!      a step that panics is a failed step (its thread ends; the panic never reaches the
+//!      caller). The caller's stop token (the app closing, the user) ends the cleanup at once,
+//!      cancelling the running step without waiting for it.
+//!    - Anything else that panics in the driver ends it with [`CleanupReport::panicked`]: one
+//!      terminal report, always.
 //!
 //! Needs the `engines` feature.
 
 use std::num::NonZeroUsize;
-use std::sync::Arc;
+use std::panic::AssertUnwindSafe;
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use earshot_core::asr::BackendKind;
+use earshot_core::asr::{BackendKind, CancelToken};
 use earshot_core::capture::AudioSource;
 use earshot_proc::AwakeClock;
 
 use crate::after_watch::{
     AfterBounds, AfterWork, LeftUnprocessed, MeetingCancel, left_unprocessed, run_after_watched,
 };
-use crate::backends::{Accelerator, EvidenceLoader, ModelDir, asr_model};
+use crate::backends::{Accelerator, ModelDir, WhisperLoader};
 use crate::host::{
     self, AfterMeeting, DEFAULT_LANGUAGES, HostOutcome, HostPost, HostStep, ModelChoice,
-    ModelSource, SkipReason,
+    ModelSource, SkipReason, SummaryResult,
 };
 use crate::in_person::{
     Capacity, CleanupAction, CleanupOutcome, CleanupScheduler, CleanupStep, DeadlineClock,
     InPersonChoice, InPersonInputs, RunReport, choose_in_person,
 };
 use crate::live::{LiveAsrFactory, LiveConfig, LiveOutcome, LiveSession, RuntimeEvent, start_live};
+use crate::meeting_queue::QueueTicket;
 use crate::power::{PowerSource, PowerSupply};
 use crate::thermal::{ThermalSource, ThermalState};
 use crate::{RuntimeError, Services, os_seeded_rng};
@@ -59,18 +73,30 @@ pub trait Readings: Send + Sync {
     /// Where the power comes from.
     fn power(&self) -> PowerSupply;
     /// The largest live backlog of any meeting recording now (zero when none records).
-    fn live_backlog(&self) -> Duration {
-        Duration::ZERO
-    }
+    fn live_backlog(&self) -> Duration;
 }
 
-/// [`Readings`] from a [`ThermalSource`] and a [`PowerSource`] (the phone's `PhoneThermal` and
-/// `PhonePower`), with no meeting recording beside the cleanup.
+/// Reads the largest live backlog of any meeting recording now.
+pub type BacklogFn = Box<dyn Fn() -> Duration + Send + Sync>;
+
+/// [`Readings`] from a [`ThermalSource`] (the phone's `PhoneThermal`), a [`PowerSource`]
+/// (`PhonePower`) and the host's live backlog (the next meeting's, while one records beside the
+/// cleanup).
 pub struct DeviceReadings<T, P> {
-    /// The thermal state.
-    pub thermal: T,
-    /// The power supply.
-    pub power: P,
+    thermal: T,
+    power: P,
+    backlog: BacklogFn,
+}
+
+impl<T: ThermalSource, P: PowerSource> DeviceReadings<T, P> {
+    /// Readings from `thermal`, `power` and `backlog`.
+    pub fn new(thermal: T, power: P, backlog: BacklogFn) -> Self {
+        Self {
+            thermal,
+            power,
+            backlog,
+        }
+    }
 }
 
 impl<T: ThermalSource, P: PowerSource> Readings for DeviceReadings<T, P> {
@@ -80,6 +106,10 @@ impl<T: ThermalSource, P: PowerSource> Readings for DeviceReadings<T, P> {
 
     fn power(&self) -> PowerSupply {
         self.power.supply()
+    }
+
+    fn live_backlog(&self) -> Duration {
+        (self.backlog)()
     }
 }
 
@@ -102,7 +132,7 @@ pub enum Retranscription {
 /// What an in-person meeting runs with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InPersonPlan {
-    /// The host's model (before the in-person rule) and where it came from.
+    /// The host's model (before the in-person rule).
     pub chosen: ModelChoice,
     /// Where [`InPersonPlan::chosen`] came from.
     pub source: ModelSource,
@@ -151,11 +181,6 @@ pub fn plan_in_person(
     }
 }
 
-/// Whether every file of transcription model `model` is in `models`.
-fn installed(models: &ModelDir, model: &str) -> bool {
-    asr_model(model).is_ok_and(|m| m.files().iter().all(|f| models.require(f).is_ok()))
-}
-
 /// The plan of a meeting starting now (module docs, step 1): the host's model from `services`'
 /// store, the rule on `readings`, and every model the meeting will load checked present.
 ///
@@ -175,7 +200,7 @@ pub fn plan_for_meeting(
     let backend = chosen.backend.unwrap_or(BackendKind::Cpu);
     let ladder: Vec<&str> = crate::model_check::candidates(backend, DEFAULT_LANGUAGES)
         .into_iter()
-        .filter(|m| installed(models, m))
+        .filter(|m| host::require_transcription_model(models, m).is_ok())
         .collect();
     let cores = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
     let plan = plan_in_person(
@@ -205,42 +230,63 @@ pub fn is_models_refusal(error: &RuntimeError) -> bool {
     )
 }
 
-/// Live transcription of `model` with `threads` CPU threads per track, and the speaker windows
-/// computed during the meeting ([`host::live_factory`] with the in-person rule's threads).
-pub fn live_factory_with_threads(
+/// The live factory of `plan` (module docs, step 2): its live model with its threads on every
+/// track, and the speaker windows computed during the meeting.
+pub fn live_factory_for(
     services: &Services,
     models: &ModelDir,
-    model: &str,
-    order: &[Accelerator],
-    threads: NonZeroUsize,
+    plan: &InPersonPlan,
 ) -> LiveAsrFactory {
-    let loader = Arc::new(EvidenceLoader {
-        threads: Some(threads),
-        live_tracks: None,
-    });
-    let factory = crate::backends::live_asr_factory_with_threads(
-        loader,
-        models.clone(),
-        model.to_owned(),
-        order.to_vec(),
-        host::ONNX_ACCELERATOR,
+    live_factory_for_on(host::evidence_loader, services, models, plan)
+}
+
+/// [`live_factory_for`] with the whisper loader from `make_loader` (tests record what reaches it).
+pub(crate) fn live_factory_for_on<L: WhisperLoader + Send + Sync + 'static>(
+    make_loader: impl FnOnce(Option<NonZeroUsize>) -> L,
+    services: &Services,
+    models: &ModelDir,
+    plan: &InPersonPlan,
+) -> LiveAsrFactory {
+    host::live_factory_on(
+        make_loader,
+        models,
+        &plan.live.model,
+        &plan.order,
         Arc::clone(&services.clock),
-        os_seeded_rng(),
-        Some(threads),
-    );
-    crate::backends::with_live_speakers(
-        factory,
-        models.clone(),
-        host::ONNX_ACCELERATOR,
-        crate::post::PostConfig::default().diarization,
+        true,
+        Some(plan.live.threads),
     )
 }
 
-/// Makes the live factory of a plan: [`live_factory_with_threads`] in production; tests record
-/// what reached it.
+/// Makes the live factory of a plan ([`start_in_person`]'s seam).
 pub type FactoryFn<'a> = &'a dyn Fn(&InPersonPlan) -> Option<LiveAsrFactory>;
 
-/// Starts the recording of an in-person meeting (module docs, step 2): `source` must be mic-only.
+/// Starts the recording of an in-person meeting on the production paths (module docs, step 2):
+/// ONNX Runtime for the plan's model first, then [`start_in_person`] with [`live_factory_for`].
+///
+/// # Errors
+/// ONNX Runtime cannot be loaded (nothing records); as [`start_in_person`].
+pub fn start_meeting<S>(
+    source: S,
+    services: &Services,
+    models: &ModelDir,
+    plan: &InPersonPlan,
+    config: LiveConfig,
+) -> Result<LiveSession, RuntimeError>
+where
+    S: AudioSource + Send + 'static,
+    S::Error: std::fmt::Debug,
+{
+    // The phone has only the CPU library (T10.4f): no other library to fall back from.
+    host::init_onnx_for(models, &plan.live.model, &plan.order, &mut |_, _| {})?;
+    start_in_person(source, services, plan, config, &|p| {
+        Some(live_factory_for(services, models, p))
+    })
+}
+
+/// Starts the recording of an in-person meeting with the live factory from `factory`: `source`
+/// must be mic-only. ONNX Runtime must already be loaded for a factory that loads models
+/// ([`start_meeting`] does it).
 ///
 /// # Errors
 /// [`RuntimeError::Internal`] for a source with a reference track; as `start_live`.
@@ -310,12 +356,28 @@ pub fn run_session(
     session.wait()
 }
 
+/// What a re-transcription run did.
+#[derive(Debug)]
+pub struct RunResult {
+    /// Its outcome: the pass ([`HostPost`]) or the error that stopped it, and the tracks without a
+    /// recording.
+    pub host: HostOutcome,
+    /// The meeting's summary no longer matches the new transcript (offer to summarise again).
+    pub summary_stale: bool,
+}
+
+/// One re-transcription run.
+pub type RunWork = Box<
+    dyn FnOnce(&Services, &LiveOutcome, &CancelToken, &mut dyn FnMut(HostStep<'_>)) -> RunResult
+        + Send,
+>;
+
 /// The work of the cleanup's steps (production: [`production_work`]).
 pub struct CleanupWork {
     /// The final pass.
     pub speakers: AfterWork,
     /// A re-transcription run, made for each run.
-    pub retranscribe: Box<dyn Fn() -> AfterWork + Send>,
+    pub retranscribe: Box<dyn Fn() -> RunWork + Send>,
 }
 
 /// The production work of `plan`'s cleanup: the final pass with the live model and no summary,
@@ -348,7 +410,7 @@ pub fn production_work(models: &ModelDir, plan: &InPersonPlan) -> CleanupWork {
         Retranscription::Skipped(_) => plan.chosen.model.clone(),
     };
     let (m, order) = (models.clone(), plan.order.clone());
-    let retranscribe = Box::new(move || -> AfterWork {
+    let retranscribe = Box::new(move || -> RunWork {
         let (m, chosen, order) = (m.clone(), chosen.clone(), order.clone());
         Box::new(move |svc, outcome, cancel, progress| {
             let run = crate::edit::Retranscribe {
@@ -371,16 +433,25 @@ pub fn production_work(models: &ModelDir, plan: &InPersonPlan) -> CleanupWork {
     }
 }
 
-/// A re-transcription's result as the outcome the watch hands back.
+/// A re-transcription's result as a [`RunResult`]: no summary ran (a re-transcription writes
+/// none), and an error stops the pass.
 #[must_use]
-pub fn retranscribed(result: Result<crate::edit::Retranscribed, RuntimeError>) -> HostOutcome {
-    match result {
-        Ok(r) => HostOutcome {
-            missing_tracks: r.missing_tracks,
-            post: Ok(r.post),
-            ..HostOutcome::not_started(RuntimeError::Internal("unused"))
+pub fn retranscribed(result: Result<crate::edit::Retranscribed, RuntimeError>) -> RunResult {
+    let (missing_tracks, post, summary_stale) = match result {
+        Ok(r) => (r.missing_tracks, Ok(r.post), r.summary_stale),
+        Err(e) => (Vec::new(), Err(e), false),
+    };
+    let host = HostOutcome {
+        missing_tracks,
+        post,
+        summary: SummaryResult::Skipped {
+            reason: SkipReason::NotRequested,
         },
-        Err(e) => HostOutcome::not_started(e),
+        ..HostOutcome::not_started(RuntimeError::Internal("replaced"))
+    };
+    RunResult {
+        host,
+        summary_stale,
     }
 }
 
@@ -393,7 +464,7 @@ pub struct CleanupClocks {
     pub awake: AwakeClock,
     /// The deadline's clock (counts time asleep).
     pub deadline: DeadlineClock,
-    /// How long the cleanup waits before asking the scheduler again.
+    /// How long the cleanup waits before asking the scheduler or the stop token again.
     pub poll: Duration,
 }
 
@@ -413,14 +484,36 @@ impl Default for CleanupClocks {
 pub struct CleanupReport {
     /// The meeting was left before any step because its live work stalled.
     pub left_before: Option<LeftUnprocessed>,
-    /// The final pass's outcome (`None`: not run, or left by the watch).
+    /// The final pass's outcome (`None`: not run, left by the watch, or panicked).
     pub speakers: Option<HostOutcome>,
-    /// How the scheduler ended (`None` when left before any step).
+    /// How the scheduler ended (`None` when left before any step, stopped or panicked).
     pub outcome: Option<CleanupOutcome>,
     /// Why no re-transcription was wanted (`None`: one was wanted).
     pub skipped: Option<NoRetranscription>,
     /// How many re-transcription runs started.
     pub runs: usize,
+    /// The last re-transcription run that answered: its pass or error, missing tracks and whether
+    /// the summary is out of date (`None`: none answered).
+    pub retranscription: Option<RunResult>,
+    /// The stop token ended the cleanup (the running step was cancelled, not waited for).
+    pub stopped: bool,
+    /// The driver itself panicked: nothing more ran.
+    pub panicked: bool,
+}
+
+impl CleanupReport {
+    fn new(skipped: Option<NoRetranscription>) -> Self {
+        Self {
+            left_before: None,
+            speakers: None,
+            outcome: None,
+            skipped,
+            runs: 0,
+            retranscription: None,
+            stopped: false,
+            panicked: false,
+        }
+    }
 }
 
 /// How a step's outcome reads to the scheduler: left by the watch or failed, cancelled, or done.
@@ -432,8 +525,70 @@ fn report_of(host: Option<&HostOutcome>) -> RunReport {
     }
 }
 
-/// The cleanup of an in-person meeting (module docs, step 3). Blocks until the scheduler is done;
-/// a step that stops answering is left, never joined.
+/// Ends the meeting's place in the queue on every way out of the cleanup.
+struct EndTicket<'a>(&'a QueueTicket);
+
+impl Drop for EndTicket<'_> {
+    fn drop(&mut self) {
+        self.0.end();
+    }
+}
+
+/// Which step runs.
+enum Running {
+    Speakers,
+    Retranscription {
+        run: crate::in_person::RunId,
+        scheduler_cancel: CancelToken,
+        stale: Arc<Mutex<Option<bool>>>,
+    },
+}
+
+/// A step on a thread of its own under the watch: its cancel and where its outcome arrives
+/// (disconnected: the step panicked).
+struct Step {
+    running: Running,
+    cancel: MeetingCancel,
+    done: mpsc::Receiver<Option<HostOutcome>>,
+}
+
+fn spawn_step(
+    running: Running,
+    after: AfterWork,
+    services: &Services,
+    outcome: &LiveOutcome,
+    clocks: &CleanupClocks,
+) -> Option<Step> {
+    let cancel = MeetingCancel::new();
+    let (tx, done) = mpsc::channel();
+    let (svc, out, mc) = (services.clone(), outcome.clone(), cancel.clone());
+    let (bounds, awake) = (clocks.bounds, clocks.awake.clone());
+    std::thread::Builder::new()
+        .name("earshot-in-person-cleanup".into())
+        .spawn(move || {
+            let host = run_after_watched(
+                after,
+                &svc,
+                &out,
+                &mc,
+                |_: &HostStep<'_>| None::<()>,
+                (bounds, &awake),
+                &|()| {},
+            );
+            let _ = tx.send(host);
+        })
+        .ok()?;
+    Some(Step {
+        running,
+        cancel,
+        done,
+    })
+}
+
+/// The cleanup of an in-person meeting (module docs, step 3), in `ticket`'s turn. Blocks until the
+/// scheduler is done, `stop` is cancelled, or the driver panics; a step that stops answering is
+/// left, never joined.
+#[allow(clippy::too_many_arguments)]
 pub fn cleanup(
     services: &Services,
     outcome: &LiveOutcome,
@@ -441,19 +596,43 @@ pub fn cleanup(
     work: CleanupWork,
     readings: &dyn Readings,
     clocks: &CleanupClocks,
+    ticket: &QueueTicket,
+    stop: &CancelToken,
 ) -> CleanupReport {
     let skipped = match &plan.retranscription {
         Retranscription::With(_) => None,
         Retranscription::Skipped(why) => Some(*why),
     };
-    let mut report = CleanupReport {
-        left_before: left_unprocessed(outcome),
-        speakers: None,
-        outcome: None,
-        skipped,
-        runs: 0,
-    };
+    let _end = EndTicket(ticket);
+    std::panic::catch_unwind(AssertUnwindSafe(|| {
+        drive(
+            services, outcome, work, readings, clocks, ticket, stop, skipped,
+        )
+    }))
+    .unwrap_or_else(|_| CleanupReport {
+        panicked: true,
+        ..CleanupReport::new(skipped)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drive(
+    services: &Services,
+    outcome: &LiveOutcome,
+    work: CleanupWork,
+    readings: &dyn Readings,
+    clocks: &CleanupClocks,
+    ticket: &QueueTicket,
+    stop: &CancelToken,
+    skipped: Option<NoRetranscription>,
+) -> CleanupReport {
+    let mut report = CleanupReport::new(skipped);
+    report.left_before = left_unprocessed(outcome);
     if report.left_before.is_some() {
+        return report;
+    }
+    if !ticket.wait_turn(stop) {
+        report.stopped = true;
         return report;
     }
     let CleanupWork {
@@ -462,9 +641,15 @@ pub fn cleanup(
     } = work;
     let mut speakers = Some(speakers);
     let mut scheduler = CleanupScheduler::new(clocks.deadline.clone(), skipped.is_none());
-    // The re-transcription running now: its run, cancel, and where its result arrives.
-    let mut running = None;
+    let mut step: Option<Step> = None;
     loop {
+        if stop.is_cancelled() {
+            if let Some(s) = &step {
+                s.cancel.cancel();
+            }
+            report.stopped = true;
+            return report;
+        }
         let capacity = Capacity {
             thermal: readings.thermal(),
             power: readings.power(),
@@ -472,73 +657,87 @@ pub fn cleanup(
         };
         match scheduler.next(&capacity) {
             CleanupAction::RunSpeakers => {
-                let Some(after) = speakers.take() else {
-                    scheduler.finished(CleanupStep::Speakers, RunReport::Failed);
-                    continue;
-                };
-                let host = run_after_watched(
-                    after,
-                    services,
-                    outcome,
-                    &MeetingCancel::new(),
-                    |_: &HostStep<'_>| None::<()>,
-                    (clocks.bounds, &clocks.awake),
-                    &|()| {},
-                );
-                scheduler.finished(CleanupStep::Speakers, report_of(host.as_ref()));
-                report.speakers = host;
+                let spawned = speakers.take().and_then(|after| {
+                    spawn_step(Running::Speakers, after, services, outcome, clocks)
+                });
+                match spawned {
+                    Some(s) => step = Some(s),
+                    None => {
+                        scheduler.finished(CleanupStep::Speakers, RunReport::Failed);
+                        ticket.final_pass_done();
+                    }
+                }
             }
             CleanupAction::RunRetranscription { run, cancel } => {
                 report.runs += 1;
-                let meeting_cancel = MeetingCancel::new();
-                let (tx, rx) = mpsc::channel();
-                let (svc, out, mc, after) = (
-                    services.clone(),
-                    outcome.clone(),
-                    meeting_cancel.clone(),
-                    retranscribe(),
-                );
-                let (bounds, awake) = (clocks.bounds, clocks.awake.clone());
-                let spawned = std::thread::Builder::new()
-                    .name("earshot-in-person-retranscribe".into())
-                    .spawn(move || {
-                        let host = run_after_watched(
-                            after,
-                            &svc,
-                            &out,
-                            &mc,
-                            |_: &HostStep<'_>| None::<()>,
-                            (bounds, &awake),
-                            &|()| {},
-                        );
-                        let _ = tx.send(report_of(host.as_ref()));
-                    });
-                if spawned.is_err() {
-                    scheduler.finished(CleanupStep::Retranscription(run), RunReport::Failed);
-                    continue;
+                let work = retranscribe();
+                let slot = Arc::new(Mutex::new(None));
+                let into = Arc::clone(&slot);
+                // The run's outcome goes to the watch; whether the summary is out of date waits
+                // in the slot.
+                let after: AfterWork = Box::new(move |svc, out, token, progress| {
+                    let result = work(svc, out, token, progress);
+                    *into.lock().unwrap_or_else(PoisonError::into_inner) =
+                        Some(result.summary_stale);
+                    result.host
+                });
+                let running = Running::Retranscription {
+                    run,
+                    scheduler_cancel: cancel,
+                    stale: slot,
+                };
+                match spawn_step(running, after, services, outcome, clocks) {
+                    Some(s) => step = Some(s),
+                    None => {
+                        scheduler.finished(CleanupStep::Retranscription(run), RunReport::Failed)
+                    }
                 }
-                running = Some((run, cancel, meeting_cancel, rx));
             }
             CleanupAction::Wait => {
-                let Some((run, cancel, meeting_cancel, rx)) = &running else {
+                let Some(s) = &step else {
                     std::thread::sleep(clocks.poll);
                     continue;
                 };
-                // The scheduler cancels its token; the run hears it through the meeting's.
-                if cancel.is_cancelled() {
-                    meeting_cancel.cancel();
+                if let Running::Retranscription {
+                    scheduler_cancel, ..
+                } = &s.running
+                    && scheduler_cancel.is_cancelled()
+                {
+                    // The scheduler cancels its token; the run hears it through the meeting's.
+                    s.cancel.cancel();
                 }
-                match rx.recv_timeout(clocks.poll) {
-                    Ok(done) => {
-                        scheduler.finished(CleanupStep::Retranscription(*run), done);
-                        running = None;
+                let host = match s.done.recv_timeout(clocks.poll) {
+                    Ok(host) => host,
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    // The step panicked: a failed step.
+                    Err(RecvTimeoutError::Disconnected) => None,
+                };
+                let finished = report_of(host.as_ref());
+                match &s.running {
+                    Running::Speakers => {
+                        scheduler.finished(CleanupStep::Speakers, finished);
+                        report.speakers = host;
+                        // Newer meetings' final passes may go; a re-transcription is a job and
+                        // runs out of the queue.
+                        ticket.final_pass_done();
+                        ticket.end();
                     }
-                    Err(RecvTimeoutError::Timeout) => {}
-                    Err(RecvTimeoutError::Disconnected) => {
-                        scheduler.finished(CleanupStep::Retranscription(*run), RunReport::Failed);
-                        running = None;
+                    Running::Retranscription { run, stale, .. } => {
+                        scheduler.finished(CleanupStep::Retranscription(*run), finished);
+                        if let Some(host) = host {
+                            let summary_stale = stale
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .take()
+                                .unwrap_or(false);
+                            report.retranscription = Some(RunResult {
+                                host,
+                                summary_stale,
+                            });
+                        }
                     }
                 }
+                step = None;
             }
             CleanupAction::Done(done) => {
                 report.outcome = Some(done);
