@@ -440,7 +440,11 @@ fn pins_the_service_applies_every_lifecycle_action_and_decides_nothing_itself() 
         ),
         (
             "override fun onCreate() {",
-            &["super.onCreate()", "live = this"],
+            &[
+                "super.onCreate()",
+                "live = this",
+                "DeviceReadings.start(this)",
+            ],
         ),
         (
             "override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {",
@@ -734,7 +738,7 @@ fn pins_device_readings_jni_names_and_bodies() {
     assert_eq!(externals.len(), 1, "one native method");
     assert_eq!(
         lines[externals[0]],
-        "private external fun nativeInit(context: Context)"
+        "private external fun nativeInit(context: Context): Boolean"
     );
     assert_eq!(lines[externals[0] - 1], "@JvmStatic");
     let android = read("../../../crates/earshot-device-android/src/android.rs");
@@ -766,6 +770,18 @@ fn pins_device_readings_jni_names_and_bodies() {
     assert_eq!(int(&c, "NO_READING"), i64::from(NO_READING));
     assert_eq!(int(&c, "NO_BATTERY"), i64::from(NO_BATTERY));
     assert_eq!(c["LIBRARY"], lib_name());
+    assert_eq!(c["LOG_TAG"], "earshot-device");
+    // The failure is logged once: the flag starts false and only `start` sets it.
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|l| l.contains("failureLogged = "))
+            .collect::<Vec<_>>(),
+        [
+            &"private var failureLogged = false",
+            &"failureLogged = true"
+        ]
+    );
     // Every body, line by line: the reads return Android's own number or a sentinel and decide
     // nothing (the meaning is earshot-device-android's, host-tested), and neither needs a
     // permission (the manifest pin above lists exactly the recording's five).
@@ -773,11 +789,15 @@ fn pins_device_readings_jni_names_and_bodies() {
         (
             "fun start(context: Context) {",
             &[
-                "try {",
+                "val started = try {",
                 "System.loadLibrary(LIBRARY)",
                 "nativeInit(context.applicationContext)",
                 "} catch (e: LinkageError) {",
-                "Log.e(LOG_TAG, \"device readings unavailable: the native library could not be told\")",
+                "false",
+                "}",
+                "if (!started && !failureLogged) {",
+                "failureLogged = true",
+                "Log.e(LOG_TAG, \"device readings unavailable: they could not be started\")",
                 "}",
             ],
         ),

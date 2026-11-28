@@ -7,19 +7,25 @@
 //! The readings come from the Kotlin object `DeviceReadings` in the app's Gradle project
 //! (`gen/android/app/src/main/java/io/github/pitslug/earshot/DeviceReadings.kt`), over JNI
 //! ([`android`], Android only):
-//! - `MainActivity.onCreate` calls `DeviceReadings.start`, which hands Rust the application
-//!   context through the native method `nativeInit`;
-//! - each reading then calls back into one of its static functions on the calling thread:
-//!   `thermalStatus` (`PowerManager.getCurrentThermalStatus`, API 29+) or `plugged` (the
-//!   sticky `ACTION_BATTERY_CHANGED` intent's `EXTRA_PLUGGED` and `EXTRA_PRESENT`). Each is one
-//!   system call of at most milliseconds; nothing is cached.
+//! - `MainActivity.onCreate` and `CaptureService.onCreate` call `DeviceReadings.start` (only
+//!   the first successful call counts), which hands Rust the application context through the
+//!   native method `nativeInit`;
+//! - `nativeInit` reads both values once on the calling thread, then starts the poller thread
+//!   `earshot-device-readings`, which reads them again every [`POLL_INTERVAL`] by calling the
+//!   static Kotlin functions `thermalStatus` (`PowerManager.getCurrentThermalStatus`, API 29+)
+//!   and `plugged` (the sticky `ACTION_BATTERY_CHANGED` intent's `EXTRA_PLUGGED` and
+//!   `EXTRA_PRESENT`);
+//! - [`PhoneThermal::state`] and [`PhonePower::supply`] only read the last answers from memory:
+//!   no call into Java. The cost is two system (binder) calls of at most milliseconds every
+//!   [`POLL_INTERVAL`] on the poller thread, for the life of the process, and an answer up to
+//!   [`POLL_INTERVAL`] old.
 //!
 //! Neither read needs a permission. The Kotlin side returns Android's numbers unchanged (or
 //! [`NO_READING`] / [`NO_BATTERY`]); this crate decides what they mean, in the pure, host-tested
 //! [`thermal_from_status`] and [`power_from_plugged`]. Anything that cannot be read (not
 //! Android, `start` never ran, a failed JNI call, below API 29, a value a newer Android adds)
 //! is [`ThermalState::Unknown`] or [`PowerSupply::Unknown`], which the policy treats as a cool
-//! device on mains.
+//! device on mains. [`started`] tells "never started" apart from "no reading".
 
 #![deny(unsafe_code)]
 
@@ -28,8 +34,12 @@
 #[allow(unsafe_code)]
 pub mod android;
 
+mod cache;
+
 #[cfg(test)]
 mod tests;
+
+use std::time::Duration;
 
 use earshot_runtime::power::{PowerSource, PowerSupply};
 use earshot_runtime::thermal::{ThermalSource, ThermalState};
@@ -70,6 +80,11 @@ pub const NO_READING: i32 = -1;
 /// What `DeviceReadings.plugged` returns when the battery intent says there is no battery
 /// (`EXTRA_PRESENT` false; Kotlin `NO_BATTERY`).
 pub const NO_BATTERY: i32 = -2;
+
+/// How often the poller reads both values again (a judgement: the in-person policy's power poll,
+/// `LiveConfig::power_poll`, is 5 s too, and a phone's thermal status changes over tens of
+/// seconds).
+pub const POLL_INTERVAL: Duration = Duration::from_secs(5);
 
 /// The binary name of the Kotlin object the readings come from.
 pub const READINGS_CLASS: &str = "io/github/pitslug/earshot/DeviceReadings";
@@ -114,37 +129,31 @@ pub fn power_from_plugged(plugged: Option<i32>) -> PowerSupply {
     }
 }
 
-/// The phone's thermal state ([`thermal_from_status`] over `DeviceReadings.thermalStatus`;
-/// [`ThermalState::Unknown`] off Android).
+/// Whether the readings were started: `nativeInit` ran, read both values once and started the
+/// poller. Always false off Android.
+#[must_use]
+pub fn started() -> bool {
+    cache::CACHE.started()
+}
+
+/// The phone's thermal state ([`thermal_from_status`] over the last `DeviceReadings.thermalStatus`
+/// answer, read from memory; [`ThermalState::Unknown`] off Android or before [`started`]).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PhoneThermal;
 
 impl ThermalSource for PhoneThermal {
     fn state(&self) -> ThermalState {
-        thermal_from_status(read(THERMAL_METHOD))
+        thermal_from_status(cache::CACHE.thermal())
     }
 }
 
-/// The phone's power supply ([`power_from_plugged`] over `DeviceReadings.plugged`;
-/// [`PowerSupply::Unknown`] off Android).
+/// The phone's power supply ([`power_from_plugged`] over the last `DeviceReadings.plugged`
+/// answer, read from memory; [`PowerSupply::Unknown`] off Android or before [`started`]).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PhonePower;
 
 impl PowerSource for PhonePower {
     fn supply(&self) -> PowerSupply {
-        power_from_plugged(read(PLUGGED_METHOD))
-    }
-}
-
-/// What the static Kotlin function `method` answers, or `None` when it could not be asked.
-fn read(method: &str) -> Option<i32> {
-    #[cfg(target_os = "android")]
-    {
-        android::read(method)
-    }
-    #[cfg(not(target_os = "android"))]
-    {
-        let _ = method;
-        None
+        power_from_plugged(cache::CACHE.plugged())
     }
 }

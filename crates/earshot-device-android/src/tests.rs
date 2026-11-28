@@ -122,3 +122,58 @@ fn device_readings_off_android_are_unknown_through_the_seams() {
     );
     assert_eq!(PowerProbe::new(PhonePower).supply(), PowerSupply::Unknown);
 }
+
+#[test]
+fn device_cache_before_any_poll_is_not_started_and_asked_nothing() {
+    let cache = cache::Cache::new();
+    assert!(!cache.started());
+    assert_eq!(cache.thermal(), None);
+    assert_eq!(cache.plugged(), None);
+    // Off Android nothing ever starts the process's readings.
+    assert!(!started());
+}
+
+#[test]
+fn device_cache_poll_asks_each_kotlin_function_once_and_keeps_the_answers() {
+    let cache = cache::Cache::new();
+    let asked = std::sync::Mutex::new(Vec::new());
+    cache.poll(|method| {
+        asked.lock().unwrap().push(method.to_owned());
+        match method {
+            THERMAL_METHOD => Some(THERMAL_STATUS_SEVERE),
+            PLUGGED_METHOD => Some(ON_BATTERY),
+            _ => panic!("{method}"),
+        }
+    });
+    assert_eq!(*asked.lock().unwrap(), [THERMAL_METHOD, PLUGGED_METHOD]);
+    assert_eq!(cache.thermal(), Some(THERMAL_STATUS_SEVERE));
+    assert_eq!(cache.plugged(), Some(ON_BATTERY));
+    // Polling alone does not mark the readings started: nativeInit does after its first poll.
+    assert!(!cache.started());
+    cache.mark_started();
+    assert!(cache.started());
+}
+
+#[test]
+fn device_cache_latest_answer_stands_a_failed_read_included() {
+    let cache = cache::Cache::new();
+    cache.poll(|_| Some(THERMAL_STATUS_NONE));
+    assert_eq!(cache.thermal(), Some(THERMAL_STATUS_NONE));
+    // A failed JNI call is "nothing could be asked", not the old value.
+    cache.poll(|_| None);
+    assert_eq!(cache.thermal(), None);
+    assert_eq!(cache.plugged(), None);
+    // "No reading" from Kotlin stays apart from "nothing asked".
+    cache.poll(|_| Some(NO_READING));
+    assert_eq!(cache.thermal(), Some(NO_READING));
+}
+
+#[test]
+fn device_cache_keeps_every_i32_exactly() {
+    let cache = cache::Cache::new();
+    for value in [i32::MIN, -1, 0, 1, i32::MAX] {
+        cache.poll(|_| Some(value));
+        assert_eq!(cache.thermal(), Some(value));
+        assert_eq!(cache.plugged(), Some(value));
+    }
+}

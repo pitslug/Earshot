@@ -9,12 +9,13 @@ import android.os.PowerManager
 import android.util.Log
 
 /**
- * The phone's thermal state and power supply for Rust (T10.4e), read when Rust asks:
+ * The phone's thermal state and power supply for Rust (T10.4e):
  * earshot-device-android's `android.rs` calls [thermalStatus] and [plugged] over JNI with the
  * application context [start] handed it, and decides what the numbers mean itself (its pure,
  * host-tested `thermal_from_status` and `power_from_plugged`). Neither read needs a permission.
  *
- * Both return Android's own number, or [NO_READING] / [NO_BATTERY], and never throw to Rust.
+ * Rust calls them every few seconds on its poller thread and keeps the answers in memory. Both
+ * return Android's own number, or [NO_READING] / [NO_BATTERY], and never throw to Rust.
  */
 object DeviceReadings {
   private const val LIBRARY = "earshot_android_lib"
@@ -26,13 +27,24 @@ object DeviceReadings {
   /** The battery intent says the phone has no battery (`EXTRA_PRESENT` false). */
   const val NO_BATTERY = -2
 
-  /** Hands Rust the application context. MainActivity calls it at each start; Rust keeps the first. */
+  /** Whether the failure to start has been logged (main thread only, as [start]). */
+  private var failureLogged = false
+
+  /**
+   * Hands Rust the application context, which reads both values once and starts its poller.
+   * MainActivity and CaptureService call it in onCreate (main thread); only the first call that
+   * starts them counts. A failure is logged once, with fixed words.
+   */
   fun start(context: Context) {
-    try {
+    val started = try {
       System.loadLibrary(LIBRARY)
       nativeInit(context.applicationContext)
     } catch (e: LinkageError) {
-      Log.e(LOG_TAG, "device readings unavailable: the native library could not be told")
+      false
+    }
+    if (!started && !failureLogged) {
+      failureLogged = true
+      Log.e(LOG_TAG, "device readings unavailable: they could not be started")
     }
   }
 
@@ -63,5 +75,5 @@ object DeviceReadings {
   }
 
   @JvmStatic
-  private external fun nativeInit(context: Context)
+  private external fun nativeInit(context: Context): Boolean
 }
