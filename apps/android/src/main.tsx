@@ -1,46 +1,24 @@
-import { EarshotThemeProvider } from "@earshot/ui";
-import { Body1, Title2, makeStyles, tokens } from "@fluentui/react-components";
+import { type Ipc, PhoneRoot, createAndroidIpc, isTauri, phoneIpc } from "@earshot/ui";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 
-// The Android app's first screen (T10.2a): the project and its APK build exist; the recorder's
-// routes and the Rust commands behind them come in T10.2b. Nothing here talks to Rust yet.
-
-/** What the window says until the recorder exists. */
-const COMING = "The recorder is on its way. This build checks that Earshot installs and opens on this phone.";
-
-const useStyles = makeStyles({
-  page: {
-    minHeight: "100%",
-    boxSizing: "border-box",
-    padding: "24px 16px",
-    display: "flex",
-    flexDirection: "column",
-    gap: "12px",
-    backgroundColor: tokens.colorNeutralBackground1,
-    color: tokens.colorNeutralForeground1,
-  },
-});
-
-function Coming() {
-  const styles = useStyles();
-  return (
-    <main className={styles.page}>
-      <h1 style={{ margin: 0 }}>
-        <Title2>Earshot</Title2>
-      </h1>
-      <Body1>{COMING}</Body1>
-    </main>
-  );
+// The Android app (T10.2b2): bottom tabs Meetings | Record | Settings over the commands
+// `earshot-android` registers. Inside the Tauri webview it talks to Rust; in a plain browser
+// (`pnpm --filter @earshot/android dev`) it previews on the desktop preview's sample data, behind
+// the same allow-list (`phoneIpc`), so the preview reaches only what the phone reaches. The mock
+// is loaded only here, with a dynamic import, so the app's own bundle starts without it.
+async function previewIpc(): Promise<Ipc> {
+  const { createMockIpc } = await import("@earshot/ui/preview");
+  return phoneIpc(createMockIpc({ now: Date.now() }));
 }
+
+const ipc = isTauri() ? createAndroidIpc() : await previewIpc();
 
 const root = document.getElementById("root");
 if (!root) throw new Error("index.html has no #root");
 
 createRoot(root).render(
   <StrictMode>
-    <EarshotThemeProvider>
-      <Coming />
-    </EarshotThemeProvider>
+    <PhoneRoot ipc={ipc} />
   </StrictMode>,
 );

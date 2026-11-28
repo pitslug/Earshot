@@ -531,6 +531,16 @@ const useStyles = makeStyles({
   text: {
     overflowWrap: "anywhere",
   },
+  // A read-only line (T10.2b2, the phone): time and speaker on one line, the words under them
+  // across the whole width, because a narrow screen has no room for the desktop's columns.
+  rowStacked: {
+    gridTemplateColumns: "auto minmax(0, 1fr)",
+    rowGap: tokens.spacingVerticalXXS,
+    containIntrinsicSize: "auto 56px",
+  },
+  textStacked: {
+    gridColumn: "1 / -1",
+  },
   // The Dictionary bar and note under a line (T12.15f), under its words.
   lineDictionary: {
     gridColumn: "3 / 5",
@@ -1778,6 +1788,8 @@ function Citations({ citations, onCite }: { citations: Citation[]; onCite(c: Cit
         ) : (
           <Link
             key={c.segment_id}
+            // The phone widens a citation's touch target through this mark (T10.2b2).
+            data-citation=""
             className={styles.cite}
             aria-label={`Show line ${c.row + 1} in the transcript`}
             onClick={() => onCite(c)}
@@ -2108,9 +2120,10 @@ function SummaryTab({
   isUser: ((name: string) => boolean) | null;
   onCite(c: Citation): void;
   /** Saves one text of summary `summary`; false when refused. Absent while a new summary is
-   * being written. */
+   * being written, and in the read-only summary. */
   onEdit?: (summary: string, field: SummaryFieldRef, text: string) => Promise<boolean>;
-  onUndo(): void;
+  /** "Switch to previous summary"; absent in the read-only summary, which offers no link. */
+  onUndo?: () => void;
 }) {
   const styles = useStyles();
   const s = detail.summary;
@@ -2133,7 +2146,7 @@ function SummaryTab({
           onEdit={onEdit === undefined ? undefined : (field, text) => onEdit(s.id, field, text)}
         />
       )}
-      {detail.can_undo_summary && (
+      {detail.can_undo_summary && onUndo !== undefined && (
         <div className={styles.summaryButtons}>
           <Link onClick={onUndo}>Switch to previous summary</Link>
         </div>
@@ -2234,9 +2247,13 @@ function TranscriptTab({
   onSplitLine,
   rowRef,
   locked,
+  readOnly = false,
 }: {
   detail: MeetingDetail;
   cited: string | null;
+  /** The phone's transcript (T10.2b2): no edits, menus or word marks whatever the transcript,
+   * and the words stacked under time and speaker. */
+  readOnly?: boolean;
   /** What find shows (T12.98), `null` while its bar is closed. */
   find: FindView | null;
   /** Line edits and word choices are off: the meeting is busy. */
@@ -2354,7 +2371,7 @@ function TranscriptTab({
   );
 
   // Only the final transcript can be corrected: the final pass replaces a draft.
-  const canEdit = detail.header.transcript === "Final";
+  const canEdit = !readOnly && detail.header.transcript === "Final";
 
   // Each line's find state (T12.98). A line keeps the object it had while its highlight is
   // unchanged, so a keystroke renders only the lines whose highlight changes (T9.24).
@@ -2567,7 +2584,7 @@ function TranscriptTab({
   return (
     <>
     <span id={keysId} className={styles.hiddenText}>
-      {TRANSCRIPT_KEYS_COPY}
+      {readOnly ? TRANSCRIPT_KEYS_READ_ONLY_COPY : TRANSCRIPT_KEYS_COPY}
     </span>
     {/* A table, not a grid: lines are read as rows with their time, speaker and words as
         cells, and the keys move by line, not by cell, which a grid would promise (T14.19). */}
@@ -2597,6 +2614,7 @@ function TranscriptTab({
             editing={editing === r.segment_id}
             splitting={splitting === r.segment_id}
             canEdit={canEdit}
+            stacked={readOnly}
             locked={locked}
             wordList={detail.word_list}
             dictionary={detail.dictionary}
@@ -2630,7 +2648,55 @@ function TranscriptTab({
   );
 }
 
+/** The Summary tab's content with no way to change it (T10.2b2, the phone): the desktop's own
+ * `SummaryTab` without edit icons or "Switch to previous summary". Owners are one list, because
+ * the phone knows no people to tell the user's actions apart by. Citations still show their
+ * line. */
+export function ReadOnlySummary({ detail, onCite }: { detail: MeetingDetail; onCite(c: Citation): void }) {
+  return <SummaryTab detail={detail} isUser={null} onCite={onCite} />;
+}
+
+/** The transcript with no way to change it (T10.2b2, the phone): the desktop's own
+ * `TranscriptTab` in its read-only mode, with no find. `rowRef` gets each line's element, for
+ * scrolling to a cited one. */
+export function ReadOnlyTranscript({
+  detail,
+  cited,
+  rowRef,
+}: {
+  detail: MeetingDetail;
+  cited: string | null;
+  rowRef(segment: string, el: HTMLDivElement | null): void;
+}) {
+  return (
+    <TranscriptTab
+      readOnly
+      detail={detail}
+      cited={cited}
+      find={null}
+      locked
+      onEdit={READ_ONLY.onEdit}
+      wordActions={READ_ONLY.wordActions}
+      onAddWord={READ_ONLY.onAddWord}
+      onRemoveWord={READ_ONLY.onRemoveWord}
+      onMoveLine={noop}
+      onSplitLine={READ_ONLY.onSplitLine}
+      rowRef={rowRef}
+    />
+  );
+}
+
 const noop = () => {};
+
+/** What the read-only transcript passes for the edits it never offers: nothing reaches them,
+ * because its lines have no buttons, menus or word marks. */
+const READ_ONLY = {
+  onEdit: async (): Promise<string[] | null> => null,
+  wordActions: (): WordActions => ({ onUse: noop, onPutBack: noop, onKeep: noop }),
+  onAddWord: async (): Promise<{ error: string }> => ({ error: "" }),
+  onRemoveWord: async (): Promise<null> => null,
+  onSplitLine: async (): Promise<boolean> => false,
+};
 
 /** No speaker to move a line to: one array, so a line's props stay equal (T9.24). */
 const NO_SPEAKERS: MovableSpeaker[] = [];
@@ -2813,6 +2879,9 @@ function linesPerPage(row: HTMLElement): number {
 export const TRANSCRIPT_KEYS_COPY =
   "Use the up and down arrow keys to move between lines. Enter or the right arrow reaches a line's buttons.";
 
+/** The same for the read-only transcript (T10.2b2), whose lines have no buttons. */
+export const TRANSCRIPT_KEYS_READ_ONLY_COPY = "Use the up and down arrow keys to move between lines.";
+
 /** What makes a button one of a line's own (`LINE_CONTROL`). */
 const LINE_CONTROL_PROPS = { tabIndex: -1, "data-line-control": "" } as const;
 
@@ -2857,6 +2926,7 @@ const TranscriptLine = memo(function TranscriptLine({
   editing,
   splitting,
   canEdit,
+  stacked,
   locked,
   wordList,
   dictionary,
@@ -2880,6 +2950,8 @@ const TranscriptLine = memo(function TranscriptLine({
   /** The line's words are offered as split points (T12.90). */
   splitting: boolean;
   canEdit: boolean;
+  /** A read-only line (T10.2b2): words under time and speaker, and no buttons' column. */
+  stacked: boolean;
   /** The meeting is busy: Edit, Move, Split and the word choices are off. */
   locked: boolean;
   wordList: string[];
@@ -2934,6 +3006,7 @@ const TranscriptLine = memo(function TranscriptLine({
       data-find-turn={find?.currentTurn ? "current" : undefined}
       className={mergeClasses(
         styles.row,
+        stacked && styles.rowStacked,
         find?.speaker && styles.rowFound,
         cited && styles.rowCited,
         find?.currentTurn && styles.rowCurrentTurn,
@@ -2985,7 +3058,7 @@ const TranscriptLine = memo(function TranscriptLine({
           />
         </div>
       ) : (
-        <Body1 role="cell" className={styles.text}>
+        <Body1 role="cell" className={mergeClasses(styles.text, stacked && styles.textStacked)}>
           {canEdit ? (
             <LineText
               row={r}
@@ -3003,7 +3076,7 @@ const TranscriptLine = memo(function TranscriptLine({
         </Body1>
       )}
       {/* Not a cell: a row's cells are its time, speaker and words. */}
-      <span className={styles.lineActions}>
+      {!stacked && <span className={styles.lineActions}>
         {canEdit && quiet && (
           <Button
             size="small"
@@ -3055,7 +3128,7 @@ const TranscriptLine = memo(function TranscriptLine({
             )}
           />
         )}
-      </span>
+      </span>}
       {canEdit && !editing && (offered !== null || note !== null) && (
         <div className={styles.lineDictionary}>
           {offered !== null && (

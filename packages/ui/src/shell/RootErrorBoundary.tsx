@@ -243,7 +243,9 @@ const useStyles = makeStyles({
   },
 });
 
-function CrashScreen({
+/** The fixed words a broken screen leaves: the app's boundary above, and the phone's
+ * (`PhoneErrorBoundary`, T10.2b2), which never records and so never shows Stop. */
+export function CrashScreen({
   recording,
   stop,
   stopped,
