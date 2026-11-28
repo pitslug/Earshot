@@ -7,9 +7,24 @@
 //! their document id.
 //!
 //! What the calls do not promise is what [`crate::SafVaultFs`] handles: a create or rename
-//! whose name is taken lands at another name (`note (1).md`, `FileSystemProvider`'s
-//! `buildUniqueFile`) or fails, a provider may change a name it does not accept, a rename may
-//! give the document a new id, and nothing is atomic beyond one call.
+//! whose name is taken lands at another name (`FileSystemProvider`'s `buildUniqueFile`:
+//! `note.md (1)` for a created file, `note (1).md` for a rename) or fails, a provider may
+//! change a name it does not accept (too long, a character it refuses), a rename may give the
+//! document a new id, a rename may replace a file that took the name after the provider
+//! picked it (`File.renameTo`), and nothing is atomic beyond one call.
+//!
+//! # What an implementation must give
+//!
+//! - **An `Err` from [`Documents::create`] or [`Documents::rename`] means nothing was created
+//!   or moved.** A call that made the document but cannot return its row (the follow-up query
+//!   for the name failed) deletes the document it made before answering; the Android
+//!   implementation (T10.5bb) must do that, because [`crate::SafVaultFs`] cannot remove what
+//!   it never heard of.
+//! - **Error text is fixed words**, never a document name, id or URI: a note's name is a
+//!   meeting's title. [`crate::SafVaultFs`] also replaces every provider error's text with its
+//!   own words (keeping the kind), so a provider that breaks this leaks nothing through it.
+//! - Kinds where they are known: `NotFound` for a missing document, `PermissionDenied` for a
+//!   grant that is gone.
 
 use std::io;
 
@@ -48,17 +63,19 @@ pub trait Documents {
     /// returns its row: the name it got may differ from `name`.
     ///
     /// # Errors
-    /// The provider refused (a provider may refuse a taken name instead of renaming).
+    /// The provider refused (a provider may refuse a taken name instead of renaming); nothing
+    /// was created.
     fn create(&self, dir: &str, name: &str, folder: bool) -> io::Result<Doc>;
 
     /// Renames `doc` within its folder (`renameDocument`) and returns its new row: the name
     /// it got may differ from `name`, and its id may change.
     ///
     /// # Errors
-    /// The provider refused (a provider may refuse a taken name instead of renaming).
+    /// The provider refused (a provider may refuse a taken name instead of renaming); nothing
+    /// was moved.
     fn rename(&self, doc: &str, name: &str) -> io::Result<Doc>;
 
-    /// Deletes `doc` (`deleteDocument`).
+    /// Deletes `doc` (`deleteDocument`). A document that is already gone counts as deleted.
     ///
     /// # Errors
     /// The provider refused.

@@ -1,11 +1,13 @@
-//! The Obsidian vault on Android (T10.5b): the export's [`VaultFs`](earshot_store::VaultFs)
+//! The Obsidian vault on Android (T10.5ba): the export's [`VaultFs`](earshot_store::VaultFs)
 //! over the Storage Access Framework ([`SafVaultFs`] over [`Documents`]).
 //!
 //! On Android the vault is a folder the person grants with the system folder picker (a tree
 //! URI); its files are documents of a provider, reached through `DocumentsContract`. The
 //! provider's calls ([`Documents`]) are plain Rust here, so every rule below is tested on the
-//! host against a fake provider that behaves like Android's `FileSystemProvider` (taken names
-//! land at `name (1)`, case-insensitive names) and can refuse, change names and race.
+//! host, through the real export too, against a fake provider that behaves like Android's
+//! `FileSystemProvider` (taken names land at `note.md (1)` on a create and `note (1).md` on a
+//! rename, names ignore case and are trimmed past 255 bytes) and can refuse, change names,
+//! fail and race.
 //!
 //! # The export invariants SAF cannot keep, and what is done instead
 //!
@@ -18,39 +20,50 @@
 //!   created): the folder is looked at first and a taken name answers `AlreadyExists` with
 //!   nothing created. A create that still lands at another name (the name was taken in
 //!   between, or the provider changed it) deletes the document it made, then answers
-//!   `AlreadyExists` when the name is now taken and `InvalidInput` when it is not (the
-//!   provider does not accept the name). If that delete fails the answer is an error other
-//!   than `AlreadyExists`, so the export never retries past a file it made. A failed write
-//!   deletes the document.
+//!   `AlreadyExists` when the name is now taken (or the folder cannot be listed to tell) and
+//!   `InvalidInput` when it is not (the provider does not accept the name). If that delete
+//!   fails the answer is an error other than `AlreadyExists`, so the export never retries past
+//!   a file it made. A failed write deletes the document. A create the provider refuses
+//!   created nothing (the [`Documents`] contract).
 //! - **No-replace rename** (`rename_noreplace`): the target is looked at first (taken:
-//!   `AlreadyExists`, nothing moved). A rename never replaces anything on any provider (a
-//!   taken name lands elsewhere or fails), so a file that appears at the target in between is
-//!   never overwritten: the export's temp is put back under its own name (deleted if it
-//!   cannot be, as it is the export's own) and the answer is `AlreadyExists`. A short window
-//!   remains in which the temp is visible as `<target> (1)`. Source and target must share a
-//!   folder (the export's always do); otherwise the answer is `Unsupported`.
+//!   `AlreadyExists`, nothing moved). Two windows are named and accepted, as the trait accepts
+//!   the window between the re-check and the replace:
+//!   - between that look and the provider's rename, a file that takes the exact target name
+//!     after the provider picked it is replaced (`FileSystemProvider.renameDocument` is
+//!     `buildUniqueFile` then `File.renameTo`, which is rename(2));
+//!   - a file that takes the name before the provider picks it makes the rename land at
+//!     `<target> (1)`: the temp is put back under its own name, or deleted if it cannot be
+//!     (it is the export's own), and the answer is `AlreadyExists`. Until then, and for good
+//!     if both the put-back and the delete fail or the app is killed in between, a second
+//!     visible copy of the note sits at `<target> (1)`; nothing sweeps it.
+//!
+//!   Source and target must share a folder (the export's always do); otherwise the answer is
+//!   `Unsupported`.
 //! - **Atomic replace** (`replace`): the old note is renamed aside to
 //!   `.<note>.<pid>-<n>.earshot-old`, the temp is renamed to the note's name, and the aside
 //!   copy is deleted. A reader sees the old note, the new one or (between the two renames)
 //!   none, never a mix: no note is written in place. If the name is taken in that gap, the
 //!   new content goes back to its temp name, the old note is renamed back (landing beside
-//!   the newcomer, still visible) and the answer is `AlreadyExists`. The aside name is not a
-//!   temp name, so a copy a crash leaves there is never swept as a stale temp (it is hidden
-//!   by its leading dot; the next export writes the note again, as for a deleted note).
+//!   the newcomer, still visible) and the answer is `AlreadyExists`; if it cannot be renamed
+//!   back it keeps its aside name. A crash leaves the old note under its aside name, which is
+//!   not a temp name, so the temp sweep never removes it; instead `stat` of the note (the
+//!   export's first look at it) recovers it: with no note there the newest aside copy is
+//!   renamed back, and beside a note an aside copy at least the export's stale limit away
+//!   from the folder's clock is deleted.
 //! - **Folder clock** (`probe`, `list`): the provider's own `COLUMN_LAST_MODIFIED` of a file
 //!   created now, against the same column of the listed temps. A provider that gives no time
-//!   (null, or 0) has no clock: `probe` fails and the export cleans nothing.
+//!   (null, or 0) has no clock: `probe` fails, so `validate_vault` refuses the vault.
 //! - **Durability** (`write_new`, `sync_dir`): a written file's descriptor is synced before
 //!   it is closed; a rename is committed by the provider (there is no folder to sync), so
 //!   `sync_dir` only checks that the folder exists.
-//! - **Names**: names are compared exactly, except that a name counts as taken when any
-//!   document in the folder has it in another letter case (Android's shared storage ignores
-//!   case), so a taken check errs towards `AlreadyExists`. Two documents with one name (some
-//!   providers allow it) make a path ambiguous: it cannot be read or stat'ed, and it counts as
-//!   taken. A folder named in another case than an existing one is not matched to it.
+//! - **Names**: a name refers to the document with exactly that name, else to the one
+//!   document with it in another letter case (Android's shared storage ignores case, so a note
+//!   the person renamed from `Standup.md` to `standup.md` is still the note), and a name counts
+//!   as taken in any letter case. A name two documents share is something (`stat` succeeds, so
+//!   the export's free-name search moves on to `(2)`) that cannot be read or timed.
 //!
 //! Errors carry fixed words only, never a document name or URI (a note's name is a meeting's
-//! title).
+//! title): every provider error's text is replaced, keeping its kind.
 
 #![deny(unsafe_code)]
 
@@ -60,6 +73,8 @@ mod saf;
 pub use documents::{Doc, Documents};
 pub use saf::{ASIDE_SUFFIX, SafVaultFs};
 
+#[cfg(test)]
+mod export_tests;
 #[cfg(test)]
 mod fake;
 #[cfg(test)]

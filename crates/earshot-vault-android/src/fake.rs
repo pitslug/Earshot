@@ -1,7 +1,20 @@
-//! A fake document provider for the host tests: Android's `FileSystemProvider` on shared
-//! storage by default (a taken name, compared ignoring case, lands at `name (n)` before the
-//! extension; a rename gives the document a new id), with switches for the other behaviours a
-//! provider may have and a hook that makes a file appear at a chosen moment.
+//! A fake document provider for the host tests, after Android's `FileSystemProvider` on
+//! shared storage (`buildUniqueFile`, `FileUtils.trimFilename`):
+//!
+//! - names are compared ignoring case;
+//! - a taken name lands at another one, tried up to 32 times: a create of an
+//!   `application/octet-stream` file at `note.md (1)` (the whole name is the stem), a rename
+//!   or a folder at `note (1).md` / `Work (1)`; a rename to the document's own name counts it
+//!   as taken;
+//! - a name over 255 bytes is trimmed to 255 with an ellipsis in the middle;
+//! - a rename gives the document a new id (ids are derived from paths);
+//! - deleting a document that is already gone succeeds.
+//!
+//! Switches give the other behaviours a provider may have (refusing a taken name, changing a
+//! name, no times, failing calls), and races make a file appear at a chosen moment: before
+//! the provider picks the name (it then lands elsewhere) or after (`buildUniqueFile`, then
+//! `File.renameTo`: a rename replaces the newcomer, a create fails). Every error the fake
+//! gives holds the document's name, so tests can check that none reaches a result.
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -12,10 +25,16 @@ use crate::documents::{Doc, Documents};
 /// The root document's id.
 pub(crate) const ROOT: &str = "root";
 
+/// How many unique names the provider tries (`buildUniqueFile`).
+const UNIQUE_TRIES: usize = 32;
+
+/// The longest name in bytes (`FileUtils.trimFilename`).
+const MAX_NAME_BYTES: usize = 255;
+
 /// What the provider does with a taken name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Clash {
-    /// Lands at `name (n)` (`FileSystemProvider`).
+    /// Lands at another name (`FileSystemProvider`).
     Rename,
     /// Refuses the call.
     Refuse,
@@ -30,7 +49,7 @@ struct Entry {
     modified_ms: i64,
 }
 
-/// A file that appears just before the `at`-th create or rename call (counted from 1).
+/// A file or folder that appears during the `at`-th create or rename call (counted from 1).
 #[derive(Debug, Clone)]
 struct Race {
     at: usize,
@@ -48,10 +67,13 @@ pub(crate) struct FakeDocs {
     changes: Cell<usize>,
     races: RefCell<Vec<Race>>,
     calls: RefCell<BTreeMap<&'static str, usize>>,
+    fail_at: Cell<Option<usize>>,
+    elsewhere_at: Cell<Option<usize>>,
+    children_left: Cell<Option<usize>>,
     /// What a taken name does.
     pub(crate) clash: Cell<Clash>,
-    /// Names compared ignoring case (shared storage).
-    pub(crate) ignore_case: Cell<bool>,
+    /// Races happen after the provider picked the name (else before).
+    pub(crate) race_after_naming: Cell<bool>,
     /// A character the provider does not accept in names, replaced with `_`.
     pub(crate) refused_char: Cell<Option<char>>,
     /// Whether the provider gives modification times.
@@ -62,8 +84,27 @@ pub(crate) struct FakeDocs {
     pub(crate) fail_delete: Cell<bool>,
 }
 
-fn not_found() -> io::Error {
-    io::Error::new(io::ErrorKind::NotFound, "no such document")
+/// An error that names a document, as a provider's exception text does.
+fn leak(kind: io::ErrorKind, name: &str) -> io::Error {
+    io::Error::new(kind, format!("provider: {name}"))
+}
+
+/// `name` cut to [`MAX_NAME_BYTES`] with an ellipsis in the middle.
+fn trimmed(name: &str) -> String {
+    if name.len() <= MAX_NAME_BYTES {
+        return name.to_owned();
+    }
+    let ellipsis = "\u{2026}";
+    let keep = MAX_NAME_BYTES - ellipsis.len();
+    let mut head = keep / 2;
+    while !name.is_char_boundary(head) {
+        head -= 1;
+    }
+    let mut tail = name.len() - (keep - head);
+    while !name.is_char_boundary(tail) {
+        tail += 1;
+    }
+    format!("{}{ellipsis}{}", &name[..head], &name[tail..])
 }
 
 impl FakeDocs {
@@ -86,8 +127,11 @@ impl FakeDocs {
             changes: Cell::new(0),
             races: RefCell::new(Vec::new()),
             calls: RefCell::new(BTreeMap::new()),
+            fail_at: Cell::new(None),
+            elsewhere_at: Cell::new(None),
+            children_left: Cell::new(None),
             clash: Cell::new(Clash::Rename),
-            ignore_case: Cell::new(true),
+            race_after_naming: Cell::new(false),
             refused_char: Cell::new(None),
             times: Cell::new(true),
             fail_write: Cell::new(false),
@@ -115,27 +159,40 @@ impl FakeDocs {
         self.calls.borrow().get(op).copied().unwrap_or(0)
     }
 
-    /// Makes a file `name` with `bytes` appear in `dir` just before the `at`-th create or
-    /// rename call from now (1: the next one).
+    /// Makes a file `name` with `bytes` appear in `dir` during the `at`-th create or rename
+    /// call from now (1: the next one).
     pub(crate) fn race(&self, at: usize, dir: &str, name: &str, bytes: &[u8]) {
+        self.push_race(at, dir, name, false, bytes);
+    }
+
+    /// Makes a folder `name` appear in `dir` during the `at`-th create or rename call.
+    pub(crate) fn race_dir(&self, at: usize, dir: &str, name: &str) {
+        self.push_race(at, dir, name, true, &[]);
+    }
+
+    fn push_race(&self, at: usize, dir: &str, name: &str, folder: bool, bytes: &[u8]) {
         self.races.borrow_mut().push(Race {
             at: self.changes.get() + at,
             dir: dir.to_owned(),
             name: name.to_owned(),
-            folder: false,
+            folder,
             bytes: bytes.to_vec(),
         });
     }
 
-    /// Makes a folder `name` appear in `dir` just before the `at`-th create or rename call.
-    pub(crate) fn race_dir(&self, at: usize, dir: &str, name: &str) {
-        self.races.borrow_mut().push(Race {
-            at: self.changes.get() + at,
-            dir: dir.to_owned(),
-            name: name.to_owned(),
-            folder: true,
-            bytes: Vec::new(),
-        });
+    /// Makes the `at`-th create or rename call from now fail.
+    pub(crate) fn fail_change(&self, at: usize) {
+        self.fail_at.set(Some(self.changes.get() + at));
+    }
+
+    /// Makes the `at`-th create or rename call from now land at `<name> (9)` whatever is free.
+    pub(crate) fn land_elsewhere(&self, at: usize) {
+        self.elsewhere_at.set(Some(self.changes.get() + at));
+    }
+
+    /// Lets `n` more listings succeed, then fails every one.
+    pub(crate) fn fail_children_after(&self, n: usize) {
+        self.children_left.set(Some(n));
     }
 
     fn insert(
@@ -172,6 +229,16 @@ impl FakeDocs {
         self.insert(dir, name, true, &[], t)
     }
 
+    /// Renames the document `from` in `dir` to `to` as a person would (no call counted).
+    pub(crate) fn rename_raw(&self, dir: &str, from: &str, to: &str) {
+        let mut entries = self.entries.borrow_mut();
+        let e = entries
+            .values_mut()
+            .find(|e| e.parent.as_deref() == Some(dir) && e.name == from)
+            .expect("the document to rename");
+        e.name = to.to_owned();
+    }
+
     /// The names in `dir`, sorted.
     pub(crate) fn names(&self, dir: &str) -> Vec<String> {
         let mut v: Vec<String> = self
@@ -203,57 +270,47 @@ impl FakeDocs {
             .map(|(id, _)| id.clone())
     }
 
-    fn same(&self, a: &str, b: &str) -> bool {
-        if self.ignore_case.get() {
-            a.to_lowercase() == b.to_lowercase()
-        } else {
-            a == b
-        }
-    }
-
-    fn taken(&self, dir: &str, name: &str, except: Option<&str>) -> bool {
-        self.entries.borrow().iter().any(|(id, e)| {
-            e.parent.as_deref() == Some(dir)
-                && Some(id.as_str()) != except
-                && self.same(&e.name, name)
+    fn taken(&self, dir: &str, name: &str) -> bool {
+        self.entries.borrow().values().any(|e| {
+            e.parent.as_deref() == Some(dir) && e.name.to_lowercase() == name.to_lowercase()
         })
     }
 
-    /// The name the provider gives `wanted` in `dir`: its own spelling, then `name (n)`.
-    fn landing(
-        &self,
-        dir: &str,
-        wanted: &str,
-        folder: bool,
-        except: Option<&str>,
-    ) -> io::Result<String> {
+    /// The name the provider gives `wanted` in `dir`: its own spelling, then a unique name
+    /// (a create of a file appends ` (n)` to the whole name, otherwise before the extension).
+    fn landing(&self, dir: &str, wanted: &str, folder: bool, create: bool) -> io::Result<String> {
         let name = match self.refused_char.get() {
             Some(c) => wanted.replace(c, "_"),
             None => wanted.to_owned(),
         };
-        if !self.taken(dir, &name, except) {
+        let name = trimmed(&name);
+        if !self.taken(dir, &name) {
             return Ok(name);
         }
         if self.clash.get() == Clash::Refuse {
-            return Err(io::Error::other("name taken"));
+            return Err(leak(io::ErrorKind::Other, &name));
         }
         let (stem, ext) = match name.rfind('.') {
-            Some(i) if !folder => (&name[..i], &name[i..]),
+            Some(i) if !folder && !create => (&name[..i], &name[i..]),
             _ => (name.as_str(), ""),
         };
-        (1..100)
+        (1..=UNIQUE_TRIES)
             .map(|n| format!("{stem} ({n}){ext}"))
-            .find(|n| !self.taken(dir, n, except))
-            .ok_or_else(|| io::Error::other("no unique name"))
+            .find(|n| !self.taken(dir, n))
+            .ok_or_else(|| leak(io::ErrorKind::Other, &name))
     }
 
-    /// Counts a create or rename and lets any racer due now appear first.
-    fn change(&self) {
+    /// Counts a create or rename and returns its number.
+    fn next_change(&self) -> usize {
         self.changes.set(self.changes.get() + 1);
-        let now = self.changes.get();
+        self.changes.get()
+    }
+
+    /// Lets the racers of change `n` appear.
+    fn run_races(&self, n: usize) {
         let due: Vec<Race> = {
             let mut races = self.races.borrow_mut();
-            let (due, later) = races.drain(..).partition(|r| r.at == now);
+            let (due, later) = races.drain(..).partition(|r| r.at == n);
             *races = later;
             due
         };
@@ -263,9 +320,31 @@ impl FakeDocs {
         }
     }
 
+    /// The landing of change `n`, with the forced failure and landing applied.
+    fn land(
+        &self,
+        n: usize,
+        dir: &str,
+        name: &str,
+        folder: bool,
+        create: bool,
+    ) -> io::Result<String> {
+        if self.fail_at.get() == Some(n) {
+            return Err(leak(io::ErrorKind::Other, name));
+        }
+        let landed = self.landing(dir, name, folder, create)?;
+        Ok(if self.elsewhere_at.get() == Some(n) {
+            format!("{landed} (9)")
+        } else {
+            landed
+        })
+    }
+
     fn row(&self, id: &str) -> io::Result<Doc> {
         let entries = self.entries.borrow();
-        let e = entries.get(id).ok_or_else(not_found)?;
+        let e = entries
+            .get(id)
+            .ok_or_else(|| leak(io::ErrorKind::NotFound, id))?;
         Ok(Doc {
             id: id.to_owned(),
             name: e.name.clone(),
@@ -273,6 +352,13 @@ impl FakeDocs {
             size: (!e.dir).then_some(e.bytes.len() as u64),
             modified_ms: self.times.get().then_some(e.modified_ms),
         })
+    }
+
+    fn name_of(&self, id: &str) -> String {
+        self.entries
+            .borrow()
+            .get(id)
+            .map_or_else(|| id.to_owned(), |e| e.name.clone())
     }
 }
 
@@ -284,11 +370,17 @@ impl Documents for FakeDocs {
 
     fn children(&self, dir: &str) -> io::Result<Vec<Doc>> {
         self.count("children");
+        if let Some(left) = self.children_left.get() {
+            if left == 0 {
+                return Err(leak(io::ErrorKind::Other, &self.name_of(dir)));
+            }
+            self.children_left.set(Some(left - 1));
+        }
         let ids: Vec<String> = {
             let entries = self.entries.borrow();
             match entries.get(dir) {
                 Some(e) if e.dir => {}
-                _ => return Err(not_found()),
+                _ => return Err(leak(io::ErrorKind::NotFound, dir)),
             }
             entries
                 .iter()
@@ -301,12 +393,23 @@ impl Documents for FakeDocs {
 
     fn create(&self, dir: &str, name: &str, folder: bool) -> io::Result<Doc> {
         self.count("create");
-        self.change();
+        let n = self.next_change();
+        let after = self.race_after_naming.get();
+        if !after {
+            self.run_races(n);
+        }
         match self.entries.borrow().get(dir) {
             Some(e) if e.dir => {}
-            _ => return Err(not_found()),
+            _ => return Err(leak(io::ErrorKind::NotFound, name)),
         }
-        let landed = self.landing(dir, name, folder, None)?;
+        let landed = self.land(n, dir, name, folder, true)?;
+        if after {
+            self.run_races(n);
+            // `createNewFile` / `mkdir` on a name taken since: refused.
+            if self.taken(dir, &landed) {
+                return Err(leak(io::ErrorKind::Other, &landed));
+            }
+        }
         let t = self.tick();
         let id = self.insert(dir, &landed, folder, &[], t);
         self.row(&id)
@@ -314,32 +417,43 @@ impl Documents for FakeDocs {
 
     fn rename(&self, doc: &str, name: &str) -> io::Result<Doc> {
         self.count("rename");
-        self.change();
+        let n = self.next_change();
+        let after = self.race_after_naming.get();
+        if !after {
+            self.run_races(n);
+        }
         let (dir, folder) = {
             let entries = self.entries.borrow();
-            let e = entries.get(doc).ok_or_else(not_found)?;
-            (e.parent.clone().ok_or_else(not_found)?, e.dir)
+            let e = entries
+                .get(doc)
+                .ok_or_else(|| leak(io::ErrorKind::NotFound, name))?;
+            (
+                e.parent
+                    .clone()
+                    .ok_or_else(|| leak(io::ErrorKind::Other, name))?,
+                e.dir,
+            )
         };
-        let landed = self.landing(&dir, name, folder, Some(doc))?;
+        let landed = self.land(n, &dir, name, folder, false)?;
+        if after {
+            self.run_races(n);
+            // `File.renameTo` (rename(2)) replaces a file that took the name since.
+            self.entries.borrow_mut().retain(|id, e| {
+                id == doc || e.parent.as_deref() != Some(dir.as_str()) || e.name != landed
+            });
+        }
         // A new id, as `FileSystemProvider` derives ids from paths.
         let mut entry = self
             .entries
             .borrow_mut()
             .remove(doc)
-            .ok_or_else(not_found)?;
+            .ok_or_else(|| leak(io::ErrorKind::NotFound, name))?;
         entry.name = landed;
         let id = format!("doc{}", self.next_id.get());
         self.next_id.set(self.next_id.get() + 1);
-        let children: Vec<String> = self
-            .entries
-            .borrow()
-            .iter()
-            .filter(|(_, e)| e.parent.as_deref() == Some(doc))
-            .map(|(i, _)| i.clone())
-            .collect();
         let mut entries = self.entries.borrow_mut();
-        for c in children {
-            if let Some(e) = entries.get_mut(&c) {
+        for e in entries.values_mut() {
+            if e.parent.as_deref() == Some(doc) {
                 e.parent = Some(id.clone());
             }
         }
@@ -350,25 +464,30 @@ impl Documents for FakeDocs {
 
     fn delete(&self, doc: &str) -> io::Result<()> {
         self.count("delete");
+        let name = self.name_of(doc);
         if self.fail_delete.get() {
-            return Err(io::Error::other("delete refused"));
+            return Err(leak(io::ErrorKind::Other, &name));
         }
         if doc == ROOT {
-            return Err(io::Error::other("the root cannot be deleted"));
+            return Err(leak(io::ErrorKind::Other, &name));
         }
         let mut entries = self.entries.borrow_mut();
         if entries.values().any(|e| e.parent.as_deref() == Some(doc)) {
-            return Err(io::Error::other("folder not empty"));
+            return Err(leak(io::ErrorKind::Other, &name));
         }
-        entries.remove(doc).map(drop).ok_or_else(not_found)
+        // Already gone: deleted all the same.
+        entries.remove(doc);
+        Ok(())
     }
 
     fn read(&self, doc: &str, max: Option<u64>) -> io::Result<Vec<u8>> {
         self.count("read");
         let entries = self.entries.borrow();
-        let e = entries.get(doc).ok_or_else(not_found)?;
+        let e = entries
+            .get(doc)
+            .ok_or_else(|| leak(io::ErrorKind::NotFound, doc))?;
         if e.dir {
-            return Err(io::Error::other("a folder"));
+            return Err(leak(io::ErrorKind::Other, &e.name));
         }
         let mut b = e.bytes.clone();
         if let Some(m) = max {
@@ -379,14 +498,17 @@ impl Documents for FakeDocs {
 
     fn write(&self, doc: &str, content: &[u8]) -> io::Result<()> {
         self.count("write");
+        let name = self.name_of(doc);
         if self.fail_write.get() {
-            return Err(io::Error::other("write refused"));
+            return Err(leak(io::ErrorKind::Other, &name));
         }
         let t = self.tick();
         let mut entries = self.entries.borrow_mut();
-        let e = entries.get_mut(doc).ok_or_else(not_found)?;
+        let e = entries
+            .get_mut(doc)
+            .ok_or_else(|| leak(io::ErrorKind::NotFound, &name))?;
         if e.dir {
-            return Err(io::Error::other("a folder"));
+            return Err(leak(io::ErrorKind::Other, &name));
         }
         e.bytes = content.to_vec();
         e.modified_ms = t;

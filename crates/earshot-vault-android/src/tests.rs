@@ -189,7 +189,9 @@ fn saf_rename_noreplace_onto_a_taken_name_moves_nothing() {
 }
 
 #[test]
-fn saf_rename_noreplace_raced_never_replaces_and_puts_the_temp_back() {
+fn saf_rename_noreplace_raced_before_naming_puts_the_temp_back() {
+    // The newcomer took the name before the provider picked one: the rename lands elsewhere
+    // (or is refused) and the newcomer is left as it was.
     for clash in [Clash::Rename, Clash::Refuse] {
         let (fs, dir) = vault();
         fs.documents().clash.set(clash);
@@ -203,6 +205,34 @@ fn saf_rename_noreplace_raced_never_replaces_and_puts_the_temp_back() {
         assert_eq!(fs.documents().content(&dir, "note.md").unwrap(), b"theirs");
         assert_eq!(fs.documents().content(&dir, TEMP).unwrap(), b"new");
     }
+}
+
+#[test]
+fn saf_rename_noreplace_raced_after_naming_replaces_the_newcomer_in_the_accepted_window() {
+    // `buildUniqueFile`, then the newcomer, then `File.renameTo`: the named window (crate
+    // docs). The rename answers success and the newcomer is gone.
+    let (fs, dir) = vault();
+    fs.documents().race_after_naming.set(true);
+    fs.documents().put_file(&dir, TEMP, b"new", 1);
+    fs.documents().race(1, &dir, "note.md", b"theirs");
+    fs.rename_noreplace(&at(&format!("Meetings/{TEMP}")), &at("Meetings/note.md"))
+        .unwrap();
+    assert_eq!(names(&fs, &dir), ["note.md"]);
+    assert_eq!(fs.documents().content(&dir, "note.md").unwrap(), b"new");
+}
+
+#[test]
+fn saf_create_raced_after_naming_creates_nothing() {
+    // `buildUniqueFile`, then the newcomer, then `createNewFile`: refused, nothing made.
+    let (fs, dir) = vault();
+    fs.documents().race_after_naming.set(true);
+    fs.documents().race(1, &dir, TEMP, b"theirs");
+    let e = fs
+        .write_new(&at(&format!("Meetings/{TEMP}")), b"ours")
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::AlreadyExists);
+    assert_eq!(names(&fs, &dir), [TEMP]);
+    assert_eq!(fs.documents().content(&dir, TEMP).unwrap(), b"theirs");
 }
 
 #[test]
@@ -373,12 +403,21 @@ fn saf_paths_outside_the_vault_or_with_other_components_are_invalid_input() {
 }
 
 #[test]
-fn saf_two_documents_with_one_name_cannot_be_read_and_count_as_taken() {
+fn saf_a_name_two_documents_share_exists_but_cannot_be_read_and_counts_as_taken() {
     let (fs, dir) = vault();
     fs.documents().put_file(&dir, "dup.md", b"a", 1);
-    fs.documents().put_file(&dir, "dup.md", b"b", 1);
+    fs.documents().put_file(&dir, "Dup.md", b"b", 1);
     fs.documents().put_file(&dir, TEMP, b"new", 1);
-    assert!(fs.stat(&at("Meetings/dup.md")).is_err());
+    // Two in another case than asked, and no exact one: the name is shared.
+    let st = fs.stat(&at("Meetings/DUP.md")).unwrap();
+    assert!(!st.is_dir);
+    assert!(st.modified.is_err(), "no usable time");
+    assert!(fs.read(&at("Meetings/DUP.md")).is_err());
+    assert!(fs.read_head(&at("Meetings/DUP.md"), 9).is_err());
+    // An exact one wins over a case variant.
+    assert_eq!(fs.read(&at("Meetings/Dup.md")).unwrap(), b"b");
+    fs.documents().put_file(&dir, "dup.md", b"c", 1);
+    assert!(fs.stat(&at("Meetings/dup.md")).unwrap().modified.is_err());
     assert!(fs.read(&at("Meetings/dup.md")).is_err());
     assert_eq!(
         fs.write_new(&at("Meetings/dup.md"), b"x")
@@ -437,6 +476,189 @@ fn saf_errors_never_carry_a_document_name() {
     for e in errors {
         assert!(!e.to_string().contains("secret"), "{e}");
     }
+}
+
+#[test]
+fn saf_provider_errors_keep_their_kind_and_lose_their_text() {
+    // Every fake error names the document; none of that text may reach a result.
+    let secret = "Quarterly secret plan.md";
+    let check = |e: std::io::Error, kind: ErrorKind| {
+        assert_eq!(e.kind(), kind, "{e}");
+        assert!(!e.to_string().contains("secret"), "{e}");
+        assert!(!e.to_string().contains("provider:"), "{e}");
+    };
+    let (fs, dir) = vault();
+    fs.documents().fail_write.set(true);
+    check(
+        fs.write_new(&at(&format!("Meetings/{secret}")), b"x")
+            .unwrap_err(),
+        ErrorKind::Other,
+    );
+    fs.documents().fail_write.set(false);
+
+    fs.documents().fail_change(1);
+    check(
+        fs.write_new(&at(&format!("Meetings/{secret}")), b"x")
+            .unwrap_err(),
+        ErrorKind::Other,
+    );
+
+    fs.documents().put_file(&dir, secret, b"x", 1);
+    fs.documents().fail_delete.set(true);
+    check(
+        fs.remove(&at(&format!("Meetings/{secret}"))).unwrap_err(),
+        ErrorKind::Other,
+    );
+    fs.documents().fail_delete.set(false);
+
+    fs.documents().fail_children_after(1);
+    check(
+        fs.stat(&at(&format!("Meetings/{secret}"))).unwrap_err(),
+        ErrorKind::Other,
+    );
+}
+
+#[test]
+fn saf_a_provider_error_on_create_with_the_name_free_passes_through() {
+    let (fs, dir) = vault();
+    fs.documents().fail_change(1);
+    let e = fs.write_new(&at("Meetings/note.md"), b"x").unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Other);
+    assert!(names(&fs, &dir).is_empty());
+}
+
+#[test]
+fn saf_a_provider_error_on_rename_with_the_name_free_passes_through() {
+    let (fs, dir) = vault();
+    fs.documents().put_file(&dir, TEMP, b"new", 1);
+    fs.documents().fail_change(1);
+    let e = fs
+        .rename_noreplace(&at(&format!("Meetings/{TEMP}")), &at("Meetings/note.md"))
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Other);
+    assert_eq!(names(&fs, &dir), [TEMP]);
+}
+
+#[test]
+fn saf_replace_whose_second_rename_fails_puts_the_old_note_back() {
+    let (fs, dir) = vault();
+    fs.documents().put_file(&dir, "note.md", b"old", 1);
+    fs.documents().put_file(&dir, TEMP, b"new", 1);
+    fs.documents().fail_change(2);
+    let e = fs
+        .replace(&at(&format!("Meetings/{TEMP}")), &at("Meetings/note.md"))
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Other);
+    assert_eq!(names(&fs, &dir), [TEMP, "note.md"]);
+    assert_eq!(fs.documents().content(&dir, "note.md").unwrap(), b"old");
+    assert_eq!(fs.documents().content(&dir, TEMP).unwrap(), b"new");
+}
+
+#[test]
+fn saf_replace_whose_aside_rename_lands_elsewhere_moves_the_note_back() {
+    let (fs, dir) = vault();
+    fs.documents().put_file(&dir, "note.md", b"old", 1);
+    fs.documents().put_file(&dir, TEMP, b"new", 1);
+    fs.documents().land_elsewhere(1);
+    let e = fs
+        .replace(&at(&format!("Meetings/{TEMP}")), &at("Meetings/note.md"))
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Other);
+    assert_eq!(names(&fs, &dir), [TEMP, "note.md"]);
+    assert_eq!(fs.documents().content(&dir, "note.md").unwrap(), b"old");
+}
+
+#[test]
+fn saf_replace_whose_aside_delete_fails_still_succeeds_and_keeps_the_copy_hidden() {
+    let (fs, dir) = vault();
+    fs.documents().put_file(&dir, "note.md", b"old", 1);
+    fs.documents().put_file(&dir, TEMP, b"new", 1);
+    fs.documents().fail_delete.set(true);
+    fs.replace(&at(&format!("Meetings/{TEMP}")), &at("Meetings/note.md"))
+        .unwrap();
+    let all = names(&fs, &dir);
+    assert_eq!(all.len(), 2, "{all:?}");
+    assert!(all[0].starts_with(".note.md.") && all[0].ends_with(ASIDE_SUFFIX));
+    assert_eq!(fs.documents().content(&dir, "note.md").unwrap(), b"new");
+}
+
+#[test]
+fn saf_rename_noreplace_whose_put_back_and_delete_both_fail_leaves_a_visible_copy() {
+    // The named outcome (crate docs): the temp's content stays at `note (1).md`.
+    let (fs, dir) = vault();
+    fs.documents().put_file(&dir, TEMP, b"new", 1);
+    fs.documents().race(1, &dir, "note.md", b"theirs");
+    fs.documents().fail_change(2);
+    fs.documents().fail_delete.set(true);
+    let e = fs
+        .rename_noreplace(&at(&format!("Meetings/{TEMP}")), &at("Meetings/note.md"))
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::AlreadyExists);
+    assert_eq!(names(&fs, &dir), ["note (1).md", "note.md"]);
+    assert_eq!(fs.documents().content(&dir, "note (1).md").unwrap(), b"new");
+    assert_eq!(fs.documents().content(&dir, "note.md").unwrap(), b"theirs");
+}
+
+#[test]
+fn saf_a_landing_elsewhere_with_an_unreadable_folder_counts_as_taken() {
+    // root (walk), Meetings (taken), then the delete; the listing after it fails.
+    let (fs, dir) = vault();
+    fs.documents().land_elsewhere(1);
+    fs.documents().fail_children_after(2);
+    let e = fs.write_new(&at("Meetings/note.md"), b"x").unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::AlreadyExists);
+    fs.documents().fail_children_after(usize::MAX);
+    assert!(names(&fs, &dir).is_empty(), "the copy made was removed");
+}
+
+#[test]
+fn saf_a_name_past_the_providers_limit_is_invalid_input_and_leaves_nothing() {
+    let (fs, dir) = vault();
+    let long = format!("{}.md", "a".repeat(300));
+    let e = fs
+        .write_new(&at(&format!("Meetings/{long}")), b"x")
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidInput);
+    assert!(names(&fs, &dir).is_empty());
+}
+
+#[test]
+fn saf_a_name_in_another_case_refers_to_the_one_document() {
+    let (fs, dir) = vault();
+    fs.documents()
+        .put_file(&dir, "Note.md", b"theirs", 1_792_000_000_000);
+    assert_eq!(fs.stat(&at("Meetings/note.md")).unwrap().len, 6);
+    assert_eq!(fs.read(&at("Meetings/NOTE.md")).unwrap(), b"theirs");
+    fs.create_dir_all(&at("meetings/Work")).unwrap();
+    assert_eq!(
+        names(&fs, ROOT),
+        ["Meetings"],
+        "the folder in another case is used"
+    );
+}
+
+#[test]
+fn saf_fake_lands_like_android() {
+    // A created file's clash appends to the whole name, a rename's goes before the extension.
+    let (fs, dir) = vault();
+    let docs = fs.documents();
+    docs.put_file(&dir, "note.md", b"", 1);
+    use crate::Documents;
+    assert_eq!(
+        docs.create(&dir, "note.md", false).unwrap().name,
+        "note.md (1)"
+    );
+    let id = docs.put_file(&dir, "x.md", b"", 1);
+    assert_eq!(docs.rename(&id, "note.md").unwrap().name, "note (1).md");
+    // A rename to its own name counts the name as taken.
+    let me = docs.put_file(&dir, "self.md", b"", 1);
+    assert_eq!(docs.rename(&me, "self.md").unwrap().name, "self (1).md");
+    // Deleting what is gone succeeds.
+    docs.delete("doc-gone").unwrap();
+    // Past 255 bytes: trimmed with an ellipsis in the middle.
+    let long = docs.create(&dir, &"b".repeat(300), false).unwrap().name;
+    assert_eq!(long.len(), 255);
+    assert!(long.contains('\u{2026}'));
 }
 
 #[test]

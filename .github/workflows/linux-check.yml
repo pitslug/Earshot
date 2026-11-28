@@ -224,6 +224,24 @@ jobs:
         working-directory: src
         run: cargo clippy --locked -p earshot-views --all-targets -- -D warnings
 
+      # The Obsidian vault over Android's documents (T10.5ba): its JNI-free logic and the
+      # export over it, tested against a fake provider: gating build, tests and clippy.
+      - name: Build earshot-vault-android
+        id: build_vault_android
+        continue-on-error: true
+        working-directory: src
+        run: cargo build --locked -p earshot-vault-android
+      - name: Test earshot-vault-android
+        id: test_vault_android
+        continue-on-error: true
+        working-directory: src
+        run: cargo test --locked -p earshot-vault-android
+      - name: Clippy earshot-vault-android
+        id: clippy_vault_android
+        continue-on-error: true
+        working-directory: src
+        run: cargo clippy --locked -p earshot-vault-android --all-targets -- -D warnings
+
       # Last, because core's debug echo-canceller tests run for a long time, and bounded; core
       # is already checked for wasm32 by `cargo xtask purity`. Its fixture tests fail here by
       # design (no fetched fixtures).
@@ -263,6 +281,9 @@ jobs:
           echo "build earshot-views: ${{ steps.build_views.outcome }}"
           echo "test earshot-views: ${{ steps.test_views.outcome }}"
           echo "clippy earshot-views: ${{ steps.clippy_views.outcome }}"
+          echo "build earshot-vault-android: ${{ steps.build_vault_android.outcome }}"
+          echo "test earshot-vault-android: ${{ steps.test_vault_android.outcome }}"
+          echo "clippy earshot-vault-android: ${{ steps.clippy_vault_android.outcome }}"
 
       # Every step above may fail without stopping the next, so the run's own result comes from
       # here: it fails when a build, or a test step that is not marked informational, failed.
@@ -284,7 +305,9 @@ jobs:
             "${{ steps.build_worker.outcome }}" "${{ steps.test_worker.outcome }}" \
             "${{ steps.clippy_worker.outcome }}" \
             "${{ steps.build_views.outcome }}" "${{ steps.test_views.outcome }}" \
-            "${{ steps.clippy_views.outcome }}"; do
+            "${{ steps.clippy_views.outcome }}" \
+            "${{ steps.build_vault_android.outcome }}" "${{ steps.test_vault_android.outcome }}" \
+            "${{ steps.clippy_vault_android.outcome }}"; do
             if [ "${outcome}" != "success" ]; then failed=1; fi
           done
           exit "${failed}"

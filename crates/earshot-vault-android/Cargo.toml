@@ -10,5 +10,11 @@ publish.workspace = true
 # The export's vault seam (`VaultFs`, T10.5a), and `validate_vault` in the tests.
 earshot-store = { path = "../earshot-store" }
 
+[dev-dependencies]
+# The real export over the fake provider (same versions as earshot-store's own export tests).
+earshot-core = { path = "../earshot-core" }
+rand_chacha = { version = "0.10.0", default-features = false }
+rand_core = { version = "0.10.1", default-features = false }
+
 [lints]
 workspace = true
