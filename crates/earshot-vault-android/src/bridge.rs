@@ -206,6 +206,74 @@ mod tests {
         );
     }
 
+    /// The `bridge::X` each `Calls` method of `android.rs` calls, with the argument labels it
+    /// passes in order (`("label", Arg::...)`).
+    fn android_calls(text: &str) -> Vec<(String, Vec<String>)> {
+        let body = text
+            .split_once("impl Calls for JniCalls {")
+            .expect("impl Calls for JniCalls")
+            .1;
+        body.split("\n    fn ")
+            .skip(1)
+            .map(|f| {
+                let (_, after) = f.split_once("bridge::").expect("a bridge call");
+                let name: String = after
+                    .chars()
+                    .take_while(|c| c.is_ascii_uppercase() || *c == '_')
+                    .collect();
+                let labels = f
+                    .split("(\"")
+                    .skip(1)
+                    .filter_map(|p| p.split_once("\", Arg::").map(|(l, _)| l.to_owned()))
+                    .collect();
+                (name, labels)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn bridge_android_calls_pass_each_methods_arguments_by_name_and_in_order() {
+        let named: [(&str, Method); 8] = [
+            ("TREE_DOCUMENT_ID", TREE_DOCUMENT_ID),
+            ("QUERY", QUERY),
+            ("CHILDREN", CHILDREN),
+            ("CREATE", CREATE),
+            ("RENAME", RENAME),
+            ("DELETE", DELETE),
+            ("READ", READ),
+            ("WRITE", WRITE),
+        ];
+        assert!(named.iter().all(|(_, m)| METHODS.contains(m)));
+        let calls = android_calls(include_str!("android.rs"));
+        assert_eq!(
+            calls.len(),
+            METHODS.len(),
+            "one Calls method per bridge method"
+        );
+        for (name, labels) in &calls {
+            let method = named
+                .iter()
+                .find(|(n, _)| n == name)
+                .unwrap_or_else(|| panic!("bridge::{name}"))
+                .1;
+            assert_eq!(labels, method.args(), "bridge::{name}");
+        }
+        let mut seen: Vec<&str> = calls.iter().map(|c| c.0.as_str()).collect();
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), METHODS.len(), "every bridge method called once");
+        // The scan sees a wrong label list.
+        let wrong = "impl Calls for JniCalls {\n    fn create() {\n        let args = [(\"dir\", Arg::Str(d)), (\"name\", Arg::Str(n)), (\"mime\", Arg::Str(m))];\n        self.call(bridge::CREATE, &args, f)\n    }\n}";
+        assert_eq!(
+            android_calls(wrong),
+            [(
+                "CREATE".to_owned(),
+                vec!["dir".to_owned(), "name".to_owned(), "mime".to_owned()]
+            )]
+        );
+        assert!(!CREATE.args_match(&["dir", "name", "mime"]));
+    }
+
     #[test]
     fn bridge_a_call_must_pass_the_arguments_by_name_and_in_order() {
         assert!(CREATE.args_match(&["dir", "mime", "name"]));

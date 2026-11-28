@@ -13,6 +13,9 @@ const TITLE: &str = "Secret plans.md";
 
 #[derive(Debug, Clone)]
 struct Row {
+    parent: String,
+    /// Left out of its folder's listing (a lagging listing).
+    unlisted: bool,
     name: String,
     mime: String,
     size: Option<String>,
@@ -28,6 +31,14 @@ struct Script {
     query_fails: RefCell<Vec<String>>,
     /// Every query of a document created or renamed from now on fails.
     fail_new_queries: bool,
+    /// With `fail_new_queries`: only this many new documents' queries fail (`None`: all).
+    new_query_failures: Option<u32>,
+    new_queries_failed: RefCell<u32>,
+    /// The rename with this count (1-based) lands at this name instead of the one asked for.
+    rename_lands: Option<(u32, String)>,
+    renames_done: RefCell<u32>,
+    /// A created document is left out of its folder's listing.
+    new_docs_unlisted: bool,
     /// `create` / `rename` answer `None` (moving nothing).
     answer_none: bool,
     /// `delete` answers this (`None`: the real result).
@@ -52,14 +63,21 @@ struct Script {
 impl Script {
     fn with_root() -> Self {
         let s = Script::default();
-        s.put("root", "vault", bridge::MIME_DIR);
+        s.put_in("", "root", "vault", bridge::MIME_DIR);
         s
     }
 
+    /// A document in the root folder.
     fn put(&self, id: &str, name: &str, mime: &str) {
+        self.put_in("root", id, name, mime);
+    }
+
+    fn put_in(&self, dir: &str, id: &str, name: &str, mime: &str) {
         self.docs.borrow_mut().insert(
             id.to_owned(),
             Row {
+                parent: dir.to_owned(),
+                unlisted: false,
                 name: name.to_owned(),
                 mime: mime.to_owned(),
                 size: Some("12".to_owned()),
@@ -100,6 +118,18 @@ impl Script {
         self.calls.borrow_mut().push(call);
     }
 
+    /// Marks a new document's queries as failing, as the switches say.
+    fn new_doc(&self, id: &str) {
+        if !self.fail_new_queries {
+            return;
+        }
+        let mut failed = self.new_queries_failed.borrow_mut();
+        if self.new_query_failures.is_none_or(|limit| *failed < limit) {
+            *failed += 1;
+            self.query_fails.borrow_mut().push(id.to_owned());
+        }
+    }
+
     /// The error a call on a missing document raises.
     fn missing(&self) -> io::Error {
         if self.missing_invalid {
@@ -128,7 +158,7 @@ impl Calls for Script {
         }
     }
 
-    fn children(&self, _dir: &str) -> io::Result<Vec<Option<String>>> {
+    fn children(&self, dir: &str) -> io::Result<Vec<Option<String>>> {
         self.log("children".into());
         if self.children_fail {
             return Err(io::Error::other("listing failed"));
@@ -137,21 +167,24 @@ impl Calls for Script {
             .docs
             .borrow()
             .iter()
-            .filter(|(id, _)| *id != "root")
+            .filter(|(_, r)| r.parent == dir && !r.unlisted)
             .flat_map(|(id, r)| Script::cells(id, r))
             .collect())
     }
 
-    fn create(&self, _dir: &str, mime: &str, name: &str) -> io::Result<Option<String>> {
+    fn create(&self, dir: &str, mime: &str, name: &str) -> io::Result<Option<String>> {
         self.log(format!("create {mime}"));
         if self.answer_none {
             return Ok(None);
         }
         let id = self.new_id();
-        self.put(&id, name, mime);
-        if self.fail_new_queries {
-            self.query_fails.borrow_mut().push(id.clone());
+        self.put_in(dir, &id, name, mime);
+        if self.new_docs_unlisted
+            && let Some(r) = self.docs.borrow_mut().get_mut(&id)
+        {
+            r.unlisted = true;
         }
+        self.new_doc(&id);
         Ok(Some(id))
     }
 
@@ -171,16 +204,22 @@ impl Calls for Script {
             .borrow_mut()
             .remove(doc)
             .ok_or_else(|| self.missing())?;
-        row.name = name.to_owned();
+        let n = {
+            let mut done = self.renames_done.borrow_mut();
+            *done += 1;
+            *done
+        };
+        row.name = match &self.rename_lands {
+            Some((at, landed)) if *at == n => landed.clone(),
+            _ => name.to_owned(),
+        };
         let id = if self.rename_changes_id {
             self.new_id()
         } else {
             doc.to_owned()
         };
         self.docs.borrow_mut().insert(id.clone(), row);
-        if self.fail_new_queries {
-            self.query_fails.borrow_mut().push(id.clone());
-        }
+        self.new_doc(&id);
         Ok(Some(id))
     }
 
@@ -418,6 +457,108 @@ fn provider_rename_is_put_back_under_the_new_id_when_the_rename_changed_it() {
             .calls
             .borrow()
             .contains(&"rename doc1 a.md".to_owned())
+    );
+}
+
+#[test]
+fn provider_rename_put_back_whose_row_reads_its_old_name_moved_nothing() {
+    let script = Script {
+        fail_new_queries: true,
+        new_query_failures: Some(1),
+        rename_changes_id: true,
+        ..Script::with_root()
+    };
+    script.put("n", "a.md", "text/markdown");
+    let docs = TreeDocuments::new(script);
+    let e = docs.rename("n", TITLE).unwrap_err();
+    assert_eq!(e.to_string(), crate::provider::RENAMED_UNREAD);
+    assert!(!crate::is_left_behind(&e));
+    assert!(
+        docs.calls()
+            .calls
+            .borrow()
+            .contains(&"query doc2".to_owned())
+    );
+    assert_eq!(docs.calls().names(), ["a.md", "vault"]);
+}
+
+#[test]
+fn provider_rename_put_back_that_lands_at_another_name_is_left_behind() {
+    let script = Script {
+        fail_new_queries: true,
+        new_query_failures: Some(1),
+        rename_changes_id: true,
+        rename_lands: Some((2, "a (1).md".to_owned())),
+        ..Script::with_root()
+    };
+    script.put("n", "a.md", "text/markdown");
+    let docs = TreeDocuments::new(script);
+    let e = docs.rename("n", TITLE).unwrap_err();
+    assert_fixed(&e);
+    assert!(crate::is_left_behind(&e));
+    assert_ne!(e.kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(docs.calls().names(), ["a (1).md", "vault"]);
+}
+
+#[test]
+fn provider_rename_put_back_whose_row_cannot_be_read_keeps_its_answer() {
+    // Every new row fails to read, the put-back's included: the put-back's answer stands.
+    let script = Script {
+        fail_new_queries: true,
+        rename_lands: Some((2, "a (1).md".to_owned())),
+        ..Script::with_root()
+    };
+    script.put("n", "a.md", "text/markdown");
+    let docs = TreeDocuments::new(script);
+    let e = docs.rename("n", TITLE).unwrap_err();
+    assert_eq!(e.to_string(), crate::provider::RENAMED_UNREAD);
+}
+
+#[test]
+fn provider_create_whose_lagging_listing_alone_says_deleted_is_left_behind() {
+    // The listing never showed the new document, so its absence there after a refused delete
+    // proves nothing.
+    let docs = TreeDocuments::new(Script {
+        fail_new_queries: true,
+        new_docs_unlisted: true,
+        delete_answer: Some(Ok(false)),
+        ..Script::with_root()
+    });
+    let e = docs.create("root", TITLE, false).unwrap_err();
+    assert_fixed(&e);
+    assert!(crate::is_left_behind(&e));
+    assert_eq!(docs.calls().names(), [TITLE, "vault"], "it is still there");
+    // The same lagging listing with a delete the provider confirms: nothing was created.
+    let docs = TreeDocuments::new(Script {
+        fail_new_queries: true,
+        new_docs_unlisted: true,
+        ..Script::with_root()
+    });
+    let e = docs.create("root", TITLE, false).unwrap_err();
+    assert_eq!(e.to_string(), crate::provider::MADE_UNREAD);
+    assert_eq!(docs.calls().names(), ["vault"]);
+}
+
+#[test]
+fn provider_listings_are_per_folder() {
+    let script = Script::with_root();
+    script.put_in("root", "sub", "Meetings", bridge::MIME_DIR);
+    script.put_in("sub", "n", "a.md", "text/markdown");
+    let docs = TreeDocuments::new(script);
+    assert_eq!(docs.children("root").unwrap().len(), 1);
+    assert_eq!(docs.children("sub").unwrap()[0].name, "a.md");
+    // A document deleted under the wrong folder is not confirmed gone by that folder.
+    let docs = TreeDocuments::new(Script {
+        delete_answer: Some(Ok(false)),
+        ..Script::with_root()
+    });
+    docs.calls()
+        .put_in("root", "sub", "Meetings", bridge::MIME_DIR);
+    docs.calls().put_in("sub", "n", "a.md", "text/markdown");
+    assert!(docs.delete("sub", "n").is_err());
+    assert!(
+        docs.delete("root", "n").is_ok(),
+        "the root's listing never held it"
     );
 }
 

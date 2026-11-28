@@ -476,8 +476,15 @@ impl Documents for FakeDocs {
         self.row(&id)
     }
 
-    fn delete(&self, _dir: &str, doc: &str) -> io::Result<()> {
+    fn delete(&self, dir: &str, doc: &str) -> io::Result<()> {
         self.count("delete");
+        if let Some(e) = self.entries.borrow().get(doc) {
+            assert_eq!(
+                e.parent.as_deref(),
+                Some(dir),
+                "a delete names the folder that holds the document"
+            );
+        }
         let name = self.name_of(doc);
         if self.fail_delete.get() {
             return Err(leak(io::ErrorKind::Other, &name));

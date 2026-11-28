@@ -256,7 +256,7 @@ impl JniCalls {
         // After the attachment, so it drops first.
         let _clear = ClearOnDrop::new(&jvm.vm);
         let env: &mut JNIEnv<'_> = &mut guard;
-        let result = in_frame(env, CALL_FRAME, |env| {
+        let run = |env: &mut JNIEnv<'_>| -> JniResult<T> {
             let mut objects: Vec<JObject<'_>> = Vec::with_capacity(args.len() + 1);
             objects.push(env.new_string(&self.tree)?.into());
             for (_, arg) in args {
@@ -287,14 +287,21 @@ impl JniCalls {
                 Ok(v) => out(env, v),
                 Err(e) => Err(e),
             }
+        };
+        // The exception is taken inside the frame, so its reference goes with the frame (an
+        // export-long `Attachment` would otherwise keep one per failing call).
+        let result: JniResult<Result<T, io::ErrorKind>> = env.with_local_frame(CALL_FRAME, |env| {
+            let r = catch_unwind(AssertUnwindSafe(|| run(env)))
+                .unwrap_or(Err(JniError::JniCall(JniCode::Unknown)));
+            Ok(r.map_err(|_| take_exception(env).unwrap_or(io::ErrorKind::Other)))
         });
-        match result {
-            Ok(v) => Ok(v),
-            Err(_) => {
-                let kind = take_exception(env).unwrap_or(io::ErrorKind::Other);
-                Err(io::Error::new(kind, JAVA_FAILED))
-            }
-        }
+        let kind = match result {
+            Ok(Ok(v)) => return Ok(v),
+            Ok(Err(kind)) => kind,
+            // The frame could not be pushed (an `OutOfMemoryError` is pending).
+            Err(_) => take_exception(env).unwrap_or(io::ErrorKind::Other),
+        };
+        Err(io::Error::new(kind, JAVA_FAILED))
     }
 }
 

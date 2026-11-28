@@ -9,15 +9,17 @@
 //!   a document is a folder exactly when its MIME type is [`bridge::MIME_DIR`].
 //! - **Create** asks for the new document's row. If that query fails, the row is looked for
 //!   in the folder's listing; if it is not there either, the document is deleted before the
-//!   error (kind `Other`), so an `Err` means nothing was created. Only if that delete fails too
-//!   is the error [`left_behind`]: an empty file or folder may stay. A file left at the name
+//!   error (kind `Other`), so an `Err` means nothing was created. If that delete fails too, or
+//!   succeeds only by a listing that already lacked the new document (a lagging listing proves
+//!   nothing), the error is [`left_behind`]: an empty file or folder may stay. A file left at the name
 //!   asked for is one of the export's temps or probes, which its stale-temp sweep removes; one
 //!   the provider named otherwise, or a folder, stays.
 //! - **Rename** reads the document's row first (its name), renames, then reads the row under
 //!   the id the rename returned, so the answer carries the new id and name. If that last query
-//!   fails, the document is renamed back to its old name, under that new id, before the error
-//!   (kind `Other`), so an `Err` means nothing moved; only if the rename back fails too is the
-//!   error [`left_behind`].
+//!   fails, the document is renamed back to its old name, under that new id, and its row read
+//!   again, before the error (kind `Other`), so an `Err` means nothing moved. If the rename
+//!   back fails, or its row shows another name, the error is [`left_behind`]; if that row
+//!   cannot be read either, the rename back's own answer stands.
 //! - **A null answer** from create or rename is the provider refusing: nothing was made or
 //!   moved.
 //! - **Delete** succeeds when the provider says it deleted the document, or, after any other
@@ -171,6 +173,30 @@ impl<C: Calls> TreeDocuments<C> {
     }
 }
 
+/// How a delete succeeded.
+enum Deleted {
+    /// The provider said it deleted the document.
+    ByProvider,
+    /// The provider said something else, and the folder's listing no longer holds it.
+    ByListing,
+}
+
+impl<C: Calls> TreeDocuments<C> {
+    /// [`Documents::delete`], saying how it succeeded.
+    fn delete_how(&self, dir: &str, doc: &str) -> io::Result<Deleted> {
+        let e = match self.calls.delete(doc) {
+            Ok(true) => return Ok(Deleted::ByProvider),
+            Ok(false) => refused(),
+            Err(e) => e,
+        };
+        // Already gone counts as deleted, when the folder's listing says so.
+        match self.children(dir) {
+            Ok(kids) if !kids.iter().any(|d| d.id == doc) => Ok(Deleted::ByListing),
+            _ => Err(e),
+        }
+    }
+}
+
 impl<C: Calls> Documents for TreeDocuments<C> {
     fn root(&self) -> io::Result<Doc> {
         let id = self.calls.tree_document_id()?;
@@ -192,15 +218,20 @@ impl<C: Calls> Documents for TreeDocuments<C> {
             return Ok(doc);
         }
         // The folder's listing may still give the row.
-        if let Ok(kids) = self.children(dir)
-            && let Some(doc) = kids.into_iter().find(|d| d.id == id)
-        {
-            return Ok(doc);
-        }
-        // Not answered, so not kept: an `Err` means nothing was created.
-        match self.delete(dir, &id) {
-            Ok(()) => Err(io::Error::other(MADE_UNREAD)),
-            Err(_) => Err(left_behind()),
+        let listed_without = match self.children(dir) {
+            Ok(kids) => match kids.into_iter().find(|d| d.id == id) {
+                Some(doc) => return Ok(doc),
+                None => true,
+            },
+            Err(_) => false,
+        };
+        // Not answered, so not kept: an `Err` means nothing was created. A listing that
+        // already lacked the document it just made is lagging, so a delete it alone says
+        // succeeded proves nothing.
+        match self.delete_how(dir, &id) {
+            Ok(Deleted::ByProvider) => Err(io::Error::other(MADE_UNREAD)),
+            Ok(Deleted::ByListing) if !listed_without => Err(io::Error::other(MADE_UNREAD)),
+            Ok(Deleted::ByListing) | Err(_) => Err(left_behind()),
         }
     }
 
@@ -213,22 +244,18 @@ impl<C: Calls> Documents for TreeDocuments<C> {
         // Not answered, so put back (the document now has the id the rename gave it): an
         // `Err` means nothing moved.
         match self.calls.rename(&id, &before.name) {
-            Ok(Some(_)) => Err(io::Error::other(RENAMED_UNREAD)),
+            // Back where it was only if it got its old name back; when even that row cannot
+            // be read, the put-back's own answer stands.
+            Ok(Some(back)) => match self.calls.query(&back).and_then(one_row) {
+                Ok(d) if d.name != before.name => Err(left_behind()),
+                Ok(_) | Err(_) => Err(io::Error::other(RENAMED_UNREAD)),
+            },
             Ok(None) | Err(_) => Err(left_behind()),
         }
     }
 
     fn delete(&self, dir: &str, doc: &str) -> io::Result<()> {
-        let e = match self.calls.delete(doc) {
-            Ok(true) => return Ok(()),
-            Ok(false) => refused(),
-            Err(e) => e,
-        };
-        // Already gone counts as deleted, when the folder's listing says so.
-        match self.children(dir) {
-            Ok(kids) if !kids.iter().any(|d| d.id == doc) => Ok(()),
-            _ => Err(e),
-        }
+        self.delete_how(dir, doc).map(|_| ())
     }
 
     fn read(&self, doc: &str, max: Option<u64>) -> io::Result<Vec<u8>> {
