@@ -29,9 +29,15 @@ pub const ANDROID_REQUIRED: &[&str] = &[
     "libggml-cpu.so",
 ];
 
-/// llama-cpp-sys-2's `<out_dir>` directories named in cargo's JSON build messages, in order,
-/// without repeats.
-fn out_dirs(messages: &str) -> Vec<PathBuf> {
+/// The dep-info file cargo writes beside the Android profile for `llama-cpp-sys-2`, a root
+/// of the Android build (`build_args` passes `-p llama-cpp-sys-2`), on every build, one with
+/// nothing to compile included.
+pub const ANDROID_DEP_INFO: &str = "libllama_cpp_sys_2.d";
+
+/// llama-cpp-sys-2's `<out_dir>/bin` directories named in cargo's JSON build messages, in
+/// order, without repeats.
+#[must_use]
+pub fn bin_dirs(messages: &str) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     for m in messages
         .lines()
@@ -42,7 +48,7 @@ fn out_dirs(messages: &str) -> Vec<PathBuf> {
                 .as_str()
                 .is_some_and(|p| p.contains("llama-cpp-sys-2"));
         if let (true, Some(out)) = (is_llama, m["out_dir"].as_str()) {
-            let dir = PathBuf::from(out);
+            let dir = PathBuf::from(out).join("bin");
             if !dirs.contains(&dir) {
                 dirs.push(dir);
             }
@@ -51,27 +57,68 @@ fn out_dirs(messages: &str) -> Vec<PathBuf> {
     dirs
 }
 
-/// The one llama-cpp-sys-2 `<out_dir>` of the build in `messages`.
-///
-/// # Errors
-/// None, or more than one (two llama.cpp builds cannot both be beside one binary).
-fn one_out_dir(messages: &str) -> Result<PathBuf> {
-    let dirs = out_dirs(messages);
-    match dirs.as_slice() {
-        [one] => Ok(one.clone()),
-        [] => bail!("cargo reported no llama-cpp-sys-2 build output (no llama.cpp libraries)"),
-        many => bail!("cargo reported several llama-cpp-sys-2 builds: {many:?}"),
+/// The paths of a Makefile-style dep-info text (`<target>: <dep> <dep> ...`), with `\ `
+/// read as a space in a path, as cargo and rustc write it.
+fn dep_info_paths(text: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    for line in text.lines() {
+        // Only the dependency side; a Windows target path holds a drive colon itself.
+        let Some((_, deps)) = line.split_once(": ") else {
+            continue;
+        };
+        let mut cur = String::new();
+        let mut chars = deps.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' if chars.peek() == Some(&' ') => {
+                    cur.push(' ');
+                    chars.next();
+                }
+                c if c.is_whitespace() => {
+                    if !cur.is_empty() {
+                        paths.push(std::mem::take(&mut cur));
+                    }
+                }
+                c => cur.push(c),
+            }
+        }
+        if !cur.is_empty() {
+            paths.push(cur);
+        }
     }
+    paths
 }
 
-/// llama-cpp-sys-2's `<out_dir>/bin` directories named in cargo's JSON build messages, in
-/// order, without repeats.
-#[must_use]
-pub fn bin_dirs(messages: &str) -> Vec<PathBuf> {
-    out_dirs(messages)
-        .into_iter()
-        .map(|d| d.join("bin"))
-        .collect()
+/// The `<out_dir>` of this run's llama-cpp-sys-2 build, from its dep-info `text`
+/// ([`ANDROID_DEP_INFO`]): the folder of the `out/bindings.rs` the crate was compiled from
+/// (llama-cpp-sys-2 writes its bindings into `OUT_DIR` and includes them), under a
+/// `llama-cpp-sys-2-<hash>` build folder.
+///
+/// # Errors
+/// No such path, or two different ones.
+pub fn out_dir_from_dep_info(text: &str) -> Result<PathBuf> {
+    let mut found: Vec<PathBuf> = Vec::new();
+    for p in dep_info_paths(text) {
+        let p = PathBuf::from(p);
+        let out = p
+            .parent()
+            .filter(|_| p.file_name().is_some_and(|n| n == "bindings.rs"));
+        let Some(out) = out.filter(|o| o.file_name().is_some_and(|n| n == "out")) else {
+            continue;
+        };
+        let in_llama = out
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|n| n.to_string_lossy().starts_with("llama-cpp-sys-2-"));
+        if in_llama && !found.iter().any(|f| f == out) {
+            found.push(out.to_path_buf());
+        }
+    }
+    match found.as_slice() {
+        [one] => Ok(one.clone()),
+        [] => bail!("the dep-info names no llama-cpp-sys-2 out/bindings.rs"),
+        many => bail!("the dep-info names several llama-cpp-sys-2 builds: {many:?}"),
+    }
 }
 
 /// Whether `name` is one of llama.cpp's Android shared libraries (`libllama.so`,
@@ -105,64 +152,63 @@ pub fn so_set(names: &[&str]) -> Result<Vec<String>> {
     Ok(found)
 }
 
-/// llama.cpp's Android shared libraries of the Android build in `profile`
-/// (`<target-dir>\aarch64-linux-android\release`, T10.4d), sorted by name.
+/// What to run when this run's llama.cpp build output is unusable: the exact clean of
+/// llama-cpp-sys-2 for the build's `clean_args` (`native_flags::clean_args`: profile, target
+/// and target folder), then the build again.
+#[must_use]
+pub fn android_remedy(clean_args: &str) -> String {
+    format!(
+        "run `cargo clean {clean_args} -p llama-cpp-sys-2`, then \
+         `cargo xtask build --target aarch64-linux-android` again"
+    )
+}
+
+/// llama.cpp's Android shared libraries of this run's build in `profile`
+/// (`<target-dir>\aarch64-linux-android\release`, T10.4d), sorted by name: the `.so` set in
+/// llama-cpp-sys-2's `<out_dir>/lib`, checked by [`so_set`].
 ///
 /// cargo-ndk 4.1.2 reads cargo's JSON messages itself and passes on only compiler messages,
-/// so the build's `out_dir` is not in what xtask captures: the set is found on disk instead.
-/// Exactly one `build/llama-cpp-sys-2-*/out/lib` holding `libllama.so` must exist (the
-/// Android build always has one package set and no features, so a second is another build's
-/// output), its `.so` set is checked by [`so_set`], and each library's link in `profile`
-/// itself (written by llama-cpp-sys-2's build script, which never replaces one that exists)
-/// must have the same bytes.
+/// so the build's `out_dir` is not in what xtask captures, and a shared target folder holds
+/// older `llama-cpp-sys-2-<hash>` folders (another package set, other features). This run's
+/// folder is the one named in [`ANDROID_DEP_INFO`], which cargo rewrites on every build of a
+/// root package ([`out_dir_from_dep_info`]).
+///
+/// The copies of these libraries that llama-cpp-sys-2's build script links into `profile`
+/// itself are not checked and may be stale: it links them only when its build script runs,
+/// and only where no file of that name exists, and `cargo clean -p` leaves them. Anything that
+/// takes the libraries (T10.4a) copies them from `<out_dir>/lib`.
 ///
 /// # Errors
-/// No llama-cpp-sys-2 build, more than one, an unreadable folder, a missing required
-/// library, or a link in `profile` that is missing or differs from the build's library.
-pub fn android_libs(profile: &Path) -> Result<Vec<PathBuf>> {
-    let build = profile.join("build");
-    let mut libs = Vec::new();
-    for e in
-        std::fs::read_dir(&build).with_context(|| format!("cannot read {}", build.display()))?
-    {
-        let e = e?;
-        let lib = e.path().join("out").join("lib");
-        if e.file_name()
-            .to_string_lossy()
-            .starts_with("llama-cpp-sys-2-")
-            && lib.join("libllama.so").is_file()
-        {
-            libs.push(lib);
-        }
-    }
-    libs.sort();
-    let lib = match libs.as_slice() {
-        [one] => one,
-        [] => bail!("no llama-cpp-sys-2 Android build under {}", build.display()),
-        many => bail!(
-            "several llama-cpp-sys-2 Android builds: {many:?}; run `cargo clean --release \
-             --target aarch64-linux-android -p llama-cpp-sys-2` with the same target folder"
-        ),
-    };
+/// No readable dep-info, a dep-info naming no build or several, an unreadable `lib` folder,
+/// or a missing required library (with [`android_remedy`] for `clean_args`).
+pub fn android_libs(profile: &Path, clean_args: &str) -> Result<Vec<PathBuf>> {
+    let dep_info = profile.join(ANDROID_DEP_INFO);
+    let text = std::fs::read_to_string(&dep_info).with_context(|| {
+        format!(
+            "cannot read {} (cargo writes it when llama-cpp-sys-2 is a root of the build)",
+            dep_info.display()
+        )
+    })?;
+    let lib = out_dir_from_dep_info(&text)
+        .with_context(|| format!("in {}", dep_info.display()))?
+        .join("lib");
     let mut names = Vec::new();
-    for e in std::fs::read_dir(lib).with_context(|| format!("cannot read {}", lib.display()))? {
+    let entries = std::fs::read_dir(&lib).map_err(|e| {
+        anyhow!(
+            "cannot read {} ({e}): {}",
+            lib.display(),
+            android_remedy(clean_args)
+        )
+    })?;
+    for e in entries {
         let e = e?;
         if e.file_type()?.is_file() {
             names.push(e.file_name().to_string_lossy().into_owned());
         }
     }
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
-    let set = so_set(&names).map_err(|e| anyhow!("{e} ({})", lib.display()))?;
-    for n in &set {
-        ensure!(
-            same_bytes(&lib.join(n), &profile.join(n))?,
-            "{} is missing or differs from llama-cpp-sys-2's build ({}): llama-cpp-sys-2 never \
-             replaces a link that exists, so delete {n} from {} and build again",
-            profile.join(n).display(),
-            lib.display(),
-            profile.display()
-        );
-    }
+    let set = so_set(&names)
+        .map_err(|e| anyhow!("{e} ({}): {}", lib.display(), android_remedy(clean_args)))?;
     Ok(set.into_iter().map(|n| lib.join(n)).collect())
 }
 
@@ -208,7 +254,12 @@ pub fn dlls_in(dir: &Path) -> Result<Vec<PathBuf>> {
 /// No llama-cpp-sys-2 build in `messages`, more than one (two llama.cpp builds cannot both
 /// be beside one exe), a build without its DLLs, or a failed copy.
 pub fn install_beside(messages: &str, exe: &Path) -> Result<Vec<String>> {
-    let src = &one_out_dir(messages)?.join("bin");
+    let dirs = bin_dirs(messages);
+    let src = match dirs.as_slice() {
+        [one] => one,
+        [] => bail!("cargo reported no llama-cpp-sys-2 build output (no llama.cpp DLLs to copy)"),
+        many => bail!("cargo reported several llama-cpp-sys-2 builds: {many:?}"),
+    };
     let dest = exe
         .parent()
         .with_context(|| format!("{} has no directory", exe.display()))?;
@@ -435,33 +486,78 @@ mod tests {
     }
 
     #[test]
-    fn build_llama_android_libs_come_from_one_build() {
-        // A profile folder as cargo leaves it: llama-cpp-sys-2's out dir under `build`, and
-        // its build script's links to the libraries in the profile itself.
+    fn build_llama_android_out_dir_is_the_one_the_dep_info_names() {
+        let text = concat!(
+            r"C:\t\release\libllama_cpp_sys_2.rlib: C:\reg\llama-cpp-sys-2-0.1.160\src\lib.rs ",
+            r"C:\t\release\build\llama-cpp-sys-2-abc\out\bindings.rs ",
+            r"C:\t\release\build\whisper-rs-sys-1\out\bindings.rs",
+            "\n\n",
+            r"C:\t\release\libllama_cpp_sys_2.d: C:\reg\llama-cpp-sys-2-0.1.160\src\lib.rs",
+            "\n# env-dep:OUT_DIR=C:\\t\\release\\build\\llama-cpp-sys-2-abc\\out\n",
+        );
+        assert_eq!(
+            out_dir_from_dep_info(text).unwrap(),
+            PathBuf::from(r"C:\t\release\build\llama-cpp-sys-2-abc\out")
+        );
+        // A path with a space is written with `\ ` (rustc and cargo dep-info).
+        let spaced = r"x.rlib: C:\my\ dir\build\llama-cpp-sys-2-abc\out\bindings.rs";
+        assert_eq!(
+            out_dir_from_dep_info(spaced).unwrap(),
+            PathBuf::from(r"C:\my dir\build\llama-cpp-sys-2-abc\out")
+        );
+        // Not llama-cpp-sys-2's bindings, none at all, or two builds: errors.
+        assert!(out_dir_from_dep_info(r"x.rlib: C:\b\whisper-rs-sys-1\out\bindings.rs").is_err());
+        assert!(out_dir_from_dep_info("").is_err());
+        let two = concat!(
+            r"x.rlib: C:\b\llama-cpp-sys-2-abc\out\bindings.rs ",
+            r"C:\b\llama-cpp-sys-2-def\out\bindings.rs"
+        );
+        let e = out_dir_from_dep_info(two).unwrap_err();
+        assert!(format!("{e}").contains("several"), "{e}");
+    }
+
+    #[test]
+    fn build_llama_android_remedy_is_the_exact_clean_of_llama() {
+        let args = crate::native_flags::clean_args(
+            Some("aarch64-linux-android"),
+            Some(Path::new(r"C:\eb")),
+        );
+        assert_eq!(
+            android_remedy(&args),
+            r"run `cargo clean --release --target aarch64-linux-android --target-dir C:\eb -p llama-cpp-sys-2`, then `cargo xtask build --target aarch64-linux-android` again"
+        );
+    }
+
+    #[test]
+    fn build_llama_android_libs_come_from_this_runs_build() {
+        // A shared target folder as cargo leaves it: this run's llama-cpp-sys-2 out dir, an
+        // older build's (another package set) with a full set too, and the dep-info cargo
+        // writes for the root `llama-cpp-sys-2`, naming this run's.
         let root = tmp("android");
         let profile = root.join("release");
-        let lib = profile
-            .join("build")
-            .join("llama-cpp-sys-2-abc")
-            .join("out")
-            .join("lib");
-        std::fs::create_dir_all(lib.join("cmake")).unwrap();
-        for n in ANDROID_REQUIRED {
-            std::fs::write(lib.join(n), n).unwrap();
-            std::fs::write(profile.join(n), n).unwrap();
+        let build = profile.join("build");
+        let out = build.join("llama-cpp-sys-2-abc").join("out");
+        let lib = out.join("lib");
+        let older = build.join("llama-cpp-sys-2-old").join("out").join("lib");
+        for dir in [&lib, &older] {
+            std::fs::create_dir_all(dir.join("cmake")).unwrap();
+            for n in ANDROID_REQUIRED {
+                std::fs::write(dir.join(n), n).unwrap();
+            }
         }
         std::fs::write(lib.join("libggml.a"), "a").unwrap();
-        // The build script's own folder (no `out/lib`) and other packages never count.
-        std::fs::create_dir_all(profile.join("build").join("llama-cpp-sys-2-0f0f")).unwrap();
-        std::fs::create_dir_all(
-            profile
-                .join("build")
-                .join("whisper-rs-sys-1")
-                .join("out")
-                .join("lib"),
-        )
-        .unwrap();
-        let libs = android_libs(&profile).unwrap();
+        let dep_info = format!(
+            "{}: {} {}\n",
+            profile.join("libllama_cpp_sys_2.rlib").display(),
+            root.join("src").join("lib.rs").display(),
+            out.join("bindings.rs").display()
+        );
+        std::fs::write(profile.join(ANDROID_DEP_INFO), &dep_info).unwrap();
+        // The copies the build script links into the profile are neither needed nor read:
+        // here one is stale and the rest are missing.
+        std::fs::write(profile.join("libggml.so"), "older").unwrap();
+        let args = "--release --target aarch64-linux-android --target-dir C:\\eb";
+        let libs = android_libs(&profile, args).unwrap();
         let names: Vec<String> = libs
             .iter()
             .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
@@ -477,32 +573,15 @@ mod tests {
         );
         assert!(libs.iter().all(|p| p.parent() == Some(lib.as_path())));
 
-        // A link in the profile left from an earlier build (llama-cpp-sys-2 never replaces
-        // one that exists): refused, by name.
-        std::fs::write(profile.join("libggml.so"), "older").unwrap();
-        let e = android_libs(&profile).unwrap_err();
-        assert!(format!("{e}").contains("libggml.so"), "{e}");
-        std::fs::remove_file(profile.join("libggml.so")).unwrap();
-        let e = android_libs(&profile).unwrap_err();
-        assert!(format!("{e}").contains("libggml.so"), "{e}");
-        std::fs::write(profile.join("libggml.so"), "libggml.so").unwrap();
-        android_libs(&profile).unwrap();
-
-        // Two llama.cpp builds, no build, or a build missing a library: errors.
-        let other = profile
-            .join("build")
-            .join("llama-cpp-sys-2-def")
-            .join("out")
-            .join("lib");
-        std::fs::create_dir_all(&other).unwrap();
-        std::fs::write(other.join("libllama.so"), "x").unwrap();
-        let e = android_libs(&profile).unwrap_err();
-        assert!(format!("{e}").contains("several"), "{e}");
-        std::fs::remove_dir_all(profile.join("build").join("llama-cpp-sys-2-def")).unwrap();
-        assert!(android_libs(&root.join("nothing")).is_err());
+        // This run's build missing a library: refused by name with the exact clean, even
+        // though the older build holds it.
         std::fs::remove_file(lib.join("libggml-cpu.so")).unwrap();
-        let e = android_libs(&profile).unwrap_err();
-        assert!(format!("{e}").contains("libggml-cpu.so"), "{e}");
+        let e = format!("{}", android_libs(&profile, args).unwrap_err());
+        assert!(e.contains("libggml-cpu.so"), "{e}");
+        assert!(e.contains(&android_remedy(args)), "{e}");
+        // No dep-info: refused.
+        std::fs::remove_file(profile.join(ANDROID_DEP_INFO)).unwrap();
+        assert!(android_libs(&profile, args).is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

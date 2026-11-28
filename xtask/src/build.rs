@@ -739,6 +739,11 @@ pub fn build_args(target: Option<&str>, features: &[String]) -> Result<Vec<Strin
         for p in ANDROID_PACKAGES {
             args.extend(["-p".into(), p.into()]);
         }
+        // A root of the build too, so cargo writes its dep-info beside the profile on every
+        // build: the one way to tell this run's llama.cpp output, since cargo-ndk passes on no
+        // build-script messages (`llama_dlls::android_libs`, T10.4d). It changes no feature or
+        // build: earshot-llm-local already depends on it.
+        args.extend(["-p".into(), "llama-cpp-sys-2".into()]);
         // No `--target`: cargo-ndk passes `--target aarch64-linux-android` itself for `-t`.
         return Ok(args);
     }
@@ -827,6 +832,22 @@ pub fn target_env(target: Option<&str>) -> Vec<(&'static str, &'static str)> {
         ],
         _ => Vec::new(),
     }
+}
+
+/// The target folder of an Android build given no `--target-dir`: `CARGO_TARGET_DIR` when set
+/// and not empty (T10.4d), so lanes can each keep their own `C:\eb\<name>` instead of sharing
+/// `C:\eb`. [`MAX_PROFILE_ROOT_CHARS`] guards only MSBuild's file tracker under ggml's nested
+/// Vulkan build; an Android build uses Ninja and the NDK's clang and builds no Vulkan, and it
+/// built at `C:\eb\lane-t10-4d\aarch64-linux-android` (40 bytes). Other targets keep
+/// [`short_target_dir`]'s choice.
+#[must_use]
+pub fn android_target_dir(
+    target: Option<&str>,
+    cargo_target_dir: Option<OsString>,
+) -> Option<PathBuf> {
+    cargo_target_dir
+        .filter(|d| is_android(target) && !d.is_empty())
+        .map(PathBuf::from)
 }
 
 /// Whether `target` is the Android build ([`ANDROID_ARM64`]).
@@ -1048,7 +1069,13 @@ fn built(
     mut args: Vec<String>,
     exe_name: &str,
 ) -> Result<PathBuf> {
-    let dir = short_target_dir(root, target_dir, std::env::var_os("SystemDrive"), target);
+    let env_dir = android_target_dir(target, std::env::var_os("CARGO_TARGET_DIR"));
+    let dir = short_target_dir(
+        root,
+        target_dir.or(env_dir.as_deref()),
+        std::env::var_os("SystemDrive"),
+        target,
+    );
     args.extend(["--target-dir".into(), dir.display().to_string()]);
     // The executable and llama.cpp's DLL directory come from cargo's JSON messages.
     args.push("--message-format=json-render-diagnostics".into());
@@ -1164,15 +1191,13 @@ fn built(
         bail!("the build failed: {native}{}", out.describe());
     }
     let custom_dir = (dir != root.join("target")).then_some(dir.as_path());
-    let n = crate::native_flags::check_optimised(
-        &profile,
-        &crate::native_flags::clean_args(target, custom_dir),
-    )?;
+    let clean_args = crate::native_flags::clean_args(target, custom_dir);
+    let n = crate::native_flags::check_optimised(&profile, &clean_args)?;
     if is_android(target) {
         // Libraries only (T10.1): no executable; the app is T10.2 and nothing here reaches
         // its APK. llama.cpp's `.so` set is read from the profile folder (T10.4d): cargo-ndk
         // passes on no build-script messages.
-        let libs = crate::llama_dlls::android_libs(&profile)?;
+        let libs = crate::llama_dlls::android_libs(&profile, &clean_args)?;
         eprintln!(
             "xtask build: {} built for {ANDROID_ARM64} (API {ANDROID_API}) in {}",
             ANDROID_PACKAGES.join(", "),
@@ -1773,8 +1798,10 @@ mod tests {
         assert!(args.iter().any(|a| a == "--release"));
         // The workspace holds Windows-only crates (WASAPI, the desktop app): never all of it.
         assert!(!args.iter().any(|a| a == "--workspace"));
-        // llama.cpp for D19's on-device fallback (T10.4d).
+        // llama.cpp for D19's on-device fallback (T10.4d), its sys crate a root of the build
+        // so cargo writes its dep-info beside the profile.
         assert!(ANDROID_PACKAGES.contains(&"earshot-llm-local"));
+        assert!(args.windows(2).any(|w| w == ["-p", "llama-cpp-sys-2"]));
         assert!(build_args(Some(ANDROID_ARM64), &["vulkan".into()]).is_err());
         assert!(is_android(Some(ANDROID_ARM64)));
         assert!(!is_android(Some(ARM64_WINDOWS)));
@@ -1821,6 +1848,23 @@ mod tests {
             assert!(clear.contains(&k), "{k}");
         }
         assert!(target_env(Some(ANDROID_ARM64)).is_empty());
+    }
+
+    #[test]
+    fn build_android_target_dir_follows_cargo_target_dir() {
+        let named = Some(OsString::from(r"C:\eb\lane-x"));
+        assert_eq!(
+            android_target_dir(Some(ANDROID_ARM64), named.clone()),
+            Some(PathBuf::from(r"C:\eb\lane-x"))
+        );
+        assert_eq!(
+            android_target_dir(Some(ANDROID_ARM64), Some(OsString::new())),
+            None
+        );
+        assert_eq!(android_target_dir(Some(ANDROID_ARM64), None), None);
+        // Other targets keep the short-folder rule (the Vulkan path limit).
+        assert_eq!(android_target_dir(Some(ARM64_WINDOWS), named.clone()), None);
+        assert_eq!(android_target_dir(None, named), None);
     }
 
     #[test]
