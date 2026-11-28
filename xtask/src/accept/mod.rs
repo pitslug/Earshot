@@ -8,6 +8,7 @@
 
 mod m0;
 pub mod m1;
+pub mod m10;
 pub mod m11;
 pub mod m2;
 pub mod m3;
@@ -175,8 +176,8 @@ const REGISTRY: &[Entry] = &[
     },
     Entry {
         milestone: "m10",
-        task: "T10.6",
-        runner: None,
+        task: "T10.6c",
+        runner: Some(m10::run),
     },
     Entry {
         milestone: "m11",

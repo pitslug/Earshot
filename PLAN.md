@@ -3034,7 +3034,7 @@ Held from the review, with the reason (not done in this batch):
   - deps: T10.4, T10.5bc
   - do: the phone's Export to Obsidian for a recorded meeting through T10.5bb's writer, and the share sheet when no vault folder is set. Original: a SAF `VaultFs` (DocumentsContract over JNI) behind T10.5a's seam, the tree URI kept in the phone's settings, and the share-sheet fallback; DocumentsContract renames and creates rename on a clash instead of failing, so each export invariant SAF cannot keep (no-replace rename, atomic replace, the folder clock) is named and handled, never assumed. Original scope: Obsidian vault folder via SAF tree URI, share sheet fallback.
   - accept: `cargo test -p earshot-store export` and APK builds
-- [~] T10.6c m10 runner harness
+- [x] T10.6c m10 runner harness
   - deps: T10.4b
   - do: split from T10.6a so the runner can be built while the owner decides which model `asr.wer_ami_sdm` measures (the row's small.en q5 against D22). The harness only: `m2_prod --in-person` (the in-person pipeline of T10.4b on one AMI SDM track: no reference, no canceller, single-track diarisation, production constructors only) and xtask `accept/m10.rs` registered in `REGISTRY`, emitting `asr.wer_ami_sdm` and the SDM DER as an informational Check, with the model taken from one named place that T10.6a sets; scoring through `asr_eval/refs.rs` (`load_ami(.., AmiMic::Sdm)`) unchanged. It never chooses the model and never edits PLAN 4.2 or `acceptance/thresholds.toml`.
   - accept: `cargo test -p xtask accept`; `cargo build --release -p earshot-runtime --example m2_prod`

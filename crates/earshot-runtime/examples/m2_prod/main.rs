@@ -7,7 +7,13 @@
 //! cargo build --release -p earshot-runtime [--features cuda] --example m2_prod
 //! m2_prod <repo-root> --backend cpu|cuda --models <dir> --fixtures <dir> [--metric <id>]...
 //!     [--max-piece <s>]
+//! m2_prod <repo-root> --in-person --model <name> --backend cpu|cuda --models <dir> --fixtures <dir>
 //! ```
+//!
+//! `--in-person` (T10.6c, `accept m10`) runs only the in-person harness of `in_person.rs`
+//! (`asr.wer_ami_sdm` and the informational `informational.der_ami_sdm_from_lines`) on the model `--model`
+//! names, and prints its report instead; nothing below applies to it. `--model` exists only
+//! with `--in-person`: the M2 metrics always run the production default.
 //!
 //! Prints one JSON object on stdout (`default_model`, `loads`, `metrics`, `informational`,
 //! `shared_encoder_note`); progress on stderr. `--metric` selects metrics or the informational `ami_sdm` (for
@@ -104,6 +110,11 @@
 //! segments, references and scoring decoded from the single distant microphone `Array1-01`.
 
 mod ami;
+mod in_person;
+
+/// The AMI RTTM reader, shared by path with `diar_eval`.
+#[path = "../diar_eval/rttm.rs"]
+mod rttm;
 
 #[allow(dead_code)] // shared with asr_eval; this example uses the stream and window helpers
 #[path = "../../../earshot-asr-whisper/examples/asr_eval/refs.rs"]
@@ -175,6 +186,8 @@ struct Args {
     /// Evaluation only (T12.24): `PieceConfig::max_piece` in seconds for the live stretches and
     /// the final pass alike; `None` (always, for `accept m2`) is production's config.
     max_piece: Option<u64>,
+    /// `--in-person --model <name>` (T10.6c): the model of the in-person harness.
+    in_person: Option<String>,
 }
 
 fn parse_args() -> Args {
@@ -185,6 +198,7 @@ fn parse_args() -> Args {
     );
     let (mut backend, mut models, mut fixtures, mut only) = (None, None, None, Vec::new());
     let mut max_piece = None;
+    let (mut in_person, mut model) = (false, None);
     while let Some(flag) = it.next() {
         let mut value = || {
             it.next()
@@ -213,8 +227,19 @@ fn parse_args() -> Args {
                 }
                 only.push(id);
             }
+            "--in-person" => in_person = true,
+            "--model" => model = Some(value()),
             other => fail(format!("unknown argument {other}")),
         }
+    }
+    let in_person = match (in_person, model) {
+        (true, Some(m)) => Some(m),
+        (true, None) => fail("--in-person needs --model <name>"),
+        (false, Some(_)) => fail("--model exists only with --in-person"),
+        (false, None) => None,
+    };
+    if in_person.is_some() && (!only.is_empty() || max_piece.is_some()) {
+        fail("--in-person takes neither --metric nor --max-piece");
     }
     Args {
         root,
@@ -223,6 +248,7 @@ fn parse_args() -> Args {
         fixtures: fixtures.unwrap_or_else(|| fail("--fixtures is required")),
         only,
         max_piece,
+        in_person,
     }
 }
 
@@ -971,6 +997,17 @@ fn aec_delta(args: &Args, prod: &mut Prod) -> Value {
 
 fn main() {
     let args = parse_args();
+    if let Some(model) = &args.in_person {
+        let out = in_person::run(
+            &args.root,
+            args.backend,
+            &args.models,
+            &args.fixtures,
+            model,
+        );
+        println!("{out}");
+        return;
+    }
     let mut prod = load(&args);
     let mut metrics = Vec::new();
     if args.wants("asr.stream_determinism") {
