@@ -22,6 +22,9 @@ serde_json = "1.0.154"
 earshot-store = { path = "../earshot-store" }
 
 [dev-dependencies]
+# The meeting written the way the runtime writes it, shared by the views' tests (T10.2b1b); a
+# dev edge only (net guard TEST_SUPPORT_PACKAGES).
+earshot-views-testkit = { path = "../earshot-views-testkit" }
 # Seeded row ids in tests (same versions as earshot-runtime).
 rand_chacha = { version = "0.10.0", default-features = false }
 rand_core = { version = "0.10.1", default-features = false }

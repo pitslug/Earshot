@@ -268,6 +268,7 @@ fn detail_from(
     let meeting = parse_id(meeting)?;
     meeting_detail(&slot.services(wait)?, meeting)
 }
+
 /// The store being opened, or opened, at start.
 struct PhoneState {
     slot: Arc<StoreSlot>,
@@ -295,6 +296,7 @@ async fn get_meeting(
         .await
         .map_err(|_| PhoneError::new("internal", READ_FAILED_COPY, false))?
 }
+
 /// Starts the app: the entry point Android calls, and `main` on a desktop build.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {

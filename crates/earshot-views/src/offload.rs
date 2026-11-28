@@ -103,6 +103,30 @@ pub fn waiting_device_name_of(names: &BTreeMap<DeviceId, Named>, device: DeviceI
 mod tests {
     use super::*;
 
+    /// T10.2b1b: the moved waiting copy is the shared table's (`fixtures/ui/offload_copy_cases.json`,
+    /// which the desktop's tests and the UI mock read too), here so a build without the desktop
+    /// checks it.
+    #[test]
+    fn offload_waiting_copy_is_the_shared_tables() {
+        let t: serde_json::Value =
+            serde_json::from_str(include_str!("../../../fixtures/ui/offload_copy_cases.json"))
+                .unwrap();
+        assert_eq!(t["waiting"].as_str(), Some(WAITING_TEMPLATE));
+        assert_eq!(t["unnamed_inline"].as_str(), Some(UNNAMED_INLINE));
+        let after = t["if_no_answer"].as_object().unwrap();
+        assert_eq!(after.len(), 3);
+        for (word, then) in [
+            ("writes_here", IfNoAnswer::WritesHere),
+            ("next_computer", IfNoAnswer::NextComputer),
+            ("nothing", IfNoAnswer::Nothing),
+        ] {
+            assert_eq!(
+                after[word].as_str(),
+                Some(if_no_answer_copy(then)),
+                "{word}"
+            );
+        }
+    }
     /// T10.2b1b: the waiting computer is named from the names the app gives, or "your other
     /// computer" when it gave none (or a blank one).
     #[test]

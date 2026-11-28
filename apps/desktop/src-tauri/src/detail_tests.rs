@@ -1,6 +1,7 @@
 //! Meeting detail tests (T7.3): the mapping from a store written the way the runtime writes
 //! it, edit refusals as user copy, the sample WAV, export and deletion.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use earshot_core::asr::{MeetingTime, Segment, Word};
@@ -9,13 +10,14 @@ use earshot_core::capture::TrackId;
 use earshot_core::diar::{EmbeddingModelId, SpeakerRole};
 use earshot_core::identity::{Clock, EntityId};
 use earshot_core::model::{
-    ClockDomain, Meeting, MeetingRepo, SegmentRow, Speaker, Stamp, Summary, Track, TranscriptPass,
+    ClockDomain, Meeting, MeetingRepo, SegmentRow, Speaker, Stamp, Track, TranscriptPass,
 };
 use earshot_core::prompt::Template;
-use earshot_core::summary::{ActionItem, Decision, SummaryV1};
 use earshot_core::voiceprint::{Person, VoiceprintRepo};
-use earshot_runtime::identities::{IdentityRecord, encode};
-use earshot_runtime::{MeetingJob, Services};
+use earshot_runtime::identities::encode;
+use earshot_runtime::view::MeetingView;
+use earshot_runtime::{MeetingJob, RuntimeError, Services};
+use earshot_views_testkit::{call_meeting, put_summary, words};
 use rand_chacha::ChaCha8Rng;
 use rand_core::SeedableRng;
 
@@ -23,189 +25,6 @@ use super::*;
 use crate::ipc::IpcError;
 use crate::meeting_events::CaptureMode;
 use crate::testutil::{T0, TempDir, services};
-use earshot_runtime::RuntimeError;
-use earshot_runtime::view::MeetingView;
-use std::collections::{BTreeMap, BTreeSet};
-
-/// A meeting as the runtime stores it.
-struct Fixture {
-    meeting: EntityId,
-    me: EntityId,
-    priya: EntityId,
-    unnamed: EntityId,
-    priya_person: EntityId,
-    /// Final segments in meeting order.
-    segments: Vec<EntityId>,
-}
-
-fn words(text: &str, start: u64, gap: u64) -> Vec<Word> {
-    text.split(' ')
-        .enumerate()
-        .map(|(i, w)| {
-            let at = start + gap * i as u64;
-            Word::new(w, at, at + gap - 100, 0.9)
-        })
-        .collect()
-}
-
-/// Two-track meeting: "Me" (mic), Priya (far end, linked to a person by the final pass's
-/// voiceprint naming), "Speaker 2" (far end, unnamed). Talk time: Me 2 s, Priya 1 s,
-/// Speaker 2 1 s.
-fn call_meeting(svc: &Services, seed: u64) -> Fixture {
-    let clock: Arc<dyn Clock + Send + Sync> = Arc::clone(&svc.clock);
-    let mut rng = ChaCha8Rng::seed_from_u64(seed);
-    let mut db = svc.store();
-    let (store, hlc) = db.parts();
-    let mut stamp = Stamp {
-        clock: &*clock,
-        hlc,
-        rng: &mut rng,
-    };
-    let mut m = Meeting::new("Vendor review", T0, 600, Template::General, &mut stamp);
-    m.duration_ms = Some(60_000);
-    let mic = Track::new(m.id, TrackId::Mic, None, ClockDomain::Replay, &mut stamp);
-    let them = Track::new(
-        m.id,
-        TrackId::Reference,
-        None,
-        ClockDomain::Replay,
-        &mut stamp,
-    );
-    let person = Person::new("Priya Shah", false, &mut stamp);
-    let me = Speaker::new(m.id, SpeakerRole::Me, "Me", None, &mut stamp);
-    let priya = Speaker::new(
-        m.id,
-        SpeakerRole::Remote,
-        "Priya Shah",
-        Some(person.id),
-        &mut stamp,
-    );
-    let unnamed = Speaker::new(m.id, SpeakerRole::Remote, "Speaker 2", None, &mut stamp);
-    let long = "we could split the order and air freight the seals so that commissioning \
-                still lands before christmas this year";
-    let lines = [
-        (&mic, &me, "shall we split the order", 1_000, 200),
-        (&them, &unnamed, long, 3_000, 50),
-        (&them, &priya, "yes that works for us", 6_000, 200),
-        (&mic, &me, "then lets confirm friday", 8_000, 250),
-    ];
-    store.put_meeting(m.clone()).unwrap();
-    store.put_track(mic.clone()).unwrap();
-    store.put_track(them.clone()).unwrap();
-    store.put_person(person.clone()).unwrap();
-    for s in [&me, &priya, &unnamed] {
-        store.put_speaker(s.clone()).unwrap();
-    }
-    let mut ids = Vec::new();
-    for (track, speaker, text, start, gap) in lines {
-        let mut s = Segment::from_words(
-            EntityId::generate(stamp.clock, &mut *stamp.rng),
-            track.id,
-            words(text, start, gap),
-            MeetingTime::from_millis(start),
-        );
-        s.speaker_id = Some(speaker.id);
-        ids.push(s.id);
-        store
-            .put_segment(SegmentRow::new(
-                m.id,
-                TranscriptPass::Final,
-                s,
-                stamp.hlc,
-                stamp.clock,
-            ))
-            .unwrap();
-    }
-    // The final pass's identity record: it named Priya from her voiceprint.
-    let priya_row = store
-        .speakers(m.id)
-        .unwrap()
-        .into_iter()
-        .find(|s| s.id == priya.id)
-        .unwrap();
-    let centroid =
-        earshot_core::diar::Embedding::new(EmbeddingModelId::new("test-embedder"), vec![1.0, 0.0]);
-    let record = IdentityRecord {
-        speakers: vec![earshot_runtime::identities::SpeakerIdentity {
-            speaker: priya.id,
-            track: TrackId::Reference,
-            centroid,
-            given_name: "Priya Shah".into(),
-            given_person: Some(person.id),
-            given_stamp: Some(priya_row.meta.updated_at),
-            user_edited: false,
-            enrolled: false,
-            ignored: false,
-            linked_before: Vec::new(),
-        }],
-    };
-    // Test set-up only: production writes this record through the runtime's registry.
-    store
-        .set_local_value(
-            &earshot_store::identities::record_key(m.id),
-            &encode(&record),
-        )
-        .unwrap();
-    Fixture {
-        meeting: m.id,
-        me: me.id,
-        priya: priya.id,
-        unnamed: unnamed.id,
-        priya_person: person.id,
-        segments: ids,
-    }
-}
-
-/// A summary row citing `cites` (decision) and `action` (action item); `deleted` stores it
-/// as the previous summary.
-fn put_summary(
-    svc: &Services,
-    meeting: EntityId,
-    cites: Vec<EntityId>,
-    action: Vec<EntityId>,
-    deleted: bool,
-    seed: u64,
-) -> EntityId {
-    let clock: Arc<dyn Clock + Send + Sync> = Arc::clone(&svc.clock);
-    let mut rng = ChaCha8Rng::seed_from_u64(seed);
-    let mut db = svc.store();
-    let (store, hlc) = db.parts();
-    let mut stamp = Stamp {
-        clock: &*clock,
-        hlc,
-        rng: &mut rng,
-    };
-    let body = SummaryV1 {
-        title: "Vendor review: pumps".into(),
-        tldr: "The order is split.".into(),
-        enhanced_notes: Vec::new(),
-        decisions: vec![Decision {
-            text: "Split the pump order".into(),
-            source_segment_ids: cites,
-        }],
-        action_items: vec![ActionItem {
-            owner: "Priya Shah".into(),
-            task: "Send the split-order quote".into(),
-            due: Some("Friday".into()),
-            source_segment_ids: action,
-        }],
-        open_questions: vec!["Who pays for freight?".into()],
-        topics: Vec::new(),
-    };
-    let mut s = Summary::new(
-        meeting,
-        Template::General,
-        Some(earshot_runtime::summary_model::DEFAULT_SUMMARY_MODEL.into()),
-        body,
-        &mut stamp,
-    );
-    if deleted {
-        s.meta.mark_deleted(stamp.hlc, stamp.clock);
-    }
-    let id = s.id;
-    store.put_summary(s).unwrap();
-    id
-}
 
 fn card(d: &MeetingDetail, id: EntityId) -> &SpeakerCard {
     d.speakers.iter().find(|s| s.id == id.to_string()).unwrap()
@@ -2266,5 +2085,15 @@ fn detail_people_with_a_damaged_row_list_remove_and_forget_with_fixed_copy() {
     assert!(
         !json.contains("Zephyrine") && !json.contains(&gone.to_string()),
         "{json}"
+    );
+}
+
+/// T10.2b1b: the testkit's fixture summary model is the shipped default (the testkit builds
+/// without the engines, so it cannot name the constant itself).
+#[test]
+fn detail_testkit_summary_model_is_the_shipped_default() {
+    assert_eq!(
+        earshot_views_testkit::SUMMARY_MODEL,
+        earshot_runtime::summary_model::DEFAULT_SUMMARY_MODEL
     );
 }

@@ -281,3 +281,24 @@ fn phone_meeting_detail_reads_through_the_shared_builder() {
         )
     );
 }
+
+/// T10.2b1b: a meeting stored the way the runtime stores it reads through the phone's detail
+/// command: its header, transcript and speakers come from the shared builder.
+#[test]
+fn phone_meeting_detail_of_a_stored_meeting() {
+    let dir = TempDir::new("detail-stored");
+    let slot = Arc::new(StoreSlot::default());
+    slot.fill(open_services(&dir.0.join("app-data")));
+    let services = slot.services(Duration::ZERO).unwrap();
+    let f = earshot_views_testkit::call_meeting(&services, 1);
+    let d = detail_from(&slot, &f.meeting.to_string(), Duration::ZERO).unwrap();
+    assert_eq!(d.id, f.meeting.to_string());
+    assert_eq!(d.header.title, "Vendor review");
+    let lines: Vec<String> = d.transcript.iter().map(|r| r.segment_id.clone()).collect();
+    let want: Vec<String> = f.segments.iter().map(ToString::to_string).collect();
+    assert_eq!(lines, want);
+    assert_eq!(d.transcript[0].text, "shall we split the order");
+    assert_eq!(d.speakers.len(), 3);
+    // The phone knows none of the user's other computers and nothing waits.
+    assert_eq!(d.waiting_for, None);
+}

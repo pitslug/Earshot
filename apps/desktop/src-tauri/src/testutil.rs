@@ -28,8 +28,8 @@ impl Drop for TempDir {
     }
 }
 
-/// The clock of test services (2026-10-15 05:00 UTC).
-pub const T0: u64 = 1_792_294_800_000;
+/// The clock of test services (2026-10-15 05:00 UTC; one value with the views' tests).
+pub use earshot_views_testkit::T0;
 
 /// Services over a fresh store in `dir`, on a manual clock at [`T0`].
 pub fn services(dir: &TempDir) -> Services {
