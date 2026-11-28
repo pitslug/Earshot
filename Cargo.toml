@@ -11,6 +11,7 @@ members = [
     "crates/earshot-llm-replay",
     "crates/earshot-llm-local",
     "crates/earshot-store",
+    "crates/earshot-vault-android",
     "crates/earshot-sync",
     "crates/earshot-sync-server",
     "crates/earshot-worker",

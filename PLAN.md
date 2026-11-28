@@ -3018,7 +3018,7 @@ Held from the review, with the reason (not done in this batch):
   - deps: none beyond what is done
   - do: split from T10.5 so the store side runs before the phone records meetings. A `VaultFs` trait in earshot-store over the operations export uses (read bytes, stat, list a folder, create-new temp, rename without replace, replace after the stamp and bytes re-check, remove, folder clock, sync), a `StdVaultFs` keeping today's behaviour, threaded through `export_note`, `export_notes`, `TempFiles` and `validate_vault`; every existing export test passes through it unchanged, plus an in-memory fake proving export reaches the vault only through the trait. Each export invariant in AGENTS states which trait operation carries it, so the SAF backend (T10.5) can say which it cannot keep.
   - accept: `cargo test -p earshot-store export`
-- [~] T10.5ba SAF vault writer logic (host)
+- [x] T10.5ba SAF vault writer logic (host)
   - deps: T10.5a, T10.2b2
   - do: split from T10.5b (too large for one task). The SAF `VaultFs` over a `Documents` trait (one DocumentsContract or ContentResolver call per method, no JNI) in a new adapter crate `earshot-vault-android`, with a fake provider that behaves like Android's `FileSystemProvider` (a taken name lands at `name (n)`, names compared ignoring case, a rename gives a new id). DocumentsContract renames and creates rename on a clash instead of failing, so each export invariant SAF cannot keep (no-replace rename, atomic replace, the folder clock, `write_new`/`probe` answering AlreadyExists only when nothing was created) is named in the crate docs and handled, never assumed. No new permission.
   - accept: `cargo test -p earshot-vault-android`; `cargo test -p earshot-store export`

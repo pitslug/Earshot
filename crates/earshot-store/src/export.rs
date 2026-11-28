@@ -708,7 +708,10 @@ fn stamp_of(fs: &dyn VaultFs, path: &Path) -> std::io::Result<(u64, SystemTime)>
 /// [`StoreError::Vault`] for an unusable vault; [`StoreError::Repo`] if the meeting does not
 /// exist or is deleted (also when it is deleted while the export runs: no record is written);
 /// [`StoreError::ConcurrentEdit`] (retryable) when the note changed while it was being
-/// replaced. In every error case the user's note is left as it was. I/O and SQLite errors.
+/// replaced. In every error case the user's note is left as it was, with one exception: on a
+/// backend whose replace takes several steps (Android's documents), a failed replace that
+/// also cannot put the old note back leaves it under another name until this meeting's next
+/// export restores or removes it ([`VaultFs::recover_note`]). I/O and SQLite errors.
 #[allow(clippy::too_many_arguments)]
 pub fn export_note<D: ExportDb + ?Sized, C: Clock + ?Sized, R: Rng + ?Sized>(
     store: &mut D,
@@ -892,6 +895,14 @@ fn export_leased<D: ExportDb + ?Sized, C: Clock + ?Sized, R: Rng + ?Sized>(
     // Every vault operation below goes through `fs` (`VaultFs` docs: which operation
     // carries which rule).
     let fs = temps.fs;
+    // A note a crash left half replaced (a backend whose replace takes several steps) is put
+    // back first, under this meeting's lease, on the one path about to be treated as this
+    // meeting's note: the recorded path, else the render's (`VaultFs::recover_note`).
+    let candidate = record.as_ref().map_or(&rendered.path, |r| &r.path);
+    // Only copies holding this meeting's note: the lease covers nothing else.
+    fs.recover_note(&join(vault, candidate), &|p| {
+        note_id(fs, p) == Some(meeting)
+    })?;
     let ours = |rel: &VaultPath| note_id(fs, &join(vault, rel)) == Some(meeting);
     let found = match &record {
         Some(r) if !exists(fs, &join(vault, &r.path)) || ours(&r.path) => Some(r.path.clone()),
@@ -2727,6 +2738,31 @@ mod tests {
     }
 
     #[test]
+    fn export_recovers_the_one_note_path_before_anything_looks_at_it() {
+        let (mut w, vault, fs) = in_memory("vault-fs-recover");
+        let r1 = w.render("one");
+        let note = join(&vault, &r1.path);
+        fs.create_dir_all(note.parent().unwrap()).unwrap();
+        fs.put(&note, b"the person's own file", fs.now());
+        fs.reset_calls();
+
+        // No record: the render's path, recovered before it is read or stat'ed.
+        let created = export_in_memory(&mut w, &fs, &vault, &r1).unwrap();
+        assert_ne!(created.path, r1.path, "the person's file is kept");
+        assert_eq!(fs.looks_at(&note).first(), Some(&"recover_note"));
+        assert_eq!(fs.calls("recover_note"), 1);
+
+        // A record: its path alone, before it is read or stat'ed.
+        fs.reset_calls();
+        let recorded = join(&vault, &created.path);
+        let r2 = w.render("two");
+        export_in_memory(&mut w, &fs, &vault, &r2).unwrap();
+        assert_eq!(fs.looks_at(&recorded).first(), Some(&"recover_note"));
+        assert!(!fs.looks_at(&note).contains(&"recover_note"));
+        assert_eq!(fs.calls("recover_note"), 1);
+    }
+
+    #[test]
     fn export_reaches_the_vault_only_through_vault_fs() {
         let (mut w, vault, fs) = in_memory("vault-fs");
         assert!(validate_vault(&fs, &vault).is_ok());
@@ -2800,6 +2836,7 @@ mod tests {
             "replace",
             "remove",
             "sync_dir",
+            "recover_note",
         ] {
             assert!(fs.calls(op) > 0, "{op} never called by the export");
         }
@@ -2925,6 +2962,9 @@ mod tests {
         }
         fn sync_dir(&self, dir: &Path) -> std::io::Result<()> {
             self.0.sync_dir(dir)
+        }
+        fn recover_note(&self, path: &Path, ours: &dyn Fn(&Path) -> bool) -> std::io::Result<()> {
+            self.0.recover_note(path, ours)
         }
     }
 
