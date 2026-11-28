@@ -3071,8 +3071,12 @@ Held from the review, with the reason (not done in this batch):
   - accept: `cargo xtask accept m10` still passes; the watch app builds; an emulator pair test (watch + phone) starts, bookmarks and stops a replayed meeting, and the link-traffic check passes
 - [ ] GATE-06 Pixel field test
   - deps: T10.6
+- [ ] T10.6d Third-party notices in the APK
+  - deps: T10.4f
+  - do: the owner, 2026-11-29: before an APK goes to anyone other than the owner, it carries a full third-party notice file built the way `bundle::notices` builds the installer's: the Rust packages of `earshot-android`'s Android graph (`cargo tree -e normal,no-proc-macro --offline` for `aarch64-linux-android`, licence files from registry sources), the npm production closure of the phone UI, and native code (ONNX Runtime with its pinned LICENSE and ThirdPartyNotices.txt from T10.4f, llama.cpp, whisper.cpp, the NDK's libc++, the Gradle and AndroidX libraries the APK holds) listed by hand with a scan test; the licence allow-list is shared with the desktop's, and a new licence id joins it only from a real tree. `cargo xtask android build` writes it into the APK's assets and checks it in the built APK (exact bytes of what this checkout assembles); the phone's Settings shows it.
+  - accept: `cargo test -p xtask android`; `cargo test -p xtask notices`; `cargo xtask android build` produces an APK whose notice file it checks
 - [ ] GATE-07 v2 sign-off
-  - deps: GATE-06
+  - deps: GATE-06, T10.6d
 
 ### M11 - Future: sync container
 
