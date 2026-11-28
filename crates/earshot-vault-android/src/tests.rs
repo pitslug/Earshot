@@ -654,7 +654,7 @@ fn saf_fake_lands_like_android() {
     let me = docs.put_file(&dir, "self.md", b"", 1);
     assert_eq!(docs.rename(&me, "self.md").unwrap().name, "self (1).md");
     // Deleting what is gone succeeds.
-    docs.delete("doc-gone").unwrap();
+    docs.delete(&dir, "doc-gone").unwrap();
     // Past 255 bytes: trimmed with an ellipsis in the middle.
     let long = docs.create(&dir, &"b".repeat(300), false).unwrap().name;
     assert_eq!(long.len(), 255);
@@ -848,4 +848,52 @@ fn saf_recover_note_with_times_missing_or_tied_restores_one_and_keeps_the_rest()
             assert_eq!(fs.documents().content(&dir, "A.md").unwrap(), b"first");
         }
     }
+}
+
+#[test]
+fn saf_write_new_whose_create_leaves_a_document_is_never_already_exists() {
+    // The export retries another name on AlreadyExists: never past a file it may have made.
+    let (fs, dir) = vault();
+    fs.documents().leave_on_create.set(true);
+    let e = fs.write_new(&at("Meetings/note.md"), b"ours").unwrap_err();
+    assert_ne!(e.kind(), ErrorKind::AlreadyExists);
+    assert!(crate::is_left_behind(&e));
+    assert_eq!(names(&fs, &dir), ["note.md"], "something was left");
+    assert!(!e.to_string().contains("note"), "{e}");
+}
+
+#[test]
+fn saf_rename_noreplace_whose_rename_leaves_a_document_is_never_already_exists() {
+    let (fs, dir) = vault();
+    fs.documents().put_file(&dir, TEMP, b"new", 1);
+    fs.documents().leave_on_rename.set(Some(1));
+    let e = fs
+        .rename_noreplace(&at(&format!("Meetings/{TEMP}")), &at("Meetings/note.md"))
+        .unwrap_err();
+    assert_ne!(e.kind(), ErrorKind::AlreadyExists);
+    assert!(crate::is_left_behind(&e));
+    assert_eq!(names(&fs, &dir), ["note.md"], "it moved");
+}
+
+#[test]
+fn saf_replace_whose_second_rename_leaves_keeps_the_old_note_aside_for_recovery() {
+    let (fs, dir) = vault();
+    fs.documents().put_file(&dir, "note.md", b"old", 1);
+    fs.documents().put_file(&dir, TEMP, b"new", 1);
+    fs.documents().leave_on_rename.set(Some(2));
+    let e = fs
+        .replace(&at(&format!("Meetings/{TEMP}")), &at("Meetings/note.md"))
+        .unwrap_err();
+    assert_ne!(e.kind(), ErrorKind::AlreadyExists);
+    assert!(crate::is_left_behind(&e));
+    let all = names(&fs, &dir);
+    assert_eq!(all.len(), 2, "{all:?}");
+    assert!(
+        all[0].ends_with(ASIDE_SUFFIX),
+        "the old note is aside, not restored over"
+    );
+    assert_eq!(fs.documents().content(&dir, "note.md").unwrap(), b"new");
+    // The next export's recovery finds this meeting's note in place and drops the copy.
+    fs.recover_note(&at("Meetings/note.md"), &|_| true).unwrap();
+    assert_eq!(names(&fs, &dir), ["note.md"]);
 }

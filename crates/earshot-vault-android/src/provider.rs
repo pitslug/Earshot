@@ -7,17 +7,23 @@
 //! - **A row** is [`bridge::COLUMNS`] strings: id and name are required; a size that is null or
 //!   not a number is unknown; a last-modified time that is null, 0 or not a number is no time;
 //!   a document is a folder exactly when its MIME type is [`bridge::MIME_DIR`].
-//! - **Create** asks for the new document's row; if that follow-up query fails, the document it
-//!   made is deleted before the error is returned, so an `Err` means nothing was created. Only
-//!   if that delete fails too does the error leave a document behind (an empty file or folder
-//!   at a name the provider chose): nothing can remove what cannot be reached.
+//! - **Create** asks for the new document's row. If that query fails, the row is looked for
+//!   in the folder's listing; if it is not there either, the document is deleted before the
+//!   error (kind `Other`), so an `Err` means nothing was created. Only if that delete fails too
+//!   is the error [`left_behind`]: an empty file or folder may stay. A file left at the name
+//!   asked for is one of the export's temps or probes, which its stale-temp sweep removes; one
+//!   the provider named otherwise, or a folder, stays.
 //! - **Rename** reads the document's row first (its name), renames, then reads the row under
 //!   the id the rename returned, so the answer carries the new id and name. If that last query
-//!   fails, the document is renamed back to its old name before the error, so an `Err` means
-//!   nothing moved; only if the rename back fails too (or lands elsewhere) has it moved.
+//!   fails, the document is renamed back to its old name, under that new id, before the error
+//!   (kind `Other`), so an `Err` means nothing moved; only if the rename back fails too is the
+//!   error [`left_behind`].
 //! - **A null answer** from create or rename is the provider refusing: nothing was made or
-//!   moved. A `false` from delete is a refusal; a delete whose document is missing
-//!   (`NotFound`) succeeds.
+//!   moved.
+//! - **Delete** succeeds when the provider says it deleted the document, or, after any other
+//!   answer, when the folder's listing no longer holds it. Absence is never read from an
+//!   error's kind: through a tree URI a missing document may raise `IllegalArgumentException`
+//!   (`InvalidInput`) as well as `FileNotFoundException` (`NotFound`).
 //! - **Read** asks for at most `max` bytes (all, up to `i32::MAX`, when none) and keeps at
 //!   most `max` of what comes back.
 //! - **Errors** are fixed words (kinds kept), never a name, id or URI.
@@ -25,7 +31,7 @@
 use std::io;
 
 use crate::bridge;
-use crate::documents::{Doc, Documents};
+use crate::documents::{Doc, Documents, left_behind};
 
 // Fixed words only: a document's name is a meeting's title.
 const ROW_SHAPE: &str = "the document provider gave a row of the wrong shape";
@@ -33,8 +39,11 @@ const ROW_INCOMPLETE: &str = "the document provider gave a row without an id or 
 const NO_ROW: &str = "no such document in the vault";
 const MANY_ROWS: &str = "the document provider gave more than one row for a document";
 const REFUSED: &str = "the document provider refused the call";
-const MADE_UNREAD: &str = "the document provider made a document it could not read back";
-const RENAMED_UNREAD: &str = "the document provider renamed a document it could not read back";
+/// A create whose row could not be read back, and whose document was deleted (kind `Other`).
+pub(crate) const MADE_UNREAD: &str = "the document provider made a document it could not read back";
+/// A rename whose row could not be read back, and which was put back (kind `Other`).
+pub(crate) const RENAMED_UNREAD: &str =
+    "the document provider renamed a document it could not read back";
 const TOO_LARGE: &str = "the content is too large for the document provider";
 
 fn error(kind: io::ErrorKind, words: &'static str) -> io::Error {
@@ -139,9 +148,15 @@ pub fn exception_kind(mut is_instance: impl FnMut(&str) -> bool) -> io::ErrorKin
 }
 
 /// The [`Documents`] of one tree over [`Calls`] (module docs: the rules).
-#[derive(Debug)]
 pub struct TreeDocuments<C> {
     calls: C,
+}
+
+/// Leaves the calls out: on Android they hold the tree URI, which names the person's folder.
+impl<C> std::fmt::Debug for TreeDocuments<C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TreeDocuments").finish_non_exhaustive()
+    }
 }
 
 impl<C: Calls> TreeDocuments<C> {
@@ -173,36 +188,46 @@ impl<C: Calls> Documents for TreeDocuments<C> {
             bridge::MIME_FILE
         };
         let id = self.calls.create(dir, mime, name)?.ok_or_else(refused)?;
-        match self.calls.query(&id).and_then(one_row) {
-            Ok(doc) => Ok(doc),
-            Err(e) => {
-                // Not answered, so not kept: an `Err` means nothing was created.
-                let _ = self.delete(&id);
-                Err(error(e.kind(), MADE_UNREAD))
-            }
+        if let Ok(doc) = self.calls.query(&id).and_then(one_row) {
+            return Ok(doc);
+        }
+        // The folder's listing may still give the row.
+        if let Ok(kids) = self.children(dir)
+            && let Some(doc) = kids.into_iter().find(|d| d.id == id)
+        {
+            return Ok(doc);
+        }
+        // Not answered, so not kept: an `Err` means nothing was created.
+        match self.delete(dir, &id) {
+            Ok(()) => Err(io::Error::other(MADE_UNREAD)),
+            Err(_) => Err(left_behind()),
         }
     }
 
     fn rename(&self, doc: &str, name: &str) -> io::Result<Doc> {
         let before = one_row(self.calls.query(doc)?)?;
         let id = self.calls.rename(doc, name)?.ok_or_else(refused)?;
-        match self.calls.query(&id).and_then(one_row) {
-            Ok(after) => Ok(after),
-            Err(e) => {
-                // Not answered, so put back: an `Err` means nothing moved.
-                let _ = self.calls.rename(&id, &before.name);
-                Err(error(e.kind(), RENAMED_UNREAD))
-            }
+        if let Ok(after) = self.calls.query(&id).and_then(one_row) {
+            return Ok(after);
+        }
+        // Not answered, so put back (the document now has the id the rename gave it): an
+        // `Err` means nothing moved.
+        match self.calls.rename(&id, &before.name) {
+            Ok(Some(_)) => Err(io::Error::other(RENAMED_UNREAD)),
+            Ok(None) | Err(_) => Err(left_behind()),
         }
     }
 
-    fn delete(&self, doc: &str) -> io::Result<()> {
-        match self.calls.delete(doc) {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(refused()),
-            // Already gone counts as deleted.
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e),
+    fn delete(&self, dir: &str, doc: &str) -> io::Result<()> {
+        let e = match self.calls.delete(doc) {
+            Ok(true) => return Ok(()),
+            Ok(false) => refused(),
+            Err(e) => e,
+        };
+        // Already gone counts as deleted, when the folder's listing says so.
+        match self.children(dir) {
+            Ok(kids) if !kids.iter().any(|d| d.id == doc) => Ok(()),
+            _ => Err(e),
         }
     }
 

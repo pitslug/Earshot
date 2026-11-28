@@ -24,9 +24,19 @@ fn jni_type(kotlin: &str) -> &'static str {
     }
 }
 
+/// A `@JvmStatic` function as declared: its name, parameter names in order, JNI signature and
+/// whether it is `external`.
+#[derive(Debug, PartialEq, Eq)]
+struct Declared {
+    name: String,
+    params: Vec<String>,
+    signature: String,
+    external: bool,
+}
+
 /// The functions annotated `@JvmStatic` (the line before) in a Kotlin file, `external` ones
-/// included: (name, JNI signature, whether external).
-fn jvm_static_funs(text: &str) -> Vec<(String, String, bool)> {
+/// included.
+fn jvm_static_funs(text: &str) -> Vec<Declared> {
     let lines: Vec<&str> = text.lines().map(str::trim).collect();
     lines
         .windows(2)
@@ -43,17 +53,19 @@ fn jvm_static_funs(text: &str) -> Vec<(String, String, bool)> {
             let open = decl.find('(').expect("(");
             let close = decl.find(')').expect(")");
             let name = &decl[..open];
-            let params: String = decl[open + 1..close]
+            let params: Vec<(&str, &str)> = decl[open + 1..close]
                 .split(", ")
                 .filter(|p| !p.is_empty())
-                .map(|p| jni_type(p.split_once(": ").expect("NAME: TYPE").1))
+                .map(|p| p.split_once(": ").expect("NAME: TYPE"))
                 .collect();
+            let types: String = params.iter().map(|p| jni_type(p.1)).collect();
             let ret = decl[close + 1..].strip_prefix(": ").unwrap_or("Unit");
-            (
-                name.to_owned(),
-                format!("({params}){}", jni_type(ret)),
+            Declared {
+                name: name.to_owned(),
+                params: params.iter().map(|p| p.0.to_owned()).collect(),
+                signature: format!("({types}){}", jni_type(ret)),
                 external,
-            )
+            }
         })
         .collect()
 }
@@ -66,12 +78,18 @@ fn pins_kotlin_signature_parser_reads_types_in_order() {
     assert_eq!(
         funs,
         [
-            (
-                "a".to_owned(),
-                "(Landroid/content/Context;I[B)Ljava/lang/String;".to_owned(),
-                false
-            ),
-            ("b".to_owned(), "(J)V".to_owned(), true),
+            Declared {
+                name: "a".to_owned(),
+                params: vec!["c".to_owned(), "n".to_owned(), "b".to_owned()],
+                signature: "(Landroid/content/Context;I[B)Ljava/lang/String;".to_owned(),
+                external: false,
+            },
+            Declared {
+                name: "b".to_owned(),
+                params: vec!["x".to_owned()],
+                signature: "(J)V".to_owned(),
+                external: true,
+            },
         ]
     );
 }
@@ -87,33 +105,57 @@ fn pins_saf_documents_jni_names_and_signatures() {
         format!("{}/SafDocuments", package.replace('.', "/"))
     );
     let funs = jvm_static_funs(&kotlin);
-    // One native function: the init, taking the context.
-    let natives: Vec<_> = funs.iter().filter(|f| f.2).collect();
+    // One native function: the init, taking the context and answering whether Rust is ready.
+    let natives: Vec<&Declared> = funs.iter().filter(|f| f.external).collect();
     assert_eq!(natives.len(), 1);
+    assert_eq!(natives[0].name, "nativeInit");
+    assert_eq!(natives[0].signature, bridge::NATIVE_INIT_SIGNATURE);
+    assert_eq!(natives[0].params, [bridge::CONTEXT]);
     assert_eq!(
-        (natives[0].0.as_str(), natives[0].1.as_str()),
-        ("nativeInit", "(Landroid/content/Context;)V")
+        external_funs(&kotlin),
+        ["nativeInit(context: Context): Boolean"]
     );
-    assert_eq!(external_funs(&kotlin), ["nativeInit(context: Context)"]);
-    // Every other static function is one Rust calls, with the signature Rust names.
-    let mut called: Vec<(String, String)> = funs
+    // Every other static function is one Rust calls: its name, its parameters by name and in
+    // order (so Rust's argument order, which `bridge::Method::args` checks at each call, is
+    // Kotlin's), and its signature.
+    let mut called: Vec<(String, Vec<String>, String)> = funs
         .iter()
-        .filter(|f| !f.2)
-        .map(|f| (f.0.clone(), f.1.clone()))
+        .filter(|f| !f.external)
+        .map(|f| (f.name.clone(), f.params.clone(), f.signature.clone()))
         .collect();
     called.sort();
-    let mut expected: Vec<(String, String)> = bridge::METHODS
+    let mut expected: Vec<(String, Vec<String>, String)> = bridge::METHODS
         .iter()
-        .map(|(n, s)| ((*n).to_owned(), (*s).to_owned()))
+        .map(|m| {
+            (
+                m.name.to_owned(),
+                m.params.iter().map(|p| (*p).to_owned()).collect(),
+                m.signature.to_owned(),
+            )
+        })
         .collect();
     expected.sort();
     assert_eq!(called, expected);
+    // The context flag Rust reads (`takes_context`) agrees with each declared signature.
+    for f in funs.iter().filter(|f| !f.external) {
+        let m = bridge::METHODS.iter().find(|m| m.name == f.name).unwrap();
+        assert_eq!(
+            m.takes_context(),
+            f.signature.starts_with("(Landroid/content/Context;"),
+            "{}",
+            f.name
+        );
+    }
     // The init's symbol is the mangled class and method (no `_` to escape in either), and it
     // is the only function earshot-vault-android exports.
-    assert!(!bridge::CLASS.contains('_') && !natives[0].0.contains('_'));
+    assert!(!bridge::CLASS.contains('_') && !natives[0].name.contains('_'));
     assert_eq!(
         bridge::NATIVE_INIT,
-        format!("Java_{}_{}", bridge::CLASS.replace('/', "_"), natives[0].0)
+        format!(
+            "Java_{}_{}",
+            bridge::CLASS.replace('/', "_"),
+            natives[0].name
+        )
     );
     let android = read("../../../crates/earshot-vault-android/src/android.rs");
     let exported: Vec<String> = android
@@ -269,7 +311,7 @@ fn pins_saf_documents_is_glue_only() {
         .collect();
     let mut expected: Vec<&str> = glue.iter().map(|g| g.0).collect();
     expected.extend([
-        "external fun nativeInit(context: Context)",
+        "external fun nativeInit(context: Context): Boolean",
         "private val COLUMNS = arrayOf(",
         "private const val BUFFER = 65536",
     ]);

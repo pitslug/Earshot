@@ -34,6 +34,14 @@ struct Script {
     delete_answer: Option<io::Result<bool>>,
     /// A rename gives the document a new id.
     rename_changes_id: bool,
+    /// How many more renames succeed (`None`: all); past it a rename fails (`Other`).
+    renames_left: RefCell<Option<u32>>,
+    /// A missing document raises `IllegalArgumentException` (`InvalidInput`), as
+    /// `ExternalStorageProvider`'s tree checks do, instead of `NotFound` (and a query of one
+    /// fails instead of giving no row).
+    missing_invalid: bool,
+    /// Listing a folder fails (`Other`).
+    children_fail: bool,
     /// What `read` was asked for.
     read_max: RefCell<Vec<i32>>,
     /// What `read` gives back.
@@ -91,6 +99,15 @@ impl Script {
     fn log(&self, call: String) {
         self.calls.borrow_mut().push(call);
     }
+
+    /// The error a call on a missing document raises.
+    fn missing(&self) -> io::Error {
+        if self.missing_invalid {
+            io::Error::new(io::ErrorKind::InvalidInput, "illegal argument")
+        } else {
+            io::Error::new(io::ErrorKind::NotFound, "missing")
+        }
+    }
 }
 
 impl Calls for Script {
@@ -104,15 +121,18 @@ impl Calls for Script {
         if self.query_fails.borrow().iter().any(|d| d == doc) {
             return Err(io::Error::other("query failed"));
         }
-        Ok(self
-            .docs
-            .borrow()
-            .get(doc)
-            .map(|r| Script::cells(doc, r))
-            .unwrap_or_default())
+        match self.docs.borrow().get(doc) {
+            Some(r) => Ok(Script::cells(doc, r)),
+            None if self.missing_invalid => Err(self.missing()),
+            None => Ok(Vec::new()),
+        }
     }
 
     fn children(&self, _dir: &str) -> io::Result<Vec<Option<String>>> {
+        self.log("children".into());
+        if self.children_fail {
+            return Err(io::Error::other("listing failed"));
+        }
         Ok(self
             .docs
             .borrow()
@@ -140,11 +160,17 @@ impl Calls for Script {
         if self.answer_none {
             return Ok(None);
         }
+        if let Some(left) = self.renames_left.borrow_mut().as_mut() {
+            if *left == 0 {
+                return Err(io::Error::other("rename failed"));
+            }
+            *left -= 1;
+        }
         let mut row = self
             .docs
             .borrow_mut()
             .remove(doc)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "gone"))?;
+            .ok_or_else(|| self.missing())?;
         row.name = name.to_owned();
         let id = if self.rename_changes_id {
             self.new_id()
@@ -168,7 +194,7 @@ impl Calls for Script {
         }
         match self.docs.borrow_mut().remove(doc) {
             Some(_) => Ok(true),
-            None => Err(io::Error::new(io::ErrorKind::NotFound, "missing")),
+            None => Err(self.missing()),
         }
     }
 
@@ -315,10 +341,14 @@ fn provider_create_answers_the_providers_row_with_the_right_mime() {
 fn provider_create_deletes_what_it_made_when_the_row_cannot_be_read() {
     let docs = TreeDocuments::new(Script {
         fail_new_queries: true,
+        children_fail: true,
         ..Script::with_root()
     });
     let e = docs.create("root", TITLE, false).unwrap_err();
     assert_fixed(&e);
+    assert_eq!(e.kind(), io::ErrorKind::Other);
+    assert_eq!(e.to_string(), crate::provider::MADE_UNREAD);
+    assert!(!crate::is_left_behind(&e));
     assert_eq!(docs.calls().names(), ["vault"], "nothing was created");
     assert!(
         docs.calls()
@@ -365,7 +395,104 @@ fn provider_rename_is_put_back_when_the_new_row_cannot_be_read() {
     let docs = TreeDocuments::new(script);
     let e = docs.rename("n", TITLE).unwrap_err();
     assert_fixed(&e);
+    assert_eq!(e.kind(), io::ErrorKind::Other);
+    assert_eq!(e.to_string(), crate::provider::RENAMED_UNREAD);
+    assert!(!crate::is_left_behind(&e));
     assert_eq!(docs.calls().names(), ["a.md", "vault"], "nothing moved");
+}
+
+#[test]
+fn provider_rename_is_put_back_under_the_new_id_when_the_rename_changed_it() {
+    let script = Script {
+        fail_new_queries: true,
+        rename_changes_id: true,
+        ..Script::with_root()
+    };
+    script.put("n", "a.md", "text/markdown");
+    let docs = TreeDocuments::new(script);
+    let e = docs.rename("n", TITLE).unwrap_err();
+    assert_eq!(e.to_string(), crate::provider::RENAMED_UNREAD);
+    assert_eq!(docs.calls().names(), ["a.md", "vault"], "nothing moved");
+    assert!(
+        docs.calls()
+            .calls
+            .borrow()
+            .contains(&"rename doc1 a.md".to_owned())
+    );
+}
+
+#[test]
+fn provider_rename_whose_put_back_fails_is_left_behind() {
+    let script = Script {
+        fail_new_queries: true,
+        renames_left: RefCell::new(Some(1)),
+        ..Script::with_root()
+    };
+    script.put("n", "a.md", "text/markdown");
+    let docs = TreeDocuments::new(script);
+    let e = docs.rename("n", TITLE).unwrap_err();
+    assert_fixed(&e);
+    assert!(crate::is_left_behind(&e));
+    assert_ne!(e.kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(docs.calls().names(), [TITLE, "vault"], "it moved");
+}
+
+#[test]
+fn provider_create_whose_row_is_only_in_the_listing_keeps_it() {
+    let docs = TreeDocuments::new(Script {
+        fail_new_queries: true,
+        ..Script::with_root()
+    });
+    let made = docs.create("root", TITLE, false).unwrap();
+    assert_eq!((made.id.as_str(), made.name.as_str()), ("doc1", TITLE));
+    assert!(
+        !docs
+            .calls()
+            .calls
+            .borrow()
+            .iter()
+            .any(|c| c.starts_with("delete"))
+    );
+}
+
+#[test]
+fn provider_create_whose_row_and_delete_both_fail_is_left_behind() {
+    let docs = TreeDocuments::new(Script {
+        fail_new_queries: true,
+        children_fail: true,
+        delete_answer: Some(Err(io::Error::new(io::ErrorKind::PermissionDenied, "x"))),
+        ..Script::with_root()
+    });
+    let e = docs.create("root", TITLE, false).unwrap_err();
+    assert_fixed(&e);
+    assert!(crate::is_left_behind(&e));
+    assert_ne!(e.kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(docs.calls().names(), [TITLE, "vault"], "something was left");
+}
+
+#[test]
+fn provider_a_missing_document_raising_illegal_argument_is_still_absent() {
+    // ExternalStorageProvider through a tree URI: IllegalArgumentException, not NotFound.
+    let script = Script {
+        missing_invalid: true,
+        ..Script::with_root()
+    };
+    script.put("n", "a.md", "text/markdown");
+    let docs = TreeDocuments::new(script);
+    // Deleting it twice: the second finds it gone in the listing.
+    docs.delete("root", "n").unwrap();
+    docs.delete("root", "n").unwrap();
+    // A rename of it moves nothing and is no AlreadyExists.
+    let e = docs.rename("n", TITLE).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(docs.calls().names(), ["vault"]);
+    // The vault writer over it: a file removed is gone, by the listing.
+    use earshot_store::VaultFs;
+    let fs = crate::SafVaultFs::new("V:/vault", docs);
+    let note = std::path::Path::new("V:/vault").join("b.md");
+    fs.write_new(&note, b"x").unwrap();
+    fs.remove(&note).unwrap();
+    assert_eq!(fs.stat(&note).unwrap_err().kind(), io::ErrorKind::NotFound);
 }
 
 #[test]
@@ -390,22 +517,50 @@ fn provider_rename_of_an_unreadable_document_moves_nothing() {
 #[test]
 fn provider_delete_of_a_missing_document_succeeds() {
     let docs = TreeDocuments::new(Script::with_root());
-    docs.delete("never").unwrap();
-    for (answer, ok) in [
-        (Ok(true), true),
-        (Ok(false), false),
-        (Err(io::Error::new(io::ErrorKind::NotFound, "x")), true),
+    docs.delete("root", "never").unwrap();
+    // Any answer but "deleted" succeeds only when the listing no longer holds the document.
+    for (answer, present, ok) in [
+        (Ok(true), true, true),
+        (Ok(false), true, false),
+        (Ok(false), false, true),
+        (
+            Err(io::Error::new(io::ErrorKind::NotFound, "x")),
+            true,
+            false,
+        ),
+        (
+            Err(io::Error::new(io::ErrorKind::NotFound, "x")),
+            false,
+            true,
+        ),
+        (
+            Err(io::Error::new(io::ErrorKind::InvalidInput, "x")),
+            false,
+            true,
+        ),
         (
             Err(io::Error::new(io::ErrorKind::PermissionDenied, "x")),
+            true,
             false,
         ),
     ] {
-        let docs = TreeDocuments::new(Script {
+        let script = Script {
             delete_answer: Some(answer),
             ..Script::with_root()
-        });
-        assert_eq!(docs.delete("n").is_ok(), ok);
+        };
+        if present {
+            script.put("n", "a.md", "text/markdown");
+        }
+        let docs = TreeDocuments::new(script);
+        assert_eq!(docs.delete("root", "n").is_ok(), ok, "present {present}");
     }
+    // A listing that fails proves nothing.
+    let docs = TreeDocuments::new(Script {
+        delete_answer: Some(Err(io::Error::new(io::ErrorKind::NotFound, "x"))),
+        children_fail: true,
+        ..Script::with_root()
+    });
+    assert!(docs.delete("root", "n").is_err());
 }
 
 #[test]
@@ -470,11 +625,24 @@ fn provider_exception_kinds_check_subclasses_first() {
 }
 
 #[test]
-fn provider_the_real_export_runs_over_scripted_calls() {
-    // The vault writer over the provider rules: a note written and its time read.
+fn provider_the_vault_writer_writes_renames_and_removes_over_scripted_calls() {
+    // SafVaultFs over the provider rules (the real export runs over the fake provider in
+    // export_tests.rs).
     use earshot_store::VaultFs;
     let fs = crate::SafVaultFs::new("V:/vault", TreeDocuments::new(Script::with_root()));
+    let temp = std::path::Path::new("V:/vault").join(".n.md.1-0.earshot-tmp");
     let note = std::path::Path::new("V:/vault").join(TITLE);
-    fs.write_new(&note, b"one").unwrap();
+    fs.write_new(&temp, b"one").unwrap();
+    fs.rename_noreplace(&temp, &note).unwrap();
     assert!(fs.stat(&note).unwrap().modified.is_ok());
+    fs.remove(&note).unwrap();
+    assert_eq!(fs.documents().calls().names(), ["vault"]);
+}
+
+#[test]
+fn provider_debug_leaves_out_the_calls() {
+    let script = Script::with_root();
+    script.put("n", TITLE, "text/markdown");
+    let text = format!("{:?}", TreeDocuments::new(script));
+    assert_eq!(text, "TreeDocuments { .. }");
 }

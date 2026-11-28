@@ -30,11 +30,12 @@ object SafDocuments {
   private const val BUFFER = 65536
 
   /**
-   * Hands Rust the application context. Called by the vault plugin's `load` (T10.5bc), after
-   * Tauri has loaded the native library; nothing calls it before then.
+   * Hands Rust the application context and answers whether Rust is ready. Called by the vault
+   * plugin's `load` (T10.5bc), after Tauri has loaded the native library; nothing calls it
+   * before then. Every other function is a blocking binder call: never on the main thread.
    */
   @JvmStatic
-  external fun nativeInit(context: Context)
+  external fun nativeInit(context: Context): Boolean
 
   @JvmStatic
   fun treeDocumentId(tree: String): String {
