@@ -25,3 +25,10 @@
 -keep class io.github.pitslug.earshot.CaptureService {
     native <methods>;
 }
+
+# The vault (T10.5bb): Rust calls SafDocuments' static functions by class and name over JNI, and
+# the JVM finds its native init the same way (earshot-vault-android's android.rs and bridge.rs),
+# so R8 keeps the class, its static functions and their names.
+-keep class io.github.pitslug.earshot.SafDocuments {
+    public static <methods>;
+}

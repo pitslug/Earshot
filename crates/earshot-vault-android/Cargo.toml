@@ -10,6 +10,12 @@ publish.workspace = true
 # The export's vault seam (`VaultFs`, T10.5a), and `validate_vault` in the tests.
 earshot-store = { path = "../earshot-store" }
 
+# The JNI side (src/android.rs) exists only on Android, at earshot-capture-android's pin: `jni`
+# 0.21 is the version Tauri, tao and wry already use there (Cargo.lock), so no second copy is
+# built.
+[target.'cfg(target_os = "android")'.dependencies]
+jni = { version = "0.21", default-features = false }
+
 [dev-dependencies]
 # The real export over the fake provider (same versions as earshot-store's own export tests).
 earshot-core = { path = "../earshot-core" }

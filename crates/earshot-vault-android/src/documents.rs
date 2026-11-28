@@ -17,9 +17,10 @@
 //!
 //! - **An `Err` from [`Documents::create`] or [`Documents::rename`] means nothing was created
 //!   or moved.** A call that made the document but cannot return its row (the follow-up query
-//!   for the name failed) deletes the document it made before answering; the Android
-//!   implementation (T10.5bb) must do that, because [`crate::SafVaultFs`] cannot remove what
-//!   it never heard of.
+//!   for the name failed) deletes the document it made before answering, and a rename whose
+//!   new row cannot be read is put back, because [`crate::SafVaultFs`] cannot undo what it
+//!   never heard of. The Android implementation ([`crate::TreeDocuments`]) does both; only
+//!   when that delete or put-back fails too does an `Err` leave something made or moved.
 //! - **Error text is fixed words**, never a document name, id or URI: a note's name is a
 //!   meeting's title. [`crate::SafVaultFs`] also replaces every provider error's text with its
 //!   own words (keeping the kind), so a provider that breaks this leaks nothing through it.

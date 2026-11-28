@@ -79,6 +79,21 @@ These need the phone and a build that can start a recording (T10.4). None has ru
 3. **Stop with the app in the background.** Start a recording, switch to another app, then stop it. The recording must end and the notification go. If the app was put in the background before the service became a foreground service, the lifecycle cancels that session (`CaptureLifecycle`, a set of cancelled sessions) and its start ends without recording; the app must not close.
 4. **No audio.** A service that cannot reach Rust (for example a missing native method) must end the session within `FIRST_AUDIO_DEADLINE` (5 s) with `CaptureError::NoAudio`, not leave it open and silent.
 
+## Vault documents (T10.5bb)
+
+- **Path:** the Obsidian vault on the phone is a folder the person grants with the system folder picker (T10.5bc). `earshot-vault-android`'s `SafVaultFs` writes notes there through `Documents`; the real one is `TreeDocuments` over `android::JniCalls`, whose every call is one static function of the Kotlin `SafDocuments` object (`gen/android/app/src/main/java/io/github/pitslug/earshot/SafDocuments.kt`): one `DocumentsContract` or `ContentResolver` call each, rows back as plain string arrays. Every rule (what a row means, deleting a created document whose row cannot be read back, putting a rename back, null or 0 times as no time, a missing document deleting fine) is Rust, in `provider.rs`, tested on the host.
+- **Init:** Rust needs the Java VM, the `SafDocuments` class and the application context, from `SafDocuments.nativeInit(context)`. Its caller is the vault plugin's `load` (T10.5bc); until then nothing calls it and every call answers "not ready".
+- **Errors:** a Java exception is cleared and only its class is read (`EXCEPTION_KINDS`: `FileNotFoundException` -> not found, `SecurityException` -> permission denied, `UnsupportedOperationException` -> unsupported, `IllegalArgumentException` -> invalid input, `OutOfMemoryError` -> out of memory, any other `IOException` or anything else -> other). Messages, which can hold a note's name, are never read.
+- **Permissions:** none. A SAF grant is per tree URI, taken by the picker (T10.5bc). Still no `INTERNET` in release builds.
+- **Release builds:** R8 keeps `SafDocuments` and its static functions (`proguard-rules.pro`); `llvm-readelf --dyn-symbols` on `libearshot_android_lib.so` lists `Java_io_github_pitslug_earshot_SafDocuments_nativeInit`.
+
+### Phone checks for the vault
+
+None has run yet; they need T10.5bc's folder setting and T10.5's export.
+
+1. **Hidden names.** Confirm the provider lists dot-prefixed documents in a child query: the export's temps and aside copies are named `.<note>.<pid>-<n>.earshot-tmp` / `.earshot-old`, and a name check that cannot see them would miss them. Export one meeting twice (the second is a replace); both must succeed, and a file manager showing hidden files must find no `.earshot-tmp` or `.earshot-old` file left in the folder.
+2. **No time.** Confirm the chosen folder's provider gives `COLUMN_LAST_MODIFIED` for a new file; a provider that gives none is refused as a vault (no folder clock).
+
 ## Not covered
 
 - llama.cpp (local summaries), the store, the network crate and the runtime were not built for Android. T10.1's scope is the core and the two recogniser engines. Summaries on Android are not in v2's scope.

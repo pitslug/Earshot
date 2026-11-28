@@ -39,6 +39,9 @@ serde = { version = "1.0.229", features = ["derive"] }
 # The microphone (T10.3): the foreground service's PCM over JNI, as the core AudioSource. Its
 # JNI entry points are compiled into this cdylib on Android only.
 earshot-capture-android = { path = "../../../crates/earshot-capture-android" }
+# The Obsidian vault (T10.5b): the export's VaultFs over the Storage Access Framework. Its JNI
+# native init (SafDocuments.nativeInit, T10.5bb) is compiled into this cdylib on Android only.
+earshot-vault-android = { path = "../../../crates/earshot-vault-android" }
 
 [dev-dependencies]
 # The meeting written the way the runtime writes it, shared by the views' tests (T10.2b1b); a

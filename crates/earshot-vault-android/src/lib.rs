@@ -70,18 +70,39 @@
 //!
 //! Errors carry fixed words only, never a document name or URI (a note's name is a meeting's
 //! title): every provider error's text is replaced, keeping its kind.
+//!
+//! # On the phone (T10.5bb)
+//!
+//! [`TreeDocuments`] is the real [`Documents`]: every rule of the contract (a create whose row
+//! cannot be read back is deleted, a rename answers with the new id and name or is put back,
+//! null or 0 times are no time, a missing document deletes fine) is plain Rust over [`Calls`],
+//! the raw calls, and tested on the host. On Android, `android::tree_documents` gives the
+//! [`Calls`] over JNI: one static function of the Kotlin `SafDocuments` object each
+//! ([`bridge`]), Java exceptions mapped to kinds by class ([`EXCEPTION_KINDS`]), never by
+//! message. Rust needs the application context first, from `SafDocuments.nativeInit`, which
+//! the vault plugin's `load` calls (T10.5bc); nothing calls it before then.
 
 #![deny(unsafe_code)]
 
+pub mod bridge;
 mod documents;
+mod provider;
 mod saf;
 
+// All `unsafe` of the crate: the exported JNI symbol of the native init.
+#[cfg(target_os = "android")]
+#[allow(unsafe_code)]
+pub mod android;
+
 pub use documents::{Doc, Documents};
+pub use provider::{Calls, EXCEPTION_KINDS, TreeDocuments, exception_kind};
 pub use saf::{ASIDE_SUFFIX, SafVaultFs};
 
 #[cfg(test)]
 mod export_tests;
 #[cfg(test)]
 mod fake;
+#[cfg(test)]
+mod provider_tests;
 #[cfg(test)]
 mod tests;

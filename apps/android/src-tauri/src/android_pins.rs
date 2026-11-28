@@ -1,10 +1,12 @@
-//! Pins between the Rust side of recording (T10.3) and the files Android reads: the Kotlin
-//! service and plugin, the R8 rules, the manifest and the window's capabilities. A name that
-//! drifts on one side would fail only on the phone (an unlinked native method, a rejected start),
-//! so each is parsed and compared here.
+//! Pins between the Rust side of recording (T10.3) and of the vault (T10.5bb, in `saf`) and the
+//! files Android reads: the Kotlin service, plugin and documents object, the R8 rules, the
+//! manifest and the window's capabilities. A name that drifts on one side would fail only on the
+//! phone (an unlinked native method, a rejected start), so each is parsed and compared here.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+
+mod saf;
 
 use earshot_capture_android::{
     FAIL_BUSY, FAIL_FOREGROUND, FAIL_READ, FAIL_RECORDER, FAIL_SERVICE_ENDED, NO_TIMESTAMP,
