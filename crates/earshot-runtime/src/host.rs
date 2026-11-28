@@ -40,7 +40,7 @@ use earshot_store::{DataDir, Store};
 use crate::StoredRecord;
 use crate::backends::{
     Accelerator, CAMPPLUS, EvidenceLoader, ModelDir, SEGMENTATION, SILERO, asr_model, init_onnx,
-    live_asr_factory, onnx_library, order_from, post_processor, with_live_speakers,
+    onnx_library, order_from, post_processor, with_live_speakers,
 };
 pub use crate::keep_local::SummaryPrivacy;
 use crate::live::{LiveAsrFactory, LiveConfig, LiveOutcome, LiveSession};
@@ -1424,12 +1424,24 @@ pub fn record_model_check(
 /// # Errors
 /// [`RuntimeError::UnknownModel`], or the first missing or incomplete model.
 pub fn require_models(models: &ModelDir, model: &str, post: bool) -> Result<(), RuntimeError> {
-    let mut needed = asr_model(model)?.files();
-    needed.push(SILERO.to_owned());
+    require_transcription_model(models, model)?;
+    let mut needed = vec![SILERO.to_owned()];
     if post {
         needed.extend([SEGMENTATION.to_owned(), CAMPPLUS.to_owned()]);
     }
     for rel in &needed {
+        models.require(rel)?;
+    }
+    Ok(())
+}
+
+/// Fails unless every file of transcription model `model` (whisper or Parakeet) is present: the
+/// transcription part of [`require_models`].
+///
+/// # Errors
+/// [`RuntimeError::UnknownModel`], or the first missing file.
+pub fn require_transcription_model(models: &ModelDir, model: &str) -> Result<(), RuntimeError> {
+    for rel in &asr_model(model)?.files() {
         models.require(rel)?;
     }
     Ok(())
@@ -1896,15 +1908,64 @@ pub fn live_factory(
     clock: SharedClock,
     speakers: bool,
 ) -> LiveAsrFactory {
-    let loader = Arc::new(EvidenceLoader::for_live(2));
-    let factory = live_asr_factory(
-        loader,
+    live_factory_with(models, model, order, clock, speakers, None)
+}
+
+/// [`live_factory`] with every live track's CPU threads fixed at `threads` (`None`: the
+/// two-track budget of [`live_factory`]), whisper's and Parakeet's alike: the in-person rule's
+/// threads (T10.4j).
+pub fn live_factory_with(
+    models: &ModelDir,
+    model: &str,
+    order: &[Accelerator],
+    clock: SharedClock,
+    speakers: bool,
+    threads: Option<std::num::NonZeroUsize>,
+) -> LiveAsrFactory {
+    live_factory_on(
+        evidence_loader,
+        models,
+        model,
+        order,
+        clock,
+        speakers,
+        threads,
+    )
+}
+
+/// The production whisper loader of a live factory with `threads` ([`live_factory_with`]).
+#[must_use]
+pub fn evidence_loader(threads: Option<std::num::NonZeroUsize>) -> EvidenceLoader {
+    threads.map_or_else(
+        || EvidenceLoader::for_live(2),
+        |t| EvidenceLoader {
+            threads: Some(t),
+            live_tracks: None,
+        },
+    )
+}
+
+/// [`live_factory_with`] with the whisper loader from `make_loader` (given `threads`): production
+/// passes [`evidence_loader`]; tests record what reached it.
+#[allow(clippy::too_many_arguments)]
+pub fn live_factory_on<L: crate::backends::WhisperLoader + Send + Sync + 'static>(
+    make_loader: impl FnOnce(Option<std::num::NonZeroUsize>) -> L,
+    models: &ModelDir,
+    model: &str,
+    order: &[Accelerator],
+    clock: SharedClock,
+    speakers: bool,
+    threads: Option<std::num::NonZeroUsize>,
+) -> LiveAsrFactory {
+    let factory = crate::backends::live_asr_factory_with_threads(
+        Arc::new(make_loader(threads)),
         models.clone(),
         model.to_owned(),
         order.to_vec(),
         ONNX_ACCELERATOR,
         clock,
         os_seeded_rng(),
+        threads,
     );
     if speakers {
         with_live_speakers(

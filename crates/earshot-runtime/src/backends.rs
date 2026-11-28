@@ -799,6 +799,22 @@ impl Default for AndroidOnnx {
     }
 }
 
+/// The ONNX Runtime library [`init_onnx`] loads before anything else: on Android (`android`) the
+/// one registered in `onnx`, elsewhere `None` (the models folder's).
+///
+/// # Errors
+/// On Android, [`RuntimeError::Unavailable`] when nothing was registered: no load is tried.
+pub fn android_library_for(
+    android: bool,
+    onnx: &AndroidOnnx,
+) -> Result<Option<&Path>, RuntimeError> {
+    if android {
+        onnx.library().map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
 /// The process's [`AndroidOnnx`], read by [`init_onnx`] on Android only.
 pub static ANDROID_ONNX: AndroidOnnx = AndroidOnnx::new();
 
@@ -816,8 +832,7 @@ pub fn init_onnx(models: &ModelDir, accel: Accelerator) -> Result<PathBuf, Runti
     // The one door to ONNX Runtime in a host: the choice of library may still be being made.
     crate::cuda::wait_for_onnx();
     // On the phone the library is the APK's own, with its pin (T10.4f), whatever `accel`.
-    if cfg!(target_os = "android") {
-        let library = ANDROID_ONNX.library()?;
+    if let Some(library) = android_library_for(cfg!(target_os = "android"), &ANDROID_ONNX)? {
         earshot_onnx::init(library, earshot_onnx::ORT_ANDROID_LIB_SHA256)
             .map_err(RuntimeError::Onnx)?;
         return Ok(library.to_path_buf());
@@ -2860,6 +2875,20 @@ where
     live_asr_factory_with_threads(loader, models, model, order, vad_accel, clock, rng, None)
 }
 
+/// Parakeet's CPU threads in a live factory on `backend` with `cores`: `threads` when the host's
+/// rule set them, else the two-track budget ([`live_whisper_threads`]).
+#[must_use]
+pub fn live_parakeet_threads(
+    threads: Option<std::num::NonZeroUsize>,
+    backend: BackendKind,
+    cores: usize,
+) -> usize {
+    threads.map_or_else(
+        || live_whisper_threads(backend, cores, 2).get(),
+        std::num::NonZeroUsize::get,
+    )
+}
+
 /// [`live_asr_factory`] with Parakeet's CPU threads fixed at `threads` (`None`: the two-track
 /// budget), for a host whose own rule sets them (the in-person rule, T10.4j); whisper's come
 /// from `loader`.
@@ -2879,10 +2908,7 @@ where
 {
     Box::new(move |_track: TrackId, entity: EntityId| {
         let choice = select_asr(&*loader, &models, &model, &order, &|backend| {
-            Some(threads.map_or_else(
-                || live_whisper_threads(backend, cores(), 2).get(),
-                std::num::NonZeroUsize::get,
-            ))
+            Some(live_parakeet_threads(threads, backend, cores()))
         })?;
         let vad = load_silero(&models, vad_accel)?;
         let config = ChunkerConfig::default();
