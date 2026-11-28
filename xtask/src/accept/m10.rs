@@ -55,6 +55,32 @@ pub const SCORING_CHECK: &str = "WER scoring";
 pub const ALTERNATIVES_CHECK: &str = "informational: alternative WER readings";
 /// The Check that the pipeline was the in-person one on every meeting.
 pub const PIPELINE_CHECK: &str = "in-person pipeline";
+/// Runtime warnings (as `m2_prod` names them, `Warning.<RuntimeWarning variant>`) that say a
+/// live worker or the recording stopped or lost audio; any of them fails the pipeline Check.
+/// The strict reading, a judgement made at the coordinator's level (T10.6c review): a run
+/// over a degraded recording is never a pass. The names are `RuntimeWarning` variants in
+/// earshot-runtime `live/mod.rs`; a variant renamed or added there that stops a worker or a
+/// recording changes this list in the same commit. `Pipeline` carries `PipelineError`,
+/// including live ASR stopping.
+pub const FAILING_RUNTIME_WARNINGS: [&str; 15] = [
+    "Warning.Pipeline",
+    "Warning.Capture",
+    "Warning.CaptureRepeated",
+    "Warning.DeviceUnavailable",
+    "Warning.Recording",
+    "Warning.RecordingStopped",
+    "Warning.EveryRecordingStopped",
+    "Warning.DeviceStoppedAnswering",
+    "Warning.TrackEnded",
+    "Warning.LiveCatchUpStalled",
+    "Warning.LiveLoadStalled",
+    "Warning.Persistence",
+    "Warning.LiveLoadFailed",
+    "Warning.LiveCutAtStop",
+    "Warning.RecordingGap",
+];
+/// Tolerance when the gated value is recomputed from its counts (JSON round trip only).
+pub const RECOMPUTE_EPSILON: f64 = 1e-9;
 /// The backend the row names.
 pub const BACKEND: &str = "cpu";
 
@@ -319,9 +345,103 @@ fn uses(m: &Value, key: &str, what: &str) -> Result<String> {
         .map(|v| v.join(", "))
 }
 
+/// S, D, I and N of a counts object.
+fn sdin(v: &Value, what: &str) -> Result<[u64; 4]> {
+    Ok([
+        uint(v, "substitutions", what)?,
+        uint(v, "deletions", what)?,
+        uint(v, "insertions", what)?,
+        uint(v, "ref_words", what)?,
+    ])
+}
+
+/// `100 (S + D + I) / N`, the corpus WER of summed counts.
+fn wer_of([s, d, i, n]: [u64; 4], what: &str) -> Result<f64> {
+    if n == 0 {
+        bail!("m2_prod --in-person: {what} scored no reference words");
+    }
+    Ok(100.0 * (s + d + i) as f64 / n as f64)
+}
+
+/// The gated value is recomputed from the total counts, the total equals the sum of the
+/// meetings' counts, each meeting's WER matches its own counts, and the meetings are exactly
+/// the pinned SDM set (`refs::AMI_MEETINGS`, in order). Any mismatch fails.
+fn check_totals(json: &Value, wer: &Value, value: f64) -> Result<()> {
+    let list = meetings(json)?;
+    let names = list.iter().map(name_of).collect::<Result<Vec<_>>>()?;
+    if names != crate::ami_refs::AMI_MEETINGS {
+        bail!(
+            "m2_prod --in-person: meetings {names:?}, expected exactly {:?}",
+            crate::ami_refs::AMI_MEETINGS
+        );
+    }
+    let total = sdin(&wer["score"], WER_ID)?;
+    let recomputed = wer_of(total, WER_ID)?;
+    if (recomputed - value).abs() > RECOMPUTE_EPSILON {
+        bail!("m2_prod --in-person: {WER_ID} is {value}, but its counts give {recomputed}");
+    }
+    let mut sum = [0u64; 4];
+    let mut extra_sums = [0u64; 4];
+    let extra_keys = [
+        "unscored_words",
+        "double_scored_words",
+        "extra_placements",
+        "outside_ref_words",
+    ];
+    for m in list {
+        let what = format!("meeting {}", name_of(m)?);
+        let c = sdin(&m["score"], &what)?;
+        let own = wer_of(c, &what)?;
+        if (own - num(&m["score"], "wer_percent", &what)?).abs() > RECOMPUTE_EPSILON {
+            bail!("m2_prod --in-person: {what} WER does not match its counts");
+        }
+        for (a, b) in sum.iter_mut().zip(c) {
+            *a += b;
+        }
+        let values = [
+            uint(m, "unscored_words", &what)?,
+            uint(m, "double_scored_words", &what)?,
+            uint(m, "extra_placements", &what)?,
+            uint(&m["outside_segments"], "ref_words", &what)?,
+        ];
+        for (a, b) in extra_sums.iter_mut().zip(values) {
+            *a += b;
+        }
+    }
+    if sum != total {
+        bail!("m2_prod --in-person: {WER_ID} counts {total:?} are not the meetings' sum {sum:?}");
+    }
+    let totals = [
+        uint(wer, "unscored_words", WER_ID)?,
+        uint(wer, "double_scored_words", WER_ID)?,
+        uint(wer, "extra_placements", WER_ID)?,
+        uint(&wer["outside_segments"], "ref_words", WER_ID)?,
+    ];
+    for ((key, t), s) in extra_keys.iter().zip(totals).zip(extra_sums) {
+        if t != s {
+            bail!("m2_prod --in-person: {WER_ID} {key} {t} is not the meetings' sum {s}");
+        }
+    }
+    Ok(())
+}
+
+/// The runtime event kinds of one meeting that are in [`FAILING_RUNTIME_WARNINGS`].
+fn stopping_warnings(events: &Value, what: &str) -> Result<Vec<String>> {
+    let map = events
+        .as_object()
+        .with_context(|| format!("m2_prod --in-person: {what} has no runtime_events"))?;
+    Ok(map
+        .keys()
+        .filter(|k| FAILING_RUNTIME_WARNINGS.contains(&k.as_str()))
+        .cloned()
+        .collect())
+}
+
 /// The pipeline Check: every meeting recorded the mic only, with no echo lock, its live and
-/// final transcription ran on the CPU and the speaker models were placed fully on the CPU;
-/// the detail says which live work was reused and every runtime warning and recording problem
+/// final transcription ran on the CPU, the speaker models were placed fully on the CPU, no
+/// recording problem, no warning of [`FAILING_RUNTIME_WARNINGS`] and every scratch store
+/// removed (the strict reading, a coordinator-level judgement: a run over a degraded recording
+/// is never a pass); the detail says which live work was reused and every runtime warning and recording problem
 /// by kind.
 fn pipeline_check(json: &Value) -> Result<Check> {
     let mut pass = true;
@@ -348,18 +468,25 @@ fn pipeline_check(json: &Value) -> Result<Check> {
             && m["live_backends"].as_array().is_some_and(|l| {
                 !l.is_empty() && l.iter().all(|b| b["backend_info"]["kind"] == BACKEND)
             });
-        pass &= mic_only && no_lock && cpu;
+        let problems = uint(&m["problems"], "count", &what)?;
+        let removed = flag(m, "scratch_removed", &what)?;
+        let stopped = stopping_warnings(&m["runtime_events"], &what)?;
+        // The strict reading (FAILING_RUNTIME_WARNINGS): a degraded recording never passes.
+        pass &= mic_only && no_lock && cpu && problems == 0 && removed && stopped.is_empty();
+        let stopped = if stopped.is_empty() {
+            "none".to_owned()
+        } else {
+            stopped.join(", ")
+        };
         parts.push(format!(
             "{name}: mic only {mic_only}, no echo lock {no_lock}, CPU {cpu}, stretches {}, \
-             speaker windows {}, {} speakers, runtime events {}, recording problems {} ({}), \
-             scratch removed {}",
+             speaker windows {}, {} speakers, runtime events {}, stopping warnings {stopped}, \
+             recording problems {problems} ({}), scratch removed {removed}",
             uses(m, "stretches", &what)?,
             uses(m, "speaker_windows", &what)?,
             uint(m, "speakers_found", &what)?,
             kinds(&m["runtime_events"], &what)?,
-            uint(&m["problems"], "count", &what)?,
             kinds(&m["problems"]["kinds"], &what)?,
-            flag(m, "scratch_removed", &what)?,
         ));
     }
     Ok(Check::new(PIPELINE_CHECK, pass, parts.join("; ")))
@@ -384,6 +511,7 @@ pub fn evaluate(json: &Value, model: &str) -> Result<RunOutput> {
     }
     let wer = only_entry(json, "metrics", WER_ID, model)?;
     let value = num(wer, "value", WER_ID)?;
+    check_totals(json, wer, value)?;
     let der = only_entry(json, "informational", DER_ID, model)?;
     let der_value = num(der, "value", DER_ID)?;
     let unscored = uint(wer, "unscored_words", WER_ID)?;
@@ -433,7 +561,7 @@ mod tests {
                 "echo_locks": 0,
                 "live_backends": [{"track": "Mic", "backend_info": {"kind": "cpu"}}],
                 "final_backend": {"kind": "cpu"},
-                "runtime_events": {"Warning.TrackEnded": 1},
+                "runtime_events": {"Warning.SleepNotPrevented": 1},
                 "problems": {"count": 0, "kinds": {}},
                 "stretches": [{"track": "Mic", "use": "reused"}],
                 "speaker_windows": [{"track": "Mic", "use": "reused", "windows": 9,
@@ -459,8 +587,8 @@ mod tests {
             ],
             "meetings": [meeting("IS1009a"), meeting("ES2004a")],
             "metrics": [{
-                "id": WER_ID, "value": 31.5, "unit": "%", "backend": "cpu", "model": model,
-                "score": wer_counts(31.5, 20, 20, 23, 200),
+                "id": WER_ID, "value": 30.0, "unit": "%", "backend": "cpu", "model": model,
+                "score": wer_counts(30.0, 20, 20, 20, 200),
                 "outside_segments": {"ref_words": 6, "deletions": 6},
                 "unscored_words": 12,
                 "double_scored_words": 8,
@@ -575,7 +703,7 @@ mod tests {
             let m = out.measurements.iter().find(|m| m.id == t.id).unwrap();
             assert_eq!(m.unit, t.unit, "{}", t.id);
         }
-        assert_eq!(out.measurements[0].value, Some(31.5));
+        assert_eq!(out.measurements[0].value, Some(30.0));
         assert_eq!(out.measurements[0].backend.as_deref(), Some("cpu"));
         // The framework finds no missing, extra or unit-mismatched measurement.
         let rows = super::super::evaluate(&selected, &out.measurements);
@@ -608,7 +736,7 @@ mod tests {
             "6 unscored",
             "4 scored in two or more speakers' segments (4 extra placements)",
             "post warnings 2 (RepetitionDropped 2)",
-            "total: WER 31.50% (S 20, D 20, I 23, N 200)",
+            "total: WER 30.00% (S 20, D 20, I 20, N 200)",
             "12 unscored",
         ] {
             assert!(d.contains(want), "{want} missing from {d}");
@@ -617,14 +745,14 @@ mod tests {
         assert!(alt.pass);
         let d = alt.detail.as_deref().unwrap();
         assert!(
-            d.starts_with("informational, never the gated value (31.50%)"),
+            d.starts_with("informational, never the gated value (30.00%)"),
             "{d}"
         );
         for want in ["37.50%", "31.00%", "37.00%"] {
             assert!(d.contains(want), "{want} missing from {d}");
         }
         // The gated measurement is the gated value, never an alternative.
-        assert_eq!(out.measurements[0].value, Some(31.5));
+        assert_eq!(out.measurements[0].value, Some(30.0));
         // Checks are kept in the committed summary; a measurement's detail is not.
         let report = super::super::build_report(
             "m10",
@@ -734,7 +862,8 @@ mod tests {
             "speaker models: segmentation fully on the CPU true, embedding fully on the CPU true",
             "stretches reused",
             "speaker windows reused (stopped early)",
-            "runtime events Warning.TrackEnded 1",
+            "runtime events Warning.SleepNotPrevented 1",
+            "stopping warnings none",
             "recording problems 0 (none)",
             "scratch removed true",
         ] {
@@ -756,5 +885,118 @@ mod tests {
         let mut j = sample("a-model");
         j["meetings"] = json!([]);
         assert!(evaluate(&j, "a-model").is_err());
+    }
+
+    #[test]
+    fn m10_evaluate_recomputes_the_gated_value_and_its_totals() {
+        let good = sample("a-model");
+        assert!(evaluate(&good, "a-model").is_ok());
+        let fails = |f: &dyn Fn(&mut Value)| {
+            let mut j = good.clone();
+            f(&mut j);
+            evaluate(&j, "a-model").is_err()
+        };
+        // A gated value its own counts do not give.
+        assert!(fails(&|j| j["metrics"][0]["value"] = json!(31.5)));
+        // Total counts that are not the meetings' sum (the value still matches the total).
+        assert!(fails(&|j| {
+            j["metrics"][0]["score"] = wer_counts(30.5, 20, 20, 21, 200);
+            j["metrics"][0]["value"] = json!(30.5);
+        }));
+        // A meeting whose WER does not match its counts.
+        assert!(fails(
+            &|j| j["meetings"][1]["score"]["wer_percent"] = json!(29.0)
+        ));
+        // A total of reported words that is not the meetings' sum.
+        for key in ["unscored_words", "double_scored_words", "extra_placements"] {
+            assert!(fails(&|j| j["metrics"][0][key] = json!(99)), "{key}");
+        }
+        assert!(fails(
+            &|j| j["metrics"][0]["outside_segments"]["ref_words"] = json!(7)
+        ));
+        // Exactly the pinned SDM meetings, in order.
+        assert!(fails(&|j| j["meetings"][1]["meeting"] = json!("ES2003a")));
+        assert!(fails(&|j| {
+            j["meetings"].as_array_mut().unwrap().swap(0, 1);
+        }));
+        assert!(fails(&|j| {
+            j["meetings"].as_array_mut().unwrap().pop();
+        }));
+        assert!(fails(&|j| {
+            let extra = j["meetings"][0].clone();
+            j["meetings"].as_array_mut().unwrap().push(extra);
+        }));
+        assert_eq!(crate::ami_refs::AMI_MEETINGS, ["IS1009a", "ES2004a"]);
+    }
+
+    #[test]
+    fn m10_pipeline_check_fails_on_a_degraded_recording() {
+        let passes = |f: &dyn Fn(&mut Value)| {
+            let mut j = sample("a-model");
+            f(&mut j);
+            check(&evaluate(&j, "a-model").unwrap(), PIPELINE_CHECK).pass
+        };
+        assert!(passes(&|_| {}));
+        // A recording problem.
+        assert!(!passes(&|j| {
+            j["meetings"][0]["problems"] = json!({"count": 1, "kinds": {"RecordingGap": 1}});
+        }));
+        // Every warning that says a live worker or the recording stopped.
+        for kind in FAILING_RUNTIME_WARNINGS {
+            assert!(
+                !passes(&|j| j["meetings"][1]["runtime_events"][kind] = json!(1)),
+                "{kind}"
+            );
+        }
+        // A warning outside the list is shown, never failed.
+        assert!(passes(
+            &|j| j["meetings"][1]["runtime_events"]["Warning.RawMicRefused"] = json!(1)
+        ));
+        // A scratch store left behind.
+        assert!(!passes(
+            &|j| j["meetings"][0]["scratch_removed"] = json!(false)
+        ));
+        let mut j = sample("a-model");
+        j["meetings"][0]["runtime_events"]["Warning.TrackEnded"] = json!(2);
+        let d = check(&evaluate(&j, "a-model").unwrap(), PIPELINE_CHECK)
+            .detail
+            .clone()
+            .unwrap();
+        assert!(d.contains("stopping warnings Warning.TrackEnded"), "{d}");
+    }
+
+    #[test]
+    fn m10_failing_runtime_warnings_are_runtime_warning_variants() {
+        // Pinned to the source, so a renamed variant cannot leave a name that never matches.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let src =
+            std::fs::read_to_string(root.join("crates/earshot-runtime/src/live/mod.rs")).unwrap();
+        let start = src.find("pub enum RuntimeWarning {").unwrap();
+        let body = &src[start
+            ..start
+                + src[start..]
+                    .find(
+                        "
+}
+",
+                    )
+                    .unwrap()];
+        let variants: Vec<&str> = body
+            .lines()
+            .filter_map(|l| l.strip_prefix("    "))
+            .filter(|l| l.starts_with(|c: char| c.is_ascii_uppercase()))
+            .map(|l| {
+                l.split(|c: char| !c.is_ascii_alphanumeric())
+                    .next()
+                    .unwrap()
+            })
+            .collect();
+        for name in FAILING_RUNTIME_WARNINGS {
+            let variant = name.strip_prefix("Warning.").unwrap();
+            assert!(
+                variants.contains(&variant),
+                "{variant} is not a RuntimeWarning variant"
+            );
+        }
     }
 }

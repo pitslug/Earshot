@@ -11,7 +11,7 @@
 //! ```
 //!
 //! `--in-person` (T10.6c, `accept m10`) runs only the in-person harness of `in_person.rs`
-//! (`asr.wer_ami_sdm` and the informational `in_person.der_ami_sdm`) on the model `--model`
+//! (`asr.wer_ami_sdm` and the informational `informational.der_ami_sdm_from_lines`) on the model `--model`
 //! names, and prints its report instead; nothing below applies to it. `--model` exists only
 //! with `--in-person`: the M2 metrics always run the production default.
 //!

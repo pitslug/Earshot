@@ -868,4 +868,39 @@ mod tests {
         assert_eq!(s.score.counts.ref_words, 1);
         assert_eq!(s.score.counts.errors(), 0);
     }
+
+    // A third invented speaker whose one segment starts exactly when A's first does.
+    const C_WORDS: &str = r#"<nite:root>
+   <w nite:id="c1" starttime="4.0" endtime="4.2">epsilon</w>
+</nite:root>"#;
+    const C_SEGMENTS: &str = r#"<nite:root>
+   <segment nite:id="u1" channel="3" transcriber_start="1.0" transcriber_end="2.0"></segment>
+</nite:root>"#;
+
+    #[test]
+    fn m2_prod_in_person_each_word_once_breaks_equal_starts_by_load_order() {
+        let audio: Arc<[f32]> = vec![0.0; 16_000 * 6].into();
+        let a = speakers().remove(0);
+        let c = refs::AmiHeadset::new(
+            "IS1009a",
+            (3, "C"),
+            (0.0, 6.0),
+            C_WORDS,
+            C_SEGMENTS,
+            (refs::AmiMic::Sdm, audio),
+        )
+        .unwrap();
+        assert_eq!(a.plan.spans[0].0, c.plan.spans[0].0, "equal starts");
+        let words = [named("alpha", 1_100), named("beta", 1_600)];
+        // A loaded first: both words go to A's segment, where they are its reference.
+        let first = score_meeting(&[&a, &c], &words);
+        assert_eq!(first.single.insertions, 0);
+        assert_eq!(first.double_scored, 2);
+        // C loaded first: both go to C's empty segment (insertions) and A loses them.
+        let second = score_meeting(&[&c, &a], &words);
+        assert_eq!(second.single.insertions, 2);
+        assert_eq!(second.single.deletions, first.single.deletions + 2);
+        // The gated reading does not depend on the order.
+        assert_eq!(first.score.counts, second.score.counts);
+    }
 }
