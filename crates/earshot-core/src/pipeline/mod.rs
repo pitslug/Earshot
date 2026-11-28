@@ -259,11 +259,17 @@ struct Energy {
     reference_n: u64,
 }
 
-fn energy(x: &[Sample]) -> f64 {
+/// The meter's energy of `x`: its sum of squares, accumulated over a meter interval and read
+/// with [`dbfs`] ([`Levels`]; since T10.4h also the phone's recording screen).
+#[must_use]
+pub fn energy(x: &[Sample]) -> f64 {
     x.iter().map(|&v| f64::from(v) * f64::from(v)).sum()
 }
 
-fn dbfs(e: f64, n: u64) -> f32 {
+/// The meter's level in dBFS: the RMS of `n` samples whose [`energy`] is `e`, floored at
+/// -120 dBFS (no samples read as the floor).
+#[must_use]
+pub fn dbfs(e: f64, n: u64) -> f32 {
     (10.0 * (e / n.max(1) as f64).max(1e-12).log10()) as f32
 }
 

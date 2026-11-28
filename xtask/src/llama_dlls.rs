@@ -29,9 +29,10 @@ pub const ANDROID_REQUIRED: &[&str] = &[
     "libggml-cpu.so",
 ];
 
-/// The dep-info file cargo writes beside the Android profile for `llama-cpp-sys-2`, a root
-/// of the Android build (`build_args` passes `-p llama-cpp-sys-2`), on every build, one with
-/// nothing to compile included.
+/// The dep-info file cargo keeps beside the Android profile for `llama-cpp-sys-2`, a root of
+/// the Android build (`build_args` passes `-p llama-cpp-sys-2`). Cargo writes it on a build
+/// only when its contents would change (or it is missing), so its time proves nothing; what it
+/// names is the build's. `cargo xtask android build` deletes it first and requires it back.
 pub const ANDROID_DEP_INFO: &str = "libllama_cpp_sys_2.d";
 
 /// llama-cpp-sys-2's `<out_dir>/bin` directories named in cargo's JSON build messages, in
@@ -211,8 +212,8 @@ pub fn android_remedy(clean_args: &str) -> String {
 /// cargo-ndk 4.1.2 reads cargo's JSON messages itself and passes on only compiler messages,
 /// so the build's `out_dir` is not in what xtask captures, and a shared target folder holds
 /// older `llama-cpp-sys-2-<hash>` folders (another package set, other features). This run's
-/// folder is the one named in [`ANDROID_DEP_INFO`], which cargo rewrites on every build of a
-/// root package ([`out_dir_from_dep_info`]).
+/// folder is the one named in [`ANDROID_DEP_INFO`], which cargo keeps up to date for a root
+/// package, writing it only when what it names changes ([`out_dir_from_dep_info`]).
 ///
 /// The copies of these libraries that llama-cpp-sys-2's build script links into `profile`
 /// itself are not checked and may be stale: it links them only when its build script runs,

@@ -37,6 +37,10 @@
 # which the ARM64 app offers as downloads on its Models page (never x64, never ci or desktop).
 # stream-eval = streaming transcription models for the live-preview evaluation (T12.23), under
 # licences agreed for evaluation only; never shipped, never in any other set.
+# android = what the Android APK carries from here (T10.4f), placed in it by `cargo xtask android
+# build`: ONNX Runtime 1.31.0's LICENSE and ThirdPartyNotices.txt, pinned members of
+# onnxruntime-win-x64. ONNX Runtime's Android library itself is a build input from Maven Central,
+# pinned in `xtask/android-build.toml`, never here: this file is embedded in the app.
 #
 # Checksum provenance (`publisher_checksum`):
 # - whisper.cpp: sha256 equals the Hugging Face LFS oid of the file at the pinned commit.
@@ -46,7 +50,7 @@
 #   author's mirror (csukuangfj/...).
 # - ONNX Runtime: the sha256 digest GitHub publishes for the release asset.
 
-sets = ["ci", "desktop", "choice", "cuda", "eval", "arm64", "qnn", "qnn-x64", "llm-eval", "summary", "helpers-x64", "helpers-arm64", "cuda-libraries", "qnn-models", "stream-eval"]
+sets = ["ci", "desktop", "choice", "cuda", "eval", "arm64", "qnn", "qnn-x64", "llm-eval", "summary", "helpers-x64", "helpers-arm64", "cuda-libraries", "qnn-models", "stream-eval", "android"]
 
 hosts = [
     "huggingface.co",
@@ -207,7 +211,7 @@ attribution = "CAM++ speaker verification model (3D-Speaker, Alibaba DAMO Academ
 
 [[artefact]]
 id = "onnxruntime-win-x64"
-sets = ["ci", "desktop", "helpers-x64"]
+sets = ["ci", "desktop", "helpers-x64", "android"]
 location = "cache"
 url = "https://github.com/microsoft/onnxruntime/releases/download/v1.31.0/onnxruntime-win-x64-1.31.0.zip"
 path = "archives/onnxruntime-win-x64-1.31.0.zip"

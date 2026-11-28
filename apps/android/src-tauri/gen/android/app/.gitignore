@@ -1,5 +1,7 @@
 /src/main/**/generated
 /src/main/jniLibs/**/*.so
+# ONNX Runtime's licence and notices, placed by `cargo xtask android build` (T10.4f)
+/src/main/assets/licences/
 /src/main/assets/tauri.conf.json
 /tauri.build.gradle.kts
 /proguard-tauri.pro

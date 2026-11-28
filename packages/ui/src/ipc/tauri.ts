@@ -76,6 +76,11 @@ export function createAndroidIpc(): PhoneAppIpc {
     clearPhoneVault: () => phoneCommand("clear_phone_vault"),
     // Export (T10.5c).
     exportPhoneMeeting: (meeting) => phoneCommand("export_phone_meeting", { meeting }),
+  }, {
+    // The recording screen (T10.4h).
+    startPhoneRecording: () => phoneCommand("start_phone_recording"),
+    stopPhoneRecording: () => phoneCommand("stop_phone_recording"),
+    phoneRecording: () => phoneCommand("phone_recording"),
   });
 }
 

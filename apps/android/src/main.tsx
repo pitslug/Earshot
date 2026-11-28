@@ -12,11 +12,15 @@ import { createRoot } from "react-dom/client";
 // date and kept private, so the detail's notes can be seen; `?many=1` adds older meetings, a
 // week apart, so the list scrolls (to check its end clears the raised Record button).
 // `?vault=<name>` starts with that Obsidian vault folder chosen, and `?vaultLost=1` with it no
-// longer writable (T10.5bc).
+// longer writable (T10.5bc). The recording screen (T10.4h) runs on a mock recorder that records
+// nothing; `?recordFails=1` makes its recordings end by themselves after 5 s, with the phone's
+// words for a microphone that could not be used.
 const params = new URLSearchParams(window.location.search);
 
 async function previewIpc(): Promise<PhoneAppIpc> {
-  const { createMockIpc, createMockPhoneVault, sampleDetail, sampleMeetings } = await import("@earshot/ui/preview");
+  const { createMockIpc, createMockPhoneRecorder, createMockPhoneVault, sampleDetail, sampleMeetings } = await import(
+    "@earshot/ui/preview"
+  );
   const now = Date.now();
   const samples = sampleMeetings(now);
   const older =
@@ -39,6 +43,16 @@ async function previewIpc(): Promise<PhoneAppIpc> {
       keptLocal: notes ? [item.id] : [],
     }),
     createMockPhoneVault({ chosen: vault === null ? undefined : { name: vault, usable: params.get("vaultLost") !== "1" } }),
+    createMockPhoneRecorder(
+      params.get("recordFails") === "1"
+        ? {
+            failAfter: {
+              ms: 5_000,
+              problem: "The recording stopped because Earshot could not use the microphone. Try again.",
+            },
+          }
+        : {},
+    ),
   );
 }
 
