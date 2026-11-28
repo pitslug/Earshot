@@ -2994,7 +2994,7 @@ Held from the review, with the reason (not done in this batch):
   - deps: T10.2b2
   - do: Kotlin Tauri plugin: microphone foreground service, permissions (RECORD_AUDIO, POST_NOTIFICATIONS, FOREGROUND_SERVICE_MICROPHONE), partial wake lock, `AudioRecord` -> a direct JNI native method on the service class (same process as the Rust library; never Tauri plugin IPC/JSON for PCM) -> `earshot-capture-android`.
   - accept: `cargo test -p earshot-capture-android` (host-side buffer/JNI-free logic; this task creates the crate, whose empty placeholder was removed in T12.51) and APK builds
-- [~] T10.4b In-person policy and cleanup scheduler (host)
+- [x] T10.4b In-person policy and cleanup scheduler (host)
   - deps: T6.13, T6.27
   - do: split from T10.4 so its host-side part runs before the Android capture lands (overnight run, 2026-11-28). A `ThermalSource` trait (Cool, Warm, Hot, Unknown) beside `power::PowerSource`, with a fake; a pure rule over thermal, power and backlog choosing the in-person model and threads (not yet wired into `host::choose_model`, which T10.4 does with the real phone readings); the T6.8 cleanup scheduler for an in-person meeting: speakers first, re-transcription only with spare capacity and never when hot, never deferred more than 30 minutes after the end (past that the re-transcription is dropped and the live words stand), tested with an injected clock; an end-to-end in-person replay (mic only, no canceller, single-track diarisation). New tests carry `in_person` in their names (three existing post tests already match the filter).
   - accept: `cargo test -p earshot-runtime in_person`

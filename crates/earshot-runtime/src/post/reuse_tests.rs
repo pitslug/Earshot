@@ -2704,3 +2704,6 @@ fn post_stretch_record_from_before_uncovered_speech_recovery_is_refused_by_reusa
     let why = reusable(&t, "fake", Some(&pieces), true).unwrap_err();
     assert_eq!(why, "the stretches used other piece settings");
 }
+
+/// T10.4b: an in-person meeting end to end, with its cleanup scheduler.
+mod in_person_tests;

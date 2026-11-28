@@ -73,6 +73,8 @@ pub mod folders;
 pub mod host;
 pub mod identities;
 pub mod ignore_copy;
+#[cfg(feature = "engines")]
+pub mod in_person;
 pub mod keep_awake;
 pub mod keep_local;
 pub mod live;
@@ -123,6 +125,7 @@ pub mod summary_settings;
 pub mod summary_step;
 pub mod summary_style;
 pub mod sync;
+pub mod thermal;
 pub mod unknown_lines;
 #[cfg(feature = "engines")]
 pub mod update;
