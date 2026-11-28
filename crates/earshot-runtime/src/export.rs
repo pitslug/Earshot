@@ -59,7 +59,7 @@ use earshot_core::export::{ExportInput, ExportOptions, ExportUser, RenderedExpor
 use earshot_core::identity::{DeviceId, EntityId};
 use earshot_core::model::ExportRepo;
 use earshot_store::{
-    ExportDb, ExportItem, ExportReport, Store, StoreError, export_note, export_notes,
+    ExportDb, ExportItem, ExportReport, StdVaultFs, Store, StoreError, export_note, export_notes,
 };
 use rand_core::Rng;
 use sha2::{Digest, Sha256};
@@ -231,7 +231,16 @@ pub fn export_meeting<R: Rng + ?Sized>(
         services,
         on_vault: &mut || {},
     };
-    let report = export_note(&mut locked, vault, device, meeting, &note, &*clock, rng)?;
+    let report = export_note(
+        &mut locked,
+        &StdVaultFs,
+        vault,
+        device,
+        meeting,
+        &note,
+        &*clock,
+        rng,
+    )?;
     record_fingerprint(&mut services.store(), device, meeting, &note)?;
     Ok(report)
 }
@@ -321,7 +330,15 @@ fn export_meetings_observed<R: Rng + ?Sized>(
         })
         .collect();
     let mut locked = LockedStore { services, on_vault };
-    let results = export_notes(&mut locked, vault, device, &items, &*clock, rng)?;
+    let results = export_notes(
+        &mut locked,
+        &StdVaultFs,
+        vault,
+        device,
+        &items,
+        &*clock,
+        rng,
+    )?;
     for ((meeting, note), result) in chosen.iter().zip(&results) {
         if result.is_ok() {
             record_fingerprint(&mut services.store(), device, *meeting, note)?;

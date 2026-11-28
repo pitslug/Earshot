@@ -38,7 +38,7 @@ use earshot_core::export::{
 use earshot_core::identity::{DeviceId, ManualClock};
 use earshot_core::model::{ExportRepo, Meeting, MeetingRepo, Note, Speaker, TranscriptPass};
 use earshot_core::summary::SummaryV1;
-use earshot_store::{ExportAction, ExportReport, Store, export_note};
+use earshot_store::{ExportAction, ExportReport, StdVaultFs, Store, export_note};
 use rand_chacha::ChaCha8Rng;
 use rand_core::SeedableRng;
 use serde::Deserialize;
@@ -281,8 +281,17 @@ pub fn idempotent(case: &ExportCase, vault: &Path) -> Result<(), String> {
     };
     let mut export = |store: &mut Store| -> Result<ExportReport, String> {
         clock.advance_ms(1000);
-        export_note(store, vault, DEVICE, meeting.id, &r, &clock, &mut rng)
-            .map_err(|e| e.to_string())
+        export_note(
+            store,
+            &StdVaultFs,
+            vault,
+            DEVICE,
+            meeting.id,
+            &r,
+            &clock,
+            &mut rng,
+        )
+        .map_err(|e| e.to_string())
     };
     let read = |rel: &str| -> Result<String, String> {
         let mut p = vault.to_path_buf();
