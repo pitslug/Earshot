@@ -48,6 +48,11 @@ export const MOCK_REMOVE_WHILE_DOWNLOADING: IpcError = {
   retryable: true,
 };
 
+/** The bytes still to download (earshot-android's `models::to_download`). */
+export function mockToDownload(models: PhoneModelItem[]): number {
+  return models.filter((m) => m.installed !== "yes").reduce((sum, m) => sum + Math.max(0, m.size - m.held), 0);
+}
+
 /** A models page that downloads nothing. */
 export function createMockPhoneModels(options: MockPhoneModelsOptions = {}): PhoneModelsIpc {
   const now = options.now ?? (() => Date.now());
@@ -72,8 +77,7 @@ export function createMockPhoneModels(options: MockPhoneModelsOptions = {}): Pho
   };
   const view = (): PhoneModelsView => {
     settle();
-    return {
-      models: MOCK_PHONE_MODELS.map((m): PhoneModelItem => {
+    const models = MOCK_PHONE_MODELS.map((m): PhoneModelItem => {
         const h = bytes(m.name);
         const downloading = running.has(m.name);
         const kept = held.get(m.name) ?? 0;
@@ -87,8 +91,8 @@ export function createMockPhoneModels(options: MockPhoneModelsOptions = {}): Pho
           downloading,
           problem: problems.get(m.name) ?? null,
         };
-      }),
-    };
+      });
+    return { models, to_download: mockToDownload(models) };
   };
   const listed = (name: string) => {
     if (!MOCK_PHONE_MODELS.some((m) => m.name === name)) throw new IpcFailure(MOCK_NOT_OFFERED);

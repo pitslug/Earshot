@@ -18,6 +18,7 @@ import {
   PHONE_MODEL_CONTINUE,
   downloadLabel,
   modelStateLine,
+  toDownloadLine,
 } from "./models";
 
 afterEach(cleanup);
@@ -62,6 +63,17 @@ describe("phone models", () => {
     expect(modelStateLine(item({ size: 2_510_000_000, downloading: true }))).toBe("Downloading: 0% of 2.5 GB");
     expect(downloadLabel(item({ installed: "partly", held: 1 }))).toBe(PHONE_MODEL_CONTINUE);
     expect(downloadLabel(item({}))).toBe("Download");
+  });
+
+  it("phone models: the total still to download is shown before anything starts, and nothing starts by itself", async () => {
+    const { user, calls } = renderModels(createMockPhoneModels({ held: { "parakeet-tdt-110m": 78_000_000 } }));
+    const region = await openModels(user);
+    // 38.9 MB + 2.51 GB + (478 - 78) MB + 148 MB.
+    expect(within(region).getByText("Still to download: 3.1 GB")).toBeInTheDocument();
+    expect(calls.filter((c) => c !== "phoneModels" && /PhoneModel/.test(c))).toEqual([]);
+    expect(within(region).queryByRole("progressbar")).toBeNull();
+    expect(toDownloadLine(0)).toBe("Every model is downloaded.");
+    expect(toDownloadLine(147_964_211)).toBe("Still to download: 148 MB");
   });
 
   it("phone models: Settings lists what the phone needs with sizes and offers Download", async () => {

@@ -1040,11 +1040,17 @@ mod tests {
         // Debug builds keep it, for the dev server.
         let debug = crate::repo_root()
             .join(r"apps\android\src-tauri\gen\android\app\src\debug\AndroidManifest.xml");
-        assert!(
-            std::fs::read_to_string(&debug)
-                .unwrap()
-                .contains("android.permission.INTERNET")
-        );
+        let debug = std::fs::read_to_string(&debug).unwrap();
+        assert!(debug.contains("android.permission.INTERNET"));
+        // No raw control bytes in either manifest (a PowerShell backtick-t once ate a "t").
+        for text in [&text, &debug] {
+            assert!(
+                !text
+                    .chars()
+                    .any(|c| c.is_control() && !matches!(c, '\n' | '\r')),
+                "a manifest holds a control character"
+            );
+        }
     }
 
     const READELF: &str = "

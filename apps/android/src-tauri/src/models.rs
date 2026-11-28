@@ -85,6 +85,11 @@ pub trait ModelFiles: Send + Sync {
     /// # Errors
     /// Fixed copy.
     fn remove(&self, name: &str) -> Result<(), PhoneError>;
+
+    /// Puts back what a crash left aside in the models folder (`host::recover_extractions`), as
+    /// the desktop does at start. [`ModelJobs`] runs it once, before the first list, download or
+    /// removal.
+    fn recover(&self);
 }
 
 /// One model on the page.
@@ -113,6 +118,19 @@ pub struct PhoneModelItem {
 pub struct PhoneModelsView {
     /// What the phone offers, in order.
     pub models: Vec<PhoneModelItem>,
+    /// The bytes still to download for every model not yet downloaded ([`to_download`]).
+    pub to_download: u64,
+}
+
+/// The bytes still to download over `models`: each model's size less what it holds, for every
+/// model not downloaded.
+#[must_use]
+pub fn to_download(models: &[PhoneModelItem]) -> u64 {
+    models
+        .iter()
+        .filter(|m| m.installed != Installed::Yes)
+        .map(|m| m.size.saturating_sub(m.held))
+        .sum()
 }
 
 /// What a models command answers on a build without the phone's files.
@@ -127,6 +145,9 @@ pub const DOWNLOAD_STOPPED_COPY: &str = "The download stopped unexpectedly. Try 
 
 /// A model this page does not list.
 pub const NOT_OFFERED_COPY: &str = "That model is not offered on the phone.";
+
+/// Download pressed while a stopped download of the same model is still winding down.
+pub const STILL_STOPPING_COPY: &str = "This download is still stopping. Try again in a moment.";
 
 /// A job of one model.
 enum Job {
@@ -145,6 +166,7 @@ pub struct ModelJobs {
     spawn: Spawn,
     jobs: Mutex<BTreeMap<String, Job>>,
     changed: Condvar,
+    recovered: std::sync::Once,
 }
 
 impl ModelJobs {
@@ -156,7 +178,14 @@ impl ModelJobs {
             spawn,
             jobs: Mutex::new(BTreeMap::new()),
             changed: Condvar::new(),
+            recovered: std::sync::Once::new(),
         })
+    }
+
+    /// Recovers the models folder once ([`ModelFiles::recover`]); every other step waits for it.
+    /// The app calls it at start on a thread of its own, before any download.
+    pub fn prepare(&self) {
+        self.recovered.call_once(|| self.files.recover());
     }
 
     fn lock(&self) -> MutexGuard<'_, BTreeMap<String, Job>> {
@@ -168,6 +197,7 @@ impl ModelJobs {
     /// # Errors
     /// The files' copy when the list cannot be read.
     pub fn view(&self) -> Result<PhoneModelsView, PhoneError> {
+        self.prepare();
         let entries = self.files.list()?;
         let jobs = self.lock();
         let models = entries
@@ -189,23 +219,33 @@ impl ModelJobs {
                     problem,
                 }
             })
-            .collect();
-        Ok(PhoneModelsView { models })
+            .collect::<Vec<_>>();
+        Ok(PhoneModelsView {
+            to_download: to_download(&models),
+            models,
+        })
     }
 
     /// Starts downloading `name` on a thread of its own (nothing when it already downloads)
     /// and answers the page.
     ///
     /// # Errors
-    /// `unknown_model` for a model the page does not list; `internal` when the thread cannot
-    /// start; the files' copy when the list cannot be read.
+    /// `unknown_model` for a model the page does not list; `busy` while a stopped download of it
+    /// is still winding down ([`STILL_STOPPING_COPY`]); `internal` when the thread cannot start;
+    /// the files' copy when the list cannot be read.
     pub fn start(self: &Arc<Self>, name: &str) -> Result<PhoneModelsView, PhoneError> {
+        self.prepare();
         let listed = self.files.list()?;
         let Some(entry) = listed.iter().find(|e| e.name == name) else {
             return Err(PhoneError::new("unknown_model", NOT_OFFERED_COPY, false));
         };
         {
             let mut jobs = self.lock();
+            if let Some(Job::Running { cancel, .. }) = jobs.get(name)
+                && cancel.is_cancelled()
+            {
+                return Err(PhoneError::new("busy", STILL_STOPPING_COPY, true));
+            }
             if !matches!(jobs.get(name), Some(Job::Running { .. })) {
                 let cancel = CancelToken::new();
                 jobs.insert(
@@ -269,12 +309,15 @@ impl ModelJobs {
         self.view()
     }
 
-    /// Removes `name`'s files and answers the page; refused while it downloads. The check and
-    /// the removal hold the jobs' lock, so a download cannot start between them.
+    /// Removes `name`'s files and answers the page; refused while it downloads. The downloading
+    /// check and the files' removal (which reads the models a meeting holds,
+    /// `host::models_in_use`, then removes) run under the jobs' lock, so neither a download nor
+    /// anything run through [`Self::without_removal`] can come between them.
     ///
     /// # Errors
     /// `busy` while it downloads; the files' copy.
     pub fn remove(&self, name: &str) -> Result<PhoneModelsView, PhoneError> {
+        self.prepare();
         {
             let mut jobs = self.lock();
             if matches!(jobs.get(name), Some(Job::Running { .. })) {
@@ -285,6 +328,14 @@ impl ModelJobs {
         }
         self.changed.notify_all();
         self.view()
+    }
+
+    /// Runs `step` with no removal in progress or able to start: the seam through which a phone
+    /// meeting (T10.4) takes its models (`host::use_model`), so a removal's in-use check and the
+    /// removal itself never straddle a meeting's start.
+    pub fn without_removal<T>(&self, step: impl FnOnce() -> T) -> T {
+        let _held = self.lock();
+        step()
     }
 
     /// Waits at most `limit` until `done` holds for the page (tests): whether it did.

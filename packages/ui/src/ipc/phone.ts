@@ -69,8 +69,9 @@ export type PhoneModelItem = {
   problem: string | null;
 };
 
-/** The phone's models page (earshot-android's `PhoneModelsView`, T10.4g). */
-export type PhoneModelsView = { models: PhoneModelItem[] };
+/** The phone's models page (earshot-android's `PhoneModelsView`, T10.4g): the models, and the
+ * bytes still to download over those not downloaded (each size less what it holds). */
+export type PhoneModelsView = { models: PhoneModelItem[]; to_download: number };
 
 /** The phone's model downloads (earshot-android's `phone_models`, `download_phone_model`,
  * `stop_phone_model_download`, `remove_phone_model`, T10.4g). Each answers the page as it is. */

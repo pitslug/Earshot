@@ -70,6 +70,7 @@ import { EarshotThemeProvider, type ThemeChoice, useThemeChoice } from "../theme
 import {
   MODELS_POLL_MS,
   PHONE_MODELS_HEADING,
+  toDownloadLine,
   PHONE_MODELS_INTRO,
   PHONE_MODEL_REMOVE,
   PHONE_MODEL_STOP,
@@ -1368,6 +1369,7 @@ function ModelsSection({ timer }: { timer: Timer }) {
           <MessageBarBody>{error}</MessageBarBody>
         </MessageBar>
       )}
+      {view !== null && <Body1 className={styles.rowTitle}>{toDownloadLine(view.to_download)}</Body1>}
       {view !== null && (
         <ul aria-labelledby={headingId} className={styles.modelList}>
           {view.models.map((m) => (

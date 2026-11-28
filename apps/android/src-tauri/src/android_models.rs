@@ -95,6 +95,10 @@ impl ModelFiles for PhoneModelFiles {
         .map_err(|e| refused(phone_models::download_refusal(&e)))
     }
 
+    fn recover(&self) {
+        host::recover_extractions(&self.models);
+    }
+
     fn remove(&self, name: &str) -> Result<(), PhoneError> {
         let c =
             phone_models::catalogue().map_err(|e| refused(phone_models::catalogue_refusal(&e)))?;

@@ -9,6 +9,10 @@ export const PHONE_MODELS_HEADING = "Models";
 /** What the models section says above its list. */
 export const PHONE_MODELS_INTRO =
   "The phone transcribes with these models. They download from the internet, and nothing about your meetings is sent. They are large: a Wi-Fi network is best.";
+/** What the section says of the bytes still to download, before and while anything downloads. */
+export function toDownloadLine(bytes: number): string {
+  return bytes > 0 ? `Still to download: ${formatSize(bytes)}` : "Every model is downloaded.";
+}
 /** The buttons. */
 export const PHONE_MODEL_DOWNLOAD = "Download";
 export const PHONE_MODEL_CONTINUE = "Continue download";

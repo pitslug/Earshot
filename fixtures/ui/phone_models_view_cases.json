@@ -1,6 +1,10 @@
 {
-  "about": "The phone's models page (T10.4g): earshot-android's `PhoneModelsView` serialised (apps/android/src-tauri/src/models_tests.rs builds the first view and compares it with `views[0]`), and packages/ui/src/ipc/phone.test.ts reads every view as the UI's `PhoneModelsView`. `installed` lists every word of `Installed`, in its order. Sizes and copy are examples.",
-  "installed": ["yes", "partly", "no"],
+  "about": "The phone's models page (T10.4g): earshot-android's `PhoneModelsView` serialised (apps/android/src-tauri/src/models_tests.rs builds the first view and compares it with `views[0]`), and packages/ui/src/ipc/phone.test.ts reads every view as the UI's `PhoneModelsView`. `installed` lists every word of `Installed`, in its order. `to_download` is the bytes still to download over the models not downloaded (each size less what it holds). Sizes and copy are examples.",
+  "installed": [
+    "yes",
+    "partly",
+    "no"
+  ],
   "views": [
     {
       "models": [
@@ -34,10 +38,12 @@
           "downloading": false,
           "problem": "The download stopped because of a network problem. Try again: it carries on from where it stopped."
         }
-      ]
+      ],
+      "to_download": 624964211
     },
     {
-      "models": []
+      "models": [],
+      "to_download": 0
     }
   ]
 }

@@ -14,7 +14,13 @@ import { EVENT_METHODS, type Ipc, IpcFailure } from "./ipc";
 import { createMockIpc, sampleMeetings } from "./mock";
 import { createMockPhoneVault } from "./mockPhoneVault";
 import { createMockPhoneRecorder } from "./mockPhoneRecorder";
-import { MOCK_NOT_OFFERED, MOCK_PHONE_MODELS, MOCK_REMOVE_WHILE_DOWNLOADING, createMockPhoneModels } from "./mockPhoneModels";
+import {
+  MOCK_NOT_OFFERED,
+  MOCK_PHONE_MODELS,
+  MOCK_REMOVE_WHILE_DOWNLOADING,
+  createMockPhoneModels,
+  mockToDownload,
+} from "./mockPhoneModels";
 import {
   NOT_ON_PHONE,
   PHONE_COMMANDS,
@@ -364,7 +370,8 @@ describe("phone ipc", () => {
     expect(installed).toEqual(["yes", "partly", "no"]);
     const keys = ["downloading", "held", "installed", "name", "problem", "removable", "size", "title"];
     const check = (v: PhoneModelsView) => {
-      expect(Object.keys(v)).toEqual(["models"]);
+      expect(Object.keys(v).sort()).toEqual(["models", "to_download"]);
+      expect(typeof v.to_download).toBe("number");
       for (const m of v.models) {
         expect(Object.keys(m).sort()).toEqual(keys);
         expect(installed).toContain(m.installed);
@@ -379,6 +386,9 @@ describe("phone ipc", () => {
     const models = createMockPhoneModels({ now: () => now });
     const first = await models.phoneModels();
     check(first);
+    // Nothing downloaded: every size is still to download.
+    expect(first.to_download).toBe(MOCK_PHONE_MODELS.reduce((s, m) => s + m.size, 0));
+    expect(views[0].to_download).toBe(mockToDownload(views[0].models));
     expect(first.models.map((m) => m.name)).toEqual([
       "speech-helpers",
       "parakeet-tdt-0.6b-v2",

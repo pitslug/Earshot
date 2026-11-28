@@ -14,6 +14,8 @@ enum Step {
     End(Result<(), PhoneError>),
     /// Panics.
     Panic,
+    /// Says it is here, then waits for the gate without looking at its cancel token.
+    Hold(Sender<()>, Receiver<()>),
 }
 
 /// Model files that list three models and download only as the test says.
@@ -52,6 +54,7 @@ fn fake() -> (Arc<FakeFiles>, Sender<Step>) {
 
 impl ModelFiles for FakeFiles {
     fn list(&self) -> Result<Vec<ModelEntry>, PhoneError> {
+        self.calls.lock().unwrap().push("list".into());
         Ok(self.entries.lock().unwrap().clone())
     }
 
@@ -82,9 +85,17 @@ impl ModelFiles for FakeFiles {
                     return answer;
                 }
                 Ok(Step::Panic) => panic!("the download panicked"),
+                Ok(Step::Hold(here, gate)) => {
+                    here.send(()).unwrap();
+                    gate.recv_timeout(GUARD).unwrap();
+                }
                 Err(_) => {}
             }
         }
+    }
+
+    fn recover(&self) {
+        self.calls.lock().unwrap().push("recover".into());
     }
 
     fn remove(&self, name: &str) -> Result<(), PhoneError> {
@@ -106,6 +117,18 @@ fn spawn_ok(name: &'static str, body: Box<dyn FnOnce() + Send>) -> std::io::Resu
 
 fn spawn_fails(_: &'static str, _: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
     Err(std::io::Error::other("no threads left"))
+}
+
+/// The downloads and removals the files saw, in order.
+fn changes(files: &FakeFiles) -> Vec<String> {
+    files
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| c.starts_with("download") || c.starts_with("remove"))
+        .cloned()
+        .collect()
 }
 
 fn item<'a>(v: &'a PhoneModelsView, name: &str) -> &'a PhoneModelItem {
@@ -154,7 +177,7 @@ fn models_download_runs_off_the_asking_thread_and_shows_its_progress() {
     assert!(jobs.wait_for(GUARD, |v| !item(v, "big").downloading));
     let big = item(&jobs.view().unwrap(), "big").clone();
     assert_eq!((big.installed, big.held), (Installed::Yes, 1000));
-    assert_eq!(*files.calls.lock().unwrap(), ["download big"]);
+    assert_eq!(changes(&files), ["download big"]);
 }
 
 #[test]
@@ -224,7 +247,7 @@ fn models_download_thread_that_cannot_start_is_refused_and_leaves_nothing_runnin
     assert_eq!(e.kind, "internal");
     assert_eq!(e.message, DOWNLOAD_STOPPED_COPY);
     assert!(!item(&jobs.view().unwrap(), "big").downloading);
-    assert!(files.calls.lock().unwrap().is_empty());
+    assert!(changes(&files).is_empty());
 }
 
 #[test]
@@ -234,7 +257,7 @@ fn models_download_of_a_model_not_listed_is_refused_before_anything_starts() {
     let e = jobs.start("small.en").unwrap_err();
     assert_eq!(e.kind, "unknown_model");
     assert_eq!(e.message, NOT_OFFERED_COPY);
-    assert!(files.calls.lock().unwrap().is_empty());
+    assert!(changes(&files).is_empty());
 }
 
 #[test]
@@ -251,7 +274,7 @@ fn models_removal_is_refused_while_the_model_downloads() {
     drop(tx);
     let v = jobs.remove("big").unwrap();
     assert_eq!(item(&v, "big").installed, Installed::No);
-    assert_eq!(*files.calls.lock().unwrap(), ["download big", "remove big"]);
+    assert_eq!(changes(&files), ["download big", "remove big"]);
 }
 
 #[test]
@@ -261,7 +284,8 @@ fn models_view_serialises_the_shape_the_ui_reads() {
         .join("../../../fixtures/ui/phone_models_view_cases.json");
     let cases: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-    let view = PhoneModelsView {
+    let mut view = PhoneModelsView {
+        to_download: 0,
         models: vec![
             PhoneModelItem {
                 name: "speech-helpers".into(),
@@ -295,6 +319,8 @@ fn models_view_serialises_the_shape_the_ui_reads() {
             },
         ],
     };
+    view.to_download = to_download(&view.models);
+    assert_eq!(view.to_download, 477_000_000 + 147_964_211);
     assert_eq!(serde_json::to_value(&view).unwrap(), cases["views"][0]);
     // Every installed word the UI knows, and no other.
     let words: Vec<serde_json::Value> = [Installed::Yes, Installed::Partly, Installed::No]
@@ -302,4 +328,100 @@ fn models_view_serialises_the_shape_the_ui_reads() {
         .map(|i| serde_json::to_value(i).unwrap())
         .collect();
     assert_eq!(serde_json::Value::Array(words), cases["installed"]);
+}
+
+#[test]
+fn models_view_says_the_total_still_to_download_before_anything_starts() {
+    let (files, _tx) = fake();
+    let jobs = ModelJobs::new(Arc::clone(&files) as Arc<dyn ModelFiles>, spawn_ok);
+    let v = jobs.view().unwrap();
+    // helpers: 1000 to go; big: 900 of 1000 to go; small: downloaded.
+    assert_eq!(v.to_download, 1000 + 900);
+    for m in &v.models {
+        assert_eq!(m.size, 1000);
+    }
+    // Reading the page starts nothing: a download starts only from Download.
+    assert!(changes(&files).is_empty());
+    assert!(v.models.iter().all(|m| !m.downloading));
+}
+
+#[test]
+fn models_recover_the_folder_once_before_anything_else() {
+    let (files, _tx) = fake();
+    let jobs = ModelJobs::new(Arc::clone(&files) as Arc<dyn ModelFiles>, spawn_ok);
+    jobs.view().unwrap();
+    jobs.view().unwrap();
+    jobs.prepare();
+    let calls = files.calls.lock().unwrap().clone();
+    assert_eq!(calls[0], "recover");
+    assert_eq!(calls.iter().filter(|c| *c == "recover").count(), 1);
+    // The app's start-up call comes first when it runs first.
+    let (files, _tx) = fake();
+    let jobs = ModelJobs::new(Arc::clone(&files) as Arc<dyn ModelFiles>, spawn_ok);
+    jobs.prepare();
+    jobs.remove("small").unwrap();
+    let calls = files.calls.lock().unwrap().clone();
+    assert_eq!(calls[0], "recover");
+    assert_eq!(calls.iter().filter(|c| *c == "recover").count(), 1);
+}
+
+#[test]
+fn models_download_pressed_while_a_stop_winds_down_is_refused_busy() {
+    let (files, tx) = fake();
+    let jobs = ModelJobs::new(Arc::clone(&files) as Arc<dyn ModelFiles>, spawn_ok);
+    jobs.start("big").unwrap();
+    tx.send(Step::Progress(200)).unwrap();
+    assert!(jobs.wait_for(GUARD, |v| item(v, "big").held == 200));
+    // Stop, then Download before the thread has seen the stop: the fake's thread is held until
+    // the gate opens.
+    let (entered_tx, entered) = channel();
+    let (gate_tx, gate) = channel();
+    tx.send(Step::Hold(entered_tx, gate)).unwrap();
+    entered.recv_timeout(GUARD).unwrap();
+    jobs.stop("big").unwrap();
+    let e = jobs.start("big").unwrap_err();
+    assert_eq!(
+        (e.kind.as_str(), e.message.as_str()),
+        ("busy", STILL_STOPPING_COPY)
+    );
+    assert!(e.retryable);
+    gate_tx.send(()).unwrap();
+    assert!(jobs.wait_for(GUARD, |v| !item(v, "big").downloading));
+    // Once it has stopped, Download starts again.
+    let v = jobs.start("big").unwrap();
+    assert!(item(&v, "big").downloading);
+    tx.send(Step::End(Ok(()))).unwrap();
+    assert!(jobs.wait_for(GUARD, |v| item(v, "big").installed == Installed::Yes));
+    assert_eq!(changes(&files), ["download big", "download big"]);
+}
+
+#[test]
+fn models_removal_waits_for_a_step_taken_without_removal() {
+    let (files, _tx) = fake();
+    let jobs = ModelJobs::new(Arc::clone(&files) as Arc<dyn ModelFiles>, spawn_ok);
+    jobs.prepare();
+    let (entered_tx, entered) = channel();
+    let (release_tx, release) = channel::<()>();
+    let (jobs_ref, files_ref) = (&jobs, &files);
+    let removal = std::thread::scope(|s| {
+        let holder = s.spawn(move || {
+            let (jobs, files) = (jobs_ref, files_ref);
+            jobs.without_removal(|| {
+                entered_tx.send(()).unwrap();
+                release.recv_timeout(GUARD).unwrap();
+                // Nothing was removed while the step ran.
+                changes(files)
+            })
+        });
+        entered.recv_timeout(GUARD).unwrap();
+        let remover = s.spawn(|| jobs.remove("small"));
+        // The removal cannot reach the files while the step holds the jobs' lock.
+        assert!(jobs.jobs.try_lock().is_err());
+        release_tx.send(()).unwrap();
+        let seen_during = holder.join().unwrap();
+        assert!(seen_during.is_empty(), "{seen_during:?}");
+        remover.join().unwrap()
+    });
+    assert_eq!(item(&removal.unwrap(), "small").installed, Installed::No);
+    assert_eq!(changes(&files), ["remove small"]);
 }

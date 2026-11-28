@@ -32,6 +32,8 @@ extern crate earshot_device_android;
 pub mod android_models;
 /// The phone's models page: the folder, downloads, progress and removal (T10.4g).
 pub mod models;
+/// The web view stays on the app's own pages (T10.4g).
+pub mod navigation;
 /// The recording screen: Record, the mic level and voice activity, Stop (T10.4h).
 pub mod record_screen;
 /// The microphone foreground service's plugin (T10.3).
@@ -810,6 +812,7 @@ fn app_info(app: tauri::AppHandle) -> AppInfo {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default();
+    let builder = builder.plugin(navigation::plugin());
     #[cfg(target_os = "android")]
     let builder = builder.plugin(recorder::plugin());
     #[cfg(target_os = "android")]
@@ -827,10 +830,15 @@ pub fn run() {
             #[cfg(target_os = "android")]
             if let Ok(root) = &root {
                 let files = android_models::PhoneModelFiles::new(models::models_dir(root));
-                app.manage(ModelsHost(models::ModelJobs::new(
-                    Arc::new(files),
-                    spawn_named,
-                )));
+                let jobs = models::ModelJobs::new(Arc::new(files), spawn_named);
+                // As the desktop does at start: put back what a crash left aside, before any
+                // download (every models command waits for it), off the main thread.
+                let preparing = Arc::clone(&jobs);
+                let _ = spawn_named(
+                    "earshot-models-recover",
+                    Box::new(move || preparing.prepare()),
+                );
+                app.manage(ModelsHost(jobs));
             }
             start_opening(&slot, root);
             Ok(())
