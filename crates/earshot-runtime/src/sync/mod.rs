@@ -634,6 +634,12 @@ impl Cursor {
         self.rewinds = self.rewinds.wrapping_add(1);
     }
 
+    /// Whether `other` is the same point of the same pull: the same `pull_seq` after the same
+    /// number of rewinds (T10.8s). [`advance_cursor`] and [`cursor_unchanged`] compare with it.
+    pub(crate) fn same_pull(&self, other: &Self) -> bool {
+        self.pull_seq == other.pull_seq && self.rewinds == other.rewinds
+    }
+
     /// The record for a vault this device has just set up, joined or left: nothing known of
     /// any vault, the pull at the start, rewound from this record (so the count goes on).
     pub(crate) fn for_new_vault(&self) -> Self {
@@ -710,7 +716,7 @@ pub(crate) fn advance_cursor(
 ) -> Result<bool, SyncProblem> {
     w.transaction(|g, _| -> Result<bool, SyncProblem> {
         let mut cursor = cursor_of(&|k| g.local_value(k))?;
-        if cursor.pull_seq != from.pull_seq || cursor.rewinds != from.rewinds {
+        if !cursor.same_pull(from) {
             return Ok(false);
         }
         cursor.pull_seq = to;
@@ -722,6 +728,13 @@ pub(crate) fn advance_cursor(
         )?;
         Ok(true)
     })
+}
+
+/// Whether the stored cursor is still `from`'s point of the pull ([`Cursor::same_pull`]): a page
+/// that moves nothing (empty, or nothing past `from`) ends the pull only then, so a rewind made
+/// while it was on the way is never reported as a complete pull (T10.8s).
+pub(crate) fn cursor_unchanged(store: LocalRead<'_>, from: &Cursor) -> Result<bool, SyncProblem> {
+    Ok(cursor_of(store)?.same_pull(from))
 }
 
 /// Inside `tx`: the pull starts over (a switch was turned on), keeping what the record holds of

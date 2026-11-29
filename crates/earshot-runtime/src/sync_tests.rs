@@ -19,6 +19,9 @@ use crate::testutil::{TempDir, meeting, services};
 #[path = "sync_repair_tests.rs"]
 mod repair_tests;
 
+#[path = "sync_cursor_scan_tests.rs"]
+mod cursor_scan_tests;
+
 const SECRET: &str = "an-invented-setup-secret-for-tests";
 
 /// A relay with its own data folder, serving on loopback.
@@ -1241,10 +1244,34 @@ fn sync_every_rewind_counts_and_refuses_a_page_pulled_before_it() {
         );
     });
     assert!(b.svc.guarded_write(super::repair::end_after_tick).unwrap());
-    // Removing this device: the cursor reads as the start, as an absent one did.
+    // Removing this device: the cursor reads as the start, as an absent one did, and keeps
+    // nothing of the vault's history but the count.
+    // (The vault reset above saw a relay holding nothing, so the record says seen 0: give it a
+    // history to lose.)
+    let mut held = cursor_record(&b.svc.store()).unwrap();
+    held.seen_seq = 40;
+    crate::local::set(
+        &mut b.svc.store(),
+        &DeviceRecord::SyncCursor.key(),
+        &encode_cursor_record(&held),
+    )
+    .unwrap();
+    assert!(
+        held.epoch.is_some() && held.seen_seq > 0 && !held.resets.is_empty(),
+        "{held:?}"
+    );
     rewinds_at("removal", &|| {
         remove_this_device(&b.svc, b.vault()).unwrap();
     });
+    let removed = cursor_record(&b.svc.store()).unwrap();
+    assert_eq!(
+        removed,
+        Cursor {
+            rewinds: removed.rewinds,
+            ..Cursor::default()
+        },
+        "removal keeps nothing of the vault's history"
+    );
     // Setting up (or joining) a vault: nothing kept of the earlier one but the count.
     let other = self::relay();
     let mut stale = cursor_record(&b.svc.store()).unwrap();
@@ -1267,6 +1294,32 @@ fn sync_every_rewind_counts_and_refuses_a_page_pulled_before_it() {
             ..Cursor::default()
         },
         "a new vault keeps nothing of the earlier one's history"
+    );
+}
+
+/// T10.8s: a last page that moves nothing (here empty: B is at the relay's end) reports a
+/// complete pull only while the cursor is still where the page was pulled from; a switch turned
+/// on meanwhile rewound it, so the tick is not complete and the next one reads from the start.
+#[test]
+fn sync_an_empty_last_page_after_a_rewind_is_not_a_complete_pull() {
+    let relay = relay();
+    let (a, b) = pair(&relay);
+    meeting(&a.svc, "Anything", 7);
+    a.client().tick().unwrap();
+    let r = b.client().tick().unwrap();
+    assert!(r.pull_complete && r.pulled > 0, "{r:?}");
+    // Control: with nothing rewound, an empty last page is a complete pull.
+    let r = b.client().tick().unwrap();
+    assert!(r.pull_complete && r.pulled == 0, "{r:?}");
+    let svc = b.svc.clone();
+    let cb = client_with_one_after_pull(&b, move || set_sync_voiceprints(&svc, true).unwrap());
+    let r = cb.tick().unwrap();
+    assert_eq!(r.pulled, 0, "{r:?}");
+    assert!(!r.pull_complete, "a rewound pull is not complete: {r:?}");
+    let r = cb.tick().unwrap();
+    assert!(
+        r.pull_complete && r.pulled > 0,
+        "read from the start: {r:?}"
     );
 }
 

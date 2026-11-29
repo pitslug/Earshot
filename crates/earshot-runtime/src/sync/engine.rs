@@ -22,8 +22,8 @@ use earshot_sync::{
 
 use super::client::Relay;
 use super::{
-    SyncProblem, SyncVault, VaultSeen, advance_cursor, check_address, cursor_of, observe_vault,
-    set_sync_status_in, sync_settings, sync_settings_of, sync_status_of,
+    SyncProblem, SyncVault, VaultSeen, advance_cursor, check_address, cursor_of, cursor_unchanged,
+    observe_vault, set_sync_status_in, sync_settings, sync_settings_of, sync_status_of,
 };
 use crate::services::Services;
 
@@ -1588,14 +1588,20 @@ impl SyncClient {
                 }
             }
             *parents += self.apply(&page, kinds, report)?;
-            if let Some(last) = last
-                && last > after
-                && !self
+            // The cursor moves, or a page that moves nothing finds it still where the page was
+            // pulled from; otherwise it was rewound meanwhile (a switch turned on, a Repair):
+            // read from there next tick, and the pull is not complete (T10.8s).
+            let current = match last {
+                Some(last) if last > after => self
                     .services
-                    .guarded_write(|w| advance_cursor(w, &cursor, last))?
-            {
-                // The cursor was rewound meanwhile (a switch turned on, a Repair): read from
-                // there next tick.
+                    .guarded_write(|w| advance_cursor(w, &cursor, last))?,
+                _ => {
+                    let r = self.services.guarded_read();
+                    let g = r.read();
+                    cursor_unchanged(&|k| g.local_value(k), &cursor)?
+                }
+            };
+            if !current {
                 return Ok(());
             }
             if !more {
