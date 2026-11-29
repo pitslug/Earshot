@@ -145,3 +145,8 @@ fn merge(
 pub(crate) fn decode_for_test(bytes: Option<Vec<u8>>) -> StoredItems {
     decode(bytes)
 }
+
+// The scan that no shipped code names a test witness of earshot_views::damage (T10.8e2a).
+#[cfg(test)]
+#[path = "damage_scan_tests.rs"]
+mod scan_tests;

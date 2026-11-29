@@ -6,6 +6,8 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+mod backup;
+mod keystore;
 mod saf;
 mod vault;
 
@@ -304,7 +306,7 @@ fn pins_manifest_permissions_and_the_microphone_service() {
             "android.permission.RECORD_AUDIO",
             "android.permission.WAKE_LOCK",
         ],
-        "exactly these: INTERNET only for model downloads (T10.4g)"
+        "exactly these: INTERNET only for model downloads (T10.4g) and the paired sync relay (T10.8d)"
     );
     let services = elements(&manifest, "service");
     assert_eq!(services.len(), 1);
@@ -861,7 +863,9 @@ fn pins_device_readings_jni_names_and_bodies() {
             "the body of `{signature}`"
         );
     }
-    // The activity hands over the context at each start and does nothing else new.
+    // The activity hands over the context at each start (to the readings and to the phone's
+    // secrets, T10.8c, whose `start` touches neither the Keystore nor a file) and does nothing
+    // else new.
     assert_eq!(
         kotlin_body(
             &read(&format!("{KOTLIN_DIR}/MainActivity.kt")),
@@ -871,6 +875,7 @@ fn pins_device_readings_jni_names_and_bodies() {
             "enableEdgeToEdge()",
             "super.onCreate(savedInstanceState)",
             "DeviceReadings.start(this)",
+            "KeystoreSecrets.start(this)",
         ]
     );
 }

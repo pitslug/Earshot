@@ -4,11 +4,13 @@
 //! The builders read the store through `earshot_runtime` without its engines, so they build
 //! for the phone. They return [`ViewError`], which each app maps to its own IPC error, and they
 //! report damaged rows through [`DamageReport`], which each app implements over its own state:
-//! no app state lives here. The types derive `specta::Type`: the desktop generates the shared
-//! TypeScript bindings from them, so a type's name and doc comments are part of the contract.
+//! no app state lives here (the damage scans, [`damage::Scans`], are built and owned by each
+//! app). The types derive `specta::Type`: the desktop generates the shared TypeScript bindings
+//! from them, so a type's name and doc comments are part of the contract.
 
 #![forbid(unsafe_code)]
 
+pub mod damage;
 pub mod detail;
 pub mod keep_local;
 mod list;
@@ -16,6 +18,7 @@ mod meeting;
 pub mod offload;
 pub mod speakers;
 pub mod summary_order;
+pub mod sync;
 
 pub use list::{MeetingListItem, MeetingListView, MeetingState, meeting_list};
 pub use meeting::{CaptureMode, backend_label, needs_name};

@@ -19,6 +19,9 @@ use crate::testutil::{TempDir, meeting, services};
 #[path = "sync_repair_tests.rs"]
 mod repair_tests;
 
+#[path = "sync_cursor_scan_tests.rs"]
+mod cursor_scan_tests;
+
 const SECRET: &str = "an-invented-setup-secret-for-tests";
 
 /// A relay with its own data folder, serving on loopback.
@@ -1175,6 +1178,236 @@ fn sync_turning_voiceprints_on_reads_from_the_start() {
     assert!(!sync_settings(&b.svc.store()).unwrap().voiceprints);
 }
 
+/// A client whose `hook` runs once, after the first pull page has come back and before it is
+/// applied and the cursor moves (T10.8s).
+fn client_with_one_after_pull(dev: &Device, hook: impl Fn() + Send + Sync + 'static) -> SyncClient {
+    let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    dev.client().with_after_pull(Arc::new(move || {
+        if !fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            hook();
+        }
+    }))
+}
+
+/// T10.8s: voiceprints switched on while the first page of a pull from 0 is on the way. The
+/// switch's restart leaves `pull_seq` at 0, so a compare of `pull_seq` alone let the page,
+/// applied under the old switches, move the cursor past the print, which was then never pulled.
+#[test]
+fn sync_voiceprints_switched_on_during_a_first_pull_are_still_pulled() {
+    let relay = relay();
+    let (a, b) = pair(&relay);
+    set_sync_voiceprints(&a.svc, true).unwrap();
+    let (_person, print) = print_on(&a, 43);
+    a.client().tick().unwrap();
+    assert_eq!(
+        pull_cursor(&b.svc.store()).unwrap(),
+        0,
+        "B has not pulled yet"
+    );
+    let svc = b.svc.clone();
+    let cb = client_with_one_after_pull(&b, move || set_sync_voiceprints(&svc, true).unwrap());
+    cb.tick().unwrap();
+    assert_eq!(
+        holds_print(&b, print),
+        None,
+        "the page was applied with the switch off"
+    );
+    cb.tick().unwrap();
+    assert_eq!(
+        holds_print(&b, print),
+        Some(false),
+        "the next tick reads from the start"
+    );
+}
+
+/// T10.8s: the same race for the Dictionary switch.
+#[test]
+fn dictionary_sync_switched_on_during_a_first_pull_is_still_pulled() {
+    let relay = relay();
+    let (a, b) = pair(&relay);
+    set_sync_dictionary(&b.svc, false).unwrap();
+    crate::vocabulary::add_word(&a.svc, "Quillmarsh").unwrap();
+    a.client().tick().unwrap();
+    assert_eq!(
+        pull_cursor(&b.svc.store()).unwrap(),
+        0,
+        "B has not pulled yet"
+    );
+    let svc = b.svc.clone();
+    let cb = client_with_one_after_pull(&b, move || set_sync_dictionary(&svc, true).unwrap());
+    cb.tick().unwrap();
+    cb.tick().unwrap();
+    assert_eq!(live_rows(&b), ["Quillmarsh"]);
+    assert_eq!(words(&b), ["Quillmarsh"]);
+}
+
+/// T10.8s: a Repair pressed while the first page of a pull from 0 is on the way. Its own mark
+/// before the next request rewinds the cursor whatever the page did, so the next tick reads
+/// every row again and ends the Repair (a pin: this case was safe before T10.8s too).
+#[test]
+fn sync_a_repair_pressed_during_a_first_pull_still_reads_everything() {
+    let relay = relay();
+    let (a, b) = pair(&relay);
+    meeting(&a.svc, "Anything", 7);
+    a.client().tick().unwrap();
+    let svc = b.svc.clone();
+    let cb = client_with_one_after_pull(&b, move || {
+        assert_eq!(
+            super::repair::start_repair(&svc).unwrap(),
+            super::repair::RepairStart::Started
+        );
+    });
+    let first = cb.tick().unwrap();
+    assert!(first.pulled > 0, "{first:?}");
+    assert!(!first.repair_ended, "{first:?}");
+    let second = cb.tick().unwrap();
+    assert!(
+        second.pulled >= first.pulled,
+        "read from row 0 again: {second:?}"
+    );
+    assert!(second.repair_ended, "{second:?}");
+}
+
+/// T10.8s: every writer that sends the pull back to the start goes through
+/// [`Cursor::rewind`]: the count goes up by one, the cursor reads 0, and a page pulled under
+/// the record from before refuses to move it, a rewind from 0 included.
+#[test]
+fn sync_every_rewind_counts_and_refuses_a_page_pulled_before_it() {
+    let relay = relay();
+    let (a, b) = pair(&relay);
+    meeting(&a.svc, "Anything", 7);
+    a.client().tick().unwrap();
+    b.client().tick().unwrap();
+    assert!(pull_cursor(&b.svc.store()).unwrap() > 0);
+    let rewinds_at = |site: &str, f: &dyn Fn()| {
+        let before = cursor_record(&b.svc.store()).unwrap();
+        f();
+        let after = cursor_record(&b.svc.store()).unwrap();
+        assert_eq!(after.pull_seq, 0, "{site}");
+        assert_eq!(after.rewinds, before.rewinds + 1, "{site}");
+        assert!(
+            !b.svc
+                .guarded_write(|w| advance_cursor(w, &before, before.pull_seq + 5))
+                .unwrap(),
+            "{site}: a page pulled before the rewind moved the cursor"
+        );
+    };
+    // A vault reset (T14.45): the relay holds fewer rows than this device has seen.
+    rewinds_at("vault reset", &|| {
+        let now = b.svc.clock.now_unix_ms();
+        let seen = VaultSeen {
+            epoch: None,
+            before: Some(0),
+            now: Some(0),
+        };
+        assert!(
+            b.svc
+                .guarded_write(|w| observe_vault(w, seen, now))
+                .unwrap()
+        );
+    });
+    // The switches, each from 0 (the race of T10.8s).
+    rewinds_at("voiceprints on", &|| {
+        set_sync_voiceprints(&b.svc, true).unwrap();
+    });
+    set_sync_dictionary(&b.svc, false).unwrap();
+    rewinds_at("dictionary on", &|| {
+        set_sync_dictionary(&b.svc, true).unwrap();
+    });
+    // A Repair's start and its mark before the request, the mark from 0 as well.
+    rewinds_at("repair start", &|| {
+        assert_eq!(
+            super::repair::start_repair(&b.svc).unwrap(),
+            super::repair::RepairStart::Started
+        );
+    });
+    rewinds_at("repair mark", &|| {
+        assert!(
+            b.svc
+                .guarded_write(super::repair::mark_before_request)
+                .unwrap()
+        );
+    });
+    assert!(b.svc.guarded_write(super::repair::end_after_tick).unwrap());
+    // Removing this device: the cursor reads as the start, as an absent one did, and keeps
+    // nothing of the vault's history but the count.
+    // (The vault reset above saw a relay holding nothing, so the record says seen 0: give it a
+    // history to lose.)
+    let mut held = cursor_record(&b.svc.store()).unwrap();
+    held.seen_seq = 40;
+    crate::local::set(
+        &mut b.svc.store(),
+        &DeviceRecord::SyncCursor.key(),
+        &encode_cursor_record(&held),
+    )
+    .unwrap();
+    assert!(
+        held.epoch.is_some() && held.seen_seq > 0 && !held.resets.is_empty(),
+        "{held:?}"
+    );
+    rewinds_at("removal", &|| {
+        remove_this_device(&b.svc, b.vault()).unwrap();
+    });
+    let removed = cursor_record(&b.svc.store()).unwrap();
+    assert_eq!(
+        removed,
+        Cursor {
+            rewinds: removed.rewinds,
+            ..Cursor::default()
+        },
+        "removal keeps nothing of the vault's history"
+    );
+    // Setting up (or joining) a vault: nothing kept of the earlier one but the count.
+    let other = self::relay();
+    let mut stale = cursor_record(&b.svc.store()).unwrap();
+    stale.seen_seq = 40;
+    stale.epoch = Some(earshot_sync::wire::B64(vec![7; 16]));
+    crate::local::set(
+        &mut b.svc.store(),
+        &DeviceRecord::SyncCursor.key(),
+        &encode_cursor_record(&stale),
+    )
+    .unwrap();
+    rewinds_at("setup", &|| {
+        set_up_first_device(&b.svc, &*b.vault, &other.relay.url(), SECRET).unwrap();
+    });
+    let fresh = cursor_record(&b.svc.store()).unwrap();
+    assert_eq!(
+        fresh,
+        Cursor {
+            rewinds: fresh.rewinds,
+            ..Cursor::default()
+        },
+        "a new vault keeps nothing of the earlier one's history"
+    );
+}
+
+/// T10.8s: a last page that moves nothing (here empty: B is at the relay's end) reports a
+/// complete pull only while the cursor is still where the page was pulled from; a switch turned
+/// on meanwhile rewound it, so the tick is not complete and the next one reads from the start.
+#[test]
+fn sync_an_empty_last_page_after_a_rewind_is_not_a_complete_pull() {
+    let relay = relay();
+    let (a, b) = pair(&relay);
+    meeting(&a.svc, "Anything", 7);
+    a.client().tick().unwrap();
+    let r = b.client().tick().unwrap();
+    assert!(r.pull_complete && r.pulled > 0, "{r:?}");
+    // Control: with nothing rewound, an empty last page is a complete pull.
+    let r = b.client().tick().unwrap();
+    assert!(r.pull_complete && r.pulled == 0, "{r:?}");
+    let svc = b.svc.clone();
+    let cb = client_with_one_after_pull(&b, move || set_sync_voiceprints(&svc, true).unwrap());
+    let r = cb.tick().unwrap();
+    assert_eq!(r.pulled, 0, "{r:?}");
+    assert!(!r.pull_complete, "a rewound pull is not complete: {r:?}");
+    let r = cb.tick().unwrap();
+    assert!(
+        r.pull_complete && r.pulled > 0,
+        "read from the start: {r:?}"
+    );
+}
+
 #[test]
 fn sync_secrets_never_show_in_debug_output() {
     let token = DeviceToken::new("invented-token-value".into());
@@ -1308,7 +1541,12 @@ fn sync_a_meeting_edited_here_after_it_was_deleted_elsewhere_is_deleted_everywhe
 fn sync_cursor_moves_only_from_where_the_page_was_pulled() {
     let a = Device::new("sync-cursor");
     assert_eq!(pull_cursor(&a.svc.store()).unwrap(), 0);
-    assert!(a.svc.guarded_write(|w| advance_cursor(w, 0, 500)).unwrap());
+    let start = Cursor::default();
+    assert!(
+        a.svc
+            .guarded_write(|w| advance_cursor(w, &start, 500))
+            .unwrap()
+    );
     assert_eq!(pull_cursor(&a.svc.store()).unwrap(), 500);
     // A reset while a page after 500 was on the way: the page does not undo it.
     crate::local::set(
@@ -1317,12 +1555,31 @@ fn sync_cursor_moves_only_from_where_the_page_was_pulled() {
         &encode_cursor(0),
     )
     .unwrap();
+    let at_500 = Cursor {
+        pull_seq: 500,
+        seen_seq: 500,
+        ..Cursor::default()
+    };
     assert!(
         !a.svc
-            .guarded_write(|w| advance_cursor(w, 500, 700))
+            .guarded_write(|w| advance_cursor(w, &at_500, 700))
             .unwrap()
     );
     assert_eq!(pull_cursor(&a.svc.store()).unwrap(), 0);
+    // T10.8s: a rewind from 0 to 0 while a page from 0 was on the way wins too.
+    let pulled_under = cursor_record(&a.svc.store()).unwrap();
+    a.svc.store().transaction(restart_pull_tx).unwrap();
+    assert_eq!(pull_cursor(&a.svc.store()).unwrap(), 0);
+    assert!(
+        !a.svc
+            .guarded_write(|w| advance_cursor(w, &pulled_under, 9))
+            .unwrap()
+    );
+    assert_eq!(pull_cursor(&a.svc.store()).unwrap(), 0);
+    // A page pulled under the rewound record moves it.
+    let now = cursor_record(&a.svc.store()).unwrap();
+    assert!(a.svc.guarded_write(|w| advance_cursor(w, &now, 9)).unwrap());
+    assert_eq!(pull_cursor(&a.svc.store()).unwrap(), 9);
 }
 
 #[test]
@@ -1735,6 +1992,17 @@ fn presence_names_are_cleaned_and_bounded() {
     let long = "x".repeat(MAX_DEVICE_NAME + 10);
     assert_eq!(clean_name(&long).unwrap().chars().count(), MAX_DEVICE_NAME);
     assert!(!computer_name().is_empty());
+}
+
+/// T10.8d: a phone names itself with a neutral word whatever the environment holds; a computer
+/// with its own name, cleaned, else a fixed word.
+#[test]
+fn presence_a_phone_names_itself_phone_and_a_computer_by_its_name() {
+    assert_eq!(own_name(true, Some("Dana's laptop".into())), PHONE_NAME);
+    assert_eq!(own_name(true, None), "Phone");
+    assert_eq!(own_name(false, Some("  STUDY-PC ".into())), "STUDY-PC");
+    assert_eq!(own_name(false, Some("   ".into())), "Computer");
+    assert_eq!(own_name(false, None), "Computer");
 }
 
 #[test]
@@ -4933,16 +5201,32 @@ fn sync_a_computer_from_before_the_epoch_takes_the_first_one_without_starting_ov
         seen_seq: 9,
         epoch: Some(earshot_sync::wire::B64(vec![1; 16])),
         resets: vec![5, 6],
+        rewinds: 3,
     };
     assert_eq!(
         encode_cursor_record(&full),
-        b"\x01\x00\x00\x00{\"pull_seq\":7,\"seen_seq\":9,\"epoch\":\"AQEBAQEBAQEBAQEBAQEBAQ==\",\"resets\":[5,6]}"
+        b"\x01\x00\x00\x00{\"pull_seq\":7,\"seen_seq\":9,\"epoch\":\"AQEBAQEBAQEBAQEBAQEBAQ==\",\"resets\":[5,6],\"rewinds\":3}"
     );
     assert_eq!(decode_cursor(Some(encode_cursor_record(&full))), full);
+    // T10.8s: a record from before the rewind count reads as none counted.
+    assert_eq!(
+        decode_cursor(Some(
+            b"\x01\x00\x00\x00{\"pull_seq\":7,\"seen_seq\":9,\"epoch\":\"AQEBAQEBAQEBAQEBAQEBAQ==\",\"resets\":[5,6]}".to_vec()
+        )),
+        Cursor {
+            rewinds: 0,
+            ..full.clone()
+        }
+    );
     // Turning a switch on starts the pull over and keeps what is known of the vault.
     set_sync_voiceprints(&b.svc, true).unwrap();
     let restarted = stored_cursor(&b);
     assert_eq!(restarted.pull_seq, 0);
+    assert_eq!(
+        restarted.rewinds,
+        after.rewinds + 1,
+        "the restart is a rewind"
+    );
     assert_eq!(
         (restarted.epoch, restarted.seen_seq),
         (after.epoch, after.seen_seq)
@@ -4960,6 +5244,7 @@ fn sync_vault_answers_are_judged_by_epoch_and_by_what_was_seen() {
         seen_seq: 50,
         epoch: Some(b64(1)),
         resets: Vec::new(),
+        rewinds: 0,
     };
     let now = 1_000_000;
     const SAME: &[u8] = &[1u8; 16];
@@ -4990,6 +5275,7 @@ fn sync_vault_answers_are_judged_by_epoch_and_by_what_was_seen() {
             seen_seq: 91,
             epoch: Some(b64(2)),
             resets: vec![now],
+            rewinds: 1,
         })
     );
     // The same epoch but fewer rows than seen: start over.
@@ -5000,6 +5286,7 @@ fn sync_vault_answers_are_judged_by_epoch_and_by_what_was_seen() {
             seen_seq: 49,
             epoch: Some(b64(1)),
             resets: vec![now],
+            rewinds: 1,
         })
     );
     // A relay from before the epoch (0.4.2): no epoch in its answers. A pull says nothing; a
@@ -5022,6 +5309,7 @@ fn sync_vault_answers_are_judged_by_epoch_and_by_what_was_seen() {
             seen_seq: 12,
             epoch: Some(b64(1)),
             resets: vec![now],
+            rewinds: 1,
         })
     );
     // Never seen an epoch: the first is taken in without starting over,
@@ -5037,6 +5325,7 @@ fn sync_vault_answers_are_judged_by_epoch_and_by_what_was_seen() {
             seen_seq: 44,
             epoch: Some(b64(2)),
             resets: Vec::new(),
+            rewinds: 0,
         }))
     );
     // unless the numbers already say rows were lost. A record from before the epoch holds only
@@ -5053,6 +5342,7 @@ fn sync_vault_answers_are_judged_by_epoch_and_by_what_was_seen() {
             seen_seq: 40,
             epoch: Some(b64(2)),
             resets: vec![now],
+            rewinds: 1,
         })
     );
     // Three resets inside a day are the limit; older ones, and ones dated after now (the clock

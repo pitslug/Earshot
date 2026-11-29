@@ -277,9 +277,15 @@ fn files() -> BTreeMap<String, String> {
         .map(|p| {
             let text = std::fs::read_to_string(root.join(&p))
                 .unwrap_or_else(|e| panic!("the scan cannot read {p}: {e}"));
-            (p, text)
+            (p, shipped(&text))
         })
         .collect()
+}
+
+/// What the scan reads of a file: its text with every `#[cfg(test)]` item blanked, everything
+/// else (SQL literals included) as it was (T10.8k).
+fn shipped(source: &str) -> String {
+    crate::source_scan::without_test_items(source)
 }
 
 /// Comments removed (line and block); string and char literals kept.
@@ -412,7 +418,12 @@ fn names_value(text: &str, word: &str) -> bool {
 
 /// The SQL constants of `guarded.rs`: name to text.
 fn constants(src: &str) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
+    constant_list(src).into_iter().collect()
+}
+
+/// Every SQL constant of `src` (name and text), one per declaration, in order.
+fn constant_list(src: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
     for (i, _) in src.match_indices("const ") {
         let rest = &src[i + 6..];
         let Some((name, tail)) = rest.split_once(':') else {
@@ -426,9 +437,23 @@ fn constants(src: &str) -> BTreeMap<String, String> {
         let Some(end) = tail[q..].find("\";") else {
             continue;
         };
-        out.insert(name.to_owned(), tail[q + 1..q + end].to_owned());
+        out.push((name.to_owned(), tail[q + 1..q + end].to_owned()));
     }
     out
+}
+
+/// The constant scan, through its own matcher on what it reads, sees an SQL constant placed
+/// after each kind of test-only item, once (T10.8k).
+#[test]
+fn sync_damaged_constant_scan_finds_shipped_code_after_test_items() {
+    for planted in crate::source_scan::after_test_items("const PLANTED_SQL: &str = \"SELECT 1\";") {
+        let found = constant_list(&shipped(&planted));
+        assert_eq!(
+            found,
+            [("PLANTED_SQL".to_owned(), "SELECT 1".to_owned())],
+            "{planted}"
+        );
+    }
 }
 
 /// The `SQL_OWNERS` table of `guarded.rs`.

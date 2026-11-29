@@ -597,14 +597,36 @@ fn vault_folder_one_change_at_a_time_and_a_second_picker_is_refused_busy() {
 
 #[test]
 fn vault_folder_changes_run_under_the_step_lock_and_reads_do_not() {
-    let source = include_str!("../lib.rs");
-    let start = source.find("async fn with_vault").unwrap();
-    let body = &source[start..start + source[start..].find("\n}\n").unwrap()];
-    assert!(
-        body.contains("Job::Change => Some(steps.begin()?)"),
-        "{body}"
-    );
+    let code = crate::shipped_scan::shipped(include_str!("../lib.rs"));
+    let bodies = crate::shipped_scan::items(&code, "async fn with_vault");
+    assert_eq!(bodies.len(), 1, "with_vault once");
+    let body = bodies[0];
+    assert_eq!(step_arms(body), 1, "{body}");
     assert!(body.contains("Job::Read => None"), "{body}");
+}
+
+/// The change arm that takes the step lock, as `with_vault` writes it.
+const STEP_ARM: &str = "Job::Change => Some(steps.begin()?)";
+
+/// How many times `text` holds [`STEP_ARM`].
+fn step_arms(text: &str) -> usize {
+    text.matches(STEP_ARM).count()
+}
+
+/// The step-lock scan, through the shared item matcher on what it reads, sees the arm placed in
+/// a shipped function after each kind of test-only item, once (T10.8k).
+#[test]
+fn vault_folder_step_scan_finds_shipped_code_after_test_items() {
+    let line = format!("let step = match job {{ {STEP_ARM}, Job::Read => None }};");
+    for planted in crate::source_scan::after_test_items(&line) {
+        let code = crate::shipped_scan::shipped(&planted);
+        let arms: usize = ["fn t(", "fn shipped("]
+            .iter()
+            .flat_map(|s| crate::shipped_scan::items(&code, s))
+            .map(step_arms)
+            .sum();
+        assert_eq!(arms, 1, "{planted}");
+    }
 }
 
 /// Documents whose root reads as given, or cannot be read.

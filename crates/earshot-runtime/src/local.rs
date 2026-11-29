@@ -763,45 +763,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// Lines of production code in `src` (items under `#[cfg(test)]` and test-only files
-    /// left out).
-    pub(crate) fn production_lines(src: &str) -> Vec<(usize, String)> {
-        let mut out = Vec::new();
-        let mut skipping = false;
-        let mut depth: i64 = 0;
-        let mut opened = false;
-        for (n, line) in src.lines().enumerate() {
-            let t = line.trim();
-            if !skipping && t == "#[cfg(test)]" {
-                skipping = true;
-                depth = 0;
-                opened = false;
-                continue;
-            }
-            if skipping {
-                if t.starts_with("#[") && !opened {
-                    continue;
-                }
-                for c in line.chars() {
-                    match c {
-                        '{' => {
-                            depth += 1;
-                            opened = true;
-                        }
-                        '}' => depth -= 1,
-                        _ => {}
-                    }
-                }
-                if (opened && depth <= 0) || (!opened && t.ends_with(';')) {
-                    skipping = false;
-                }
-                continue;
-            }
-            out.push((n + 1, line.to_owned()));
-        }
-        out
-    }
-
     /// Files of the modules `file` declares out of line (`mod name;`), each with whether the
     /// declaration is under `#[cfg(test)]`. `#[path]` is relative to `file`'s folder;
     /// otherwise children of `lib.rs`, `main.rs` and `mod.rs` sit beside it and children of
@@ -832,9 +793,7 @@ pub(crate) mod tests {
             if t.starts_with("#[") || t.starts_with("///") {
                 continue;
             }
-            let decl = t
-                .trim_start_matches("pub(crate) ")
-                .trim_start_matches("pub ")
+            let decl = without_visibility(t)
                 .strip_prefix("mod ")
                 .and_then(|r| r.strip_suffix(';'));
             if let Some(name) = decl {
@@ -853,27 +812,141 @@ pub(crate) mod tests {
         out
     }
 
+    /// `t` without a leading visibility (`pub`, `pub(crate)`, `pub(super)`, `pub(in path)`).
+    fn without_visibility(t: &str) -> &str {
+        if let Some(rest) = t.strip_prefix("pub(") {
+            return rest.split_once(')').map_or(t, |(_, r)| r.trim_start());
+        }
+        t.strip_prefix("pub ").map_or(t, str::trim_start)
+    }
+
+    /// The source files of a crate reached from `src/lib.rs` and `src/main.rs` through module
+    /// declarations: `(production, test-only)`, a file being test-only when its declaration,
+    /// or one above it, is under `#[cfg(test)]`.
+    fn declared_files(
+        krate: &std::path::Path,
+    ) -> (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>) {
+        let mut todo: Vec<(std::path::PathBuf, bool)> = ["lib.rs", "main.rs"]
+            .iter()
+            .map(|r| krate.join("src").join(r))
+            .filter(|p| p.exists())
+            .map(|p| (p, false))
+            .collect();
+        let (mut shipped, mut tests) = (Vec::new(), Vec::new());
+        while let Some((f, test_only)) = todo.pop() {
+            let Ok(src) = std::fs::read_to_string(&f) else {
+                assert!(test_only, "{}: declared but not readable", f.display());
+                continue;
+            };
+            for (child, test) in child_modules(&f, &src) {
+                todo.push((child, test_only || test));
+            }
+            if test_only {
+                tests.push(f);
+            } else {
+                shipped.push(f);
+            }
+        }
+        (shipped, tests)
+    }
+
     /// The production source files of a crate: from `src/lib.rs` and `src/main.rs` through
     /// every module declaration not under `#[cfg(test)]`, so a test-only file is left out by
     /// how it is declared, not by its name.
     pub(crate) fn production_files(krate: &std::path::Path) -> Vec<std::path::PathBuf> {
-        let mut todo: Vec<std::path::PathBuf> = ["lib.rs", "main.rs"]
+        declared_files(krate).0
+    }
+
+    /// Every `.rs` file under `krate`'s `src` that no module declaration reaches, shipped or
+    /// test-only: a file the scans would silently skip.
+    fn unreached_files(krate: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let (shipped, tests) = declared_files(krate);
+        let canon = |p: &std::path::Path| p.canonicalize().unwrap_or_else(|_| p.to_owned());
+        let reached: std::collections::HashSet<std::path::PathBuf> =
+            shipped.iter().chain(&tests).map(|p| canon(p)).collect();
+        let mut all = Vec::new();
+        all_rs_files(&krate.join("src"), &mut all);
+        all.into_iter()
+            .filter(|f| !reached.contains(&canon(f)))
+            .collect()
+    }
+
+    /// Every scanned crate (shipped workspace crates with a `src`, and both apps) has no source
+    /// file its module declarations do not reach, so `production_files` cannot skip a module
+    /// unseen (T10.8i review).
+    #[test]
+    fn local_scan_reaches_every_source_file() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let skip = test_support_packages(&root);
+        let mut crates: Vec<std::path::PathBuf> = workspace_members(&root)
             .iter()
-            .map(|r| krate.join("src").join(r))
-            .filter(|p| p.exists())
+            .filter(|m| m.as_str() != "xtask" && !skip.contains(m))
+            .map(|m| root.join("crates").join(m))
+            .filter(|d| d.join("src").exists())
             .collect();
-        let mut out = Vec::new();
-        while let Some(f) = todo.pop() {
-            let src =
-                std::fs::read_to_string(&f).unwrap_or_else(|e| panic!("{}: {e}", f.display()));
-            for (child, test) in child_modules(&f, &src) {
-                if !test {
-                    todo.push(child);
-                }
-            }
-            out.push(f);
+        crates.extend(["apps/desktop/src-tauri", "apps/android/src-tauri"].map(|a| root.join(a)));
+        let unreached: Vec<String> = crates
+            .iter()
+            .flat_map(|c| unreached_files(c))
+            .map(|f| f.display().to_string())
+            .collect();
+        assert!(
+            unreached.is_empty(),
+            "source files no module declaration reaches:\n{}",
+            unreached.join("\n")
+        );
+    }
+
+    /// The control: in an invented crate, a file no declaration reaches is listed; shipped and
+    /// test-only modules (and a test module's own child) are not.
+    #[test]
+    fn local_scan_lists_a_file_no_declaration_reaches() {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "earshot-scan-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let src = dir.join("src");
+        std::fs::create_dir_all(src.join("t")).unwrap();
+        let files = [
+            ("lib.rs", "pub(super) mod a;\n#[cfg(test)]\nmod t;\n"),
+            ("a.rs", ""),
+            ("t/mod.rs", "mod inner;\n"),
+            ("t/inner.rs", ""),
+            ("orphan.rs", ""),
+        ];
+        for (name, text) in files {
+            std::fs::write(src.join(name), text).unwrap();
         }
-        out
+        let unreached = unreached_files(&dir);
+        let shipped = production_files(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(unreached, [src.join("orphan.rs")]);
+        assert_eq!(shipped.len(), 2, "{shipped:?}");
+    }
+
+    #[test]
+    fn local_scan_strips_every_visibility_from_a_module_declaration() {
+        let lib = std::path::Path::new("/k/src/lib.rs");
+        let src = "pub(super) mod a;\npub(in crate::x) mod b;\npub mod c;\npub(crate) mod d;\n";
+        let got: Vec<std::path::PathBuf> = child_modules(lib, src)
+            .into_iter()
+            .map(|(f, _)| f)
+            .collect();
+        let want: Vec<std::path::PathBuf> = ["a", "b", "c", "d"]
+            .map(|m| std::path::PathBuf::from(format!("/k/src/{m}/mod.rs")))
+            .to_vec();
+        assert_eq!(got, want);
+    }
+
+    pub(crate) use crate::source_scan::{after_test_items, blank, without_test_items};
+
+    /// The shipped code of a source file: comments and literals blanked, then the items under
+    /// `#[cfg(test)]` dropped, lines and offsets kept. Every runtime source scan reads a file
+    /// through this (and its files through [`production_files`]).
+    pub(crate) fn shipped_code(text: &str) -> String {
+        without_test_items(&blank(text))
     }
 
     /// Workspace members (folder names, which are the package names) from the root
@@ -904,6 +977,29 @@ pub(crate) mod tests {
             .map(|m| m.trim().trim_matches('"').to_owned())
             .filter(|m| !m.is_empty())
             .collect()
+    }
+
+    /// The lines of `src`'s shipped code that write `local_state` directly, numbered from 1.
+    fn registry_bypass(src: &str) -> Vec<(usize, String)> {
+        shipped_code(src)
+            .lines()
+            .zip(src.lines())
+            .enumerate()
+            .filter(|(_, (code, _))| code.contains(concat!("set_local", "_value(")))
+            .map(|(n, (_, line))| (n + 1, line.to_owned()))
+            .collect()
+    }
+
+    /// The registry scan sees a direct write placed after each kind of test-only item, and not
+    /// one in a comment or a string.
+    #[test]
+    fn local_state_scan_finds_a_write_after_test_items() {
+        let write = concat!("store.set_local", "_value(key, value);");
+        for planted in after_test_items(write) {
+            assert_eq!(registry_bypass(&planted).len(), 1, "{planted}");
+        }
+        let prose = format!("// {write}\nlet s = \"{write}\";\n");
+        assert!(registry_bypass(&prose).is_empty(), "{prose}");
     }
 
     #[test]
@@ -937,10 +1033,8 @@ pub(crate) mod tests {
                 continue;
             }
             let src = std::fs::read_to_string(f).unwrap();
-            for (n, line) in production_lines(&src) {
-                if line.contains(concat!("set_local", "_value(")) {
-                    bypass.push(format!("{}:{n}: {}", f.display(), line.trim()));
-                }
+            for (n, line) in registry_bypass(&src) {
+                bypass.push(format!("{}:{n}: {}", f.display(), line.trim()));
             }
         }
         assert!(
@@ -1079,6 +1173,22 @@ pub(crate) mod tests {
         out
     }
 
+    /// The folds over no samples in `src`'s shipped code, numbered from 1.
+    fn shipped_folds(src: &str) -> Vec<(usize, String)> {
+        folds_over_nothing(&shipped_code(src))
+            .into_iter()
+            .map(|(n, _)| (n, src.lines().nth(n - 1).unwrap_or("").to_owned()))
+            .collect()
+    }
+
+    /// The fold scan sees a fold over nothing placed after each kind of test-only item.
+    #[test]
+    fn voiceprint_effective_scan_finds_a_fold_after_test_items() {
+        for planted in after_test_items("let e = voiceprint::effective(&v, &[]);") {
+            assert_eq!(shipped_folds(&planted).len(), 1, "{planted}");
+        }
+    }
+
     #[test]
     fn voiceprint_effective_is_never_folded_over_no_samples_in_shipped_code() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -1109,11 +1219,7 @@ pub(crate) mod tests {
         let mut found = Vec::new();
         for f in &files {
             let src = std::fs::read_to_string(f).unwrap();
-            let lines: String = production_lines(&src)
-                .into_iter()
-                .map(|(_, l)| l + "\n")
-                .collect();
-            for (n, line) in folds_over_nothing(&lines) {
+            for (n, line) in shipped_folds(&src) {
                 found.push(format!("{}:{n}: {}", f.display(), line.trim()));
             }
         }
@@ -1180,9 +1286,40 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn local_production_line_filter_skips_test_items_only() {
+    fn local_shipped_code_keeps_a_field_after_a_test_only_field_named_union() {
+        // `union` is a contextual keyword: a test-only field of that name is not a block item.
+        let src = "struct S {\n    #[cfg(test)]\n    union: X,\n    shipped_field: u8,\n}\n";
+        let code = shipped_code(src);
+        assert!(code.contains("shipped_field"), "{code}");
+        assert!(!code.contains("union"), "{code}");
+    }
+
+    #[test]
+    fn local_shipped_code_drops_test_items_only() {
         let src = "fn a() {}\n#[cfg(test)]\nfn t() {\n    x();\n}\nfn b() {}\n#[cfg(test)]\nmod tests;\nfn c() {}\n";
-        let lines: Vec<String> = production_lines(src).into_iter().map(|(_, l)| l).collect();
+        let code = shipped_code(src);
+        assert_eq!(
+            code.lines().count(),
+            src.lines().count(),
+            "lines kept in place"
+        );
+        let lines: Vec<&str> = code
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
         assert_eq!(lines, ["fn a() {}", "fn b() {}", "fn c() {}"]);
+        // A test-only struct field, initialiser or last parameter takes nothing after it, and
+        // a brace in a literal or comment counts for nothing.
+        let src = "struct S {\n    #[cfg(test)]\n    x: u8,\n    y: u8,\n}\nfn f(a: u8, #[cfg(test)] h: H) {\n    let s = \"}\"; // }\n    g(a);\n}\n";
+        let code = shipped_code(src);
+        assert!(code.contains("y: u8,") && code.contains("g(a);"), "{code}");
+        assert!(!code.contains("x: u8") && !code.contains("h: H"), "{code}");
+        // Without blanking first, the item is found the same way and literals stay.
+        let raw = without_test_items(src);
+        assert!(
+            raw.contains("let s = \"}\"; // }") && !raw.contains("h: H"),
+            "{raw}"
+        );
     }
 }

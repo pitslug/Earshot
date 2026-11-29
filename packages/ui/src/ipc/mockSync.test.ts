@@ -73,6 +73,28 @@ describe("the Sync mock", () => {
     expect(joined).toMatchObject({ set_up: true, on: true, address: "https://sync.example.com" });
   });
 
+  it("refuses a join on a computer that is set up with the table's already_set_up (T10.8l)", async () => {
+    expect(table.already_set_up).toBe(
+      "This computer is already set up for sync. Remove it from sync first, then join again.",
+    );
+    const set = await refusal(createSyncMock({ setUp: true }).joinSync("https://sync.example.com", MOCK_SYNC_CODE));
+    expect(set?.error).toMatchObject({ kind: "already_set_up", message: table.already_set_up, retryable: false });
+    const meanwhile = createSyncMock({ setUpMeanwhile: true });
+    expect((await meanwhile.syncView()).set_up).toBe(false);
+    const late = await refusal(meanwhile.joinSync("https://sync.example.com", MOCK_SYNC_CODE));
+    expect(late?.error).toMatchObject({ kind: "already_set_up", message: table.already_set_up });
+    expect((await meanwhile.syncView()).set_up).toBe(true);
+    // A set up is refused the same way, after its own field checks.
+    const setUp = createSyncMock({ setUp: true });
+    const again = await refusal(setUp.setUpSync("https://sync.example.com", MOCK_SYNC_SECRET));
+    expect(again?.error).toMatchObject({ kind: "already_set_up", message: table.already_set_up });
+    // The phone keeps its own words.
+    const phone = await refusal(
+      createSyncMock({ setUp: true, phone: true }).joinSync("https://sync.example.com", MOCK_SYNC_CODE),
+    );
+    expect(phone?.error).toMatchObject({ kind: "already_paired", message: table.phone.already_paired });
+  });
+
   it("refuses every command with its command copy", async () => {
     const commands: SyncCommandName[] = [
       "syncDevices",

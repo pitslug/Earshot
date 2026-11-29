@@ -2612,20 +2612,46 @@ mod tests {
         );
     }
 
+    /// The names of the `const ..._SQL` items in `code`.
+    fn sql_constants(code: &str) -> Vec<&str> {
+        code.lines()
+            .filter_map(|line| {
+                let rest = line.trim_start().strip_prefix("const ")?;
+                let (name, _) = rest.split_once(':')?;
+                name.ends_with("_SQL").then_some(name)
+            })
+            .collect()
+    }
+
+    /// What the scan of `guarded.rs` reads: its text with every `#[cfg(test)]` item blanked,
+    /// everything else as it was (T10.8k).
+    fn shipped(source: &str) -> String {
+        crate::source_scan::without_test_items(source)
+    }
+
     #[test]
     fn guarded_every_sql_constant_has_one_owner() {
-        let src = include_str!("guarded.rs");
-        for line in src.lines() {
-            let line = line.trim_start();
-            if let Some(rest) = line.strip_prefix("const ")
-                && let Some((name, _)) = rest.split_once(':')
-                && name.ends_with("_SQL")
-            {
-                assert!(
-                    super::SQL_OWNERS.iter().any(|(c, _)| *c == name),
-                    "{name} has no owner"
-                );
-            }
+        let code = shipped(include_str!("guarded.rs"));
+        let names = sql_constants(&code);
+        assert!(!names.is_empty(), "the scan reads the constants");
+        for name in names {
+            assert!(
+                super::SQL_OWNERS.iter().any(|(c, _)| *c == name),
+                "{name} has no owner"
+            );
+        }
+    }
+
+    /// The scan, through its own matcher on what it reads, sees a constant placed after each
+    /// kind of test-only item, once (T10.8k).
+    #[test]
+    fn guarded_sql_constant_scan_finds_shipped_code_after_test_items() {
+        for planted in crate::source_scan::after_test_items("const PLANTED_SQL: &str = \"\";") {
+            assert_eq!(
+                sql_constants(&shipped(&planted)),
+                ["PLANTED_SQL"],
+                "{planted}"
+            );
         }
     }
 }

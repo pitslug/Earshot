@@ -26,6 +26,7 @@
 
 mod client;
 mod engine;
+pub mod host;
 mod presence;
 mod removal;
 pub mod repair;
@@ -56,9 +57,10 @@ pub use engine::{
 pub fn push_guard() -> earshot_store::PushGuard {
     earshot_store::PushGuard::new(engine::sealable)
 }
+pub use host::{Join, SyncHost};
 pub use presence::{
-    Beats, KIND_APP, KIND_SERVER, MAX_DEVICE_NAME, ModelPlace, ONLINE_WITHIN_S, PRESENCE_EVERY,
-    Presence, clean_name, computer_name, online,
+    Beats, KIND_APP, KIND_SERVER, MAX_DEVICE_NAME, ModelPlace, ONLINE_WITHIN_S, PHONE_NAME,
+    PRESENCE_EVERY, Presence, clean_name, computer_name, online, own_name,
 };
 pub use removal::{REMOVAL_REPAIR_KEY, REMOVAL_REPAIR_VERSION, RemovalRepaired, removal_repair};
 pub use repair::{
@@ -602,6 +604,15 @@ pub(crate) struct Cursor {
     /// relay's history had changed, oldest first, at most [`MAX_VAULT_RESETS`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) resets: Vec<u64>,
+    /// How many times the pull has been sent back to the start (T10.8s), bumped only by
+    /// [`Cursor::rewind`]. [`advance_cursor`] compares it with the count the page was pulled
+    /// under, so a rewind made while a page from 0 is on the way wins even though `pull_seq`
+    /// reads 0 before and after it. Left out of the record while 0, so a record without it is
+    /// what earlier builds wrote; an earlier build ignores it and drops it when it writes the
+    /// record back, which only costs this build the count across a restart (a page on the way
+    /// never outlives its process).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) rewinds: u64,
 }
 
 impl Cursor {
@@ -610,6 +621,34 @@ impl Cursor {
     /// the relay once named).
     pub(crate) fn seen(&self) -> u64 {
         self.seen_seq.max(self.pull_seq)
+    }
+
+    /// The one rule for sending the pull back to the start (T10.8s): `pull_seq` to 0 and
+    /// [`Self::rewinds`] bumped, so a page already on the way cannot move the cursor past rows
+    /// the rewind asked for. Every writer that puts the cursor back goes through it: a switch
+    /// turned on ([`restart_pull_tx`]), a Repair's start and mark, a vault reset
+    /// ([`judge_vault`]), setting up or joining and removing this device
+    /// ([`Self::for_new_vault`]).
+    pub(crate) fn rewind(&mut self) {
+        self.pull_seq = 0;
+        self.rewinds = self.rewinds.wrapping_add(1);
+    }
+
+    /// Whether `other` is the same point of the same pull: the same `pull_seq` after the same
+    /// number of rewinds (T10.8s). [`advance_cursor`] and [`cursor_unchanged`] compare with it.
+    pub(crate) fn same_pull(&self, other: &Self) -> bool {
+        self.pull_seq == other.pull_seq && self.rewinds == other.rewinds
+    }
+
+    /// The record for a vault this device has just set up, joined or left: nothing known of
+    /// any vault, the pull at the start, rewound from this record (so the count goes on).
+    pub(crate) fn for_new_vault(&self) -> Self {
+        let mut next = Self {
+            rewinds: self.rewinds,
+            ..Self::default()
+        };
+        next.rewind();
+        next
     }
 }
 
@@ -623,6 +662,7 @@ pub const MAX_VAULT_RESETS: usize = 3;
 /// The window [`MAX_VAULT_RESETS`] is counted in: 24 hours by this device's clock, a judgement.
 pub const VAULT_RESET_WINDOW_MS: u64 = 24 * 60 * 60 * 1000;
 
+#[cfg(test)]
 fn encode_cursor(pull_seq: u64) -> Vec<u8> {
     encode_cursor_record(&Cursor {
         pull_seq,
@@ -635,14 +675,17 @@ pub(crate) fn encode_cursor_record(cursor: &Cursor) -> Vec<u8> {
 }
 
 fn decode_cursor(bytes: Option<Vec<u8>>) -> Cursor {
-    bytes
-        .and_then(|b| {
-            let (v, payload) = split_version(&b)?;
-            (v == CURSOR_VERSION)
-                .then(|| serde_json::from_slice::<Cursor>(payload).ok())
-                .flatten()
-        })
-        .unwrap_or_default()
+    let read = bytes.and_then(|b| {
+        let (v, payload) = split_version(&b)?;
+        (v == CURSOR_VERSION)
+            .then(|| serde_json::from_slice::<Cursor>(payload).ok())
+            .flatten()
+    });
+    // Spelled out (not `unwrap_or_default`) so the cursor scan sees the default record.
+    let Some(cursor) = read else {
+        return Cursor::default();
+    };
+    cursor
 }
 
 /// The stored cursor record; the default (the start of the vault, no epoch seen) when none is
@@ -665,17 +708,18 @@ pub fn pull_cursor(store: &Store) -> Result<u64, SyncProblem> {
     Ok(cursor_record(store)?.pull_seq)
 }
 
-/// Moves the cursor from `after` to `to` only if it still reads `after` (the caller holds the
-/// store lock across both): a reset made while the page was on the way wins. Returns whether
+/// Moves the cursor from `from` (the record the page was pulled under) to `to` only if it
+/// still reads `from`'s `pull_seq` and [`Cursor::rewinds`] (one transaction): a rewind made
+/// while the page was on the way wins, a rewind from 0 to 0 included (T10.8s). Returns whether
 /// it moved. What the record holds beside the cursor is kept.
 pub(crate) fn advance_cursor(
     w: &mut crate::services::ServicesWrite<'_>,
-    after: u64,
+    from: &Cursor,
     to: u64,
 ) -> Result<bool, SyncProblem> {
     w.transaction(|g, _| -> Result<bool, SyncProblem> {
         let mut cursor = cursor_of(&|k| g.local_value(k))?;
-        if cursor.pull_seq != after {
+        if !cursor.same_pull(from) {
             return Ok(false);
         }
         cursor.pull_seq = to;
@@ -689,12 +733,19 @@ pub(crate) fn advance_cursor(
     })
 }
 
+/// Whether the stored cursor is still `from`'s point of the pull ([`Cursor::same_pull`]): a page
+/// that moves nothing (empty, or nothing past `from`) ends the pull only then, so a rewind made
+/// while it was on the way is never reported as a complete pull (T10.8s).
+pub(crate) fn cursor_unchanged(store: LocalRead<'_>, from: &Cursor) -> Result<bool, SyncProblem> {
+    Ok(cursor_of(store)?.same_pull(from))
+}
+
 /// Inside `tx`: the pull starts over (a switch was turned on), keeping what the record holds of
 /// the vault's history. The epoch is not forgotten, or a relay restored meanwhile would not be
 /// noticed.
 pub(crate) fn restart_pull_tx(tx: &mut earshot_store::StoreTx<'_>) -> Result<(), SyncProblem> {
     let mut cursor = decode_cursor(tx.local_value(SYNC_CURSOR_KEY)?);
-    cursor.pull_seq = 0;
+    cursor.rewind();
     local::set_tx(
         tx,
         &DeviceRecord::SyncCursor.key(),
@@ -750,15 +801,18 @@ pub(crate) fn judge_vault(stored: &Cursor, seen: VaultSeen<'_>, now_ms: u64) -> 
             return VaultVerdict::TooOften;
         }
         resets.push(now_ms);
-        return VaultVerdict::Reset(Cursor {
-            pull_seq: 0,
+        let mut next = Cursor {
+            pull_seq: stored.pull_seq,
             seen_seq: seen.now.unwrap_or(0),
             epoch: seen
                 .epoch
                 .map(|e| earshot_sync::wire::B64(e.to_vec()))
                 .or_else(|| stored.epoch.clone()),
             resets,
-        });
+            rewinds: stored.rewinds,
+        };
+        next.rewind();
+        return VaultVerdict::Reset(next);
     }
     let mut next = stored.clone();
     if next.epoch.is_none()

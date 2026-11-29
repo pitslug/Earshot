@@ -5,8 +5,15 @@
 import table from "../../../../fixtures/ui/damaged_copy_cases.json";
 import type { DamageCountsView, KindsOff } from "./bindings";
 
-/** The whole copy table. */
+/** The whole copy table (the desktop's words). */
 export const DAMAGED_COPY = table;
+
+/** One app's copy: the table's strings, the phone's words over the desktop's where it has them. */
+export type DamagedCopy = Omit<typeof table, "phone">;
+
+/** The phone's copy (T10.8e2b): the table with its `phone` part over the keys that name this
+ * computer, its other computers or the Sync page. */
+export const PHONE_DAMAGED_COPY: DamagedCopy = { ...table, ...table.phone };
 
 /** The IPC error kind of an action refused because of a damaged row. */
 export const DAMAGED_KIND = "damaged";
@@ -42,10 +49,10 @@ export function moreInAnyKind(now: DamageCountsView, before: DamageCountsView): 
 }
 
 /** The switched-off kinds' sentences for what is damaged in `counts`, in Details' order. */
-export function kindOffLines(counts: DamageCountsView, off: KindsOff): string[] {
+export function kindOffLines(counts: DamageCountsView, off: KindsOff, copy: DamagedCopy = table): string[] {
   const lines: string[] = [];
-  if (off.voice && counts.voice > 0) lines.push(table.kind_off_voice);
-  if (off.words && counts.words > 0) lines.push(table.kind_off_words);
+  if (off.voice && counts.voice > 0) lines.push(copy.kind_off_voice);
+  if (off.words && counts.words > 0) lines.push(copy.kind_off_words);
   return lines;
 }
 
@@ -57,8 +64,8 @@ export function leftOutsideSwitchedOff(counts: DamageCountsView, off: KindsOff):
 }
 
 /** What Details says while Repair reads: with the percentage once known. */
-export function readingText(percent: number | null): string {
+export function readingText(percent: number | null, copy: DamagedCopy = table): string {
   return percent === null
-    ? table.repair_reading_start
-    : table.repair_reading.replace("{percent}", () => String(percent));
+    ? copy.repair_reading_start
+    : copy.repair_reading.replace("{percent}", () => String(percent));
 }

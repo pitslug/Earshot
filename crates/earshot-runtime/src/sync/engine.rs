@@ -22,8 +22,8 @@ use earshot_sync::{
 
 use super::client::Relay;
 use super::{
-    SyncProblem, SyncVault, VaultSeen, advance_cursor, check_address, cursor_of, observe_vault,
-    set_sync_status_in, sync_settings, sync_settings_of, sync_status_of,
+    SyncProblem, SyncVault, VaultSeen, advance_cursor, check_address, cursor_of, cursor_unchanged,
+    observe_vault, set_sync_status_in, sync_settings, sync_settings_of, sync_status_of,
 };
 use crate::services::Services;
 
@@ -422,6 +422,9 @@ pub struct SyncClient {
     /// Test only: called inside a tick after its pages, just before C1 decides on its extra push.
     #[cfg(test)]
     before_extra_push: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Test only: called after each pull page has come back and before it is applied.
+    #[cfg(test)]
+    after_pull: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 /// How often a tick waiting for another tick on its store looks again (and whether it was
@@ -672,6 +675,8 @@ impl SyncClient {
             in_tick: None,
             #[cfg(test)]
             before_extra_push: None,
+            #[cfg(test)]
+            after_pull: None,
         })
     }
 
@@ -687,6 +692,14 @@ impl SyncClient {
     #[cfg(test)]
     pub(crate) fn with_before_extra_push(mut self, hook: Arc<dyn Fn() + Send + Sync>) -> Self {
         self.before_extra_push = Some(hook);
+        self
+    }
+
+    /// Test only: `hook` runs after each pull page has come back, before it is applied and the
+    /// cursor moves (to change a switch or the cursor while the page is on the way).
+    #[cfg(test)]
+    pub(crate) fn with_after_pull(mut self, hook: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.after_pull = Some(hook);
         self
     }
 
@@ -803,6 +816,12 @@ impl SyncClient {
     pub fn with_presence(mut self, listener: PresenceListener) -> Self {
         self.presence = Some(listener);
         self
+    }
+
+    /// Whether a presence listener was given ([`Self::with_presence`]; tests).
+    #[cfg(test)]
+    pub(crate) fn hears_presence(&self) -> bool {
+        self.presence.is_some()
     }
 
     /// Tells the listener ([`Self::with_presence`]) what `peers` said, this device left out;
@@ -1533,6 +1552,10 @@ impl SyncClient {
                 epoch,
                 max_seq,
             } = self.relay.pull(token, after, self.pull_limit, &cursor)?;
+            #[cfg(test)]
+            if let Some(hook) = &self.after_pull {
+                hook();
+            }
             if vault_format > ENVELOPE_FORMAT {
                 return Err(SyncProblem::UpdateNeeded);
             }
@@ -1565,13 +1588,20 @@ impl SyncClient {
                 }
             }
             *parents += self.apply(&page, kinds, report)?;
-            if let Some(last) = last
-                && last > after
-                && !self
+            // The cursor moves, or a page that moves nothing finds it still where the page was
+            // pulled from; otherwise it was rewound meanwhile (a switch turned on, a Repair):
+            // read from there next tick, and the pull is not complete (T10.8s).
+            let current = match last {
+                Some(last) if last > after => self
                     .services
-                    .guarded_write(|w| advance_cursor(w, after, last))?
-            {
-                // The cursor was reset meanwhile (a switch turned on): read from there next tick.
+                    .guarded_write(|w| advance_cursor(w, &cursor, last))?,
+                _ => {
+                    let r = self.services.guarded_read();
+                    let g = r.read();
+                    cursor_unchanged(&|k| g.local_value(k), &cursor)?
+                }
+            };
+            if !current {
                 return Ok(());
             }
             if !more {

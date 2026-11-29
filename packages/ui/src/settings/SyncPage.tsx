@@ -291,8 +291,11 @@ export function SetUpFirstForm({ state, onSubmit }: SetUpFormProps) {
   );
 }
 
+/** What the join form needs of its page's state: the phone's Sync section (T10.8d) gives its own. */
+export type JoinState = Pick<SyncPageState, "join" | "setJoin" | "joinWithCode" | "busy">;
+
 /** "Join with a pairing code": the server's address and a code shown on another computer. */
-export function JoinWithCodeForm({ state, onSubmit }: SetUpFormProps) {
+export function JoinWithCodeForm({ state, onSubmit }: { state: JoinState; onSubmit?: () => void }) {
   return (
     <JoinForm
       title="Join with a pairing code"

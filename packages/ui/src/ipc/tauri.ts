@@ -70,6 +70,25 @@ export function createAndroidIpc(): PhoneAppIpc {
     },
     notThisPerson: async (meeting, speaker) => unwrap(await commands.notThisPerson(meeting, speaker)),
     speakerSample: async (meeting, speaker) => unwrap(await commands.speakerSample(meeting, speaker)),
+    // Pairing and the Sync section (T10.8d).
+    syncView: async () => unwrap(await commands.syncView()),
+    syncDevices: async () => unwrap(await commands.syncDevices()),
+    joinSync: async (address, code) => unwrap(await commands.joinSync(address, code)),
+    setSyncVoiceprints: async (on) => unwrap(await commands.setSyncVoiceprints(on)),
+    setSyncDictionary: async (on) => unwrap(await commands.setSyncDictionary(on)),
+    removeSyncDevice: async () => unwrap(await commands.removeSyncDevice()),
+    // What a sync tick brought, by id (T10.8e).
+    onSyncEvent: (handler) => events.syncEvent.listen((event) => handler(event.payload)),
+    // Damaged items (T10.8e2b): the desktop's commands and event.
+    onDamageEvent: (handler) => events.damageEvent.listen((event) => handler(event.payload)),
+    damagedItems: async () => unwrap(await commands.damagedItems()),
+    repairFromSync: async () => {
+      unwrap(await commands.repairFromSync());
+    },
+    damageBanner: async () => unwrap(await commands.damageBanner()),
+    dismissDamageBanner: async () => {
+      unwrap(await commands.dismissDamageBanner());
+    },
   }, {
     // The Obsidian vault folder (T10.5bc).
     phoneVault: () => phoneCommand("phone_vault"),

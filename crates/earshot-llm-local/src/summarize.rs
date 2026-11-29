@@ -2430,7 +2430,9 @@ mod tests {
 
     /// T12.25 part 2: the merge by selection is evaluation only. No shipped crate names it;
     /// in this crate only the summarizer and the grammar do (definitions and tests), and the
-    /// production summary paths never call it. The `sum_eval` example may.
+    /// production summary paths never call it. The `sum_eval` example may. The other crates'
+    /// files are read whole (T10.8k): an absence, so test code in them can only make it
+    /// stricter, never satisfy it.
     #[test]
     fn summarize_merge_by_selection_is_used_by_no_shipped_code() {
         fn scan(dir: &std::path::Path, names: &[&str], found: &mut Vec<String>) {
@@ -2484,20 +2486,58 @@ mod tests {
                 .all(|f| f.contains("summarize.rs") || f.contains("grammar.rs")),
             "{here:?}"
         );
-        let src = std::fs::read_to_string(own.join("summarize.rs")).unwrap();
-        for f in [
+        let code = shipped(&std::fs::read_to_string(own.join("summarize.rs")).unwrap());
+        let paths = [
             "fn run(",
             "fn map_reduce(",
             "fn map_parts(",
             "fn reduce_levels(",
             "fn two_call(",
             "fn step(",
-        ] {
-            let body = &src[src.find(f).unwrap()..];
-            let body = &body[..body.find("\n}\n").unwrap()];
-            for n in names {
-                assert!(!body.contains(n), "{f} names {n}");
+        ];
+        for f in paths {
+            assert!(code.contains(f), "no shipped {f}");
+        }
+        let named = bodies_naming(&code, &paths, &names);
+        assert!(named.is_empty(), "{named:?}");
+    }
+
+    /// What the step-name scan reads: the text with every `#[cfg(test)]` item blanked,
+    /// everything else as it was (T10.8k).
+    fn shipped(source: &str) -> String {
+        crate::source_scan::without_test_items(source)
+    }
+
+    /// `"<fn> names <name>"` for each body in `code` of every function starting with one of
+    /// `fns` (each occurrence, to its closing `}` at column 0) that holds one of `names`.
+    fn bodies_naming(code: &str, fns: &[&str], names: &[&str]) -> Vec<String> {
+        let mut found = Vec::new();
+        for f in fns {
+            for (at, _) in code.match_indices(f) {
+                let body = &code[at..];
+                let body = &body[..body.find("\n}\n").unwrap_or(body.len())];
+                for n in names {
+                    if body.contains(n) {
+                        found.push(format!("{f} names {n}"));
+                    }
+                }
             }
+        }
+        found
+    }
+
+    /// The step-name scan, through its own matcher on what it reads, sees a name placed in a
+    /// shipped function after each kind of test-only item, once (T10.8k).
+    #[test]
+    fn summarize_step_name_scan_finds_shipped_code_after_test_items() {
+        let names = [concat!("selection_", "grammar")];
+        let line = concat!("let g = selection_", "grammar(x);");
+        for planted in crate::source_scan::after_test_items(line) {
+            assert_eq!(
+                bodies_naming(&shipped(&planted), &["fn t(", "fn shipped("], &names).len(),
+                1,
+                "{planted}"
+            );
         }
     }
 }

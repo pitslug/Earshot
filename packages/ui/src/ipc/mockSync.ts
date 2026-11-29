@@ -55,6 +55,10 @@ export const SYNC_COMMAND_PROBLEMS: Record<SyncProblemWord, string> = table.comm
 /** What the app says when the setup secret is left empty. */
 export const SECRET_MISSING = table.secret_missing;
 
+/** What the app says to a join on a computer that is set up (T10.8l,
+ * `sync_settings::ALREADY_SET_UP_COPY`). */
+export const ALREADY_SET_UP = table.already_set_up;
+
 /** What the app says when the last sync left `count` queued items unsent because they cannot be
  * sealed (too large, or holding an audio file's signature; T14.43, `sync_settings::refused_note`):
  * null for none. */
@@ -62,6 +66,13 @@ export function refusedNote(count: number): string | null {
   if (count <= 0) return null;
   if (count === 1) return table.refused_note.one;
   return table.refused_note.many.replace("{count}", () => String(count));
+}
+
+/** `refusedNote` in the phone's words (`table.phone.refused_note`). */
+export function phoneRefusedNote(count: number): string | null {
+  if (count <= 0) return null;
+  if (count === 1) return table.phone.refused_note.one;
+  return table.phone.refused_note.many.replace("{count}", () => String(count));
 }
 
 /** What the app says about an address over `MAX_ADDRESS_CHARS` (Rust's copy, not in the table). */
@@ -130,6 +141,13 @@ export interface SyncMockData {
   error?: string;
   /** Called with the name of every command. */
   onCall?: (name: string) => void;
+  /** The phone's Sync section (T10.8d): its words (the table's `phone` entries), a join that does
+   * not start sync, and a join on a paired phone refused. */
+  phone?: boolean;
+  /** This computer was set up after the page read it (another window, the first-run wizard):
+   * views read as not set up until a join or set up is asked, which is refused as set up, and
+   * every read after shows it set up (T10.8l). */
+  setUpMeanwhile?: boolean;
 }
 
 const DEFAULT_DEVICES: SyncDeviceView[] = [
@@ -183,8 +201,15 @@ const DEFAULT_DEVICES: SyncDeviceView[] = [
   },
 ];
 
-function commandFailure(word: SyncProblemWord): never {
-  throw new IpcFailure({ kind: "sync", message: SYNC_COMMAND_PROBLEMS[word], retryable: false });
+/** The phone's words for a refused command, where they differ (the table's `phone`). */
+const PHONE_COMMAND_PROBLEMS: Record<SyncProblemWord, string> = { ...SYNC_COMMAND_PROBLEMS, ...table.phone.command_problems };
+
+/** The phone's words for the status line, where they differ. */
+const PHONE_PROBLEMS: Record<SyncProblemWord, string> = { ...SYNC_PROBLEMS, ...table.phone.problems };
+
+function commandFailure(word: SyncProblemWord, phone = false): never {
+  const message = (phone ? PHONE_COMMAND_PROBLEMS : SYNC_COMMAND_PROBLEMS)[word];
+  throw new IpcFailure({ kind: "sync", message, retryable: false });
 }
 
 function invalid(message: string): never {
@@ -229,7 +254,9 @@ export function canonicalCode(input: string): string | null {
 
 /** The Sync page of the mock `Ipc`. */
 export function createSyncMock(data: SyncMockData = {}): SyncCommands {
-  let setUp = data.setUp ?? false;
+  let setUp = data.setUp ?? data.setUpMeanwhile ?? false;
+  // Views read as not set up until a join or set up finds out (`setUpMeanwhile`).
+  let stale = data.setUpMeanwhile === true;
   let on = data.on ?? setUp;
   let running = data.running ?? (setUp && on);
   let voiceprints = data.voiceprints ?? false;
@@ -278,7 +305,7 @@ export function createSyncMock(data: SyncMockData = {}): SyncCommands {
     data.onCall?.(name);
     if (data.error !== undefined) throw new IpcFailure({ kind: "sync", message: data.error, retryable: false });
     const word = data.refuse?.[name];
-    if (word !== undefined) commandFailure(word);
+    if (word !== undefined) commandFailure(word, data.phone);
   };
   const view = (): SyncView => ({
     set_up: setUp,
@@ -289,23 +316,28 @@ export function createSyncMock(data: SyncMockData = {}): SyncCommands {
     address,
     address_problem: null,
     last_success_unix_ms: lastSuccess,
-    problem: problem === null ? null : SYNC_PROBLEMS[problem],
+    problem: problem === null ? null : (data.phone ? PHONE_PROBLEMS : SYNC_PROBLEMS)[problem],
     stopped,
     unreadable,
     waiting,
-    refused_note: refusedNote(data.refused ?? 0),
+    refused_note: data.phone ? phoneRefusedNote(data.refused ?? 0) : refusedNote(data.refused ?? 0),
     held,
     offers_summaries: offersSummaries,
     device_name: deviceName,
   });
   const storedAddress = (input: string) => {
     const checked = checkSyncAddress(input);
-    if ("refused" in checked) invalid(checked.refused);
+    if ("refused" in checked) {
+      const httpRule = checked.refused === table.address_cases.find((c) => c.input === "http://sync.example.com")?.copy;
+      invalid(data.phone && httpRule ? table.phone.address_not_https : checked.refused);
+    }
     return checked.address;
   };
   const begin = (at: string) => {
     setUp = true;
     on = true;
+    // Set up or joined, sync runs (on the phone the join answers once its lifecycle has started it,
+    // T10.8e).
     running = true;
     address = at;
     problem = null;
@@ -316,6 +348,7 @@ export function createSyncMock(data: SyncMockData = {}): SyncCommands {
   return {
     syncView: async () => {
       call("syncView");
+      if (stale) return { ...view(), set_up: false, on: false, running: false, address: null };
       return view();
     },
     syncDevices: async () => {
@@ -326,6 +359,8 @@ export function createSyncMock(data: SyncMockData = {}): SyncCommands {
       call("setUpSync");
       const at = storedAddress(input);
       if (secret.trim() === "") invalid(SECRET_MISSING);
+      stale = false;
+      if (setUp) throw new IpcFailure({ kind: "already_set_up", message: ALREADY_SET_UP, retryable: false });
       if (secret !== MOCK_SYNC_SECRET) commandFailure("bad_secret");
       begin(at);
       devices = devices.filter((d) => d.this_device);
@@ -338,9 +373,16 @@ export function createSyncMock(data: SyncMockData = {}): SyncCommands {
     joinSync: async (input, code) => {
       call("joinSync");
       const at = storedAddress(input);
+      stale = false;
+      if (setUp) {
+        if (data.phone) {
+          throw new IpcFailure({ kind: "already_paired", message: table.phone.already_paired, retryable: false });
+        }
+        throw new IpcFailure({ kind: "already_set_up", message: ALREADY_SET_UP, retryable: false });
+      }
       const given = canonicalCode(code);
-      if (given === null) commandFailure("bad_code");
-      if (given !== canonicalCode(MOCK_SYNC_CODE)) commandFailure("no_slot");
+      if (given === null) commandFailure("bad_code", data.phone);
+      if (given !== canonicalCode(MOCK_SYNC_CODE)) commandFailure("no_slot", data.phone);
       begin(at);
       return view();
     },

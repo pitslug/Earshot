@@ -66,40 +66,12 @@ fn assert_holds_no_secret(json: &str, secrets: &[&str]) {
     }
 }
 
+/// The page's own refusal of an empty setup secret is the table's `secret_missing` (the problem
+/// and command copy is pinned in earshot-views since T10.8b,
+/// `sync_copy_matches_the_shared_table_for_every_problem`).
 #[test]
-fn sync_copy_matches_the_shared_table_for_every_problem() {
+fn sync_an_empty_setup_secret_is_refused_with_the_tables_copy() {
     let table = table();
-    let problems = table["problems"].as_object().unwrap();
-    assert_eq!(problems.len(), SyncProblem::ALL.len());
-    for p in SyncProblem::ALL {
-        assert_eq!(problems[p.word()].as_str(), Some(problem_copy(p)), "{p:?}");
-        assert!(!problem_copy(p).contains("  "), "{p:?}");
-    }
-    // A button press that failed has its own copy: nothing retries it.
-    let commands = table["command_problems"].as_object().unwrap();
-    assert_eq!(commands.len(), SyncProblem::ALL.len());
-    for p in SyncProblem::ALL {
-        assert_eq!(commands[p.word()].as_str(), Some(command_copy(p)), "{p:?}");
-        assert!(
-            !command_copy(p).contains("will try again"),
-            "a refused command must not promise a retry: {p:?}"
-        );
-    }
-    let stops: Vec<&str> = table["stops"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| v.as_str().unwrap())
-        .collect();
-    let expected: Vec<&str> = SyncProblem::ALL
-        .into_iter()
-        .filter(|p| p.stops())
-        .map(SyncProblem::word)
-        .collect();
-    assert_eq!(
-        stops, expected,
-        "the table's stopping words are the runtime's"
-    );
     let empty = set_up(
         &computer("sync-copy").svc,
         &computer("sync-copy-2").host,
@@ -111,37 +83,6 @@ fn sync_copy_matches_the_shared_table_for_every_problem() {
         Some(empty.message.as_str()),
         table["secret_missing"].as_str()
     );
-}
-
-/// T14.43: the note for rows the last sync could not seal is the table's, with the count, and
-/// the page's view carries it only when there are some.
-#[test]
-fn sync_refused_note_is_the_tables_copy_with_the_count() {
-    let table = table();
-    let note = &table["refused_note"];
-    assert_eq!(refused_note(0), None);
-    assert_eq!(refused_note(1).as_deref(), note["one"].as_str());
-    let many = note["many"].as_str().unwrap();
-    assert!(many.starts_with("{count} items "), "{many}");
-    assert_eq!(refused_note(2), Some(many.replace("{count}", "2")));
-    assert_eq!(refused_note(1_204), Some(many.replace("{count}", "1204")));
-    for text in [refused_note(1).unwrap(), refused_note(7).unwrap()] {
-        assert!(!text.contains('{') && !text.contains("  "), "{text}");
-    }
-
-    let c = computer("sync-refused-view");
-    let overview = |refused: u64| {
-        let mut o = earshot_runtime::sync::sync_overview(&c.svc, &*c.vault).unwrap();
-        o.status.refused = refused;
-        o
-    };
-    assert_eq!(view_of(overview(0), false).refused_note, None);
-    assert_eq!(
-        view_of(overview(3), false).refused_note,
-        Some(many.replace("{count}", "3"))
-    );
-    let json = serde_json::to_string(&view_of(overview(1), false)).unwrap();
-    assert!(json.contains("\"refused_note\":\"1 item "), "{json}");
 }
 
 #[test]
@@ -263,30 +204,171 @@ fn sync_set_up_join_and_remove_through_the_page_carry_no_secret() {
     assert!(!b.vault.has().unwrap());
 }
 
+/// T10.8l: the page's join goes through the checked join. A computer that is set up is refused
+/// with the table's `already_set_up` before anything is sent (the code it was given still works
+/// on another computer), keeps its own vault and starts no thread; a computer that is not set
+/// up joins and starts syncing.
 #[test]
-fn sync_remove_other_copy_matches_the_shared_table() {
+fn sync_a_join_on_a_computer_that_is_set_up_is_refused_and_sends_nothing() {
     let table = table();
-    let copy = table["remove_other"].as_object().unwrap();
-    assert_eq!(copy.len(), 5, "every key is read here: {copy:?}");
-    assert_eq!(copy["not_another"].as_str(), Some(NOT_ANOTHER_DEVICE));
-    for key in ["button", "title"] {
-        assert!(copy[key].as_str().unwrap().contains("{device}"), "{key}");
+    assert_eq!(Some(ALREADY_SET_UP_COPY), table["already_set_up"].as_str());
+    let env = relay();
+    let a = computer("sync-rejoin-a");
+    let b = computer("sync-rejoin-b");
+    let c = computer("sync-rejoin-c");
+    let url = env.relay.url();
+    set_up(&a.svc, &a.host, &url, SECRET).unwrap();
+    let joined = join(
+        &b.svc,
+        &b.host,
+        &url,
+        &offer_code(&a.svc, &a.host).unwrap().code,
+    )
+    .unwrap();
+    assert!(joined.set_up && joined.running, "{joined:?}");
+    // With its thread stopped, so a thread the refusal started would show.
+    b.host.stop_thread_and_wait();
+    assert!(!b.host.running());
+    let token = b.vault.load().unwrap().unwrap().token.as_str().to_owned();
+
+    let fresh = offer_code(&a.svc, &a.host).unwrap().code;
+    let again = join(&b.svc, &b.host, &url, &fresh).unwrap_err();
+    assert_eq!(
+        (again.kind.as_str(), again.message.as_str()),
+        (ALREADY_SET_UP_KIND, ALREADY_SET_UP_COPY)
+    );
+    assert!(!b.host.running(), "a refused join starts no thread");
+    assert_eq!(
+        b.vault.load().unwrap().unwrap().token.as_str(),
+        token,
+        "the vault is the one it joined with"
+    );
+    let json = serde_json::to_string(&again).unwrap();
+    assert_holds_no_secret(&json, &[&fresh, &url, &token]);
+
+    // Nothing was sent: the relay still holds the code for another computer.
+    let other = join(&c.svc, &c.host, &url, &fresh).unwrap();
+    assert!(other.set_up && other.running, "{other:?}");
+    assert_eq!(devices(&a.svc, &a.host).unwrap().len(), 3);
+
+    // What the copy says to do works: remove it from sync, then join again with a new code.
+    let gone = remove(&b.svc, &b.host).unwrap();
+    assert!(!gone.set_up, "{gone:?}");
+    let back = join(
+        &b.svc,
+        &b.host,
+        &url,
+        &offer_code(&a.svc, &a.host).unwrap().code,
+    )
+    .unwrap();
+    assert!(back.set_up && back.running, "{back:?}");
+    assert!(b.host.running());
+    assert_eq!(devices(&a.svc, &a.host).unwrap().len(), 3);
+    a.host.stop_thread_and_wait();
+    b.host.stop_thread_and_wait();
+    c.host.stop_thread_and_wait();
+}
+
+/// T10.8l review: a set up on a computer that is set up is refused with the same copy before
+/// anything is sent, keeps its vault and starts no thread; the vault it has still works.
+#[test]
+fn sync_a_set_up_on_a_computer_that_is_set_up_is_refused_and_sends_nothing() {
+    let env = relay();
+    let a = computer("sync-reset-a");
+    let url = env.relay.url();
+    set_up(&a.svc, &a.host, &url, SECRET).unwrap();
+    a.host.stop_thread_and_wait();
+    let before = a.vault.load().unwrap().unwrap();
+    let token = before.token.as_str().to_owned();
+    let key = before.key.as_bytes().to_vec();
+
+    let again = set_up(&a.svc, &a.host, &url, SECRET).unwrap_err();
+    assert_eq!(
+        (again.kind.as_str(), again.message.as_str()),
+        (ALREADY_SET_UP_KIND, ALREADY_SET_UP_COPY)
+    );
+    assert!(!a.host.running(), "a refused set up starts no thread");
+    let after = a.vault.load().unwrap().unwrap();
+    assert_eq!(after.token.as_str(), token, "the token is the one it had");
+    assert_eq!(
+        after.key.as_bytes().to_vec(),
+        key,
+        "the key is the one it had"
+    );
+    assert_holds_no_secret(&serde_json::to_string(&again).unwrap(), &[SECRET, &token]);
+    // The relay still answers to that token: nothing replaced it.
+    let list = devices(&a.svc, &a.host).unwrap();
+    assert_eq!(list.len(), 1);
+    assert!(list[0].this_device);
+}
+
+/// T10.8l review: a set up racing a join on one computer keeps one vault. The join goes to a
+/// relay another computer set up, the set up to a second relay; whichever runs first wins and
+/// the other is refused as set up. A join that lost sent nothing (its code still works); a set
+/// up that lost left the second relay free for a first device.
+#[test]
+fn sync_a_set_up_racing_a_join_pairs_once() {
+    let joined_relay = relay();
+    let fresh_relay = relay();
+    let a = computer("sync-race-a");
+    let c = Arc::new(computer("sync-race-c"));
+    let join_url = joined_relay.relay.url();
+    let set_up_url = fresh_relay.relay.url();
+    set_up(&a.svc, &a.host, &join_url, SECRET).unwrap();
+    let code = offer_code(&a.svc, &a.host).unwrap().code;
+
+    let start = Arc::new(std::sync::Barrier::new(2));
+    let joining = {
+        let (c, url, code, start) = (
+            Arc::clone(&c),
+            join_url.clone(),
+            code.clone(),
+            Arc::clone(&start),
+        );
+        std::thread::spawn(move || {
+            start.wait();
+            join(&c.svc, &c.host, &url, &code).map(|v| v.set_up)
+        })
+    };
+    let setting_up = {
+        let (c, url, start) = (Arc::clone(&c), set_up_url.clone(), Arc::clone(&start));
+        std::thread::spawn(move || {
+            start.wait();
+            set_up(&c.svc, &c.host, &url, SECRET).map(|v| v.set_up)
+        })
+    };
+    let joined = joining.join().unwrap();
+    let set = setting_up.join().unwrap();
+    let refused = |r: &Result<bool, IpcError>| {
+        r.as_ref()
+            .err()
+            .is_some_and(|e| e.kind == ALREADY_SET_UP_KIND && e.message == ALREADY_SET_UP_COPY)
+    };
+    let shown = view(&c.svc, &c.host).unwrap();
+    if matches!(joined, Ok(true)) {
+        assert!(refused(&set), "{set:?}");
+        assert_eq!(shown.address.as_deref(), Some(join_url.as_str()));
+        assert_eq!(devices(&a.svc, &a.host).unwrap().len(), 2);
+        // The second relay never heard of it: another computer is its first device.
+        let d = computer("sync-race-d");
+        assert!(set_up(&d.svc, &d.host, &set_up_url, SECRET).unwrap().set_up);
+        assert_eq!(devices(&d.svc, &d.host).unwrap().len(), 1);
+        d.host.stop_thread_and_wait();
+    } else {
+        assert!(
+            matches!(set, Ok(true)),
+            "one went through: {joined:?} {set:?}"
+        );
+        assert!(refused(&joined), "{joined:?}");
+        assert_eq!(shown.address.as_deref(), Some(set_up_url.as_str()));
+        assert_eq!(devices(&a.svc, &a.host).unwrap().len(), 1);
+        // The join sent nothing: its code still works for another computer.
+        let d = computer("sync-race-d");
+        assert!(join(&d.svc, &d.host, &join_url, &code).unwrap().set_up);
+        d.host.stop_thread_and_wait();
     }
-    assert_eq!(copy["confirm"].as_str(), Some("Remove"));
-    // The owner's decision (T11.6c): the dialog says plainly that the key is not taken back
-    // and that a lost computer should be wiped too.
-    let explained = copy["explained"].as_str().unwrap();
-    for words in [
-        "does not take back the sync key",
-        "also wipe it",
-        "stay on your other",
-    ] {
-        assert!(explained.contains(words), "{words}");
-    }
-    for v in copy.values() {
-        let s = v.as_str().unwrap();
-        assert!(!s.contains('\u{2014}') && !s.contains("  "), "{s}");
-    }
+    a.host.stop_thread_and_wait();
+    c.host.stop_thread_and_wait();
 }
 
 #[test]
@@ -345,8 +427,8 @@ fn sync_removing_another_computer_from_its_row() {
     let e = remove_other(&b.svc, &b.host, &me).unwrap_err();
     assert_eq!(e.message, command_copy(SyncProblem::UnknownDevice));
     assert!(view(&a.svc, &a.host).unwrap().set_up);
-    a.host.stop_and_wait();
-    b.host.stop_and_wait();
+    a.host.stop_thread_and_wait();
+    b.host.stop_thread_and_wait();
 }
 
 #[test]
@@ -378,8 +460,8 @@ fn sync_removing_another_computer_is_a_success_when_the_list_then_fails() {
     })
     .unwrap_err();
     assert_eq!(e.message, command_copy(SyncProblem::UnknownDevice));
-    a.host.stop_and_wait();
-    b.host.stop_and_wait();
+    a.host.stop_thread_and_wait();
+    b.host.stop_thread_and_wait();
 }
 
 fn a_id(c: &Computer) -> String {
@@ -414,145 +496,6 @@ fn sync_page_refusals_are_fixed_copy_and_store_nothing() {
     let v = view(&a.svc, &a.host).unwrap();
     assert!(!v.set_up && !v.running && v.address.is_none());
     assert!(!a.vault.has().unwrap());
-}
-
-#[test]
-fn sync_host_starts_only_when_on_and_set_up() {
-    let env = relay();
-    let a = computer("sync-host");
-    a.host.start_if_on(&a.svc);
-    assert!(!a.host.running(), "nothing set up: no thread");
-    set_up(&a.svc, &a.host, &env.relay.url(), SECRET).unwrap();
-    assert!(a.host.running());
-    // A fresh host over the same data (the app starting again) starts it from the settings.
-    let again = SyncHost::with_timing(
-        Arc::clone(&a.vault) as Arc<dyn SyncVault>,
-        SyncTiming::default(),
-    );
-    again.start_if_on(&a.svc);
-    assert!(again.running());
-    again.stop_and_wait();
-    assert!(!again.running());
-    // Sync now starts a thread that should run and does not.
-    again.sync_now(&a.svc);
-    assert!(again.running());
-    again.stop_and_wait();
-    earshot_runtime::sync::set_sync_on(&a.svc, false).unwrap();
-    again.start_if_on(&a.svc);
-    assert!(!again.running(), "turned off: no thread at the next start");
-    a.host.stop_and_wait();
-}
-
-/// T14.45 review: a thread that was turned off may still be finishing; it is told it has been
-/// replaced only when a new thread really starts, which then owns what it had left to do.
-#[test]
-fn sync_host_tells_a_turned_off_thread_when_a_new_one_takes_its_place() {
-    let env = relay();
-    let a = computer("sync-host-superseded");
-    set_up(&a.svc, &a.host, &env.relay.url(), SECRET).unwrap();
-    assert!(a.host.retired_for_test().is_empty());
-    // Turned off: the thread is remembered, not yet replaced.
-    set_on(&a.svc, &a.host, false).unwrap();
-    let off = a.host.retired_for_test();
-    assert_eq!(off.len(), 1);
-    assert!(!off[0].is_superseded());
-    // A start that starts nothing (sync is still off) leaves it at its work.
-    a.host.start_if_on(&a.svc);
-    assert!(!a.host.running());
-    assert!(!off[0].is_superseded());
-    assert_eq!(a.host.retired_for_test().len(), 1);
-    // Turned on, but no thread can be started: nothing runs, so nothing has taken its place.
-    // It is still at its work and still remembered (the review's failure path: told too
-    // early, nobody would own what it had left to hand back until the next start).
-    a.host.refuse_start_for_test(true);
-    set_on(&a.svc, &a.host, true).unwrap();
-    assert!(!a.host.running(), "the thread could not be started");
-    assert!(!off[0].is_superseded());
-    assert_eq!(a.host.retired_for_test().len(), 1);
-    // The next start gets its thread: a new thread runs, and the old one has been told.
-    a.host.refuse_start_for_test(false);
-    a.host.start_if_on(&a.svc);
-    assert!(a.host.running());
-    assert!(off[0].is_superseded());
-    assert!(a.host.retired_for_test().is_empty());
-    a.host.stop_and_wait();
-}
-
-/// T14.45 (third review): a start that cannot get a thread leaves the running thread in
-/// place. It is not told it was replaced and not stopped: it goes on syncing, and so goes on
-/// owning the hand-backs of what this computer asked for. The next start that gets a thread
-/// tells it, and only then.
-#[test]
-fn sync_host_keeps_the_running_thread_when_a_new_one_cannot_be_started() {
-    let env = relay();
-    let a = computer("sync-host-kept");
-    set_up(&a.svc, &a.host, &env.relay.url(), SECRET).unwrap();
-    let running = a.host.running_superseder_for_test().expect("a thread runs");
-    let synced = |what: &str| {
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while a.svc.store().outbox_len().unwrap() != 0 {
-            assert!(Instant::now() < deadline, "{what}");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    };
-    synced("the first thread never synced");
-
-    // A restart is asked for and no thread can be had.
-    a.host.refuse_start_for_test(true);
-    for _ in 0..2 {
-        a.host.start_if_on(&a.svc);
-        assert!(a.host.running(), "the thread in place is still there");
-        assert!(!running.is_superseded(), "and was told nothing");
-        assert!(a.host.retired_for_test().is_empty());
-    }
-    // It still does the work: a meeting recorded now is sent by it.
-    titled_meeting(&a.svc, "Recorded while no thread could be started");
-    assert!(a.svc.store().outbox_len().unwrap() > 0);
-    synced("the thread left in place no longer syncs");
-    assert!(!running.is_superseded());
-
-    // The next start gets its thread: the old one is told, and the new one is in place.
-    a.host.refuse_start_for_test(false);
-    a.host.start_if_on(&a.svc);
-    assert!(running.is_superseded());
-    assert!(a.host.running());
-    let next = a
-        .host
-        .running_superseder_for_test()
-        .expect("the new thread");
-    assert!(!next.is_superseded());
-    titled_meeting(&a.svc, "Recorded after the restart");
-    synced("the new thread never synced");
-    a.host.stop_and_wait();
-}
-
-/// T12.93: the one-off copy of legacy ignores runs at start only on a computer with no vault;
-/// with a vault it waits for the sync thread's first completed pull, even with sync off.
-#[test]
-fn sync_host_copies_ignores_at_start_only_without_a_vault() {
-    let env = relay();
-    let lone = computer("sync-ignore-lone");
-    assert!(lone.host.copy_ignores_without_vault(&lone.svc));
-    assert!(earshot_runtime::ignore_copy::copied(&lone.svc.store()).unwrap());
-
-    let a = computer("sync-ignore-vault");
-    set_up(&a.svc, &a.host, &env.relay.url(), SECRET).unwrap();
-    a.host.stop_and_wait();
-    earshot_runtime::sync::set_sync_on(&a.svc, false).unwrap();
-    assert!(
-        !a.host.copy_ignores_without_vault(&a.svc),
-        "a vault: wait for a pull"
-    );
-    assert!(!earshot_runtime::ignore_copy::copied(&a.svc.store()).unwrap());
-    // Turned on: the thread's first completed pull runs it.
-    earshot_runtime::sync::set_sync_on(&a.svc, true).unwrap();
-    a.host.start_if_on(&a.svc);
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while !earshot_runtime::ignore_copy::copied(&a.svc.store()).unwrap() {
-        assert!(Instant::now() < deadline, "the copy never ran after a pull");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    a.host.stop_and_wait();
 }
 
 #[test]
@@ -642,8 +585,8 @@ fn sync_host_tells_the_window_which_meetings_a_tick_changed() {
         let keys: Vec<&String> = v.as_object().unwrap().keys().collect();
         assert_eq!(keys, ["meetings", "people"], "{e}");
     }
-    a.host.stop_and_wait();
-    b.host.stop_and_wait();
+    a.host.stop_thread_and_wait();
+    b.host.stop_thread_and_wait();
 }
 
 /// Whether `b` lists the other computer as online, within `limit`.
@@ -665,42 +608,18 @@ fn sync_other_online_within(b: &Computer, want: bool, limit: Duration) -> bool {
     }
 }
 
-/// T14.50: the open Sync page asks for the computers every few seconds. No ask makes a client
-/// of its own (each has its own HTTP client and runtime): with a sync thread in place the
-/// thread's client is used, without one a single client is kept for the pages, and it never
-/// outlives the address it was made for.
+/// T14.50: the Summaries page's list of computers asks only when sync is on and set up, through
+/// the host's [`earshot_runtime::sync::SyncHost::list_devices`] (whose one-client rule is pinned
+/// in the runtime, `sync_devices_are_asked_through_the_threads_client_or_one_kept_for_the_pages`;
+/// this part stayed with the desktop's page in T10.8b).
 #[test]
-fn sync_devices_are_asked_through_the_threads_client_or_one_kept_for_the_pages() {
+fn sync_the_summaries_page_asks_for_the_computers_only_while_sync_is_on() {
     let env = relay();
-    let a = computer("sync-page-client");
-    // Not set up: said before any client is made.
-    let not_set_up = devices(&a.svc, &a.host).unwrap_err();
-    assert_eq!(not_set_up.message, command_copy(SyncProblem::Vault));
-    assert_eq!(a.host.spares_made_for_test(), 0);
+    let a = computer("sync-helpers-page");
     set_up(&a.svc, &a.host, &env.relay.url(), SECRET).unwrap();
-    assert!(a.host.running());
-    // A thread is in place: its client answers, ask after ask, beside its ticks.
-    for _ in 0..5 {
-        let list = devices(&a.svc, &a.host).unwrap();
-        assert_eq!(list.len(), 1);
-        assert!(list[0].this_device);
-    }
-    assert_eq!(
-        a.host.spares_made_for_test(),
-        0,
-        "the thread's client was used"
-    );
-    // Turned off: no thread. The first ask makes the pages' client, the later ones use it.
     set_on(&a.svc, &a.host, false).unwrap();
-    assert!(!a.host.running());
-    for _ in 0..5 {
-        assert_eq!(devices(&a.svc, &a.host).unwrap().len(), 1);
-    }
-    assert_eq!(a.host.spares_made_for_test(), 1, "one client for five asks");
-    // The Summaries page's list of computers asks the same way.
     let helpers = crate::offload::helpers_view(&a.svc, &a.host).unwrap();
     assert!(!helpers.sync_ready, "sync is off: nothing is asked");
-    // Turned on again: the thread's client again, and the pages' own is dropped with the start.
     set_on(&a.svc, &a.host, true).unwrap();
     assert!(a.host.running());
     assert_eq!(devices(&a.svc, &a.host).unwrap().len(), 1);
@@ -709,65 +628,50 @@ fn sync_devices_are_asked_through_the_threads_client_or_one_kept_for_the_pages()
             .unwrap()
             .sync_ready
     );
-    assert_eq!(a.host.spares_made_for_test(), 1);
-    set_on(&a.svc, &a.host, false).unwrap();
-    assert_eq!(devices(&a.svc, &a.host).unwrap().len(), 1);
-    assert_eq!(a.host.spares_made_for_test(), 2, "made anew after a start");
-    // Removed: the pages' client goes with the address, and the list has nothing to ask.
-    remove(&a.svc, &a.host).unwrap();
-    let removed = devices(&a.svc, &a.host).unwrap_err();
-    assert_eq!(removed.message, command_copy(SyncProblem::Vault));
-    assert_eq!(a.host.spares_made_for_test(), 2);
-    // Set up again, at another relay, and off: the pages' client is the new address's.
-    let other = relay();
-    set_up(&a.svc, &a.host, &other.relay.url(), SECRET).unwrap();
-    set_on(&a.svc, &a.host, false).unwrap();
-    assert_eq!(devices(&a.svc, &a.host).unwrap().len(), 1);
-    assert_eq!(a.host.spares_made_for_test(), 3);
-    a.host.stop_and_wait();
+    a.host.stop_thread_and_wait();
 }
 
-/// T14.50 review: a page's client built while this computer is removed is not kept for the
-/// address being left (the removal moves the pages' generation on). Control: built with nothing
-/// in between, it is kept.
+/// T10.8b: the app's host gives every thread it starts this app's cache of computer names
+/// ([`crate::offload::hear_presence`]), as the host did before its lifecycle moved to the
+/// runtime: pinned by the source, because the thread hears presence only while it waits for a
+/// claimed request.
 #[test]
-fn sync_a_page_client_built_across_a_removal_is_not_kept() {
-    let env = relay();
-    let a = computer("sync-page-client-remove");
-    set_up(&a.svc, &a.host, &env.relay.url(), SECRET).unwrap();
-    set_on(&a.svc, &a.host, false).unwrap();
-    assert!(!a.host.running());
-    // Control: nothing happens between building and keeping.
-    a.host.on_spare_built_for_test(Box::new(|| {}));
-    assert_eq!(devices(&a.svc, &a.host).unwrap().len(), 1);
-    assert!(a.host.keeps_page_client_for_test(), "the control kept it");
-    // A start drops it; the next ask is built while this computer is removed.
-    set_on(&a.svc, &a.host, true).unwrap();
-    set_on(&a.svc, &a.host, false).unwrap();
-    assert!(!a.host.keeps_page_client_for_test());
-    let made = a.host.spares_made_for_test();
-    let (built_tx, built_rx) = std::sync::mpsc::channel::<()>();
-    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
-    a.host.on_spare_built_for_test(Box::new(move || {
-        built_tx.send(()).unwrap();
-        go_rx.recv_timeout(Duration::from_secs(60)).unwrap();
-    }));
-    std::thread::scope(|s| {
-        let ask = s.spawn(|| devices(&a.svc, &a.host).map(|d| d.len()));
-        built_rx
-            .recv_timeout(Duration::from_secs(60))
-            .expect("the ask never built a client");
-        remove(&a.svc, &a.host).unwrap();
-        go_tx.send(()).unwrap();
-        // The ask's own answer does not matter: the address it asked is gone.
-        let _ = ask.join().unwrap();
-    });
-    assert_eq!(a.host.spares_made_for_test(), made + 1, "the ask built one");
-    assert!(
-        !a.host.keeps_page_client_for_test(),
-        "a client built across the removal was kept"
-    );
-    a.host.stop_and_wait();
+fn sync_the_apps_host_hears_presence_through_the_name_cache() {
+    let code = crate::shipped_scan::shipped(include_str!("sync_settings.rs"));
+    let bodies = crate::shipped_scan::bodies(&code, "pub fn with_timing(", "\n    }\n");
+    assert_eq!(bodies.len(), 1, "SyncHost::with_timing once");
+    assert_eq!(presence_listeners(&bodies), 1, "{}", bodies[0]);
+}
+
+/// The line that gives a thread the app's cache of computer names.
+const PRESENCE_LISTENER: &str =
+    "host.set_presence_listener(Arc::new(crate::offload::hear_presence));";
+
+/// How many times `bodies` set the app's presence listener.
+fn presence_listeners(bodies: &[&str]) -> usize {
+    bodies
+        .iter()
+        .map(|b| b.matches(PRESENCE_LISTENER).count())
+        .sum()
+}
+
+/// The two thread scans, through their own matchers on what they read, see the listener and the
+/// start-up call placed in a shipped function after each kind of test-only item, once (T10.8k).
+#[test]
+fn sync_thread_scans_find_shipped_code_after_test_items() {
+    let line = format!("{PRESENCE_LISTENER} {START_UP_CALL};");
+    for planted in crate::source_scan::after_test_items(&line) {
+        let code = crate::shipped_scan::shipped(&planted);
+        let bodies: Vec<&str> = ["fn t(", "fn shipped("]
+            .iter()
+            .flat_map(|s| crate::shipped_scan::bodies(&code, s, "\n}\n"))
+            .collect();
+        assert_eq!(
+            (presence_listeners(&bodies), start_up_calls(&bodies)),
+            (1, 1),
+            "{planted}"
+        );
+    }
 }
 
 #[cfg(windows)]
@@ -801,173 +705,8 @@ fn sync_sleep_says_gone_at_once_and_resume_says_online_again() {
         sync_other_online_within(&b, true, Duration::from_secs(60)),
         "a resumed computer never said it was back"
     );
-    a.host.stop_and_wait();
-    b.host.stop_and_wait();
-}
-
-/// A speaker row of a new meeting linked to a person tombstoned here, as an earlier sync left
-/// it (docs/sync-spec.md 7A.2, "The one-off removal repair"). Returns (meeting, speaker).
-fn removal_leftover(
-    svc: &Services,
-) -> (
-    earshot_core::identity::EntityId,
-    earshot_core::identity::EntityId,
-) {
-    use earshot_core::diar::SpeakerRole;
-    use earshot_core::identity::{EntityId, SyncMeta};
-    use earshot_core::model::{MeetingRepo, Speaker, Stamp};
-    use earshot_core::voiceprint::{Person, VoiceprintRepo};
-    use rand_chacha::ChaCha8Rng;
-    use rand_core::SeedableRng;
-    let m = titled_meeting(svc, "An invented review");
-    let clock = Arc::clone(&svc.clock);
-    let mut rng = ChaCha8Rng::seed_from_u64(82);
-    let mut db = svc.store();
-    let (store, hlc) = db.parts();
-    let p = EntityId::from_bytes([0x6b; 16]);
-    let mut tomb = SyncMeta::new(hlc, &*clock);
-    tomb.deleted = true;
-    store
-        .put_person(Person {
-            id: p,
-            meta: tomb,
-            display_name: String::new(),
-            is_me: false,
-            merged_into: None,
-        })
-        .unwrap();
-    let mut stamp = Stamp {
-        clock: &*clock,
-        hlc,
-        rng: &mut rng,
-    };
-    let s = Speaker::new(m, SpeakerRole::Remote, "Wren Invented", Some(p), &mut stamp);
-    let id = s.id;
-    store.put_speaker(s).unwrap();
-    (m, id)
-}
-
-fn linked_person(
-    svc: &Services,
-    m: earshot_core::identity::EntityId,
-    s: earshot_core::identity::EntityId,
-) -> Option<earshot_core::identity::EntityId> {
-    use earshot_core::model::MeetingRepo;
-    svc.store()
-        .speakers(m)
-        .unwrap()
-        .into_iter()
-        .find(|r| r.id == s)
-        .unwrap()
-        .person_id
-}
-
-/// The window's events, as JSON, heard through the host's change listener.
-fn listen(host: &SyncHost) -> Arc<std::sync::Mutex<Vec<String>>> {
-    let heard: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
-    let sink = Arc::clone(&heard);
-    host.set_change_listener(Arc::new(move |c: &SyncChanges| {
-        sink.lock()
-            .unwrap()
-            .push(serde_json::to_string(&sync_event(c)).unwrap());
-    }));
-    heard
-}
-
-/// T14.49e (docs/sync-spec.md 7A.11, "The removal repair's placement, races, erasure and
-/// window"): the start-up runs the removal repair before the sync thread with sync off and on;
-/// the repair itself mends the row (the thread does not exist yet), and its changed ids reach the
-/// window as one `SyncEvent`, the first the window hears. A second start tells nothing.
-#[test]
-fn sync_host_start_up_runs_the_removal_repair_before_the_thread_with_sync_off_and_on() {
-    // Sync off: no vault, no thread.
-    let lone = computer("sync-repair-off");
-    let heard = listen(&lone.host);
-    let (m, s) = removal_leftover(&lone.svc);
-    let r = lone.host.start_up(&lone.svc).expect("the repair ran");
-    assert_eq!(r.speakers_unlinked, 1, "{r:?}");
-    assert!(!lone.host.running());
-    assert_eq!(linked_person(&lone.svc, m, s), None);
-    let want = serde_json::json!({ "meetings": [m.to_string()], "people": true }).to_string();
-    assert_eq!(*heard.lock().unwrap(), vec![want]);
-    let again = lone.host.start_up(&lone.svc).expect("a second start");
-    assert!(!again.ran, "{again:?}");
-    assert_eq!(
-        heard.lock().unwrap().len(),
-        1,
-        "a second start tells nothing"
-    );
-
-    // Sync on: the repair runs before the thread starts.
-    let env = relay();
-    let a = computer("sync-repair-on");
-    set_up(&a.svc, &a.host, &env.relay.url(), SECRET).unwrap();
-    a.host.stop_and_wait();
-    let heard = listen(&a.host);
-    let (m, s) = removal_leftover(&a.svc);
-    let r = a.host.start_up(&a.svc).expect("the repair ran");
-    assert_eq!(
-        r.speakers_unlinked, 1,
-        "the repair, not the thread, mended it: {r:?}"
-    );
-    assert!(a.host.running(), "and the thread started after it");
-    assert_eq!(linked_person(&a.svc, m, s), None);
-    let want = serde_json::json!({ "meetings": [m.to_string()], "people": true }).to_string();
-    assert_eq!(heard.lock().unwrap().first(), Some(&want));
-    a.host.stop_and_wait();
-}
-
-/// T14.49f: a panic in the ignore copy or the removal repair never stops sync starting. Each
-/// step panicking alone, then both, still starts the thread; a repair that panicked reads as not
-/// run (`None`) and runs at the next start that lets it.
-#[test]
-fn sync_host_start_up_starts_sync_after_a_start_step_panics() {
-    use crate::sync_settings::{START_COPY_PANICS, START_REPAIR_PANICS};
-    let env = relay();
-    let a = computer("sync-start-step-panics");
-    set_up(&a.svc, &a.host, &env.relay.url(), SECRET).unwrap();
-    a.host.stop_and_wait();
-    let (m, s) = removal_leftover(&a.svc);
-    for steps in [
-        START_COPY_PANICS,
-        START_REPAIR_PANICS,
-        START_COPY_PANICS | START_REPAIR_PANICS,
-    ] {
-        a.host.panic_in_start_steps_for_test(steps);
-        let repaired = a.host.start_up(&a.svc);
-        assert!(a.host.running(), "steps {steps}: the thread still started");
-        a.host.stop_and_wait();
-        if steps & START_REPAIR_PANICS != 0 {
-            assert!(repaired.is_none(), "steps {steps}: {repaired:?}");
-        } else {
-            assert!(repaired.is_some(), "steps {steps}: the repair ran");
-        }
-    }
-    // The copy-only round ran the repair and mended the row; the control: with nothing
-    // panicking a start runs and reports the repair as before.
-    assert_eq!(linked_person(&a.svc, m, s), None);
-    a.host.panic_in_start_steps_for_test(0);
-    assert!(a.host.start_up(&a.svc).is_some());
-    assert!(a.host.running());
-    a.host.stop_and_wait();
-}
-
-/// T14.49f: with sync off, a repair that panicked is tried again at the next start, which mends
-/// the row and tells the window.
-#[test]
-fn sync_host_a_repair_that_panicked_runs_at_the_next_start() {
-    use crate::sync_settings::START_REPAIR_PANICS;
-    let lone = computer("sync-repair-panics");
-    let heard = listen(&lone.host);
-    let (m, s) = removal_leftover(&lone.svc);
-    lone.host.panic_in_start_steps_for_test(START_REPAIR_PANICS);
-    assert!(lone.host.start_up(&lone.svc).is_none());
-    assert_eq!(heard.lock().unwrap().len(), 0, "nothing told");
-    lone.host.panic_in_start_steps_for_test(0);
-    let r = lone.host.start_up(&lone.svc).expect("the repair ran");
-    assert_eq!(r.speakers_unlinked, 1, "{r:?}");
-    assert_eq!(linked_person(&lone.svc, m, s), None);
-    assert_eq!(heard.lock().unwrap().len(), 1);
+    a.host.stop_thread_and_wait();
+    b.host.stop_thread_and_wait();
 }
 
 /// T14.49e: the app's `earshot-sync-start` thread runs exactly [`SyncHost::start_up`] (the
@@ -975,16 +714,12 @@ fn sync_host_a_repair_that_panicked_runs_at_the_next_start() {
 /// `main.rs` starts sync or runs the repair.
 #[test]
 fn sync_host_start_up_is_what_the_sync_start_thread_runs() {
-    let main = include_str!("main.rs");
-    let at = main
-        .find("\"earshot-sync-start\"")
-        .expect("the sync start thread");
-    let body = &main[at..];
-    let body = &body[..body.find("});").expect("its closure ends")];
-    assert!(
-        body.contains("sync_for_start.start_up(&services)"),
-        "the thread runs start_up"
-    );
+    // Shipped code only (T10.8k): a test's call is not the app's thread.
+    let main = crate::shipped_scan::shipped(include_str!("main.rs"));
+    let threads = crate::shipped_scan::bodies(&main, "\"earshot-sync-start\"", "});");
+    assert_eq!(threads.len(), 1, "the sync start thread once");
+    let body = threads[0];
+    assert_eq!(start_up_calls(&threads), 1, "the thread runs start_up");
     assert!(!body.contains("if "), "unconditionally");
     for other in [
         "start_if_on(",
@@ -995,10 +730,12 @@ fn sync_host_start_up_is_what_the_sync_start_thread_runs() {
     }
     // The order inside `start_up`: a thread test cannot see it, because the new thread's first
     // tick comes after the repair either way, so its source is pinned.
-    let host = include_str!("sync_settings.rs");
-    let at = host.find("pub fn start_up(").expect("SyncHost::start_up");
-    let body = &host[at..];
-    let body = &body[..body.find("\n    }\n").expect("its body ends")];
+    let host = crate::shipped_scan::shipped(include_str!(
+        "../../../../crates/earshot-runtime/src/sync/host.rs"
+    ));
+    let start_ups = crate::shipped_scan::bodies(&host, "pub fn start_up(", "\n    }\n");
+    assert_eq!(start_ups.len(), 1, "SyncHost::start_up once");
+    let body = start_ups[0];
     let pos = |call: &str| {
         body.find(call)
             .unwrap_or_else(|| panic!("start_up calls {call}"))
@@ -1009,4 +746,15 @@ fn sync_host_start_up_is_what_the_sync_start_thread_runs() {
         "the ignore copy, then the removal repair, then the sync thread"
     );
     assert!(!body.contains("if "), "each unconditionally");
+}
+
+/// The call by which the sync start thread runs [`SyncHost::start_up`].
+const START_UP_CALL: &str = "sync_for_start.start_up(&services)";
+
+/// How many times `bodies` call [`START_UP_CALL`].
+fn start_up_calls(bodies: &[&str]) -> usize {
+    bodies
+        .iter()
+        .map(|b| b.matches(START_UP_CALL).count())
+        .sum()
 }

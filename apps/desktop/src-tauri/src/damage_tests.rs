@@ -8,6 +8,7 @@ use std::time::Duration;
 use earshot_core::identity::EntityId;
 use earshot_runtime::Services;
 use earshot_runtime::sync::{MemoryVault, SyncVault, TickDamage};
+use earshot_views::damage::DamageCountsView;
 
 use super::*;
 use crate::testutil::{TempDir, services};
@@ -183,36 +184,7 @@ fn host() -> Arc<SyncHost> {
     ))
 }
 
-// ---- the gate (17.3) ----
-
-/// Requests within the debounce run one scan; a request during a scan runs one more after it,
-/// after the debounce; a forced scan waits only for one running, then starts at once. Control: a
-/// request after the debounce starts at once, and with no request nothing starts.
-#[test]
-fn damaged_gate_debounces_and_never_overlaps() {
-    let t = |s: u64| Duration::from_secs(s);
-    let mut g = Gate::default();
-    assert_eq!(g.request(t(0)), Start::Now);
-    assert_eq!(g.request(t(1)), Start::None, "one runs: one more after it");
-    assert_eq!(
-        g.finished(t(2)),
-        Start::At(t(30)),
-        "an unforced one more waits for the debounce"
-    );
-    assert_eq!(g.request(t(3)), Start::None, "already due");
-    assert_eq!(g.due(t(30), t(30)), Start::Now);
-    assert_eq!(g.finished(t(31)), Start::None, "nothing more asked");
-    // Control: a request after the debounce starts at once.
-    assert_eq!(g.request(t(61)), Start::Now);
-    assert_eq!(g.finished(t(62)), Start::None);
-    // A forced scan ignores the debounce but not a running scan...
-    assert_eq!(g.force(t(63)), Start::Now);
-    assert!(g.running());
-    // ...and one forced while a scan runs starts the moment it ends, debounce or not (17.7).
-    assert_eq!(g.force(t(64)), Start::None, "a forced scan never overlaps");
-    assert_eq!(g.finished(t(65)), Start::Now);
-    assert_eq!(g.finished(t(66)), Start::None);
-}
+// ---- reports to the gate (17.3; the gate's own tests are in earshot-views) ----
 
 /// Test 1: each report scope requests a scan only above its figure; a meeting page with new
 /// damage requests one while another meeting holds old damage. Controls: at or below the
@@ -365,7 +337,7 @@ fn damaged_a_scan_never_starts_another() {
     w.scans.scan_soon();
     w.run();
     assert_eq!((w.started(), w.held()), (1, 0));
-    assert!(!w.scans.gate_for_test().running());
+    assert!(!w.scans.gate_for_test().running_for_test());
     // Control: a fresh gate (figure 0) and the meeting list over the same rows asks.
     let dir2 = TempDir::new("damaged-no-loop-control");
     let svc2 = services(&dir2);
@@ -458,6 +430,33 @@ fn damaged_details_offer_repair_only_with_sync_set_up_and_on() {
         RepairView::Reading { percent: None },
         "no percentage while seen_seq is 0"
     );
+}
+
+/// T10.8e2b: Repair runs the app's tick, which on this computer starts the sync thread (set up
+/// on a real relay, sync on, no thread yet) so it reads at once. Control: nothing runs before.
+#[test]
+fn damaged_repair_starts_the_sync_thread() {
+    let dir = TempDir::new("damaged-repair-tick");
+    let svc = services(&dir);
+    let relay_dir = TempDir::new("damaged-repair-relay");
+    let secret = "an-invented-setup-secret-for-tests";
+    let relay = earshot_sync_server::LocalRelay::start(
+        earshot_sync_server::Relay::open(&earshot_sync_server::Config {
+            setup_secret: secret.into(),
+            data: relay_dir.0.join("relay"),
+            listen: "127.0.0.1:0".parse().unwrap(),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let vault = Arc::new(MemoryVault::default());
+    earshot_runtime::sync::set_up_first_device(&svc, &*vault, &relay.url(), secret).unwrap();
+    let sync = SyncHost::new(Arc::clone(&vault) as Arc<dyn SyncVault>);
+    assert!(!sync.running(), "nothing runs before Repair");
+    let w = Watch::new(&svc);
+    repair(&w.scans, &sync).unwrap();
+    assert!(sync.running(), "Repair starts the sync thread");
+    sync.stop_thread_and_wait();
 }
 
 /// Test 9: progress has no percentage while `seen_seq` is 0, at most 99 otherwise; a stopping
@@ -740,49 +739,6 @@ fn damaged_done_follows_every_later_scan() {
     }
 }
 
-/// B2: a scan already running when the Repair ends is not the closing scan; the closing one is
-/// the next to start. Control: with no scan in flight, the next scan closes it at once.
-#[test]
-fn damaged_a_scan_in_flight_when_a_repair_ends_does_not_close_it() {
-    let dir = TempDir::new("damaged-closing-in-flight");
-    let svc = services(&dir);
-    let m = a_meeting(&svc, "Invented Talloway planning");
-    let w = Watch::new(&svc);
-    let sync = sync_on(&svc);
-    repair(&w.scans, &sync).unwrap();
-    // A scan starts (held) while the line is damaged.
-    damage(
-        &dir,
-        "UPDATE meeting SET template = 'invented-word' WHERE id = ?1",
-        m,
-    );
-    w.scans.scan_soon();
-    assert_eq!(w.held(), 1, "the scan is in flight");
-    // The Repair ends while that scan is still in flight.
-    svc.store()
-        .delete_local_value(earshot_runtime::sync::DAMAGE_REPAIR_KEY)
-        .unwrap();
-    w.scans.heard_tick(&TickDamage {
-        damaged: 0,
-        repair_ended: true,
-    });
-    // Run only the scan that started before the end: it does not close the Repair.
-    let first = w.jobs.lock().unwrap().remove(0);
-    first();
-    assert_eq!(w.scans.repair_view(&sync), RepairView::Idle);
-    // The closing scan, forced, starts at once after it and closes it with what is left.
-    w.run();
-    assert_eq!(
-        w.scans.repair_view(&sync),
-        RepairView::Done {
-            left: DamageCountsView {
-                meetings: 1,
-                ..DamageCountsView::default()
-            }
-        }
-    );
-}
-
 /// A2: a search's count covers meeting rows as its figure does, so a damaged meeting row a
 /// scan already counted causes no scan. Control: a gate that has not scanned asks.
 #[test]
@@ -876,7 +832,10 @@ fn damaged_a_scan_that_cannot_start_never_hangs_details() {
     let sync = host();
     let e = details(&scans, &sync).unwrap_err();
     assert_eq!(e, IpcError::internal());
-    assert!(!scans.gate_for_test().running(), "the gate is free again");
+    assert!(
+        !scans.gate_for_test().running_for_test(),
+        "the gate is free again"
+    );
     refuse.store(false, std::sync::atomic::Ordering::SeqCst);
     let ok = std::thread::scope(|s| {
         let h = s.spawn(|| details(&scans, &sync));
@@ -964,108 +923,6 @@ fn damaged_done_ends_on_more_damage_and_follows_less() {
     damage(&dir, bad, b);
     w.advance(Duration::from_secs(60));
     assert_eq!(w.details(&sync).unwrap().repair, RepairView::Idle);
-}
-
-/// Advisory 1: a waiter that asks for one more scan while the scan being started cannot start
-/// (it arrives between the start and the refusal) is answered, never left waiting: both return
-/// `internal`. Control: when the scan starts, both get answers.
-#[test]
-fn damaged_waiters_of_a_scan_that_cannot_start_all_return() {
-    for refuse in [true, false] {
-        let dir = TempDir::new("damaged-two-waiters");
-        let svc = services(&dir);
-        let jobs: Jobs = Arc::default();
-        let j = Arc::clone(&jobs);
-        let me: Arc<std::sync::OnceLock<Weak<Scans>>> = Arc::default();
-        let me2 = Arc::clone(&me);
-        let (tx, rx) = std::sync::mpsc::channel();
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let scans = Scans::new(
-            svc.clone(),
-            Arc::new(|| Duration::from_secs(1_000)),
-            Arc::new(move |job| {
-                let first = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
-                if first {
-                    // A second waiter arrives in the window between the start and the answer.
-                    let scans = me2.get().and_then(Weak::upgrade).unwrap();
-                    let tx = tx.clone();
-                    let waiter = Arc::clone(&scans);
-                    std::thread::spawn(move || {
-                        let _ = tx.send(waiter.scan_and_wait().map(|_| ()));
-                    });
-                    while !scans.gate_for_test().again_for_test() {
-                        std::thread::yield_now();
-                    }
-                    if refuse {
-                        return false;
-                    }
-                }
-                j.lock().unwrap().push(job);
-                true
-            }),
-            Arc::new(|_| {}),
-        );
-        me.set(Arc::downgrade(&scans)).unwrap();
-        let (first, second) = std::thread::scope(|s| {
-            let first = s.spawn(|| scans.scan_and_wait().map(|_| ()));
-            let deadline = std::time::Instant::now() + Duration::from_secs(20);
-            let mut second = None;
-            while second.is_none() || !first.is_finished() {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "a waiter was left waiting"
-                );
-                let next = jobs.lock().unwrap().pop();
-                if let Some(job) = next {
-                    job();
-                }
-                if second.is_none() {
-                    second = rx.try_recv().ok();
-                }
-                std::thread::yield_now();
-            }
-            (first.join().unwrap(), second.unwrap())
-        });
-        assert_eq!(first.is_err(), refuse, "{first:?}");
-        assert_eq!(second.is_err(), refuse, "{second:?}");
-        assert!(!scans.gate_for_test().running());
-    }
-}
-
-/// Advisory 2: a due request whose sleeper cannot start drops only that request; a scan running
-/// meanwhile keeps the gate (no second scan overlaps it). Control: the gate is free once that
-/// scan finishes.
-#[test]
-fn damaged_a_sleeper_that_cannot_start_never_frees_a_running_scan() {
-    let mut g = Gate::default();
-    let t = |s: u64| Duration::from_secs(s);
-    assert_eq!(g.request(t(0)), Start::Now);
-    assert_eq!(g.finished(t(1)), Start::None);
-    assert_eq!(g.request(t(2)), Start::At(t(30)));
-    // A forced scan runs meanwhile, then the sleeper for 30 s fails to start.
-    assert_eq!(g.force(t(3)), Start::Now);
-    g.due_not_started(t(30));
-    assert!(g.running(), "the running scan keeps the gate");
-    assert_eq!(g.request(t(4)), Start::None, "no second scan overlaps it");
-    assert_eq!(g.finished(t(5)), Start::At(t(33)));
-}
-
-/// Advisory 3: a due request taken over by a forced scan is stale: its sleeper starts nothing.
-/// Control: a due that was not taken over starts its scan.
-#[test]
-fn damaged_a_stale_due_starts_nothing() {
-    let t = |s: u64| Duration::from_secs(s);
-    let mut g = Gate::default();
-    assert_eq!(g.request(t(0)), Start::Now);
-    assert_eq!(g.finished(t(1)), Start::None);
-    assert_eq!(g.request(t(2)), Start::At(t(30)));
-    // A forced scan starts in its place and takes the due over.
-    assert_eq!(g.force(t(3)), Start::Now);
-    assert_eq!(g.finished(t(4)), Start::None);
-    assert_eq!(g.due(t(30), t(30)), Start::None, "stale");
-    // Control: a due nothing took over starts its scan.
-    assert_eq!(g.request(t(5)), Start::At(t(33)));
-    assert_eq!(g.due(t(33), t(33)), Start::Now);
 }
 
 /// T14.66 (docs/summary-order.md 11.4, 11.15 item 1): the meeting list's "written elsewhere"

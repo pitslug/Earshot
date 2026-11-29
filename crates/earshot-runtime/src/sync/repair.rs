@@ -155,23 +155,23 @@ pub fn start_repair(services: &Services) -> Result<RepairStart, SyncProblem> {
 }
 
 /// The mark, before the pull sends a request (docs/sync-spec.md 17.4): while the record says
-/// `armed`, in one transaction the cursor goes back to row 0 if it moved (a tick already past 0
-/// when Repair was pressed, or a crash between a cursor advance and the mark) and the record
-/// says `reading`. Any other record writes nothing. Returns whether it marked.
+/// `armed`, in one transaction the cursor goes back to row 0 ([`super::Cursor::rewind`]; it may
+/// have moved: a tick already past 0 when Repair was pressed, or a crash between a cursor
+/// advance and the mark) and the record says `reading`. Any other record writes nothing. Returns whether it marked.
 pub(crate) fn mark_before_request(w: &mut ServicesWrite<'_>) -> Result<bool, SyncProblem> {
     w.transaction(|g, _| -> Result<bool, SyncProblem> {
         if decode_step(g.local_value(DAMAGE_REPAIR_KEY)?) != Some(RepairStep::Armed) {
             return Ok(false);
         }
+        // Always a rewind (T10.8s), even from 0: one rule for every writer that puts the
+        // cursor back.
         let mut cursor = cursor_of(&|k| g.local_value(k))?;
-        if cursor.pull_seq != 0 {
-            cursor.pull_seq = 0;
-            local::set_guarded(
-                g,
-                &DeviceRecord::SyncCursor.key(),
-                &encode_cursor_record(&cursor),
-            )?;
-        }
+        cursor.rewind();
+        local::set_guarded(
+            g,
+            &DeviceRecord::SyncCursor.key(),
+            &encode_cursor_record(&cursor),
+        )?;
         local::set_guarded(
             g,
             &DeviceRecord::DamageRepair.key(),

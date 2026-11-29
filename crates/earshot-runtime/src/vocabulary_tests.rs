@@ -698,3 +698,21 @@ fn vocabulary_without_end_quotes_keeps_inner_quotes_and_control_characters() {
         ))
     ));
 }
+
+/// The Dictionary's damaged-word refusals, word for word (the owner's one-name rule, 2026-11-30:
+/// the switch is named as labelled, "Sync Dictionary words"), and the error that shows each.
+#[test]
+fn summary_vocabulary_damaged_copy_is_pinned_word_for_word() {
+    let off = "a word in your Dictionary on this computer is damaged, so the list can't be changed. Turning on Sync Dictionary words can restore it from another computer";
+    let on = "a word in your Dictionary on this computer is damaged, so the list can't be changed. It will be fixed if another computer syncs that word again";
+    assert_eq!(DICTIONARY_DAMAGED, off);
+    assert_eq!(DICTIONARY_DAMAGED_SYNCING, on);
+    assert_eq!(
+        SetVocabularyError::Damaged { syncing: false }.to_string(),
+        off
+    );
+    assert_eq!(
+        SetVocabularyError::Damaged { syncing: true }.to_string(),
+        on
+    );
+}

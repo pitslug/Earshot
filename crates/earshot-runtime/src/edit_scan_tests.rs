@@ -6,7 +6,8 @@
 use std::path::{Path, PathBuf};
 
 use crate::local::tests::{
-    production_files, production_lines, test_support_packages, workspace_members,
+    after_test_items, blank, production_files, shipped_code, test_support_packages,
+    workspace_members,
 };
 
 /// Functions allowed to change a speaker row's person or tombstone one, each with its reason.
@@ -56,95 +57,6 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "the repository contract, run only by tests, writes rows directly",
     ),
 ];
-
-/// `src` with every comment, string, raw string, byte string and character literal blanked to
-/// spaces (newlines kept, so offsets and line numbers stay), so SQL text or prose never counts.
-fn blank(src: &str) -> String {
-    let b = src.as_bytes();
-    let mut out = b.to_vec();
-    let mut i = 0;
-    let wipe = |out: &mut Vec<u8>, from: usize, to: usize| {
-        for c in &mut out[from..to] {
-            if *c != b'\n' {
-                *c = b' ';
-            }
-        }
-    };
-    while i < b.len() {
-        let rest = &b[i..];
-        if rest.starts_with(b"//") {
-            let end = rest
-                .iter()
-                .position(|&c| c == b'\n')
-                .map_or(b.len(), |e| i + e);
-            wipe(&mut out, i, end);
-            i = end;
-        } else if rest.starts_with(b"/*") {
-            let mut depth = 0;
-            let mut j = i;
-            while j < b.len() {
-                if b[j..].starts_with(b"/*") {
-                    depth += 1;
-                    j += 2;
-                } else if b[j..].starts_with(b"*/") {
-                    depth -= 1;
-                    j += 2;
-                    if depth == 0 {
-                        break;
-                    }
-                } else {
-                    j += 1;
-                }
-            }
-            wipe(&mut out, i, j);
-            i = j;
-        } else if let Some(hashes) = raw_string_start(rest) {
-            // r"..", r#".."#, br#".."#: ends at a quote followed by the same hashes.
-            let open = rest.iter().position(|&c| c == b'"').unwrap() + 1;
-            let close = format!("\"{}", "#".repeat(hashes));
-            let end = b[i + open..]
-                .windows(close.len())
-                .position(|w| w == close.as_bytes())
-                .map_or(b.len(), |e| i + open + e + close.len());
-            wipe(&mut out, i, end);
-            i = end;
-        } else if rest[0] == b'"' || rest.starts_with(b"b\"") {
-            let mut j = i + if rest[0] == b'"' { 1 } else { 2 };
-            while j < b.len() && b[j] != b'"' {
-                j += if b[j] == b'\\' { 2 } else { 1 };
-            }
-            wipe(&mut out, i, (j + 1).min(b.len()));
-            i = j + 1;
-        } else if rest[0] == b'\'' {
-            // A character literal ('x', '\n', '\u{..}'), not a lifetime ('a).
-            let close = if rest.get(1) == Some(&b'\\') {
-                rest[2..].iter().position(|&c| c == b'\'').map(|p| p + 3)
-            } else {
-                let ch_len = src[i + 1..].chars().next().map_or(1, char::len_utf8);
-                (rest.get(1 + ch_len) == Some(&b'\'')).then_some(2 + ch_len)
-            };
-            match close {
-                Some(n) => {
-                    wipe(&mut out, i, i + n);
-                    i += n;
-                }
-                None => i += 1,
-            }
-        } else {
-            i += 1;
-        }
-    }
-    String::from_utf8(out).unwrap_or_default()
-}
-
-/// The number of `#` of a raw string starting at `rest` (`r"`, `r#"`, `br#"`), if it is one.
-fn raw_string_start(rest: &[u8]) -> Option<usize> {
-    let body = rest
-        .strip_prefix(b"br")
-        .or_else(|| rest.strip_prefix(b"r"))?;
-    let hashes = body.iter().take_while(|&&c| c == b'#').count();
-    (body.get(hashes) == Some(&b'"')).then_some(hashes)
-}
 
 fn is_ident(c: u8) -> bool {
     c.is_ascii_alphanumeric() || c == b'_'
@@ -348,13 +260,7 @@ fn edit_speaker_person_changes_only_through_set_row_person() {
     let mut used = vec![false; ALLOWED.len()];
     for f in &files {
         let path = rel(f);
-        let src = std::fs::read_to_string(f).unwrap();
-        // Test-only items left out (`#[cfg(test)]`), lines kept in place.
-        let mut kept = vec![String::new(); src.lines().count()];
-        for (n, line) in production_lines(&src) {
-            kept[n - 1] = line;
-        }
-        let code = blank(&kept.join("\n"));
+        let code = edit_code(&std::fs::read_to_string(f).unwrap());
         let fns = functions(&code);
         for (at, what) in hits(&code) {
             let function = enclosing(&fns, at);
@@ -440,9 +346,40 @@ fn tombstones_elsewhere(mut n: Note) {
     );
 }
 
+/// The code every edit scan reads of a source file: `local::tests::shipped_code` (comments,
+/// literals and test items blanked, lines kept in place).
+fn edit_code(src: &str) -> String {
+    shipped_code(src)
+}
+
+/// Each edit scan's matcher, on the code the scans read, sees a write placed after each kind
+/// of test-only item (T10.8i).
+#[test]
+fn edit_scan_finds_writes_after_test_items() {
+    let found = |line: &str, count: &dyn Fn(&str) -> usize| {
+        for planted in after_test_items(line) {
+            assert_eq!(count(&edit_code(&planted)), 1, "{planted}");
+        }
+    };
+    // The person change scan.
+    found("row.person_id = Some(id);", &|c| hits(c).len());
+    // The P5 helper scan and the set_row_person caller scan.
+    found("row_relinked_tx(tx, row);", &|c| {
+        word_at(c, "row_relinked_tx").len()
+    });
+    found("set_row_person(tx, row, p);", &|c| {
+        word_at(c, "set_row_person").len()
+    });
+    // The P4 scan: a person tombstone and an is_me write.
+    found("p.meta.deleted = true; tx.put_person(p);", &|c| {
+        person_tombstones(c, &functions(c)).len()
+    });
+    found("p.is_me = true;", &|c| is_me_writes(c).len());
+}
+
 /// Every shipped source of the workspace (xtask and test-support crates left out), with its
 /// path relative to the root and its blanked production code (`#[cfg(test)]` items left out).
-fn shipped_code() -> Vec<(String, String)> {
+fn shipped_sources() -> Vec<(String, String)> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let skip = test_support_packages(&root);
     let mut files: Vec<PathBuf> = Vec::new();
@@ -464,12 +401,7 @@ fn shipped_code() -> Vec<(String, String)> {
                 .unwrap()
                 .to_string_lossy()
                 .replace('\\', "/");
-            let src = std::fs::read_to_string(f).unwrap();
-            let mut kept = vec![String::new(); src.lines().count()];
-            for (n, line) in production_lines(&src) {
-                kept[n - 1] = line;
-            }
-            (path, blank(&kept.join("\n")))
+            (path, edit_code(&std::fs::read_to_string(f).unwrap()))
         })
         .collect()
 }
@@ -496,7 +428,7 @@ fn edit_scan_post_final_pass_never_calls_the_p5_helper() {
         "row_relinked_guarded",
         "drop_row_entry_guarded",
     ];
-    let code = shipped_code();
+    let code = shipped_sources();
     let mut post_files = 0;
     let mut found = Vec::new();
     for (path, src) in &code {
@@ -578,7 +510,7 @@ const SET_ROW_PERSON_CALLERS: &[&str] = &["link_in", "mark_me", "unmark_me", "no
 /// listed ones.
 #[test]
 fn edit_scan_writers_refuse_a_removed_person() {
-    let code = shipped_code();
+    let code = shipped_sources();
     let of = |path: &str| {
         code.iter()
             .find(|(p, _)| p == path)
@@ -762,7 +694,7 @@ fn is_me_writes(src: &str) -> Vec<(usize, &'static str)> {
 /// store's reader. An entry that matches nothing fails the test.
 #[test]
 fn edit_scan_no_shipped_code_tombstones_the_user_or_changes_is_me() {
-    let code = shipped_code();
+    let code = shipped_sources();
     let mut found = Vec::new();
     let mut used_tombstones = vec![false; PERSON_TOMBSTONES.len()];
     let mut used_is_me = vec![false; IS_ME_WRITERS.len()];

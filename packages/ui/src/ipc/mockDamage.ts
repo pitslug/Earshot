@@ -1,7 +1,7 @@
 // The damaged-items part of the mock `Ipc` (T14.65, docs/sync-spec.md 17): the banner, Details
-// and Repair from sync, with the app's rules (`apps/desktop/src-tauri/src/damage.rs`). The mock
-// runs no scan: the counts are fixture data, and a Repair heals everything outside the
-// switched-off kinds. Copy comes only from `fixtures/ui/damaged_copy_cases.json`.
+// and Repair from sync, with the app's rules (`crates/earshot-views/src/damage.rs`, worded by
+// `apps/desktop/src-tauri/src/damage.rs`). The mock runs no scan: the counts are fixture data,
+// and a Repair heals everything outside the switched-off kinds. Copy comes only from `fixtures/ui/damaged_copy_cases.json`.
 
 import { DAMAGED_COPY, NO_DAMAGE, moreInAnyKind, totalDamaged } from "./damagedCopy";
 import type { DamageCountsView, DamageEvent, DamagedView, KindsOff, RepairView, SyncView } from "./bindings";

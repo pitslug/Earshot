@@ -83,7 +83,8 @@ fn parakeet_token_bias_scan_catches_method_and_ufcs_calls() {
 }
 
 /// T12.15b: biased decoding is evaluation only (`vocab_eval`): no shipped file but the one that
-/// defines it names it, and that one never calls it ([`uses_biased_decoding`]).
+/// defines it names it, and that one never calls it ([`uses_biased_decoding`]). Files are read
+/// whole (T10.8k): an absence, so test code in them can only make it stricter, never satisfy it.
 #[test]
 fn parakeet_token_bias_is_used_by_no_shipped_code() {
     let found: Vec<_> = shipped_sources()

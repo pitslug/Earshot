@@ -119,17 +119,37 @@ mod tests {
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/navigation.rs"),
         )
         .unwrap();
-        let code = &source[..source.find("#[cfg(test)]").unwrap()];
-        let line = concat!(
-            ".on_navigation(|_, url| ",
-            "navigation_allowed(url, DEV_BUILD))"
-        );
-        assert_eq!(
-            code.lines().filter(|l| l.trim() == line).count(),
-            1,
-            "the plugin's closure changed"
-        );
-        assert_eq!(code.matches(".on_navigation(").count(), 1);
+        let (closures, registrations) = navigation_closures(&crate::shipped_scan::shipped(&source));
+        assert_eq!(closures, 1, "the plugin's closure changed");
+        assert_eq!(registrations, 1);
+    }
+
+    /// The plugin's closure line, written split so this file does not hold it.
+    const CLOSURE_LINE: &str = concat!(
+        ".on_navigation(|_, url| ",
+        "navigation_allowed(url, DEV_BUILD))"
+    );
+
+    /// In `code`: how many lines are exactly the plugin's closure, and how many
+    /// `.on_navigation(` registrations there are.
+    fn navigation_closures(code: &str) -> (usize, usize) {
+        (
+            code.lines().filter(|l| l.trim() == CLOSURE_LINE).count(),
+            code.matches(".on_navigation(").count(),
+        )
+    }
+
+    /// The closure scan, through its own matcher on what it reads, sees the closure placed after
+    /// each kind of test-only item, once (T10.8k).
+    #[test]
+    fn navigation_closure_scan_finds_shipped_code_after_test_items() {
+        for planted in crate::source_scan::after_test_items(CLOSURE_LINE) {
+            assert_eq!(
+                navigation_closures(&crate::shipped_scan::shipped(&planted)),
+                (1, 1),
+                "{planted}"
+            );
+        }
     }
 
     #[test]

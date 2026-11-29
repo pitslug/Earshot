@@ -44,38 +44,8 @@ pub use earshot_views::offload::waiting_copy;
 /// The banner key of a summary this computer wrote because the chosen one was not available.
 pub const OFFLOAD_BANNER_KEY: &str = "summary-offload";
 
-/// What the page calls each writer kind (the table's `writers`).
-#[must_use]
-pub const fn writer_label(kind: WriterKind) -> &'static str {
-    match kind {
-        WriterKind::Local => "local model",
-        WriterKind::Anthropic => "Claude with an API key",
-        WriterKind::OpenaiCompatible => "own server",
-        WriterKind::ClaudeCode => "Claude Code",
-        WriterKind::Codex => "Codex",
-    }
-}
-
-/// What the page calls a summary worker's own local model by where it runs (the table's
-/// `local_model_places`, T11.6a).
-#[must_use]
-pub const fn local_model_place_label(place: ModelPlace) -> &'static str {
-    match place {
-        ModelPlace::Processor => "local model, processor",
-        ModelPlace::GraphicsCard => "local model, graphics card",
-    }
-}
-
-/// The label of another computer's writer: its writer kind ([`writer_label`]), or for a summary
-/// worker's own local model with a known place, that place ([`local_model_place_label`]).
-/// The place is used only with [`WriterKind::Local`].
-#[must_use]
-pub const fn computer_writer_label(kind: WriterKind, place: Option<ModelPlace>) -> &'static str {
-    match (kind, place) {
-        (WriterKind::Local, Some(p)) => local_model_place_label(p),
-        _ => writer_label(kind),
-    }
-}
+// The writer labels, shared with the phone's device list (T10.8b): one copy, in earshot-views.
+pub use earshot_views::offload::computer_writer_label;
 
 /// `{device}` at the start of a sentence when the name is not known (the table's `unnamed`).
 pub const UNNAMED: &str = "Your other computer";
