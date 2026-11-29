@@ -24,9 +24,10 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use earshot_sync::wire::{
     B64, EPOCH_LEN, ErrorBody, ErrorWord, FORMAT_HEADER, HealthResponse, MAX_PRESENCE, MAX_REQUEST,
-    MAX_ROW_BODY, MAX_STAMP_AHEAD_MS, PULL_DEFAULT, PULL_MAX, PairingRequest, PairingResponse,
-    PresenceRequest, PresenceResponse, PullResponse, PushRequest, PushResponse, RegisterRequest,
-    RegisterResponse, RevokeRequest, SLOT_TTL_S, TakeRequest, TakeResponse, VaultResponse,
+    MAX_ROW_BODY, MAX_STAMP_AHEAD_MS, OwnRanges, PULL_DEFAULT, PULL_MAX, PairingRequest,
+    PairingResponse, PresenceRequest, PresenceResponse, PullResponse, PushRequest, PushResponse,
+    RegisterRequest, RegisterResponse, RevokeRequest, SLOT_TTL_S, TakeRequest, TakeResponse,
+    VaultResponse,
 };
 use earshot_sync::{KEY_CHECK_LEN, ROW_KEY_LEN, SLOT_LEN};
 use serde::Deserialize;
@@ -170,6 +171,9 @@ struct Inner {
     secret: String,
     clock: Clock,
     limiter: Mutex<limiter::Limiter>,
+    /// Test support ([`Relay::ignore_own_ranges`]): answer a pull's `mine` as a relay from
+    /// before T10.8p does, by ignoring it.
+    ignore_own_ranges: std::sync::atomic::AtomicBool,
 }
 
 impl Relay {
@@ -193,7 +197,17 @@ impl Relay {
             secret: config.setup_secret.trim().to_owned(),
             clock,
             limiter: Mutex::new(limiter::Limiter::default()),
+            ignore_own_ranges: std::sync::atomic::AtomicBool::new(false),
         })))
+    }
+
+    /// Test support: from now on this relay ignores a pull's `mine`, as every relay released
+    /// before T10.8p does (their query types take no such field and refuse no unknown one), so
+    /// clients can be tested against an older relay. The binary never calls it.
+    pub fn ignore_own_ranges(&self) {
+        self.0
+            .ignore_own_ranges
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     fn now(&self) -> u64 {
@@ -706,11 +720,21 @@ struct PullQuery {
     epoch: Option<B64>,
 }
 
+/// `GET /v1/rows`'s `mine` (T10.8p, [`OwnRanges`]): the rows the caller's own pushes of this
+/// tick were numbered with. Read apart from [`PullQuery`] and as text, so nothing in it can
+/// make the pull fail: a value that cannot be used, or a query this cannot read (`mine` given
+/// twice), is ignored, as a relay from before it ignores it (docs/sync-spec.md 19.3).
+#[derive(Debug, Deserialize)]
+struct MineQuery {
+    mine: Option<String>,
+}
+
 async fn pull(
     State(relay): State<Relay>,
-    Extension(Caller(_)): Extension<Caller>,
+    Extension(Caller(device)): Extension<Caller>,
     headers: HeaderMap,
     query: Result<Query<PullQuery>, QueryRejection>,
+    mine: Result<Query<MineQuery>, QueryRejection>,
 ) -> Answer<PullResponse> {
     let format = format_header(&headers)?;
     let Query(q) = query.map_err(|_| ErrorWord::BadRequest)?;
@@ -719,12 +743,29 @@ async fn pull(
     // belongs to (`hear_claim`): a client from before T14.45 sends the cursor alone.
     let mut claim = claim_of(&relay, q.seen, q.epoch.as_ref())?;
     claim.seen = Some(claim.seen.map_or(q.after, |s| s.max(q.after)));
+    // Only the caller's own rows, by the token's device id, are ever left out.
+    let own = if relay
+        .0
+        .ignore_own_ranges
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        None
+    } else {
+        mine.ok()
+            .and_then(|Query(m)| m.mine)
+            .as_deref()
+            .and_then(OwnRanges::parse)
+    };
     // The format is checked in the same read as the rows (T12.77b8): a push that raises the
     // vault's format commits with its rows, so a device below it never receives one of them.
-    match relay
-        .db()
-        .pull(format, q.after, limit, MAX_REQUEST, &claim)?
-    {
+    match relay.db().pull(
+        format,
+        q.after,
+        limit,
+        MAX_REQUEST,
+        &claim,
+        own.as_ref().map(|r| (&device, r)),
+    )? {
         Some(page) => Ok(Json(page)),
         None => Err(ErrorWord::UpdateNeeded.into()),
     }

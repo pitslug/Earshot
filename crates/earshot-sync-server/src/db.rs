@@ -4,7 +4,8 @@
 use std::path::Path;
 
 use earshot_sync::wire::{
-    B64, PresenceEntry, PresenceResponse, PullResponse, PulledRow, VaultDevice, VaultResponse,
+    B64, OwnRanges, PresenceEntry, PresenceResponse, PullResponse, PulledRow, VaultDevice,
+    VaultResponse,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
@@ -592,6 +593,11 @@ impl Db {
     /// rows, so a push raising the format (which commits with its rows) is seen whole or not at
     /// all. The device's `claim` is heard in the same transaction, once the format has let it
     /// in (`hear_claim`); a device below the vault's format changes nothing.
+    ///
+    /// `own` leaves out, in the same query, every row whose copy here the device `own.0`
+    /// pushed and whose number lies in one of `own.1`'s ranges (T10.8p, docs/sync-spec.md
+    /// section 19): the rows its pushes of this tick were given. `limit`, `max_bytes` and
+    /// `more` count only the rows sent.
     pub(crate) fn pull(
         &mut self,
         caller_format: u32,
@@ -599,6 +605,7 @@ impl Db {
         limit: u32,
         max_bytes: usize,
         claim: &Claim,
+        own: Option<(&[u8; 16], &OwnRanges)>,
     ) -> Result<Option<PullResponse>, DbError> {
         let tx = self.0.transaction()?;
         let vault_format: u32 =
@@ -607,14 +614,32 @@ impl Db {
             return Ok(None);
         }
         let (max_seq_before, epoch) = hear_claim(&tx, claim)?;
-        let mut st = tx.prepare(
-            "SELECT seq, key, wall_ms, logical, node, body FROM row
-             WHERE seq > ?1 ORDER BY seq LIMIT ?2",
-        )?;
+        let mut sql =
+            String::from("SELECT seq, key, wall_ms, logical, node, body FROM row WHERE seq > ?1");
+        let mut values: Vec<rusqlite::types::Value> = vec![
+            rusqlite::types::Value::Integer(i64_of(after)),
+            rusqlite::types::Value::Integer(i64::from(limit) + 1),
+        ];
+        if let Some((device, ranges)) = own.filter(|(_, r)| !r.is_empty()) {
+            values.push(rusqlite::types::Value::Blob(device.to_vec()));
+            let mut within = Vec::new();
+            for &(lo, hi) in ranges.ranges() {
+                let n = values.len();
+                within.push(format!("seq BETWEEN ?{} AND ?{}", n + 1, n + 2));
+                values.push(rusqlite::types::Value::Integer(i64_of(lo)));
+                values.push(rusqlite::types::Value::Integer(i64_of(hi)));
+            }
+            sql.push_str(&format!(
+                " AND NOT (device_id = ?3 AND ({}))",
+                within.join(" OR ")
+            ));
+        }
+        sql.push_str(" ORDER BY seq LIMIT ?2");
+        let mut st = tx.prepare(&sql)?;
         let mut rows = Vec::new();
         let mut bytes = 0usize;
         let mut more = false;
-        let mut q = st.query(params![i64_of(after), i64::from(limit) + 1])?;
+        let mut q = st.query(rusqlite::params_from_iter(values))?;
         while let Some(r) = q.next()? {
             let body: Vec<u8> = r.get(5)?;
             if rows.len() == limit as usize || (!rows.is_empty() && bytes + body.len() > max_bytes)
@@ -773,7 +798,11 @@ mod tests {
                 now_s: 1_800_000_000,
             };
             assert!(db.push(&device, 1, &[row(3)], &claim).unwrap().is_none());
-            assert!(db.pull(1, 50, 10, usize::MAX, &claim).unwrap().is_none());
+            assert!(
+                db.pull(1, 50, 10, usize::MAX, &claim, None)
+                    .unwrap()
+                    .is_none()
+            );
             assert_eq!(state(&db), before);
         }
         // At the vault's format it is stored.
