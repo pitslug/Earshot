@@ -37,6 +37,17 @@
 //! switches ask a running thread for a tick now. What a tick brought reaches the screen as ids
 //! only ([`SyncEvent`]), and a pulled meeting deletion sweeps the shared notes
 //! ([`sweep_shared_notes`]). No summary offload (T10.9).
+//!
+//! One exception, T10.8g (the owner, 2026-11-30): once a meeting's cleanup ends, one bounded
+//! pass ([`PhoneSync::pass_after_cleanup`], the host's `pass_within`) sends what the meeting made, on
+//! the cleanup's own thread, stopping when its tick ends or after [`AFTER_MEETING_LIMIT`] of time
+//! awake, whichever comes first; what it did not send waits for the next time the screen is in
+//! front. It is the cleanup's window, not a new one: no foreground service or wake lock is held
+//! for it (the microphone's service ended with the recording, so the cleanup itself runs under
+//! none), and leaving the screen does what it does to the cleanup: nothing stops either, and
+//! Android may freeze or end the process with no screen, which stops both (a pass frozen past its
+//! limit stops when it thaws). With the screen in front the running thread does the work instead
+//! (asked for a tick now); with sync off or the phone not paired nothing runs.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
@@ -44,7 +55,7 @@ use std::time::{Duration, Instant};
 
 use earshot_runtime::Services;
 use earshot_runtime::sync::{
-    Join, SyncChanges, SyncHost, SyncProblem, SyncTiming, SyncVault, check_address,
+    Join, PassOutcome, SyncChanges, SyncHost, SyncProblem, SyncTiming, SyncVault, check_address,
 };
 use earshot_views::sync::{
     SyncDeviceView, SyncView, Wording, address_copy_in, command_copy_in, device_view, view_in,
@@ -65,6 +76,11 @@ pub const CLOSE_WAIT: Duration = Duration::from_secs(2);
 /// How long a join waits for the lifecycle to have started sync before it answers (a judgement:
 /// the start only spawns the thread).
 pub const JOIN_START_WAIT: Duration = Duration::from_secs(5);
+
+/// How long the pass after a meeting may take, at most, in time awake (T10.8g). A judgement: the
+/// owner's "about 60 s" (2026-11-30), against T10.8a's computed 5 s best and about 25 s worst for
+/// pushing a one-hour meeting.
+pub const AFTER_MEETING_LIMIT: Duration = Duration::from_secs(60);
 
 /// The name of the lifecycle's thread.
 pub const LIFECYCLE_THREAD: &str = "earshot-sync-screen";
@@ -480,6 +496,27 @@ impl PhoneSync {
     #[must_use]
     pub fn lifecycle(&self) -> Option<&SyncLifecycle> {
         self.life.get()
+    }
+
+    /// A meeting's cleanup has ended (T10.8g, module docs): one bounded pass, waited for on the
+    /// calling thread (the cleanup's) for at most [`AFTER_MEETING_LIMIT`] of time awake.
+    pub fn pass_after_cleanup(&self, services: &Services) -> PassOutcome {
+        self.pass_after_cleanup_on(services, &earshot_proc::AwakeClock::system())
+    }
+
+    /// [`Self::pass_after_cleanup`] on `clock` (tests move a hand clock).
+    pub fn pass_after_cleanup_on(
+        &self,
+        services: &Services,
+        clock: &earshot_proc::AwakeClock,
+    ) -> PassOutcome {
+        self.host.pass_within(services, AFTER_MEETING_LIMIT, clock)
+    }
+
+    /// Whether the pass after a meeting is still on its way (tests).
+    #[must_use]
+    pub fn passing(&self) -> bool {
+        self.host.passing()
     }
 
     /// After a kind switch: a running thread ticks now, so the change goes out at once.

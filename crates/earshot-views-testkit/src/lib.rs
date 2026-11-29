@@ -1,7 +1,10 @@
 //! Test support for the meeting views, never shipped (T10.2b1b): a meeting written the way the
 //! runtime writes it, shared by the tests of earshot-views, the desktop and the phone. A
 //! dev-dependency only: the ci `net` step fails if a shipped crate depends on it normally
-//! (`net_guard::TEST_SUPPORT_PACKAGES`).
+//! (`net_guard::TEST_SUPPORT_PACKAGES`). Also a loopback proxy a test can shut
+//! ([`gate_proxy::GateProxy`], T10.8g), so the phone's tests name no socket type themselves.
+
+pub mod gate_proxy;
 
 use std::sync::Arc;
 

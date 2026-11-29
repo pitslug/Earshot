@@ -1242,6 +1242,33 @@ pub fn run() {
                 .path()
                 .app_data_dir()
                 .map_err(|_| data_folder_error(None));
+            // The phone's sync host over its Android Keystore vault (T10.8d), run while the screen
+            // is in front (T10.8e): what a tick brought goes to this app's own web view as ids
+            // only, a pulled meeting deletion sweeps the shared notes, and the lifecycle's own
+            // thread starts sync once the store has opened.
+            #[cfg(target_os = "android")]
+            let sync = {
+                let sync = Arc::new(phone_sync::PhoneSync::on_phone());
+                let handle = app.handle().clone();
+                let shared_notes = app
+                    .path()
+                    .app_cache_dir()
+                    .ok()
+                    .map(|cache| cache.join(vault_folder::SHARED_NOTES_DIR));
+                let open = Arc::clone(&slot);
+                sync.hear_changes(
+                    Arc::new(move |e: &phone_sync::SyncEvent| {
+                        use tauri::Emitter;
+                        let _ = handle.emit(phone_sync::SYNC_EVENT, e);
+                    }),
+                    shared_notes,
+                    Arc::new(move || open.services(Duration::ZERO).ok()),
+                );
+                let open = Arc::clone(&slot);
+                sync.run_with_screen(Box::new(move || store_ready(&open)), spawn_named);
+                app.manage(Arc::clone(&sync));
+                sync
+            };
             #[cfg(target_os = "android")]
             if let Ok(root) = &root {
                 let dir = models::models_dir(root);
@@ -1263,9 +1290,19 @@ pub fn run() {
                         jobs: Arc::new(finish_meeting::FinishJobs::new(cleaning, spawn_named)),
                         finisher: Arc::clone(&meetings) as Arc<dyn finish_meeting::Finisher>,
                     });
-                    app.manage(RecordHost(Arc::new(record_screen::RecordScreen::new(
-                        recorder, meetings,
-                    ))));
+                    // Once a meeting's cleanup ends, one bounded sync pass on its thread
+                    // (T10.8g), once the store is open.
+                    let after_sync = Arc::clone(&sync);
+                    let after_slot = Arc::clone(&slot);
+                    let after: record_screen::AfterCleanup = Arc::new(move || {
+                        if let Ok(services) = after_slot.services(Duration::ZERO) {
+                            let _ = after_sync.pass_after_cleanup(&services);
+                        }
+                    });
+                    app.manage(RecordHost(Arc::new(
+                        record_screen::RecordScreen::new(recorder, meetings)
+                            .with_after_cleanup(after),
+                    )));
                 }
                 // As the desktop does at start: put back what a crash left aside, before any
                 // download (every models command waits for it), off the main thread.
@@ -1275,32 +1312,6 @@ pub fn run() {
                     Box::new(move || preparing.prepare()),
                 );
                 app.manage(ModelsHost(jobs));
-            }
-            // The phone's sync host over its Android Keystore vault (T10.8d), run while the screen
-            // is in front (T10.8e): what a tick brought goes to this app's own web view as ids
-            // only, a pulled meeting deletion sweeps the shared notes, and the lifecycle's own
-            // thread starts sync once the store has opened.
-            #[cfg(target_os = "android")]
-            {
-                let sync = Arc::new(phone_sync::PhoneSync::on_phone());
-                let handle = app.handle().clone();
-                let shared_notes = app
-                    .path()
-                    .app_cache_dir()
-                    .ok()
-                    .map(|cache| cache.join(vault_folder::SHARED_NOTES_DIR));
-                let open = Arc::clone(&slot);
-                sync.hear_changes(
-                    Arc::new(move |e: &phone_sync::SyncEvent| {
-                        use tauri::Emitter;
-                        let _ = handle.emit(phone_sync::SYNC_EVENT, e);
-                    }),
-                    shared_notes,
-                    Arc::new(move || open.services(Duration::ZERO).ok()),
-                );
-                let open = Arc::clone(&slot);
-                sync.run_with_screen(Box::new(move || store_ready(&open)), spawn_named);
-                app.manage(sync);
             }
             start_opening(&slot, root);
             Ok(())

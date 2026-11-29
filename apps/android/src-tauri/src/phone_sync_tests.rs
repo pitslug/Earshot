@@ -989,3 +989,165 @@ fn sync_event_is_the_desktops_shape() {
         .collect();
     assert_eq!(keys, ["meetings", "people"], "{ty}");
 }
+
+// ---- T10.8g: one bounded pass after a meeting ----
+
+/// A computer set up on the relay and a phone joined through `address` (the relay itself when
+/// `None`, else a proxy in front of it), nothing syncing.
+fn joined_through(env: &Env, address: Option<&str>) -> (Computer, Phone) {
+    let url = env.relay.url();
+    let computer = Computer::set_up(&url);
+    let phone = phone_with(quick());
+    join(
+        &phone.svc,
+        &phone.sync,
+        address.unwrap_or(&url),
+        computer.code(),
+    )
+    .unwrap();
+    (computer, phone)
+}
+
+/// The computer's last sync that went through.
+fn last_success(computer: &Computer) -> Option<u64> {
+    earshot_runtime::sync::sync_status(&computer.svc.store())
+        .unwrap()
+        .last_success_unix_ms
+}
+
+/// The computer syncs once more on its own thread, then stops: what the relay holds has reached
+/// it.
+fn computer_pulls(computer: &Computer) {
+    let before = last_success(computer);
+    let host = computer.sync();
+    wait_for("the computer never synced", || {
+        last_success(computer).is_some_and(|t| Some(t) != before)
+    });
+    host.stop_thread_and_wait();
+}
+
+#[test]
+fn sync_pass_after_cleanup_pushes_a_finished_meeting_within_the_window() {
+    let env = relay();
+    let (computer, phone) = joined_through(&env, None);
+    let made = earshot_views_testkit::call_meeting(&phone.svc, 51);
+    let clock = earshot_proc::HandClock::default();
+    let outcome = phone.sync.pass_after_cleanup_on(&phone.svc, &clock.awake());
+    assert_eq!(outcome, PassOutcome::Done(Ok(())));
+    assert!(!phone.sync.running(), "no standing sync after the pass");
+    assert!(!phone.sync.passing());
+    computer_pulls(&computer);
+    assert!(
+        computer.lists(made.meeting),
+        "the meeting reached the computer"
+    );
+    assert_eq!(AFTER_MEETING_LIMIT, Duration::from_secs(60));
+}
+
+#[test]
+fn sync_pass_after_cleanup_runs_nothing_with_sync_off_or_unpaired() {
+    let clock = earshot_proc::HandClock::default();
+    let lone = phone_with(quick());
+    earshot_views_testkit::call_meeting(&lone.svc, 52);
+    assert_eq!(
+        lone.sync.pass_after_cleanup_on(&lone.svc, &clock.awake()),
+        PassOutcome::Off
+    );
+    assert!(!lone.sync.passing());
+    let env = relay();
+    let (computer, phone) = joined_through(&env, None);
+    let made = earshot_views_testkit::call_meeting(&phone.svc, 53);
+    earshot_runtime::sync::set_sync_on(&phone.svc, false).unwrap();
+    assert_eq!(
+        phone.sync.pass_after_cleanup_on(&phone.svc, &clock.awake()),
+        PassOutcome::Off
+    );
+    assert!(!phone.sync.passing());
+    computer_pulls(&computer);
+    assert!(!computer.lists(made.meeting), "nothing went out");
+}
+
+/// A relay that stops answering: the pass stops at the limit (time awake, not time asleep),
+/// nothing goes out after the window, and the next time the screen is in front the meeting goes.
+#[test]
+fn sync_pass_after_cleanup_past_the_limit_stops_and_the_next_open_finishes_it() {
+    let env = relay();
+    let proxy = earshot_views_testkit::gate_proxy::GateProxy::new(env.relay.addr());
+    let (computer, phone) = joined_through(&env, Some(&proxy.url()));
+    let made = earshot_views_testkit::call_meeting(&phone.svc, 54);
+    proxy.shut(true);
+    let clock = earshot_proc::HandClock::default();
+    let awake = clock.awake();
+    let outcome = std::thread::scope(|s| {
+        let pass = s.spawn(|| phone.sync.pass_after_cleanup_on(&phone.svc, &awake));
+        wait_for("the pass never reached the relay", || proxy.waiting() > 0);
+        clock.sleep(Duration::from_secs(300));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!pass.is_finished(), "time asleep counted against the limit");
+        clock.advance(AFTER_MEETING_LIMIT);
+        pass.join().unwrap()
+    });
+    assert_eq!(outcome, PassOutcome::LimitReached);
+    assert!(
+        phone.sync.passing(),
+        "the pass returned without waiting for its request"
+    );
+    // The request in flight ends (the relay never answered it); the pass's tick ends with it.
+    proxy.drop_waiting();
+    wait_for("the stopped pass never ended", || !phone.sync.passing());
+    proxy.shut(false);
+    computer_pulls(&computer);
+    assert!(
+        !computer.lists(made.meeting),
+        "nothing went out after the window"
+    );
+    assert!(!phone.sync.running(), "no standing sync after the pass");
+    // The next time the app is open.
+    let life = run_screen(&phone);
+    assert!(life.settled(SETTLE));
+    wait_for("the next open never sent the meeting", || {
+        computer_pulls(&computer);
+        computer.lists(made.meeting)
+    });
+    phone.sync.close(CLOSE_WAIT);
+}
+
+/// With the screen in front the running thread does the work: no second client ticks beside it.
+#[test]
+fn sync_pass_after_cleanup_never_runs_beside_the_running_thread() {
+    let env = relay();
+    let (computer, phone) = joined_through(&env, None);
+    let life = run_screen(&phone);
+    assert!(life.settled(SETTLE));
+    assert!(phone.sync.running());
+    let made = earshot_views_testkit::call_meeting(&phone.svc, 55);
+    let clock = earshot_proc::HandClock::default();
+    assert_eq!(
+        phone.sync.pass_after_cleanup_on(&phone.svc, &clock.awake()),
+        PassOutcome::ThreadRunning
+    );
+    assert!(!phone.sync.passing());
+    wait_for("the running thread never sent the meeting", || {
+        computer_pulls(&computer);
+        computer.lists(made.meeting)
+    });
+    phone.sync.close(CLOSE_WAIT);
+}
+
+/// `run()` gives the recording screen the pass after each cleanup, through the phone's host.
+#[test]
+fn sync_pass_after_cleanup_is_wired_to_the_recording_screens_cleanups() {
+    fn squeezed(text: &str) -> String {
+        text.lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .flat_map(str::split_whitespace)
+            .collect()
+    }
+    let code = squeezed(include_str!("lib.rs"));
+    assert!(code.contains("let_=after_sync.pass_after_cleanup(&services);"));
+    assert!(code.contains(".with_after_cleanup(after),"));
+    assert_eq!(code.matches(".pass_after_cleanup(").count(), 1);
+    // The phone's one call of the host's pass is the pass after a meeting.
+    let phone_sync = squeezed(include_str!("phone_sync.rs"));
+    assert!(phone_sync.contains("self.host.pass_within(services,AFTER_MEETING_LIMIT,clock)"));
+}
