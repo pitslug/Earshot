@@ -1,9 +1,9 @@
 {
   "milestone": "m10",
   "requested_backend": null,
-  "timestamp": "2026-11-29T08:51:15Z",
+  "timestamp": "2026-11-29T10:16:35Z",
   "host": "x86_64-pc-windows-msvc",
-  "commit": "3da079cf-dirty",
+  "commit": "84036a71",
   "backends": [
     "cpu"
   ],
@@ -50,7 +50,7 @@
     {
       "name": "APK build (cargo xtask android build)",
       "pass": true,
-      "detail": "exact entries: the APK holds exactly assets/licences/onnxruntime/LICENSE, assets/licences/onnxruntime/ThirdPartyNotices.txt, assets/licences/third-party-notices.txt, lib/arm64-v8a/libc++_shared.so, lib/arm64-v8a/libearshot_android_lib.so, lib/arm64-v8a/libggml-base.so, lib/arm64-v8a/libggml-cpu.so, lib/arm64-v8a/libggml.so, lib/arm64-v8a/libllama.so, lib/arm64-v8a/libonnxruntime.so under lib/ and assets/licences/, each carried file (the third-party notices this checkout assembles included) with the expected bytes, and extracts native libraries at install; JNI exports: the library exports all 4 JNI entry points; libc++: one libc++ (libc++_shared.so) and no ggml or gguf export outside llama.cpp's set; path scan: none of the APK's 687 entries, their names or the file's own bytes names the build user or their home folder (the unsigned APK; scan a signed one with `cargo xtask android scan`)"
+      "detail": "exact entries: the APK holds exactly assets/licences/onnxruntime/LICENSE, assets/licences/onnxruntime/ThirdPartyNotices.txt, assets/licences/third-party-notices.txt, lib/arm64-v8a/libc++_shared.so, lib/arm64-v8a/libearshot_android_lib.so, lib/arm64-v8a/libggml-base.so, lib/arm64-v8a/libggml-cpu.so, lib/arm64-v8a/libggml.so, lib/arm64-v8a/libllama.so, lib/arm64-v8a/libonnxruntime.so under lib/ and assets/licences/, each carried file (the third-party notices this checkout assembles included) with the expected bytes, and extracts native libraries at install; JNI exports: the library exports all 4 JNI entry points; libc++: one libc++ (libc++_shared.so) and no ggml or gguf export outside llama.cpp's set; path scan: none of the APK's 683 entries, their names or the file's own bytes names the build user or their home folder (the unsigned APK; scan a signed one with `cargo xtask android scan`)"
     },
     {
       "name": "informational: emulator or device",
