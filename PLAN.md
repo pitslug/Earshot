@@ -3050,7 +3050,7 @@ Held from the review, with the reason (not done in this batch):
   - deps: T10.4
   - do: found by T10.4's review: the phone runs no `recover_interrupted`, so a recording cut by process death (battery, a low-memory kill) leaves its `.part` unadopted, and a cleanup that was stopped, failed or left has no second chance (the phone has no re-transcribe or finish command), so that meeting stays a live draft with no speakers. Run `earshot_runtime::recover::recover_interrupted` at the phone's start (as the desktop's `recovery::spawn` does, before anything else touches audio), and offer a way to finish a meeting whose cleanup did not complete (the in-person cleanup again, under the same rules: queue, watch, readings, no summary), with fixed copy and host tests through seams.
   - accept: `cargo test -p earshot-android`; `cargo test -p earshot-runtime recover`; `cargo xtask android build`
-- [ ] T10.4n Show the phone's recovery notice once
+- [x] T10.4n Show the phone's recovery notice once
   - deps: T10.4m
   - do: the owner, 2026-11-29: the phone shows a recovered recording's notice ("recovered N minutes") once, as the desktop does through `recover::take_notices`: read once after recovery, shown on the phone's meeting list or the meeting's page with fixed copy, never again after it is shown. Host-tested; the copy is the desktop's where it exists, new copy listed for the owner.
   - accept: `cargo test -p earshot-android`; `cmd /c pnpm -r test`; `cargo xtask android build`
@@ -3070,7 +3070,7 @@ Held from the review, with the reason (not done in this batch):
   - deps: T10.4j
   - do: the owner's phone test, 2026-11-29: with Speech helpers and Parakeet 0.6B v2 downloaded and no model check stored, Record refused with the models copy, because the in-person plan took `host::choose_model`'s fallback `base.en`, which the phone had not downloaded. With no current check the plan takes the most accurate present model of the CPU English ladder (the phone's offered list), never the desktop recommendation (judged on Windows machines); with none present the fallback stays and the models refusal follows. The plan's source is a `TranscriptionSource`. Tests from the phone's own offered downloads; a finish still runs its recorded model.
   - accept: `cargo test -p earshot-runtime in_person`; `cargo test -p earshot-android`; `cargo xtask android build`; `cargo xtask ci`. Reviewed.
-- [ ] T10.4s Fetch the segmentation model as commit-pinned files
+- [x] T10.4s Fetch the segmentation model as commit-pinned files
   - deps: T10.4q
   - do: the owner, 2026-11-29 ("Yes, do T10.4s"): T10.4q found no fixed source for the segmentation archive's bytes. Replace the archive with two plain files (model.onnx, LICENSE) from Hugging Face commit 9403a690 of csukuangfj/sherpa-onnx-pyannote-segmentation-3-0 at today's extracted paths; both parsers in step; existing installs read as installed with no new download (a test from the old layout); segmentation leaves the mutable-URL allow-list in the same commit; real `fetch-models` verify on a clean folder.
   - accept: `cargo test -p xtask --lib models`; `cargo test -p earshot-runtime catalogue`; `cargo xtask fetch-models --set ci --model pyannote-segmentation-3.0,pyannote-segmentation-3.0-licence --verify` into an empty folder; `cargo xtask ci`. Reviewed.
