@@ -181,6 +181,10 @@ export function secondaryLine(m: MeetingListItem, work?: MeetingWork, timeOnly =
   return parts.join(" · ");
 }
 
+/** The title of the notice about a recording Earshot was closed during (T9.18; the phone's
+ * too, T10.4n). */
+export const RECOVERED_TITLE = "Recording recovered";
+
 /** What the window says once about a recording Earshot was closed during, whose audio
  * start-up recovery saved (T9.18). Whole minutes, never more than was saved. */
 export function recoveredText(savedMs: number): string {

@@ -8,3 +8,4 @@ export { createMockPhoneAbout } from "./ipc/mockPhoneAbout";
 export { createMockPhoneRecorder } from "./ipc/mockPhoneRecorder";
 export { createMockPhoneModels } from "./ipc/mockPhoneModels";
 export { createMockPhoneFinish } from "./ipc/mockPhoneFinish";
+export { createMockPhoneRecovery } from "./ipc/mockPhoneRecovery";

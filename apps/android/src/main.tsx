@@ -20,6 +20,7 @@ import { createRoot } from "react-dom/client";
 // fail with the phone's words for a network problem. `?unfinished=1` marks the second sample
 // meeting's cleanup as not completed, so its page offers Finish (T10.4m), which runs 5 s on a mock
 // that finishes nothing; `?finishFails=1` makes it end with the phone's words for a failed one.
+// `?recovered=1` starts with a recovery notice for the second sample meeting on the list (T10.4n).
 const params = new URLSearchParams(window.location.search);
 
 async function previewIpc(): Promise<PhoneAppIpc> {
@@ -29,6 +30,7 @@ async function previewIpc(): Promise<PhoneAppIpc> {
     createMockPhoneFinish,
     createMockPhoneModels,
     createMockPhoneRecorder,
+    createMockPhoneRecovery,
     createMockPhoneVault,
     sampleDetail,
     sampleMeetings,
@@ -83,6 +85,9 @@ async function previewIpc(): Promise<PhoneAppIpc> {
         params.get("finishFails") === "1"
           ? { problem: "The recording is saved, but Earshot could not finish the transcript or find the speakers." }
           : {},
+      ),
+      recovery: createMockPhoneRecovery(
+        params.get("recovered") === "1" ? { recovered: [{ meeting: item.id, saved_ms: 125_000 }] } : {},
       ),
     },
   );

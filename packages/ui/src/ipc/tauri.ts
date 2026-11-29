@@ -98,6 +98,11 @@ export function createAndroidIpc(): PhoneAppIpc {
       finishPhoneMeeting: (meeting) => phoneCommand("finish_phone_meeting", { meeting }),
       phoneMeetingFinish: (meeting) => phoneCommand("phone_meeting_finish", { meeting }),
     },
+    // The recovery notice (T10.4n).
+    recovery: {
+      phoneRecoveredRecordings: () => phoneCommand("phone_recovered_recordings"),
+      phoneRecoveredSeen: (meeting) => phoneCommand("phone_recovered_seen", { meeting }),
+    },
   });
 }
 

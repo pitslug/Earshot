@@ -184,6 +184,9 @@ fn recover_drops_a_notice_whose_meeting_was_deleted() {
     let m = crashed(&svc, &[(TrackId::Mic, &mic)], 6);
     assert_eq!(recover_interrupted(&svc).recovered.len(), 1);
     svc.delete_meeting(m).unwrap();
+    // Deletion sweeps the notice itself; a crash between the tombstone and the sweep would
+    // leave it, so it is written back: the meeting check alone must drop it.
+    crate::local::set(&mut svc.store(), &notice_key(m), &encode_notice(4096)).unwrap();
     assert!(take_notices(&svc).unwrap().is_empty());
     assert!(
         svc.store()
@@ -191,6 +194,85 @@ fn recover_drops_a_notice_whose_meeting_was_deleted() {
             .unwrap()
             .is_none()
     );
+}
+
+/// T10.4n: the phone's way of showing a notice once: read without deleting, and deleted only
+/// when its screen has drawn it, so a notice the screen never drew is not lost.
+#[test]
+fn recover_notices_are_kept_until_marked_shown() {
+    let dir = TempDir::new("recover");
+    let (svc, _) = services(&dir);
+    let (first, second) = (quiet(4096 * 2), quiet(4096 * 3));
+    let a = crashed(&svc, &[(TrackId::Mic, &first)], 7);
+    let b = crashed(&svc, &[(TrackId::Mic, &second)], 8);
+    let report = recover_interrupted(&svc);
+    assert_eq!(report.recovered.len(), 2);
+    let mut expected: Vec<RecoveryNotice> = report
+        .recovered
+        .iter()
+        .map(|r| RecoveryNotice {
+            meeting: r.meeting,
+            saved_ms: r.saved_ms,
+        })
+        .collect();
+    expected.sort_by_key(|n| n.meeting);
+    // Reading changes nothing: asked twice, the same notices.
+    assert_eq!(pending_notices(&svc).unwrap(), expected);
+    assert_eq!(pending_notices(&svc).unwrap(), expected);
+    // Shown: that one is gone, the other stays.
+    notice_shown(&svc, a).unwrap();
+    let left: Vec<RecoveryNotice> = expected
+        .iter()
+        .copied()
+        .filter(|n| n.meeting == b)
+        .collect();
+    assert_eq!(pending_notices(&svc).unwrap(), left);
+    assert!(
+        svc.store()
+            .local_value(notice_key(a).as_str())
+            .unwrap()
+            .is_none()
+    );
+    // Marking again, or a meeting with no notice, is nothing.
+    notice_shown(&svc, a).unwrap();
+    notice_shown(&svc, EntityId::from_bytes([9; 16])).unwrap();
+    assert_eq!(pending_notices(&svc).unwrap(), left);
+    // The desktop's take still hands over what is left, once.
+    assert_eq!(take_notices(&svc).unwrap(), left);
+    assert!(pending_notices(&svc).unwrap().is_empty());
+}
+
+/// A notice whose meeting was deleted, or that this version cannot read, is never shown.
+#[test]
+fn recover_pending_notices_leave_out_deleted_meetings_and_unreadable_records() {
+    let dir = TempDir::new("recover");
+    let (svc, _) = services(&dir);
+    let mic = quiet(4096 * 2);
+    let m = crashed(&svc, &[(TrackId::Mic, &mic)], 9);
+    let kept = crashed(&svc, &[(TrackId::Mic, &mic)], 10);
+    let bad = crashed(&svc, &[(TrackId::Mic, &mic)], 11);
+    assert_eq!(recover_interrupted(&svc).recovered.len(), 3);
+    let before = pending_notices(&svc).unwrap();
+    assert_eq!(before.len(), 3);
+    svc.delete_meeting(m).unwrap();
+    // Deletion sweeps the notice itself; a crash between the tombstone and the sweep would
+    // leave it, so it is written back: the meeting check alone must leave it out.
+    crate::local::set(&mut svc.store(), &notice_key(m), &encode_notice(4096)).unwrap();
+    crate::local::set(&mut svc.store(), &notice_key(bad), b"not a notice").unwrap();
+    let after = pending_notices(&svc).unwrap();
+    let live: Vec<RecoveryNotice> = before.into_iter().filter(|n| n.meeting == kept).collect();
+    assert_eq!(after, live);
+    assert!(after.iter().all(|n| n.meeting != m));
+    // Neither holds anything to show, so both records are gone; the live one stays.
+    for gone in [m, bad] {
+        assert!(
+            svc.store()
+                .local_value(notice_key(gone).as_str())
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert_eq!(pending_notices(&svc).unwrap(), live);
 }
 
 #[test]

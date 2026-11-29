@@ -27,7 +27,9 @@
 //!   track and
 //!   stores a notice (`recovered-recording/<meeting>`, [`MeetingRecord::RecoveredRecording`]:
 //!   `version u32 LE | saved ms u64 LE`, no content) for the app to show once
-//!   ([`take_notices`]). The meeting then reads Unprocessed: the user can re-transcribe it.
+//!   ([`take_notices`] on the desktop; on the phone [`pending_notices`], deleted by
+//!   [`notice_shown`] once its screen has drawn it). The meeting then reads Unprocessed: the
+//!   user can re-transcribe it.
 //!   Its retention clock is not started (no final transcript), so its audio is kept.
 //! - when no track has a whole frame, leaves the meeting as it is (Interrupted, nothing to
 //!   re-transcribe) and the files untouched; a later start looks again.
@@ -303,16 +305,66 @@ pub struct RecoveryNotice {
 /// without being returned.
 ///
 /// # Errors
-/// Store errors (nothing is deleted then).
+/// Store errors. Records are read and deleted one at a time, each deletion its own write: an
+/// error while listing or reading the records deletes nothing more, and an error part-way
+/// leaves the records already deleted deleted (their notices are lost, never shown) and every
+/// later record stored for the next call.
 pub fn take_notices(services: &Services) -> Result<Vec<RecoveryNotice>, RuntimeError> {
     let mut db = services.store();
+    let mut out = Vec::new();
+    for (key, notice) in read_notices(&db)? {
+        db.delete_local_value(&key)?;
+        out.extend(notice);
+    }
+    out.sort_by_key(|n| n.meeting);
+    Ok(out)
+}
+
+/// The notices [`recover_interrupted`] stored, never deleting one it returns (T10.4n: the
+/// phone, which deletes each only once its screen has drawn it, [`notice_shown`]). A record
+/// that holds nothing to show (its meeting is gone, or this version cannot read it) is deleted
+/// and left out, as [`take_notices`] does.
+///
+/// # Errors
+/// Store errors. A failed deletion of such a record leaves it for the next call; the notices
+/// are kept either way.
+pub fn pending_notices(services: &Services) -> Result<Vec<RecoveryNotice>, RuntimeError> {
+    let mut db = services.store();
+    let mut out = Vec::new();
+    for (key, notice) in read_notices(&db)? {
+        match notice {
+            Some(n) => out.push(n),
+            None => {
+                db.delete_local_value(&key)?;
+            }
+        }
+    }
+    out.sort_by_key(|n| n.meeting);
+    Ok(out)
+}
+
+/// Deletes `meeting`'s notice: it has been shown (T10.4n). A meeting with no notice is nothing.
+///
+/// # Errors
+/// Store errors.
+pub fn notice_shown(services: &Services, meeting: EntityId) -> Result<(), RuntimeError> {
+    services
+        .store()
+        .delete_local_value(notice_key(meeting).as_str())?;
+    Ok(())
+}
+
+/// Every stored notice record by key, with the notice when it reads and its meeting is live.
+fn read_notices(
+    db: &earshot_store::Store,
+) -> Result<Vec<(String, Option<RecoveryNotice>)>, RuntimeError> {
     let prefix = MeetingRecord::RecoveredRecording.prefix();
     let keys: Vec<String> = db
         .local_keys()?
         .into_iter()
         .filter(|k| k.starts_with(prefix))
         .collect();
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(keys.len());
     for key in keys {
         let notice = match (
             crate::local::meeting_of(&key),
@@ -325,10 +377,8 @@ pub fn take_notices(services: &Services) -> Result<Vec<RecoveryNotice>, RuntimeE
             }
             _ => None,
         };
-        db.delete_local_value(&key)?;
-        out.extend(notice);
+        out.push((key, notice));
     }
-    out.sort_by_key(|n| n.meeting);
     Ok(out)
 }
 

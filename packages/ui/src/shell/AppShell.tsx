@@ -92,6 +92,7 @@ import {
   displayTitle,
   groupByDay,
   keepUnchanged,
+  RECOVERED_TITLE,
   recoveredText,
   rowDot,
   secondaryLine,
@@ -1566,7 +1567,7 @@ export function AppShell({
         {recovered.length > 0 && (
           <MessageBar intent="info">
             <MessageBarBody>
-              <MessageBarTitle>Recording recovered</MessageBarTitle>
+              <MessageBarTitle>{RECOVERED_TITLE}</MessageBarTitle>
               {recoveredText(recovered[0].saved_ms)}
             </MessageBarBody>
             <MessageBarActions>

@@ -306,9 +306,9 @@ fn start_opening(slot: &Arc<StoreSlot>, root: Result<PathBuf, PhoneError>) {
 /// Opens the store in `root`, then runs `recover` on it before handing it out (T10.4m): every
 /// command waits for the open, so no recording starts and nothing else reads or deletes audio
 /// before a recording the app stopped during has its audio adopted. A panic in `recover` leaves
-/// the store usable (its rows and files stay for the next start). What it found is not shown on
-/// the phone yet: its notices stay stored. Recovery's time counts against each command's
-/// [`OPEN_WAIT`], as the open's own does.
+/// the store usable (its rows and files stay for the next start). What it saved is shown once
+/// by the meeting list ([`recovered_from`], T10.4n). Recovery's time counts against each
+/// command's [`OPEN_WAIT`], as the open's own does.
 fn opener(root: Result<PathBuf, PhoneError>, recover: Recover) -> Opener {
     Box::new(move || {
         let services = root.and_then(|root| open_services(&root))?;
@@ -335,6 +335,46 @@ fn start_opening_with(slot: &Arc<StoreSlot>, open: Opener, spawn: Spawn) {
 /// The meeting list once the store has opened, waiting at most `wait` for it.
 fn list_from(slot: &StoreSlot, wait: Duration) -> Result<MeetingListView, PhoneError> {
     meeting_list(&slot.services(wait)?)
+}
+
+// ---- the recovery notice (T10.4n) ----
+
+/// A recording the phone was closed during whose audio start-up recovery saved: the desktop's
+/// `RecoveredRecording` (its fields and their meaning), so the shared UI reads both alike.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RecoveredRecording {
+    /// The meeting's id.
+    pub meeting: String,
+    /// How much was saved, in ms (well below 2^53).
+    pub saved_ms: u64,
+}
+
+/// The recordings start-up recovery saved whose notice the screen has not drawn yet
+/// ([`earshot_runtime::recover::pending_notices`]), once the store has opened (so after
+/// recovery), waiting at most `wait` for it. Reading never deletes a notice it returns (only a
+/// record with nothing to show): unlike the desktop, which takes each notice as the window asks,
+/// the phone keeps it until [`recovered_seen_from`], so a notice whose screen never drew it (the
+/// app closed or the page reloaded first) is not lost.
+fn recovered_from(slot: &StoreSlot, wait: Duration) -> Result<Vec<RecoveredRecording>, PhoneError> {
+    let services = slot.services(wait)?;
+    let notices = earshot_runtime::recover::pending_notices(&services)
+        .map_err(|e| PhoneError::from(ViewError::Runtime(e)))?;
+    Ok(notices
+        .into_iter()
+        .map(|n| RecoveredRecording {
+            meeting: n.meeting.to_string(),
+            saved_ms: n.saved_ms,
+        })
+        .collect())
+}
+
+/// The meeting list has drawn `meeting`'s recovery notice: it is never shown again
+/// ([`earshot_runtime::recover::notice_shown`]).
+fn recovered_seen_from(slot: &StoreSlot, meeting: &str, wait: Duration) -> Result<(), PhoneError> {
+    let meeting = parse_id(meeting)?;
+    let services = slot.services(wait)?;
+    earshot_runtime::recover::notice_shown(&services, meeting)
+        .map_err(|e| speaker_error(ViewError::Runtime(e), CHANGE_FAILED_COPY))
 }
 
 /// The meeting detail of `meeting` ([`earshot_views::detail::meeting_detail`]). The phone has
@@ -606,6 +646,28 @@ async fn list_meetings(state: State<'_, PhoneState>) -> Result<MeetingListView, 
     tauri::async_runtime::spawn_blocking(move || list_from(&slot, OPEN_WAIT))
         .await
         .map_err(|_| PhoneError::new("internal", READ_FAILED_COPY, false))?
+}
+
+/// The recordings start-up recovery saved whose notice the meeting list has not drawn yet
+/// (T10.4n); each stays until [`phone_recovered_seen`].
+#[tauri::command]
+async fn phone_recovered_recordings(
+    state: State<'_, PhoneState>,
+) -> Result<Vec<RecoveredRecording>, PhoneError> {
+    off_main(&state, Job::Read, |slot| recovered_from(slot, OPEN_WAIT)).await
+}
+
+/// The meeting list has drawn `meeting`'s recovery notice (T10.4n): only then does it count as
+/// shown, and it is never shown again.
+#[tauri::command]
+async fn phone_recovered_seen(
+    state: State<'_, PhoneState>,
+    meeting: String,
+) -> Result<(), PhoneError> {
+    off_main(&state, Job::Change, move |slot| {
+        recovered_seen_from(slot, &meeting, OPEN_WAIT)
+    })
+    .await
 }
 
 /// Everything the meeting detail screen shows of `meeting` (the desktop's `get_meeting`). Runs
@@ -1090,6 +1152,8 @@ pub fn run() {
             phone_recording_note_seen,
             finish_phone_meeting,
             phone_meeting_finish,
+            phone_recovered_recordings,
+            phone_recovered_seen,
             phone_models,
             download_phone_model,
             stop_phone_model_download,
