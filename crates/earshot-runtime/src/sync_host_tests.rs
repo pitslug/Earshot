@@ -539,6 +539,13 @@ fn sync_host_gives_its_presence_listener_to_the_threads_it_starts() {
 }
 
 // ---- scan pins (T10.8b review) ----
+//
+// Shipped files come from `local::tests::production_files` (module declarations not under
+// `#[cfg(test)]`, followed from each crate's `lib.rs` and `main.rs`). Inside a file, comments
+// and literals are blanked (`local::tests::blank`) and then only the item each `#[cfg(test)]`
+// guards is dropped (`without_test_items`), never the rest of the file.
+
+use crate::local::tests::{blank, production_files, test_support_packages, workspace_members};
 
 /// The workspace root (this crate is `crates/earshot-runtime`).
 fn workspace_root() -> std::path::PathBuf {
@@ -548,99 +555,163 @@ fn workspace_root() -> std::path::PathBuf {
         .unwrap()
 }
 
-/// Every shipped `.rs` file under `dir`: tests, test helpers, examples, build output and
-/// generated folders left out.
-fn shipped_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-    const SKIPPED_DIRS: &[&str] = &[
-        "target",
-        "node_modules",
-        "tests",
-        "examples",
-        "gen",
-        "dist",
-        "benches",
-        ".git",
-    ];
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if path.is_dir() {
-            if !SKIPPED_DIRS.contains(&name.as_str()) && !name.ends_with("testkit") {
-                shipped_rs_files(&path, out);
-            }
-        } else if name.ends_with(".rs") && !name.contains("tests") && name != "testutil.rs" {
-            out.push(path);
-        }
-    }
-}
+/// The two apps' crate folders.
+const APPS: [&str; 2] = ["apps/desktop/src-tauri", "apps/android/src-tauri"];
 
-/// The shipped part of a source file: comment lines dropped, and everything from a
-/// `#[cfg(test)]` module (`mod ...` or `#[path ...]` on the next line) to the end.
-fn shipped_code(text: &str) -> Vec<String> {
-    let lines: Vec<&str> = text.lines().collect();
-    let mut out = Vec::new();
-    for (i, line) in lines.iter().enumerate() {
-        let next = lines.get(i + 1).map_or("", |l| l.trim_start());
-        if line.trim() == "#[cfg(test)]" && (next.starts_with("mod ") || next.starts_with("#[path"))
-        {
-            break;
-        }
-        if !line.trim_start().starts_with("//") {
-            out.push((*line).to_owned());
-        }
-    }
-    out
-}
-
-/// Shipped code lines of `dirs` (relative to the workspace root) that `hit` accepts, as
-/// `path: line`.
-fn shipped_lines(dirs: &[&str], hit: impl Fn(&str) -> bool) -> Vec<String> {
+/// The shipped files of every shipped crate (xtask and test-support crates left out) and both
+/// apps, or of the apps alone.
+fn shipped_files(apps_only: bool) -> Vec<std::path::PathBuf> {
     let root = workspace_root();
     let mut files = Vec::new();
-    for d in dirs {
-        shipped_rs_files(&root.join(d), &mut files);
-    }
-    let mut found = Vec::new();
-    for f in files {
-        let text = std::fs::read_to_string(&f).unwrap();
-        for line in shipped_code(&text) {
-            if hit(&line) {
-                found.push(format!("{}: {}", f.display(), line.trim()));
+    if !apps_only {
+        let skip = test_support_packages(&root);
+        for krate in workspace_members(&root)
+            .iter()
+            .filter(|m| m.as_str() != "xtask" && !skip.contains(m))
+        {
+            let dir = root.join("crates").join(krate);
+            if dir.join("src").exists() {
+                files.extend(production_files(&dir));
             }
         }
     }
-    found
+    for app in APPS {
+        files.extend(production_files(&root.join(app)));
+    }
+    files
 }
 
-const STOP_AND_WAIT: &str = concat!("stop_thread_", "and_wait(");
-
-/// A line that calls the host's test-only join (its declaration is not a call).
-fn calls_stop_and_wait(line: &str) -> bool {
-    line.contains(STOP_AND_WAIT) && !line.contains(concat!("fn stop_thread_", "and_wait("))
+/// Blanked `code` with every item guarded by an outer `#[cfg(test)]` blanked too (newlines
+/// kept): after the attribute and any further attributes, the item ends at the matching `}` of
+/// its first `{`, or at a `;` or `,` outside brackets before any `{` (a `mod x;`, a const, a
+/// struct field or a field initialiser), or before a `}` that closes the block around it.
+/// Literals and comments are blank already, so a brace inside one never counts.
+fn without_test_items(code: &str) -> String {
+    const ATTR: &str = "#[cfg(test)]";
+    let b = code.as_bytes();
+    let mut out = b.to_vec();
+    let mut from = 0;
+    while let Some(found) = code[from..].find(ATTR) {
+        let start = from + found;
+        let mut i = start + ATTR.len();
+        // Further attributes on the same item.
+        loop {
+            while i < b.len() && b[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if !code[i..].starts_with("#[") {
+                break;
+            }
+            let mut depth = 0;
+            while i < b.len() {
+                match b[i] {
+                    b'[' => depth += 1,
+                    b']' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            i += 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+        }
+        let (mut brackets, mut braces, mut opened) = (0i64, 0i64, false);
+        let mut end = b.len();
+        while i < b.len() {
+            match b[i] {
+                b'(' | b'[' => brackets += 1,
+                b')' | b']' => brackets -= 1,
+                b'{' => {
+                    braces += 1;
+                    opened = true;
+                }
+                b'}' if !opened => {
+                    end = i;
+                    break;
+                }
+                b'}' => {
+                    braces -= 1;
+                    if braces == 0 {
+                        end = i + 1;
+                        break;
+                    }
+                }
+                b';' | b',' if !opened && brackets == 0 => {
+                    end = i + 1;
+                    break;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        for c in &mut out[start..end] {
+            if *c != b'\n' {
+                *c = b' ';
+            }
+        }
+        from = end.max(start + ATTR.len());
+    }
+    String::from_utf8(out).unwrap_or_default()
 }
 
-/// A line that removes this device other than through the host's method (a call of the free
-/// function, by path or imported, not as `.remove_this_device(`).
-fn removes_without_the_host(line: &str) -> bool {
-    let name = concat!("remove_this_", "device(");
-    line.match_indices(name)
-        .any(|(at, _)| !line[..at].ends_with('.') && !line[..at].ends_with("fn "))
+/// The shipped code of a source file: literals, comments and test items blanked.
+fn shipped_code(text: &str) -> String {
+    without_test_items(&blank(text))
+}
+
+/// Uses of `word` as a whole identifier in `code` not directly preceded by one of `not_after`.
+fn uses_of(code: &str, word: &str, not_after: &[&str]) -> usize {
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let b = code.as_bytes();
+    code.match_indices(word)
+        .filter(|&(at, _)| {
+            (at == 0 || !ident(b[at - 1]))
+                && b.get(at + word.len()).is_none_or(|&c| !ident(c))
+                && !not_after.iter().any(|p| code[..at].ends_with(p))
+        })
+        .count()
+}
+
+const STOP_AND_WAIT: &str = concat!("stop_thread_", "and_wait");
+const REMOVE: &str = concat!("remove_this_", "device");
+
+/// Uses of the host's test-only join in `text` (its declaration is not a use).
+fn stop_and_wait_uses(text: &str) -> usize {
+    uses_of(&shipped_code(text), STOP_AND_WAIT, &["fn "])
+}
+
+/// Uses of the free removal function in `text`: any naming of it, by path, imported or as a
+/// value, except the host's method (`.remove_this_device`) and a declaration.
+fn free_removal_uses(text: &str) -> usize {
+    uses_of(&shipped_code(text), REMOVE, &[".", "fn "])
+}
+
+/// The shipped files of `files` whose shipped code `count` finds something in.
+fn naming(files: &[std::path::PathBuf], count: impl Fn(&str) -> usize) -> Vec<String> {
+    files
+        .iter()
+        .filter(|f| count(&std::fs::read_to_string(f).unwrap()) > 0)
+        .map(|f| f.display().to_string())
+        .collect()
 }
 
 /// The review of T10.8b: `SyncHost::stop_thread_and_wait` joins under the lifecycle lock and is
-/// public only for the desktop's tests; no shipped source calls it.
+/// public only for the desktop's tests; no shipped source uses it.
 #[test]
 fn sync_host_stop_thread_and_wait_is_called_by_no_shipped_code() {
-    let found = shipped_lines(&["crates", "apps"], calls_stop_and_wait);
-    assert!(found.is_empty(), "shipped code calls it: {found:?}");
-    // The scan reads the host's own file: its declaration is there.
-    let declared = shipped_lines(&["crates/earshot-runtime/src/sync"], |l| {
-        l.contains(concat!("pub fn stop_thread_", "and_wait("))
-    });
-    assert_eq!(declared.len(), 1, "{declared:?}");
+    let files = shipped_files(false);
+    let found = naming(&files, stop_and_wait_uses);
+    assert!(found.is_empty(), "shipped code uses it: {found:?}");
+    // The scan reads the host's own file, past its early test items: the declaration is there.
+    let host = files
+        .iter()
+        .find(|f| f.ends_with("crates/earshot-runtime/src/sync/host.rs"))
+        .expect("the host's file is shipped");
+    let code = shipped_code(&std::fs::read_to_string(host).unwrap());
+    assert_eq!(uses_of(&code, STOP_AND_WAIT, &[]), 1, "the declaration");
 }
 
 /// The review of T10.8b: the apps remove this device only through
@@ -648,57 +719,91 @@ fn sync_host_stop_thread_and_wait_is_called_by_no_shipped_code() {
 /// free function stays for the worker.
 #[test]
 fn sync_apps_remove_this_device_only_through_the_host() {
-    let found = shipped_lines(&["apps"], removes_without_the_host);
+    let files = shipped_files(true);
+    let found = naming(&files, free_removal_uses);
     assert!(
         found.is_empty(),
         "an app removes without the host: {found:?}"
     );
     // The scan reads the desktop: its call through the host is there.
-    let through_host = shipped_lines(&["apps"], |l| {
-        l.contains(concat!(".remove_this_", "device("))
-    });
-    assert!(!through_host.is_empty(), "the desktop's call was not seen");
+    let through_host: usize = files
+        .iter()
+        .map(|f| {
+            let code = shipped_code(&std::fs::read_to_string(f).unwrap());
+            // Every use minus the ones not after a `.`: the method calls.
+            uses_of(&code, REMOVE, &[]) - uses_of(&code, REMOVE, &["."])
+        })
+        .sum();
+    assert!(through_host > 0, "the desktop's call was not seen");
 }
 
-/// The scans' own controls: a call is found in shipped code and not in a test module, and the
-/// free function is told from the host's method.
+/// The scans read a whole shipped file: in the desktop's `main.rs`, whose early
+/// `#[cfg(test)] mod ...;` lines once ended the read, the sync start thread far below them is
+/// seen.
+#[test]
+fn sync_host_scans_read_past_an_early_test_module() {
+    let main = workspace_root().join("apps/desktop/src-tauri/src/main.rs");
+    let files = shipped_files(true);
+    assert!(files.iter().any(|f| f == &main), "main.rs is shipped");
+    let text = std::fs::read_to_string(&main).unwrap();
+    let test_module = text
+        .find("#[cfg(test)]")
+        .expect("main.rs declares a test module");
+    let code = shipped_code(&text);
+    let late = code
+        .find("sync_for_start")
+        .expect("the sync start thread is read");
+    assert!(late > test_module, "read past the test module");
+}
+
+/// The scans' own controls on made-up sources.
 #[test]
 fn sync_host_scan_pins_find_what_they_look_for() {
-    let call = format!("fn quit() {{\n    host.{STOP_AND_WAIT});\n}}\n");
-    assert_eq!(
-        shipped_code(&call)
-            .iter()
-            .filter(|l| calls_stop_and_wait(l))
-            .count(),
-        1
+    let call = format!("host.{STOP_AND_WAIT}();");
+    // A shipped call after an out-of-line test module.
+    let after_mod = format!("#[cfg(test)]\nmod t;\nfn quit() {{\n    {call}\n}}\n");
+    assert_eq!(stop_and_wait_uses(&after_mod), 1);
+    // After an inline test module holding a call and a brace in a string: only the shipped
+    // call counts.
+    let after_inline = format!(
+        "#[cfg(test)]\nmod t {{\n    fn x() {{\n        {call}\n        let s = \"}}\";\n    }}\n}}\nfn quit() {{\n    {call}\n}}\n"
     );
-    let in_tests =
-        format!("fn a() {{}}\n#[cfg(test)]\nmod tests {{\n    host.{STOP_AND_WAIT});\n}}\n");
+    assert_eq!(stop_and_wait_uses(&after_inline), 1);
+    // A test-only field, initialiser or function, then shipped code.
+    let after_field = format!(
+        "struct S {{\n    #[cfg(test)]\n    x: u8,\n    y: u8,\n}}\nfn new() -> S {{\n    S {{\n        #[cfg(test)]\n        x: 0,\n        y: 1,\n    }}\n}}\n#[cfg(test)]\nfn t() {{\n    {call}\n}}\nfn quit() {{\n    {call}\n}}\n"
+    );
+    assert_eq!(stop_and_wait_uses(&after_field), 1);
+    // Comments, strings and the declaration are not uses; a function value is.
+    assert_eq!(stop_and_wait_uses(&format!("// {call}\n")), 0);
+    assert_eq!(stop_and_wait_uses(&format!("let s = \"{call}\";\n")), 0);
     assert_eq!(
-        shipped_code(&in_tests)
-            .iter()
-            .filter(|l| calls_stop_and_wait(l))
-            .count(),
+        stop_and_wait_uses(&format!("    pub fn {STOP_AND_WAIT}(&self) {{}}\n")),
         0
     );
-    let commented = format!("// host.{STOP_AND_WAIT});\n");
-    assert!(shipped_code(&commented).is_empty());
-    assert!(!calls_stop_and_wait(&format!(
-        "    pub fn {}&self) {{",
-        STOP_AND_WAIT
-    )));
-    let free = concat!(
-        "earshot_runtime::sync::remove_this_",
-        "device(&services, vault)?;"
+    assert_eq!(
+        stop_and_wait_uses(&format!(
+            "let f = threads.map(SyncHost::{STOP_AND_WAIT});\n"
+        )),
+        1
     );
-    let imported = concat!("    remove_this_", "device(services, host.vault())");
-    let method = concat!(
-        "host.remove_this_",
-        "device(services).map_err(sync_error)?;"
+    // The free removal function by path, imported, as an alias and as a value; not the method
+    // or a declaration.
+    for free in [
+        format!("earshot_runtime::sync::{REMOVE}(&services, vault)?;"),
+        format!("    {REMOVE}(services, host.vault())"),
+        format!("use earshot_runtime::sync::{REMOVE} as leave;"),
+        format!("let leave = sync::{REMOVE};"),
+    ] {
+        assert_eq!(free_removal_uses(&free), 1, "{free}");
+    }
+    assert_eq!(
+        free_removal_uses(&format!("host.{REMOVE}(services).map_err(sync_error)?;")),
+        0
     );
-    let declared = concat!("pub fn remove_this_", "device(");
-    assert!(removes_without_the_host(free));
-    assert!(removes_without_the_host(imported));
-    assert!(!removes_without_the_host(method));
-    assert!(!removes_without_the_host(declared));
+    assert_eq!(
+        free_removal_uses(&format!("host\n    .{REMOVE}(services)")),
+        0
+    );
+    assert_eq!(free_removal_uses(&format!("pub fn {REMOVE}(")), 0);
 }
