@@ -3097,7 +3097,7 @@ Held from the review, with the reason (not done in this batch):
 - [ ] T10.8e Run sync on the phone while the app is open
   - deps: T10.8d
   - do: start on resume when sync is on, presence beats, gone on pause or background, stop on close (re-check the plugin main-thread rules); forward `SyncEvent` to list and detail reloads; a damage listener in place of `NoScans`; sweep `cacheDir/shared-notes/` when a pulled meeting deletion arrives (`SyncChanges.meetings`). The phone runs no summary offload here (T10.9).
-  - accept: host lifecycle tests through `LocalRelay`; a sweep test; `cargo test -p earshot-android`; `cargo xtask android build`. Reviewed (network and privacy).
+  - accept: host lifecycle tests through `LocalRelay`, including a meeting pulled from another device reading `recorded_elsewhere` on the phone (T10.8f review); a sweep test; `cargo test -p earshot-android`; `cargo xtask android build`. Reviewed (network and privacy).
 - [ ] T10.8f Wording for meetings recorded on another device
   - deps: T10.8a
   - do: a meeting synced from another device has Track rows but no audio here (`AudioFile` rows never sync); add an explicit "recorded on another device" signal and change "Audio no longer kept" (`SpeakersPanel.tsx`, `samplePlayer.ts`, `detail.ts`) and the `NoStoredVoice` refusal (`earshot-views/src/speakers.rs`) to say the recording and its voice samples live on the device that recorded it; shared by the desktop and the phone; copy pinned in a fixture both suites read; new copy listed for the owner.
