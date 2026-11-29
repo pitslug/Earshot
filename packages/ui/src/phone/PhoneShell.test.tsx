@@ -1895,4 +1895,49 @@ describe("phone shell", () => {
     expect(calls.filter((c) => c === "phoneRecoveredRecordings")).toHaveLength(2);
     expect(calls.filter((c) => c === "phoneRecoveredSeen")).toHaveLength(1);
   });
+
+  /** A recovery part whose reads are answered by the test, one at a time, in order. */
+  function heldReads(held: PhoneRecoveryIpc) {
+    const pending: { resolve(r: { meeting: string; saved_ms: number }[]): void; reject(e: unknown): void }[] = [];
+    const recovery: PhoneRecoveryIpc = {
+      phoneRecoveredRecordings: () => new Promise((resolve, reject) => pending.push({ resolve, reject })),
+      phoneRecoveredSeen: (m) => held.phoneRecoveredSeen(m),
+    };
+    return { recovery, pending };
+  }
+
+  it("phone recovery: a read that fails after the list loaded is retried once at once", async () => {
+    const held = createMockPhoneRecovery({ recovered: [recoveredOf()] });
+    const { recovery, pending } = heldReads(held);
+    const { calls } = renderPhone(undefined, undefined, { recovery });
+    // The list loads first; the notices read is still out.
+    await listLoaded();
+    expect(pending).toHaveLength(1);
+    // It fails: one retry follows at once, with no further list load.
+    await act(async () => pending[0].reject(new IpcFailure(BUSY)));
+    await waitFor(() => expect(pending).toHaveLength(2));
+    await act(async () => pending[1].resolve(await held.phoneRecoveredRecordings()));
+    expect(await within(main()).findByText("Recording recovered")).toBeInTheDocument();
+    await waitFor(() => expect(calls.filter((c) => c === "phoneRecoveredSeen")).toHaveLength(1));
+    expect(pending).toHaveLength(2);
+  });
+
+  it("phone recovery: a retry that fails too waits for the next list load", async () => {
+    const held = createMockPhoneRecovery({ recovered: [recoveredOf()] });
+    const { recovery, pending } = heldReads(held);
+    const { user } = renderPhone(undefined, undefined, { recovery });
+    await listLoaded();
+    await act(async () => pending[0].reject(new IpcFailure(BUSY)));
+    await waitFor(() => expect(pending).toHaveLength(2));
+    await act(async () => pending[1].reject(new IpcFailure(BUSY)));
+    // No loop: nothing more is asked until the list loads again.
+    await act(async () => {});
+    expect(pending).toHaveLength(2);
+    await user.click(within(nav()).getByRole("button", { name: "Settings" }));
+    await user.click(within(nav()).getByRole("button", { name: "Meetings" }));
+    await listLoaded();
+    await waitFor(() => expect(pending).toHaveLength(3));
+    await act(async () => pending[2].resolve(await held.phoneRecoveredRecordings()));
+    expect(await within(main()).findByText("Recording recovered")).toBeInTheDocument();
+  });
 });

@@ -708,16 +708,29 @@ function usePhoneRecovered(): PhoneRecovered {
   // Whether the last read failed (the store still opening past its wait, say): the notices
   // stay stored, and the next successful list load reads them again.
   const readFailed = useRef(false);
+  // Whether the list has loaded in this shell's life, and whether the read now running is the
+  // one immediate retry of a failed read.
+  const listSeen = useRef(false);
+  const retrying = useRef(false);
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     let live = true;
     readFailed.current = false;
+    const isRetry = retrying.current;
+    retrying.current = false;
     ipc.phoneRecoveredRecordings().then(
       (r) => {
         if (live && r.length > 0) setNotices(r);
       },
       () => {
-        if (live) readFailed.current = true;
+        if (!live) return;
+        readFailed.current = true;
+        // A read that fails after the list has loaded is retried once at once, since no list
+        // load may follow; a retry that fails too waits for the next list load.
+        if (listSeen.current && !isRetry) {
+          retrying.current = true;
+          setAttempt((n) => n + 1);
+        }
       },
     );
     return () => {
@@ -725,6 +738,7 @@ function usePhoneRecovered(): PhoneRecovered {
     };
   }, [ipc, attempt]);
   const listLoaded = useCallback(() => {
+    listSeen.current = true;
     if (readFailed.current) setAttempt((n) => n + 1);
   }, []);
   const drawn = useCallback(
