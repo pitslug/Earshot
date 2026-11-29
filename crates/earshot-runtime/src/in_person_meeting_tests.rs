@@ -2092,6 +2092,15 @@ fn in_person_plan_for_finish_runs_the_recorded_model_or_refuses_without_it() {
         panic!("refused");
     };
     assert_eq!(plan.live.model, recorded);
+    // With no model check the rule now chooses `recorded` too (T10.4r), so a meeting recorded on
+    // the other model shows the finish runs the recorded one, not the rule's.
+    let FinishPlan::Ready(plan) =
+        plan_for_finish(&svc, &models, &*readings, Some(fallback)).unwrap()
+    else {
+        panic!("refused");
+    };
+    assert_eq!(plan.live.model, fallback);
+    assert_ne!(plan.chosen.model, fallback, "chosen and recorded differ");
     // Without a recorded model: the rule's plan.
     assert_eq!(
         plan_for_finish(&svc, &models, &*readings, None).unwrap(),
@@ -2101,7 +2110,7 @@ fn in_person_plan_for_finish_runs_the_recorded_model_or_refuses_without_it() {
 
 /// The phone's own downloads with no model check stored (the owner's phone test, 2026-11-29): the
 /// speech helpers and the CPU English ladder's first rung, and nothing else. In particular no
-/// [`crate::host::FALLBACK_MODEL`], which the phone never offers.
+/// [`crate::host::FALLBACK_MODEL`], which the phone offers last but a user need not download.
 fn phone_downloads(dir: &TempDir) -> (ModelDir, &'static str) {
     // The first model the phone's Models page lists after the speech helpers.
     let offered = crate::phone_models::model_names(crate::phone_models::catalogue().unwrap());
@@ -2164,6 +2173,22 @@ fn in_person_plan_with_no_model_check_and_another_rung_installed_plans_that_rung
     let models = with_helpers(&dir, &[lower]);
     let plan = plan_for_meeting(&svc, &models, &*Fixed::cool()).expect("planned, not refused");
     assert_eq!(plan.chosen.model, lower);
+    // A meeting recorded on `lower` and finished once the top rung is here: the finish runs
+    // `lower` (the recorded model, never the rule's) and re-transcribes with the top rung.
+    let models = with_helpers(&dir, &[ladder[0], lower]);
+    let rule = plan_for_meeting(&svc, &models, &*Fixed::cool()).unwrap();
+    assert_eq!(rule.chosen.model, ladder[0]);
+    let FinishPlan::Ready(finish) =
+        plan_for_finish(&svc, &models, &*Fixed::cool(), Some(lower)).unwrap()
+    else {
+        panic!("refused");
+    };
+    assert_eq!(finish.live.model, lower);
+    assert!(finish.live.steps_down > 0, "{finish:?}");
+    assert_eq!(
+        finish.retranscription,
+        Retranscription::With(ladder[0].to_owned())
+    );
 }
 
 #[test]
