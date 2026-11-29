@@ -192,7 +192,7 @@ pub struct SyncDeviceView {
     /// [`crate::offload::computer_writer_label`]); `None` when it does not offer summaries.
     pub writer: Option<String>,
     /// Its whole id (hyphenated UUID, as the summary helper list gives it): what
-    /// [`remove_other_sync_device`] names. Not a secret (the server lists it to every device of
+    /// the desktop's `remove_other_sync_device` command names. Not a secret (the server lists it to every device of
     /// the vault).
     pub id: String,
     /// The first eight hex digits of its id.

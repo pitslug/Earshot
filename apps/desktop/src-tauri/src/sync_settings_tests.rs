@@ -66,11 +66,11 @@ fn assert_holds_no_secret(json: &str, secrets: &[&str]) {
     }
 }
 
-/// The problem and command copy moved to earshot-views with its pin (T10.8b,
-/// `earshot_views::sync`'s `sync_copy_matches_the_shared_table_for_every_problem`); the page's
-/// own refusal of an empty secret stays here.
+/// The page's own refusal of an empty setup secret is the table's `secret_missing` (the problem
+/// and command copy is pinned in earshot-views since T10.8b,
+/// `sync_copy_matches_the_shared_table_for_every_problem`).
 #[test]
-fn sync_copy_matches_the_shared_table_for_every_problem() {
+fn sync_an_empty_setup_secret_is_refused_with_the_tables_copy() {
     let table = table();
     let empty = set_up(
         &computer("sync-copy").svc,
@@ -260,8 +260,8 @@ fn sync_removing_another_computer_from_its_row() {
     let e = remove_other(&b.svc, &b.host, &me).unwrap_err();
     assert_eq!(e.message, command_copy(SyncProblem::UnknownDevice));
     assert!(view(&a.svc, &a.host).unwrap().set_up);
-    a.host.stop_and_wait();
-    b.host.stop_and_wait();
+    a.host.stop_thread_and_wait();
+    b.host.stop_thread_and_wait();
 }
 
 #[test]
@@ -293,8 +293,8 @@ fn sync_removing_another_computer_is_a_success_when_the_list_then_fails() {
     })
     .unwrap_err();
     assert_eq!(e.message, command_copy(SyncProblem::UnknownDevice));
-    a.host.stop_and_wait();
-    b.host.stop_and_wait();
+    a.host.stop_thread_and_wait();
+    b.host.stop_thread_and_wait();
 }
 
 fn a_id(c: &Computer) -> String {
@@ -418,8 +418,8 @@ fn sync_host_tells_the_window_which_meetings_a_tick_changed() {
         let keys: Vec<&String> = v.as_object().unwrap().keys().collect();
         assert_eq!(keys, ["meetings", "people"], "{e}");
     }
-    a.host.stop_and_wait();
-    b.host.stop_and_wait();
+    a.host.stop_thread_and_wait();
+    b.host.stop_thread_and_wait();
 }
 
 /// Whether `b` lists the other computer as online, within `limit`.
@@ -461,7 +461,7 @@ fn sync_the_summaries_page_asks_for_the_computers_only_while_sync_is_on() {
             .unwrap()
             .sync_ready
     );
-    a.host.stop_and_wait();
+    a.host.stop_thread_and_wait();
 }
 
 /// T10.8b: the app's host gives every thread it starts this app's cache of computer names
@@ -513,8 +513,8 @@ fn sync_sleep_says_gone_at_once_and_resume_says_online_again() {
         sync_other_online_within(&b, true, Duration::from_secs(60)),
         "a resumed computer never said it was back"
     );
-    a.host.stop_and_wait();
-    b.host.stop_and_wait();
+    a.host.stop_thread_and_wait();
+    b.host.stop_thread_and_wait();
 }
 
 /// T14.49e: the app's `earshot-sync-start` thread runs exactly [`SyncHost::start_up`] (the

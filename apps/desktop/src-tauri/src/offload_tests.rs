@@ -1190,7 +1190,7 @@ fn offload_the_sync_thread_names_the_computer_a_waiting_meeting_shows_after_a_re
         waiting_copy(name.as_deref()),
         "Waiting for Invented laptop to write the summary."
     );
-    a.host.stop_and_wait();
+    a.host.stop_thread_and_wait();
     assert_eq!(named(&told), 1, "told once: the name did not change again");
     assert!(
         told.lock()

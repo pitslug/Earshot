@@ -507,9 +507,11 @@ impl SyncHost {
         }
     }
 
-    /// Stops the thread and waits for it (tests; a removal waits under its own lock,
-    /// [`Self::remove_this_device`]).
-    pub fn stop_and_wait(&self) {
+    /// Stops the thread and waits for it, joining under the lifecycle lock: for tests only (a
+    /// removal waits under its own lock, [`Self::remove_this_device`]). Public because the
+    /// desktop's tests use it; no shipped source calls it
+    /// (`sync_host_stop_thread_and_wait_is_called_by_no_shipped_code`).
+    pub fn stop_thread_and_wait(&self) {
         let _lifecycle = self.lifecycle();
         self.stop_and_wait_locked();
     }

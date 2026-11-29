@@ -111,16 +111,16 @@ fn sync_host_starts_only_when_on_and_set_up() {
     );
     again.start_if_on(&a.svc);
     assert!(again.running());
-    again.stop_and_wait();
+    again.stop_thread_and_wait();
     assert!(!again.running());
     // Sync now starts a thread that should run and does not.
     again.sync_now(&a.svc);
     assert!(again.running());
-    again.stop_and_wait();
+    again.stop_thread_and_wait();
     crate::sync::set_sync_on(&a.svc, false).unwrap();
     again.start_if_on(&a.svc);
     assert!(!again.running(), "turned off: no thread at the next start");
-    a.host.stop_and_wait();
+    a.host.stop_thread_and_wait();
 }
 
 /// T14.45 review: a thread that was turned off may still be finishing; it is told it has been
@@ -155,7 +155,7 @@ fn sync_host_tells_a_turned_off_thread_when_a_new_one_takes_its_place() {
     assert!(a.host.running());
     assert!(off[0].is_superseded());
     assert!(a.host.retired_for_test().is_empty());
-    a.host.stop_and_wait();
+    a.host.stop_thread_and_wait();
 }
 
 /// T14.45 (third review): a start that cannot get a thread leaves the running thread in
@@ -203,7 +203,7 @@ fn sync_host_keeps_the_running_thread_when_a_new_one_cannot_be_started() {
     assert!(!next.is_superseded());
     titled_meeting(&a.svc, "Recorded after the restart");
     synced("the new thread never synced");
-    a.host.stop_and_wait();
+    a.host.stop_thread_and_wait();
 }
 
 /// T12.93: the one-off copy of legacy ignores runs at start only on a computer with no vault;
@@ -217,7 +217,7 @@ fn sync_host_copies_ignores_at_start_only_without_a_vault() {
 
     let a = computer("sync-ignore-vault");
     set_up(&a.svc, &a.host, &env.relay.url(), SECRET).unwrap();
-    a.host.stop_and_wait();
+    a.host.stop_thread_and_wait();
     crate::sync::set_sync_on(&a.svc, false).unwrap();
     assert!(
         !a.host.copy_ignores_without_vault(&a.svc),
@@ -232,7 +232,7 @@ fn sync_host_copies_ignores_at_start_only_without_a_vault() {
         assert!(Instant::now() < deadline, "the copy never ran after a pull");
         std::thread::sleep(Duration::from_millis(10));
     }
-    a.host.stop_and_wait();
+    a.host.stop_thread_and_wait();
 }
 
 /// A meeting with a title, made on `svc`'s device.
@@ -309,7 +309,7 @@ fn sync_devices_are_asked_through_the_threads_client_or_one_kept_for_the_pages()
     set_on(&a.svc, &a.host, false).unwrap();
     assert_eq!(devices(&a.svc, &a.host).unwrap().len(), 1);
     assert_eq!(a.host.spares_made_for_test(), 3);
-    a.host.stop_and_wait();
+    a.host.stop_thread_and_wait();
 }
 
 /// T14.50 review: a page's client built while this computer is removed is not kept for the
@@ -352,7 +352,7 @@ fn sync_a_page_client_built_across_a_removal_is_not_kept() {
         !a.host.keeps_page_client_for_test(),
         "a client built across the removal was kept"
     );
-    a.host.stop_and_wait();
+    a.host.stop_thread_and_wait();
 }
 
 /// A speaker row of a new meeting linked to a person tombstoned here, as an earlier sync left
@@ -450,7 +450,7 @@ fn sync_host_start_up_runs_the_removal_repair_before_the_thread_with_sync_off_an
     let env = relay();
     let a = computer("sync-repair-on");
     set_up(&a.svc, &a.host, &env.relay.url(), SECRET).unwrap();
-    a.host.stop_and_wait();
+    a.host.stop_thread_and_wait();
     let heard = listen(&a.host);
     let (m, s) = removal_leftover(&a.svc);
     let r = a.host.start_up(&a.svc).expect("the repair ran");
@@ -462,7 +462,7 @@ fn sync_host_start_up_runs_the_removal_repair_before_the_thread_with_sync_off_an
     assert_eq!(linked_person(&a.svc, m, s), None);
     let want = serde_json::json!({ "meetings": [m.to_string()], "people": true }).to_string();
     assert_eq!(heard.lock().unwrap().first(), Some(&want));
-    a.host.stop_and_wait();
+    a.host.stop_thread_and_wait();
 }
 
 /// T14.49f: a panic in the ignore copy or the removal repair never stops sync starting. Each
@@ -473,7 +473,7 @@ fn sync_host_start_up_starts_sync_after_a_start_step_panics() {
     let env = relay();
     let a = computer("sync-start-step-panics");
     set_up(&a.svc, &a.host, &env.relay.url(), SECRET).unwrap();
-    a.host.stop_and_wait();
+    a.host.stop_thread_and_wait();
     let (m, s) = removal_leftover(&a.svc);
     for steps in [
         START_COPY_PANICS,
@@ -483,7 +483,7 @@ fn sync_host_start_up_starts_sync_after_a_start_step_panics() {
         a.host.panic_in_start_steps_for_test(steps);
         let repaired = a.host.start_up(&a.svc);
         assert!(a.host.running(), "steps {steps}: the thread still started");
-        a.host.stop_and_wait();
+        a.host.stop_thread_and_wait();
         if steps & START_REPAIR_PANICS != 0 {
             assert!(repaired.is_none(), "steps {steps}: {repaired:?}");
         } else {
@@ -496,7 +496,7 @@ fn sync_host_start_up_starts_sync_after_a_start_step_panics() {
     a.host.panic_in_start_steps_for_test(0);
     assert!(a.host.start_up(&a.svc).is_some());
     assert!(a.host.running());
-    a.host.stop_and_wait();
+    a.host.stop_thread_and_wait();
 }
 
 /// T14.49f: with sync off, a repair that panicked is tried again at the next start, which mends
@@ -535,5 +535,170 @@ fn sync_host_gives_its_presence_listener_to_the_threads_it_starts() {
         client.hears_presence(),
         "the thread started after it has it"
     );
-    a.host.stop_and_wait();
+    a.host.stop_thread_and_wait();
+}
+
+// ---- scan pins (T10.8b review) ----
+
+/// The workspace root (this crate is `crates/earshot-runtime`).
+fn workspace_root() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap()
+}
+
+/// Every shipped `.rs` file under `dir`: tests, test helpers, examples, build output and
+/// generated folders left out.
+fn shipped_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    const SKIPPED_DIRS: &[&str] = &[
+        "target",
+        "node_modules",
+        "tests",
+        "examples",
+        "gen",
+        "dist",
+        "benches",
+        ".git",
+    ];
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if path.is_dir() {
+            if !SKIPPED_DIRS.contains(&name.as_str()) && !name.ends_with("testkit") {
+                shipped_rs_files(&path, out);
+            }
+        } else if name.ends_with(".rs") && !name.contains("tests") && name != "testutil.rs" {
+            out.push(path);
+        }
+    }
+}
+
+/// The shipped part of a source file: comment lines dropped, and everything from a
+/// `#[cfg(test)]` module (`mod ...` or `#[path ...]` on the next line) to the end.
+fn shipped_code(text: &str) -> Vec<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let next = lines.get(i + 1).map_or("", |l| l.trim_start());
+        if line.trim() == "#[cfg(test)]" && (next.starts_with("mod ") || next.starts_with("#[path"))
+        {
+            break;
+        }
+        if !line.trim_start().starts_with("//") {
+            out.push((*line).to_owned());
+        }
+    }
+    out
+}
+
+/// Shipped code lines of `dirs` (relative to the workspace root) that `hit` accepts, as
+/// `path: line`.
+fn shipped_lines(dirs: &[&str], hit: impl Fn(&str) -> bool) -> Vec<String> {
+    let root = workspace_root();
+    let mut files = Vec::new();
+    for d in dirs {
+        shipped_rs_files(&root.join(d), &mut files);
+    }
+    let mut found = Vec::new();
+    for f in files {
+        let text = std::fs::read_to_string(&f).unwrap();
+        for line in shipped_code(&text) {
+            if hit(&line) {
+                found.push(format!("{}: {}", f.display(), line.trim()));
+            }
+        }
+    }
+    found
+}
+
+const STOP_AND_WAIT: &str = concat!("stop_thread_", "and_wait(");
+
+/// A line that calls the host's test-only join (its declaration is not a call).
+fn calls_stop_and_wait(line: &str) -> bool {
+    line.contains(STOP_AND_WAIT) && !line.contains(concat!("fn stop_thread_", "and_wait("))
+}
+
+/// A line that removes this device other than through the host's method (a call of the free
+/// function, by path or imported, not as `.remove_this_device(`).
+fn removes_without_the_host(line: &str) -> bool {
+    let name = concat!("remove_this_", "device(");
+    line.match_indices(name)
+        .any(|(at, _)| !line[..at].ends_with('.') && !line[..at].ends_with("fn "))
+}
+
+/// The review of T10.8b: `SyncHost::stop_thread_and_wait` joins under the lifecycle lock and is
+/// public only for the desktop's tests; no shipped source calls it.
+#[test]
+fn sync_host_stop_thread_and_wait_is_called_by_no_shipped_code() {
+    let found = shipped_lines(&["crates", "apps"], calls_stop_and_wait);
+    assert!(found.is_empty(), "shipped code calls it: {found:?}");
+    // The scan reads the host's own file: its declaration is there.
+    let declared = shipped_lines(&["crates/earshot-runtime/src/sync"], |l| {
+        l.contains(concat!("pub fn stop_thread_", "and_wait("))
+    });
+    assert_eq!(declared.len(), 1, "{declared:?}");
+}
+
+/// The review of T10.8b: the apps remove this device only through
+/// [`SyncHost::remove_this_device`], which stops the thread under the lifecycle lock first; the
+/// free function stays for the worker.
+#[test]
+fn sync_apps_remove_this_device_only_through_the_host() {
+    let found = shipped_lines(&["apps"], removes_without_the_host);
+    assert!(
+        found.is_empty(),
+        "an app removes without the host: {found:?}"
+    );
+    // The scan reads the desktop: its call through the host is there.
+    let through_host = shipped_lines(&["apps"], |l| {
+        l.contains(concat!(".remove_this_", "device("))
+    });
+    assert!(!through_host.is_empty(), "the desktop's call was not seen");
+}
+
+/// The scans' own controls: a call is found in shipped code and not in a test module, and the
+/// free function is told from the host's method.
+#[test]
+fn sync_host_scan_pins_find_what_they_look_for() {
+    let call = format!("fn quit() {{\n    host.{STOP_AND_WAIT});\n}}\n");
+    assert_eq!(
+        shipped_code(&call)
+            .iter()
+            .filter(|l| calls_stop_and_wait(l))
+            .count(),
+        1
+    );
+    let in_tests =
+        format!("fn a() {{}}\n#[cfg(test)]\nmod tests {{\n    host.{STOP_AND_WAIT});\n}}\n");
+    assert_eq!(
+        shipped_code(&in_tests)
+            .iter()
+            .filter(|l| calls_stop_and_wait(l))
+            .count(),
+        0
+    );
+    let commented = format!("// host.{STOP_AND_WAIT});\n");
+    assert!(shipped_code(&commented).is_empty());
+    assert!(!calls_stop_and_wait(&format!(
+        "    pub fn {}&self) {{",
+        STOP_AND_WAIT
+    )));
+    let free = concat!(
+        "earshot_runtime::sync::remove_this_",
+        "device(&services, vault)?;"
+    );
+    let imported = concat!("    remove_this_", "device(services, host.vault())");
+    let method = concat!(
+        "host.remove_this_",
+        "device(services).map_err(sync_error)?;"
+    );
+    let declared = concat!("pub fn remove_this_", "device(");
+    assert!(removes_without_the_host(free));
+    assert!(removes_without_the_host(imported));
+    assert!(!removes_without_the_host(method));
+    assert!(!removes_without_the_host(declared));
 }
