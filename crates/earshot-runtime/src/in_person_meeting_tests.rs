@@ -41,7 +41,7 @@ fn plan_over(ladder: &[&str], thermal: ThermalState, power: PowerSupply) -> InPe
             model: ladder[0].to_owned(),
             backend: None,
         },
-        ModelSource::Requested,
+        TranscriptionSource::Setting,
         ladder,
         vec![Accelerator::Cpu],
         (thermal, power),
@@ -2097,6 +2097,85 @@ fn in_person_plan_for_finish_runs_the_recorded_model_or_refuses_without_it() {
         plan_for_finish(&svc, &models, &*readings, None).unwrap(),
         FinishPlan::Ready(plan_for_meeting(&svc, &models, &*readings).unwrap())
     );
+}
+
+/// The phone's own downloads with no model check stored (the owner's phone test, 2026-11-29): the
+/// speech helpers and the CPU English ladder's first rung, and nothing else. In particular no
+/// [`crate::host::FALLBACK_MODEL`], which the phone never offers.
+fn phone_downloads(dir: &TempDir) -> (ModelDir, &'static str) {
+    // The first model the phone's Models page lists after the speech helpers.
+    let offered = crate::phone_models::model_names(crate::phone_models::catalogue().unwrap());
+    assert_eq!(offered[0], crate::catalogue::HELPERS_MODEL);
+    let first = cpu_english()[0];
+    assert_eq!(
+        offered[1], first,
+        "the phone lists the CPU English ladder best first"
+    );
+    assert_ne!(
+        first,
+        crate::host::FALLBACK_MODEL,
+        "the phone's model is not the fallback"
+    );
+    (with_helpers(dir, &[first]), first)
+}
+
+#[test]
+fn in_person_plan_with_no_model_check_plans_the_installed_ladder_model_not_the_fallback() {
+    let dir = TempDir::new("in-person-no-check");
+    let (svc, _) = services(&dir);
+    let (models, first) = phone_downloads(&dir);
+    let readings = Fixed::cool();
+    let plan = plan_for_meeting(&svc, &models, &*readings).expect("planned, not refused");
+    assert_eq!(plan.chosen.model, first);
+    assert_eq!(plan.live.model, first);
+    assert!(
+        matches!(plan.source, TranscriptionSource::Recommended(_)),
+        "{:?}",
+        plan.source
+    );
+    // A finish with no recorded model plans the same; with the recorded model it runs that one.
+    assert_eq!(
+        plan_for_finish(&svc, &models, &*readings, None).unwrap(),
+        FinishPlan::Ready(plan.clone())
+    );
+    let FinishPlan::Ready(finish) =
+        plan_for_finish(&svc, &models, &*readings, Some(first)).unwrap()
+    else {
+        panic!("refused");
+    };
+    assert_eq!(finish.live.model, first);
+    assert_eq!(
+        finish.retranscription,
+        Retranscription::Skipped(NoRetranscription::SameModel)
+    );
+}
+
+#[test]
+fn in_person_plan_with_no_model_check_and_another_rung_installed_plans_that_rung() {
+    let dir = TempDir::new("in-person-no-check-lower");
+    let (svc, _) = services(&dir);
+    let ladder = cpu_english();
+    let lower = ladder
+        .iter()
+        .copied()
+        .skip(1)
+        .find(|m| *m != crate::host::FALLBACK_MODEL)
+        .expect("a second rung that is not the fallback");
+    let models = with_helpers(&dir, &[lower]);
+    let plan = plan_for_meeting(&svc, &models, &*Fixed::cool()).expect("planned, not refused");
+    assert_eq!(plan.chosen.model, lower);
+}
+
+#[test]
+fn in_person_plan_with_no_model_check_and_no_ladder_model_is_still_a_models_refusal() {
+    let dir = TempDir::new("in-person-no-check-none");
+    let (svc, _) = services(&dir);
+    // The helpers alone: nothing on the ladder to pick, so the refusal stays.
+    let models = with_helpers(&dir, &[]);
+    let e = plan_for_meeting(&svc, &models, &*Fixed::cool()).unwrap_err();
+    assert!(is_models_refusal(&e), "{e:?}");
+    let e = plan_for_finish(&svc, &models, &*Fixed::cool(), None).unwrap_err();
+    assert!(is_models_refusal(&e), "{e:?}");
 }
 
 #[test]

@@ -57,7 +57,7 @@ use crate::after_watch::{
 use crate::backends::{Accelerator, ModelDir, WhisperLoader};
 use crate::host::{
     self, AfterMeeting, DEFAULT_LANGUAGES, HostOutcome, HostPost, HostStep, ModelChoice,
-    ModelSource, SkipReason, SummaryResult,
+    ModelSource, SkipReason, SummaryResult, TranscriptionSource,
 };
 use crate::in_person::{
     Capacity, CleanupAction, CleanupOutcome, CleanupScheduler, CleanupStep, DeadlineClock,
@@ -145,7 +145,7 @@ pub struct InPersonPlan {
     /// The host's model (before the in-person rule).
     pub chosen: ModelChoice,
     /// Where [`InPersonPlan::chosen`] came from.
-    pub source: ModelSource,
+    pub source: TranscriptionSource,
     /// The live model, its threads and why it differs from the chosen one.
     pub live: InPersonChoice,
     /// The re-transcription after the final pass.
@@ -159,7 +159,7 @@ pub struct InPersonPlan {
 #[must_use]
 pub fn plan_in_person(
     chosen: ModelChoice,
-    source: ModelSource,
+    source: TranscriptionSource,
     ladder: &[&str],
     order: Vec<Accelerator>,
     (thermal, power): (ThermalState, PowerSupply),
@@ -214,16 +214,51 @@ fn rule_plan(
     models: &ModelDir,
     readings: &dyn Readings,
 ) -> Result<(InPersonPlan, Vec<&'static str>), RuntimeError> {
-    let (chosen, source) = {
+    let (checked, source) = {
         let store = services.store();
         host::choose_model(None, &store, models, DEFAULT_LANGUAGES)?
     };
-    let order = chosen.order(&host::settled_order());
+    let build = host::settled_order();
+    let installed_ladder = |backend: BackendKind| -> Vec<&'static str> {
+        crate::model_check::candidates(backend, DEFAULT_LANGUAGES)
+            .into_iter()
+            .filter(|m| host::require_transcription_model(models, m).is_ok())
+            .collect()
+    };
+    let (chosen, source) = match source {
+        ModelSource::ModelCheck => (checked, TranscriptionSource::ModelCheck),
+        ModelSource::Requested => (checked, TranscriptionSource::Setting),
+        // No current check (the phone runs none yet): never the fallback model, which the phone
+        // does not offer. The installed recommendation, as `transcription_setup` takes it, else
+        // the most accurate installed model of the CPU ladder; with neither, the fallback stays
+        // and `require_plan` refuses it as missing (T10.4r).
+        ModelSource::Fallback(why) => {
+            match host::installed_recommendation(
+                models,
+                &build,
+                &crate::hardware(),
+                DEFAULT_LANGUAGES,
+                why,
+            ) {
+                Some(recommended) => recommended,
+                None => match installed_ladder(BackendKind::Cpu).first() {
+                    Some(model) => (
+                        ModelChoice {
+                            model: (*model).to_owned(),
+                            backend: None,
+                        },
+                        TranscriptionSource::Recommended(format!(
+                            "{why}; the most accurate English model installed for the processor"
+                        )),
+                    ),
+                    None => (checked, TranscriptionSource::Fallback(why)),
+                },
+            }
+        }
+    };
+    let order = chosen.order(&build);
     let backend = chosen.backend.unwrap_or(BackendKind::Cpu);
-    let ladder: Vec<&'static str> = crate::model_check::candidates(backend, DEFAULT_LANGUAGES)
-        .into_iter()
-        .filter(|m| host::require_transcription_model(models, m).is_ok())
-        .collect();
+    let ladder = installed_ladder(backend);
     let cores = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
     let plan = plan_in_person(
         chosen,
