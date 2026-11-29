@@ -2,7 +2,7 @@
 //! earshot-keystore-android's `bridge` and `android.rs`, the R8 rule, and the backup rules that
 //! keep the wrapped secrets out of cloud backup and device transfer.
 
-use earshot_keystore_android::{TAG_LEN, bridge};
+use earshot_keystore_android::{TAG_LEN, TEMP_SUFFIX, bridge};
 
 use super::saf::{Declared, jvm_static_funs};
 use super::{KOTLIN_DIR, elements, external_funs, kotlin_body, kotlin_consts, lib_name, read};
@@ -93,7 +93,9 @@ fn pins_keystore_secrets_is_glue_only() {
     // to Rust. A rule belongs in earshot-keystore-android's `secrets.rs` or `vault.rs`; a change
     // here is a review of the glue.
     let kotlin = keystore_secrets();
-    let glue: [(&str, &[&str]); 8] = [
+    // The temp file Rust deletes before a write and on removal is the one Kotlin writes.
+    let temp_line = format!("val temp = File(dir, \"$name{TEMP_SUFFIX}\")");
+    let glue: [(&str, &[&str]); 9] = [
         (
             "fun start(context: Context) {",
             &[
@@ -122,8 +124,9 @@ fn pins_keystore_secrets_is_glue_only() {
         (
             "fun unwrap(aad: ByteArray, iv: ByteArray, sealed: ByteArray): ByteArray {",
             &[
+                "val key = store().getKey(ALIAS, null) as? SecretKey ?: throw KeyPermanentlyInvalidatedException()",
                 "val cipher = Cipher.getInstance(TRANSFORMATION)",
-                "cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(TAG_BITS, iv))",
+                "cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_BITS, iv))",
                 "cipher.updateAAD(aad)",
                 "return cipher.doFinal(sealed)",
             ],
@@ -132,7 +135,7 @@ fn pins_keystore_secrets_is_glue_only() {
             "fun write(context: Context, name: String, blob: ByteArray) {",
             &[
                 "val dir = dir(context)",
-                "val temp = File(dir, \"$name.tmp\")",
+                temp_line.as_str(),
                 "FileOutputStream(temp).use { out ->",
                 "out.write(blob)",
                 "out.flush()",
@@ -171,12 +174,20 @@ fn pins_keystore_secrets_is_glue_only() {
             ],
         ),
         (
-            "private fun key(): SecretKey {",
+            "private fun store(): KeyStore {",
             &[
                 "val store = KeyStore.getInstance(PROVIDER)",
                 "store.load(null)",
+                "return store",
+            ],
+        ),
+        (
+            "private fun key(): SecretKey {",
+            &[
+                "val store = store()",
                 "val existing = store.getKey(ALIAS, null) as? SecretKey",
                 "if (existing != null) return existing",
+                "if (store.containsAlias(ALIAS)) throw KeyStoreException(\"unreadable\")",
                 "val spec = KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)",
                 ".setBlockModes(KeyProperties.BLOCK_MODE_GCM)",
                 ".setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)",
@@ -202,6 +213,27 @@ fn pins_keystore_secrets_is_glue_only() {
         .position(|l| *l == "private fun key(): SecretKey {")
         .unwrap();
     assert_eq!(lines[at - 1], "@Synchronized");
+    // Only a wrap can make the key: `key()` is called from `wrap` alone (an unwrap that made one
+    // could replace the key every secret is wrapped under).
+    let callers: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|l| l.contains("key()"))
+        .collect();
+    assert_eq!(
+        callers,
+        [
+            "cipher.init(Cipher.ENCRYPT_MODE, key())",
+            "private fun key(): SecretKey {",
+        ]
+    );
+    assert!(
+        kotlin_body(
+            &kotlin,
+            "fun wrap(aad: ByteArray, plain: ByteArray): ByteArray {"
+        )
+        .contains(&"cipher.init(Cipher.ENCRYPT_MODE, key())".to_owned())
+    );
     // Nothing else is declared at the object's level (two spaces in): the pinned functions,
     // the init, the constants and the logged flag.
     let mut declared: Vec<&str> = kotlin

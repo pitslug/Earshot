@@ -310,19 +310,183 @@ fn keystore_secrets_errors_carry_fixed_words_only() {
             assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "kind kept");
         }
     }
-    // The vault's own errors are words with no payload; Debug of the vault and of what it read
-    // shows no secret.
+}
+
+/// How `{:?}` of a byte list starts: the decimal bytes, comma separated.
+fn decimal_bytes(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(u8::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+#[test]
+fn keystore_secrets_debug_shows_no_secret() {
     let v = vault();
     save(&v).unwrap();
+    let token = decimal_bytes(&TOKEN.as_bytes()[..8]);
+    let key = decimal_bytes(&KEY[..4]);
+    // The control: a plain byte list prints exactly these, so their absence below means
+    // something.
+    assert!(format!("{:?}", TOKEN.as_bytes().to_vec()).contains(&token));
+    assert!(format!("{:?}", KEY.to_vec()).contains(&key));
+    let token_read = format!("{:?}", v.secrets().get(Item::SyncToken).unwrap());
+    let key_read = format!("{:?}", v.secrets().get(Item::SyncKey).unwrap());
+    assert_eq!(token_read, "Secret(..)");
+    assert_eq!(key_read, "Secret(..)");
+    // Nor the vault, the loaded pair or the held secrets.
     let loaded = v.load().unwrap().unwrap();
-    let shown = format!(
-        "{v:?} {loaded:?} {:?}",
-        v.secrets().get(Item::SyncToken).unwrap()
+    let shown = format!("{v:?} {loaded:?} {:?}", v.secrets().hold());
+    for secret in [&token, &key, &TOKEN.to_owned()] {
+        assert!(!shown.contains(secret.as_str()), "{shown}");
+    }
+}
+
+#[test]
+fn keystore_vault_a_save_over_a_pair_never_leaves_the_new_key_with_the_old_token() {
+    // The app killed after the new key is written: here the token's write fails and so does
+    // the key's clean-up, which is what such a stop leaves.
+    let v = vault();
+    save(&v).unwrap();
+    let old_token = file(&v, Item::SyncToken).unwrap();
+    fake(&v).fail(Op::Write, Some("sync-token"), io::ErrorKind::Other);
+    fake(&v).fail(Op::Delete, Some("sync-key"), io::ErrorKind::Other);
+    assert_eq!(
+        v.save(
+            &VaultKey::from_bytes([7; 32]),
+            &DeviceToken::new("another-invented-token".to_owned()),
+        ),
+        Err(VaultError::Store)
+    );
+    assert!(file(&v, Item::SyncKey).is_some(), "the new key stayed");
+    assert!(
+        file(&v, Item::SyncToken).is_none(),
+        "the old token went first"
     );
     assert!(
-        !shown.contains("invented") && !shown.contains("90, 90"),
-        "{shown}"
+        v.load().unwrap().is_none(),
+        "not set up, never a mismatched pair"
     );
+    assert_ne!(file(&v, Item::SyncToken), Some(old_token));
+
+    // When the old token cannot be removed, nothing is written: the old pair still loads.
+    let v = vault();
+    save(&v).unwrap();
+    fake(&v).fail(Op::Delete, Some("sync-token"), io::ErrorKind::Other);
+    assert_eq!(
+        v.save(
+            &VaultKey::from_bytes([7; 32]),
+            &DeviceToken::new("another-invented-token".to_owned()),
+        ),
+        Err(VaultError::Store)
+    );
+    let back = v.load().unwrap().unwrap();
+    assert_eq!(back.key.as_bytes(), &KEY);
+    assert_eq!(back.token.as_str(), TOKEN);
+}
+
+#[test]
+fn keystore_vault_a_load_never_reads_half_of_a_save() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
+
+    let v = Arc::new(vault());
+    save(&v).unwrap();
+    // The load stops at its first read until told to go on; meanwhile another thread saves.
+    let (in_load_tx, in_load_rx) = mpsc::channel::<()>();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let go_rx = Mutex::new(go_rx);
+    let armed = AtomicBool::new(true);
+    fake(&v).on_read(Arc::new(move |name: &str| {
+        if name == Item::SyncKey.file_name() && armed.swap(false, Ordering::SeqCst) {
+            in_load_tx.send(()).unwrap();
+            go_rx.lock().unwrap().recv().unwrap();
+        }
+    }));
+    let loader = {
+        let v = Arc::clone(&v);
+        std::thread::spawn(move || v.load().unwrap().unwrap())
+    };
+    in_load_rx.recv().unwrap();
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let saver = {
+        let v = Arc::clone(&v);
+        std::thread::spawn(move || {
+            v.save(
+                &VaultKey::from_bytes([7; 32]),
+                &DeviceToken::new("another-invented-token".to_owned()),
+            )
+            .unwrap();
+            done_tx.send(()).unwrap();
+        })
+    };
+    // While the load holds the secrets the save cannot finish (without the hold it finishes at
+    // once and the load reads the old key with the new token).
+    assert!(done_rx.recv_timeout(Duration::from_millis(300)).is_err());
+    go_tx.send(()).unwrap();
+    let loaded = loader.join().unwrap();
+    assert_eq!(loaded.key.as_bytes(), &KEY);
+    assert_eq!(loaded.token.as_str(), TOKEN);
+    saver.join().unwrap();
+    let back = v.load().unwrap().unwrap();
+    assert_eq!(back.key.as_bytes(), &[7; 32]);
+    assert_eq!(back.token.as_str(), "another-invented-token");
+}
+
+#[test]
+fn keystore_vault_a_load_reads_both_items_under_one_hold() {
+    use std::sync::{Arc, Mutex, Weak};
+
+    // The witness: at each read, how many holds the secrets have seen. One hold across the
+    // load gives the same count at both reads; a hold per read would give two.
+    let v = Arc::new(vault());
+    save(&v).unwrap();
+    let seen: Arc<Mutex<Vec<(String, u64)>>> = Arc::default();
+    let weak: Weak<KeystoreVault<FakeCalls>> = Arc::downgrade(&v);
+    let record = Arc::clone(&seen);
+    fake(&v).on_read(Arc::new(move |name: &str| {
+        if let Some(v) = weak.upgrade() {
+            record
+                .lock()
+                .unwrap()
+                .push((name.to_owned(), v.secrets().holds()));
+        }
+    }));
+    assert!(v.load().unwrap().is_some());
+    let seen = seen.lock().unwrap().clone();
+    let names: Vec<&str> = seen.iter().map(|s| s.0.as_str()).collect();
+    assert_eq!(names, ["sync-key", "sync-token"]);
+    assert_eq!(seen[0].1, seen[1].1, "one hold across both reads");
+}
+
+#[test]
+fn keystore_secrets_remove_and_put_clear_a_left_temp_file() {
+    let v = vault();
+    save(&v).unwrap();
+    let temp = format!("sync-key{TEMP_SUFFIX}");
+    fake(&v)
+        .state()
+        .files
+        .insert(temp.clone(), b"interrupted write".to_vec());
+    v.secrets().remove(Item::SyncKey).unwrap();
+    assert!(!fake(&v).state().files.contains_key(&temp));
+    assert!(file(&v, Item::SyncKey).is_none());
+    // Only the temp left: removal deletes it.
+    fake(&v).state().files.insert(temp.clone(), vec![1]);
+    v.secrets().remove(Item::SyncKey).unwrap();
+    assert!(!fake(&v).state().files.contains_key(&temp));
+    // A write deletes a left temp file first.
+    fake(&v).state().files.insert(temp.clone(), vec![1]);
+    v.secrets().put(Item::SyncKey, &KEY).unwrap();
+    assert!(!fake(&v).state().files.contains_key(&temp));
+    assert!(file(&v, Item::SyncKey).is_some());
+    // A temp file that cannot be deleted fails the removal, after the item's file was tried.
+    fake(&v).state().files.insert(temp.clone(), vec![1]);
+    fake(&v).fail(Op::Delete, Some("sync-key.tmp"), io::ErrorKind::Other);
+    assert!(v.secrets().remove(Item::SyncKey).is_err());
+    assert!(file(&v, Item::SyncKey).is_none());
 }
 
 fn api_keys() -> KeystoreApiKeys<FakeCalls> {

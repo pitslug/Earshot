@@ -291,8 +291,14 @@ impl JniCalls {
         let kind = match in_frame(env, CALL_FRAME, run) {
             Ok(Ok(v)) => return Ok(v),
             Ok(Err(kind)) => kind,
-            // The frame could not be pushed (an `OutOfMemoryError` is pending).
-            Err(_) => failure(env),
+            // The frame could not be pushed (an `OutOfMemoryError` is pending). Its class is not
+            // read: that would make local references outside any frame (the exception's and the
+            // looked-up classes'), which a thread attached for a long run would keep. An OOM is
+            // not one of `EXCEPTION_KINDS`, so it is `Other`; clearing makes no reference.
+            Err(_) => {
+                clear_exception(env);
+                io::ErrorKind::Other
+            }
         };
         Err(io::Error::new(kind, JAVA_FAILED))
     }

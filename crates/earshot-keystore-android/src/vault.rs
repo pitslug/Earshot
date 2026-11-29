@@ -1,8 +1,12 @@
 //! The phone's [`SyncVault`] ([`KeystoreVault`], T10.8d wires it) and API key store
 //! ([`KeystoreApiKeys`], for T10.10), both over [`Secrets`].
 //!
-//! [`KeystoreVault`] keeps the desktop's rules (`sync_vault.rs`): a save that cannot keep the
-//! token removes the key, so a key never stays without its token; a key that is not 32 bytes, a
+//! [`KeystoreVault`] keeps the desktop's rules (`sync_vault.rs`) and one more: a save deletes the
+//! old token before it writes the new key, then the token, and a save that cannot keep the token
+//! removes the key, so whenever a save stops (a failure or the app killed) what is left is the
+//! old pair, the new pair or "not set up", never a new key with the old token. Each save, load,
+//! has and removal holds the secrets once for all its calls ([`Secrets::hold`]), so a load in
+//! this process never reads half of a save; a key that is not 32 bytes, a
 //! token that is not UTF-8 or over [`MAX_TOKEN_BYTES`], or a damaged file reads as not set up
 //! (`Ok(None)`), so the person can pair again; a store that fails to answer is
 //! [`VaultError::Store`], which the sync loop retries. Before the Kotlin side's init (and off
@@ -10,6 +14,8 @@
 
 use earshot_runtime::summary_settings::{ApiKey, ApiKeyError, ApiKeyStore};
 use earshot_runtime::sync::{DeviceToken, SyncSecrets, SyncVault, VaultError, VaultKey};
+
+use zeroize::Zeroize;
 
 use crate::secrets::{Calls, Item, KEYSTORE_FAILED, Read, Secrets};
 
@@ -42,16 +48,19 @@ impl<C: Calls> KeystoreVault<C> {
 
 impl<C: Calls> SyncVault for KeystoreVault<C> {
     fn save(&self, key: &VaultKey, token: &DeviceToken) -> Result<(), VaultError> {
-        self.secrets
-            .put(Item::SyncKey, key.as_bytes())
+        let held = self.secrets.hold();
+        // The old token goes first: from here until the new token is written, nothing reads as
+        // set up, so a stop in between never pairs the new key with the old token.
+        held.remove(Item::SyncToken)
             .map_err(|_| VaultError::Store)?;
-        if self
-            .secrets
+        held.put(Item::SyncKey, key.as_bytes())
+            .map_err(|_| VaultError::Store)?;
+        if held
             .put(Item::SyncToken, token.as_str().as_bytes())
             .is_err()
         {
             // Never leave a key without its token.
-            let _ = self.secrets.remove(Item::SyncKey);
+            let _ = held.remove(Item::SyncKey);
             return Err(VaultError::Store);
         }
         Ok(())
@@ -62,33 +71,29 @@ impl<C: Calls> SyncVault for KeystoreVault<C> {
     }
 
     fn remove(&self) -> Result<(), VaultError> {
+        let held = self.secrets.hold();
         // Both are tried, the token first (a key alone reads as not set up).
-        let token = self.secrets.remove(Item::SyncToken);
-        let key = self.secrets.remove(Item::SyncKey);
+        let token = held.remove(Item::SyncToken);
+        let key = held.remove(Item::SyncKey);
         token.and(key).map_err(|_| VaultError::Store)
     }
 
     fn load(&self) -> Result<Option<SyncSecrets>, VaultError> {
-        let Read::Secret(key) = self
-            .secrets
-            .get(Item::SyncKey)
-            .map_err(|_| VaultError::Store)?
-        else {
+        let held = self.secrets.hold();
+        let Read::Secret(key) = held.get(Item::SyncKey).map_err(|_| VaultError::Store)? else {
             return Ok(None);
         };
-        let Read::Secret(token) = self
-            .secrets
-            .get(Item::SyncToken)
-            .map_err(|_| VaultError::Store)?
-        else {
+        let Read::Secret(token) = held.get(Item::SyncToken).map_err(|_| VaultError::Store)? else {
             return Ok(None);
         };
+        drop(held);
         // Something else wrote these files: treated as not set up. `key` and `token` are wiped
-        // when dropped.
-        let Ok(bytes) = <[u8; 32]>::try_from(key.as_slice()) else {
+        // when dropped, and so is the array copy of the key.
+        let Ok(mut bytes) = <[u8; 32]>::try_from(key.as_slice()) else {
             return Ok(None);
         };
         let key = VaultKey::from_bytes(bytes);
+        bytes.zeroize();
         if token.len() > MAX_TOKEN_BYTES {
             return Ok(None);
         }

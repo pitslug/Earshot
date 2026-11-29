@@ -77,6 +77,7 @@ pub const WRAP: Method = Method {
 };
 
 /// AES-GCM decryption under the Keystore key of what [`WRAP`] gave, split into IV and sealed.
+/// It only looks the key up: no key raises `KeyPermanentlyInvalidatedException` (`InvalidData`).
 pub const UNWRAP: Method = Method {
     name: "unwrap",
     params: &["aad", "iv", "sealed"],

@@ -34,7 +34,8 @@ mod vault;
 pub mod android;
 
 pub use secrets::{
-    Calls, ITEMS, IV_LEN, Item, MAGIC, MAX_FILE, MAX_SECRET, Read, Secrets, TAG_LEN,
+    Calls, Held, ITEMS, IV_LEN, Item, MAGIC, MAX_FILE, MAX_SECRET, Read, Secrets, TAG_LEN,
+    TEMP_SUFFIX,
 };
 pub use vault::{ApiKeyVault, KeystoreApiKeys, KeystoreVault, MAX_API_KEY_BYTES, MAX_TOKEN_BYTES};
 

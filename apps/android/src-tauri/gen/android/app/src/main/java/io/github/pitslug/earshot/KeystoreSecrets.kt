@@ -2,6 +2,7 @@ package io.github.pitslug.earshot
 
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.util.Log
 import java.io.ByteArrayOutputStream
@@ -9,6 +10,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.security.KeyStore
+import java.security.KeyStoreException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -22,8 +24,10 @@ import javax.crypto.spec.GCMParameterSpec
  * (earshot-keystore-android's `android.rs`, names in its `bridge.rs`). Glue only: one Keystore,
  * cipher or file call per function; every rule (which file is which secret, the file's shape,
  * what a damaged or missing file means) is Rust's, tested on the host. Exceptions are left to
- * Rust, which reads only their class, never their message. Every function but [start] is a
- * blocking Keystore or file call: never on the main thread.
+ * Rust, which reads only their class, never their message. Only [wrap] makes the Keystore key,
+ * and never over one the Keystore lists but cannot give; [unwrap] only looks it up, and a key
+ * that is not there is a KeyPermanentlyInvalidatedException (a secret that does not open).
+ * Every function but [start] is a blocking Keystore or file call: never on the main thread.
  */
 object KeystoreSecrets {
   private const val LIBRARY = "earshot_android_lib"
@@ -71,8 +75,9 @@ object KeystoreSecrets {
 
   @JvmStatic
   fun unwrap(aad: ByteArray, iv: ByteArray, sealed: ByteArray): ByteArray {
+    val key = store().getKey(ALIAS, null) as? SecretKey ?: throw KeyPermanentlyInvalidatedException()
     val cipher = Cipher.getInstance(TRANSFORMATION)
-    cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(TAG_BITS, iv))
+    cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_BITS, iv))
     cipher.updateAAD(aad)
     return cipher.doFinal(sealed)
   }
@@ -116,12 +121,18 @@ object KeystoreSecrets {
     return dir
   }
 
-  @Synchronized
-  private fun key(): SecretKey {
+  private fun store(): KeyStore {
     val store = KeyStore.getInstance(PROVIDER)
     store.load(null)
+    return store
+  }
+
+  @Synchronized
+  private fun key(): SecretKey {
+    val store = store()
     val existing = store.getKey(ALIAS, null) as? SecretKey
     if (existing != null) return existing
+    if (store.containsAlias(ALIAS)) throw KeyStoreException("unreadable")
     val spec = KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
       .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
       .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)

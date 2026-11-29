@@ -45,9 +45,20 @@ pub struct State {
     pub calls: Vec<Op>,
 }
 
-#[derive(Debug, Default)]
+/// Runs at the start of each read, with the file's name, outside the fake's own lock (so it may
+/// block, or let another thread call the fake meanwhile).
+pub type ReadHook = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
+
+#[derive(Default)]
 pub struct FakeCalls {
     state: Mutex<State>,
+    read_hook: Mutex<Option<ReadHook>>,
+}
+
+impl std::fmt::Debug for FakeCalls {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FakeCalls").finish_non_exhaustive()
+    }
 }
 
 /// The words a failing fake call gives: they hold text a secret could be, so a test sees they
@@ -77,6 +88,13 @@ fn tag(key: u8, aad: &[u8], iv: &[u8], ct: &[u8]) -> [u8; TAG_LEN] {
 impl FakeCalls {
     pub fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn on_read(&self, hook: ReadHook) {
+        *self
+            .read_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(hook);
     }
 
     pub fn fail(&self, op: Op, name: Option<&'static str>, kind: io::ErrorKind) {
@@ -149,6 +167,14 @@ impl Calls for FakeCalls {
     }
 
     fn read(&self, name: &str, max: i32) -> io::Result<Option<Vec<u8>>> {
+        let hook = self
+            .read_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(hook) = hook {
+            hook(name);
+        }
         let s = self.enter(Op::Read, Some(name))?;
         let max = usize::try_from(max).unwrap_or(0);
         Ok(s.files.get(name).map(|f| f[..f.len().min(max)].to_vec()))

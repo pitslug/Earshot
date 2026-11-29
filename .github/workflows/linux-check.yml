@@ -382,7 +382,9 @@ jobs:
             "${{ steps.build_vault_android.outcome }}" "${{ steps.test_vault_android.outcome }}" \
             "${{ steps.clippy_vault_android.outcome }}" \
             "${{ steps.build_device.outcome }}" "${{ steps.test_device.outcome }}" \
-            "${{ steps.clippy_device.outcome }}"             "${{ steps.build_keystore.outcome }}" "${{ steps.test_keystore.outcome }}"             "${{ steps.clippy_keystore.outcome }}" \
+            "${{ steps.clippy_device.outcome }}" \
+            "${{ steps.build_keystore.outcome }}" "${{ steps.test_keystore.outcome }}" \
+            "${{ steps.clippy_keystore.outcome }}" \
             "${{ steps.build_hardware.outcome }}" "${{ steps.test_hardware.outcome }}" \
             "${{ steps.clippy_hardware.outcome }}"; do
             if [ "${outcome}" != "success" ]; then failed=1; fi
