@@ -1238,8 +1238,9 @@ impl Catalogue {
                 }
             }
             if let Ok(file) = jail_join(models.root(), r.archive) {
-                let _ = remove_entry(&part_path(&file));
-                let _ = remove_entry(&file);
+                // Files only: a folder that happens to carry the archive's name is not ours.
+                let _ = remove_file_entry(&part_path(&file));
+                let _ = remove_file_entry(&file);
             }
         }
         restored
@@ -1682,6 +1683,20 @@ fn remove_entry(path: &Path) -> io::Result<()> {
         std::fs::remove_dir_all(path)
     } else {
         std::fs::remove_file(path)
+    }
+}
+
+/// Removes path only when it is a file or a link (the link itself, never what it points to);
+/// a folder there is left alone. Absent is success.
+fn remove_file_entry(path: &Path) -> io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_dir() => Ok(()),
+        Ok(m) if m.file_type().is_symlink() => {
+            std::fs::remove_file(path).or_else(|_| std::fs::remove_dir(path))
+        }
+        Ok(_) => std::fs::remove_file(path),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
     }
 }
 

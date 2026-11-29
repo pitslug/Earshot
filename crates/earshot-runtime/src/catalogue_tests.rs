@@ -907,6 +907,26 @@ fn catalogue_retired_segmentation_stale_copies_beside_the_folder_are_removed() {
 }
 
 #[test]
+fn catalogue_retired_archive_names_holding_folders_are_left_alone() {
+    // Only files are removed at the archive's paths: a folder carrying the archive's name, or its
+    // `.part`'s, is not something the old version wrote, so it stays with its contents.
+    let c = catalogue();
+    let dir = TempDir::new("catalogue-retired-folders");
+    let models = ModelDir::new(dir.0.join("models"));
+    let l = retired_layout(models.root());
+    sized_file(&l.archive.join("kept.bin"), 5);
+    sized_file(&l.part.join("kept.bin"), 6);
+
+    assert_eq!(c.recover_extractions(&models), 0);
+    assert_eq!(
+        std::fs::metadata(l.archive.join("kept.bin")).unwrap().len(),
+        5
+    );
+    assert_eq!(std::fs::metadata(l.part.join("kept.bin")).unwrap().len(), 6);
+    assert_siblings_kept(&l);
+}
+
+#[test]
 fn catalogue_retired_segmentation_temp_without_the_folder_is_removed() {
     // No `<into>` and no aside: a temp copy is an unfinished extraction, removed; nothing is
     // put back and the folder is not created.
