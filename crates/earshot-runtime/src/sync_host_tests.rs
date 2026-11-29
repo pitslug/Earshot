@@ -932,12 +932,14 @@ fn sync_host_pause_says_gone_once_and_hands_nothing_back() {
         before,
         "a pause says gone no second time"
     );
-    assert!(
-        a.host.retired_for_test().is_empty(),
-        "nothing left handing back"
-    );
-    // The control: turning sync off says gone again and hands the request back.
+    // Remembered, as a thread turned off is: the next start supersedes it.
+    let paused = a.host.retired_for_test();
+    assert_eq!(paused.len(), 1);
+    assert!(!paused[0].is_superseded());
+    // The control: turning sync off says gone again and hands the request back. Its start
+    // supersedes the paused thread.
     let (before, client) = round(false);
+    assert!(paused[0].is_superseded());
     handed
         .recv_timeout(Duration::from_secs(30))
         .expect("turned off, the request is handed back");
@@ -947,4 +949,44 @@ fn sync_host_pause_says_gone_once_and_hands_nothing_back() {
     // The turned-off thread is still handing back (refused); a start takes that over.
     a.host.start_if_on(&a.svc);
     a.host.stop_thread_and_wait();
+}
+
+/// T10.8e re-review: a pause or a stop tells the thread to stop on the calling thread, before it
+/// returns, though the join runs later on a thread of its own (held here): from then on the
+/// thread starts no tick, so a meeting made after the pause is never sent by it.
+#[test]
+fn sync_host_pause_and_stop_tell_the_thread_to_stop_before_they_return() {
+    let env = relay();
+    let a = computer("sync-host-stop-at-once");
+    crate::sync::set_up_first_device(&a.svc, &*a.vault, &env.relay.url(), SECRET).unwrap();
+    for (seed, pause) in [(71, true), (72, false)] {
+        a.host.start_if_on(&a.svc);
+        let running = a.host.running_superseder_for_test().expect("a thread runs");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while a.svc.store().outbox_len().unwrap() != 0 {
+            assert!(Instant::now() < deadline, "the thread never synced");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        a.host.hold_stops_for_test();
+        if pause {
+            a.host.pause();
+        } else {
+            a.host.stop_soon();
+        }
+        assert!(
+            running.is_stopping(),
+            "told to stop on the calling thread, before its join runs"
+        );
+        crate::testutil::meeting(&a.svc, "Made after the screen left", seed);
+        let queued = a.svc.store().outbox_len().unwrap();
+        assert!(queued > 0);
+        // Ten of its polls and five of its ticks: it sends nothing.
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(
+            a.svc.store().outbox_len().unwrap(),
+            queued,
+            "nothing went out"
+        );
+        a.host.release_stop_for_test();
+    }
 }

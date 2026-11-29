@@ -81,6 +81,9 @@ pub struct SyncHost {
     /// removal). An ask notes it before building a client and keeps the client only when it has
     /// not moved, so a client built across a removal is never kept for the address being left.
     spare_generation: std::sync::atomic::AtomicU64,
+    /// Tests: while set, the threads that join a paused or stopped thread wait before joining.
+    #[cfg(test)]
+    stop_hold: StopHold,
     /// Tests: the next threads cannot be started, as when the system has no thread to give.
     #[cfg(test)]
     refuse_start: std::sync::atomic::AtomicBool,
@@ -127,6 +130,8 @@ impl SyncHost {
             retired: Mutex::new(Vec::new()),
             spare: Mutex::new(None),
             spare_generation: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            stop_hold: StopHold::default(),
             #[cfg(test)]
             refuse_start: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -486,16 +491,18 @@ impl SyncHost {
         *self.slot() = Some(new);
     }
 
-    /// Stops the thread without waiting for it.
+    /// Stops the thread without waiting for it: told to stop here, on the calling thread, so it
+    /// starts no further tick from now on (T10.8e review), and joined on a thread of its own.
     pub fn stop_soon(&self) {
         let _lifecycle = self.lifecycle();
         let old = self.slot().take();
         if let Some(t) = &old {
+            t.request_stop(true);
             // It may go on handing summaries back for a while: remembered, so a thread started
             // meanwhile can take that over.
             self.remember_retired(t);
         }
-        retire_saying_gone(old);
+        retire_saying_gone_held(old, self.stop_hold());
     }
 
     /// Stops syncing for a while (the phone's screen left, T10.8e review): the thread is stopped
@@ -503,16 +510,61 @@ impl SyncHost {
     /// turned off) it says nothing to the other devices (the host says gone itself first, through
     /// [`Self::say_gone_within`]) and hands nothing back, so a summary this device asked another
     /// for stays asked while it is away. The next [`Self::start_if_on`] starts a new thread.
+    ///
+    /// It is told to stop here, on the calling thread, before this returns: from then on its
+    /// client starts no tick and ends a push at its next page, though it is joined later on a
+    /// thread of its own (on the phone, nothing made after a hide goes out). It is remembered as
+    /// a thread turned off is, so a thread started later supersedes it and a paused thread
+    /// finishing a tick never steps after the new one.
     pub fn pause(&self) {
         let _lifecycle = self.lifecycle();
         let old = self.slot().take();
-        retire(old);
+        if let Some(t) = &old {
+            t.request_stop(false);
+            self.remember_retired(t);
+        }
+        retire_held(old, self.stop_hold());
+    }
+
+    /// The hold the stop threads of a pause or a stop wait on (tests only; nothing in shipped code).
+    #[cfg(test)]
+    fn stop_hold(&self) -> StopHold {
+        Arc::clone(&self.stop_hold)
+    }
+
+    /// The hold the stop threads of a pause or a stop wait on: none outside tests.
+    #[cfg(not(test))]
+    #[allow(clippy::unused_self)]
+    fn stop_hold(&self) -> StopHold {
+        StopHold
     }
 
     /// The running thread's client (tests: its audit log shows every request it made).
     #[cfg(test)]
     pub fn thread_client_for_test(&self) -> Option<Arc<SyncClient>> {
         self.slot().as_ref().map(SyncThread::client)
+    }
+
+    /// Tests: holds the threads that join a stopped thread ([`Self::pause`], [`Self::stop_soon`])
+    /// until [`Self::release_stop_for_test`], so a test sees what holds before they run.
+    #[cfg(test)]
+    pub fn hold_stops_for_test(&self) {
+        *self
+            .stop_hold
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = true;
+    }
+
+    /// Tests: lets the held stop threads go.
+    #[cfg(test)]
+    pub fn release_stop_for_test(&self) {
+        *self
+            .stop_hold
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = false;
+        self.stop_hold.1.notify_all();
     }
 
     /// Stops the thread and waits for it (a request in flight ends at its timeout). The slot
@@ -653,12 +705,50 @@ pub enum Join {
     AlreadySetUp,
 }
 
-/// Stops a thread for good on a thread of its own, telling the other devices it is gone.
-fn retire_saying_gone(old: Option<SyncThread>) {
+/// What a stop thread waits on while a test holds it ([`SyncHost::hold_stops_for_test`]);
+/// nothing outside tests.
+#[cfg(test)]
+type StopHold = Arc<(Mutex<bool>, std::sync::Condvar)>;
+#[cfg(not(test))]
+#[derive(Default, Clone, Copy)]
+struct StopHold;
+
+/// Waits while a test holds the stop threads.
+fn wait_while_held(hold: &StopHold) {
+    #[cfg(test)]
+    {
+        let (lock, cv) = &**hold;
+        let mut held = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        while *held {
+            held = cv.wait(held).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+    #[cfg(not(test))]
+    let _ = hold;
+}
+
+/// Stops a thread for good on a thread of its own, telling the other devices it is gone (it was told
+/// to stop already), waiting first while a test holds it.
+fn retire_saying_gone_held(old: Option<SyncThread>, hold: StopHold) {
     if let Some(t) = old {
         let _ = std::thread::Builder::new()
             .name("earshot-sync-stop".into())
-            .spawn(move || t.stop_saying_gone());
+            .spawn(move || {
+                wait_while_held(&hold);
+                t.stop_saying_gone();
+            });
+    }
+}
+
+/// [`retire`] for a thread already told to stop, waiting first while a test holds it.
+fn retire_held(old: Option<SyncThread>, hold: StopHold) {
+    if let Some(t) = old {
+        let _ = std::thread::Builder::new()
+            .name("earshot-sync-stop".into())
+            .spawn(move || {
+                wait_while_held(&hold);
+                t.stop();
+            });
     }
 }
 

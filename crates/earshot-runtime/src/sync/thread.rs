@@ -135,6 +135,18 @@ impl Superseder {
         cv.notify_all();
     }
 
+    /// Whether the thread was told to stop (by a stop, a superseding or [`SyncThread::request_stop`];
+    /// tests).
+    #[cfg(test)]
+    #[must_use]
+    pub fn is_stopping(&self) -> bool {
+        self.signal
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .stop
+    }
+
     /// Whether [`Self::supersede`] was called.
     #[must_use]
     pub fn is_superseded(&self) -> bool {
@@ -354,7 +366,11 @@ impl SyncThread {
         self.stop_and_join(true);
     }
 
-    fn stop_and_join(&mut self, gone: bool) {
+    /// Tells the thread to stop, without waiting for it (T10.8e review): its client starts no
+    /// further tick and ends a push at its next page from now on, whoever joins it later.
+    /// `gone`: on the way out it says gone and hands back, as [`Self::stop_saying_gone`] does.
+    /// Never blocks (the signal lock only); safe to call more than once.
+    pub fn request_stop(&self, gone: bool) {
         let (lock, cv) = &*self.signal;
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
         {
@@ -363,6 +379,10 @@ impl SyncThread {
             s.gone |= gone;
         }
         cv.notify_all();
+    }
+
+    fn stop_and_join(&mut self, gone: bool) {
+        self.request_stop(gone);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
