@@ -380,18 +380,27 @@ describe("phone ipc", () => {
   });
 
   it("phone ipc: the recording view has the shape earshot-android serialises", async () => {
-    // The table's cases are the type (checked by tsc) and exactly its six keys.
+    // The table's cases are the type (checked by tsc) and exactly its seven keys.
     const cases: PhoneRecordingView[] = recordingViewTable.cases as PhoneRecordingView[];
     const states: PhoneRecordingState[] = recordingViewTable.states as PhoneRecordingState[];
     expect(states).toEqual(["idle", "starting", "recording", "stopping", "ended"]);
     for (const c of cases) {
-      expect(Object.keys(c).sort()).toEqual(["elapsed_ms", "level_dbfs", "note", "problem", "speaking", "state"]);
+      expect(Object.keys(c).sort()).toEqual([
+        "elapsed_ms",
+        "finishing",
+        "level_dbfs",
+        "note",
+        "problem",
+        "speaking",
+        "state",
+      ]);
       expect(states).toContain(c.state);
       expect(typeof c.elapsed_ms).toBe("number");
       expect(c.level_dbfs === null || typeof c.level_dbfs === "number").toBe(true);
       expect(typeof c.speaking).toBe("boolean");
       expect(c.problem === null || typeof c.problem === "string").toBe(true);
       expect(c.note === null || typeof c.note === "string").toBe(true);
+      expect(typeof c.finishing).toBe("boolean");
     }
     // The mock answers in the same shape.
     let now = 0;

@@ -2,8 +2,8 @@
 //! UTC offset at a meeting's start, who may read a stored offset for output, and who calls the
 //! zone seams. The recording funnel opens real devices, so it is pinned by source.
 //!
-//! Host sources are every `.rs` file under the runtime's, the desktop app's, the CLI's and the
-//! worker's `src`; shipped sources add core's and the store's (which define, store and render
+//! Host sources are every `.rs` file under the runtime's, the desktop app's, the phone app's
+//! (T10.4), the CLI's and the worker's `src`; shipped sources add core's and the store's (which define, store and render
 //! the offset, so only the callers of core's `export::render` are pinned there). Test files
 //! (`*tests.rs`, `testutil.rs`, this file, anything under a `tests` folder) and an inline
 //! `#[cfg(test)] mod tests` block are left out, and comment lines are skipped. Names are
@@ -16,9 +16,10 @@ fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-const HOST_DIRS: [&str; 4] = [
+const HOST_DIRS: [&str; 5] = [
     "crates/earshot-runtime/src",
     "apps/desktop/src-tauri/src",
+    "apps/android/src-tauri/src",
     "crates/earshot-cli/src",
     "crates/earshot-worker/src",
 ];
@@ -295,12 +296,15 @@ fn utc_offset_scan_finds_aliases_self_and_fields_and_skips_comments_and_tests() 
 fn utc_offset_this_computer_is_asked_for_only_by_the_recording_funnel() {
     let sources = shipped_with_model();
     let funnel = "crates/earshot-runtime/src/backends.rs";
+    let phone = "crates/earshot-runtime/src/in_person_meeting.rs";
     let defined = "crates/earshot-runtime/src/live/mod.rs";
-    // The variant and `resolve`'s arm in live/mod.rs; the funnel's one use in backends.rs.
+    // The variant and `resolve`'s arm in live/mod.rs; the funnel's one use in backends.rs; the
+    // phone's in-person start (T10.4, the owner 2026-11-29: the second recording funnel, reviewed).
     assert_eq!(
         naming(&sources, "ThisComputer"),
-        table(&[(defined, 2), (funnel, 1)])
+        table(&[(defined, 2), (funnel, 1), (phone, 1)])
     );
+    all_inside(&sources, phone, "ThisComputer", "pub fn start_meeting<S>(");
     let live = source(&sources, defined);
     let (enum_span, impl_span) = (
         item(&live, "pub enum UtcOffset {"),

@@ -906,6 +906,9 @@ fn in_person_cleanup_leaves_a_hung_retranscription_and_the_next_meeting_finishes
         report.retranscription.is_none(),
         "the left run never answered"
     );
+    // The review of T10.4: a left run reads as left (its thread holds the meeting), not done.
+    assert_eq!(report.retranscription_missing, Some(NoOutcome::Left));
+    assert_eq!(report.verdict(), CleanupVerdict::Left);
     next_meeting_finishes(&svc, t2);
     release.send(()).unwrap();
 }
@@ -1234,4 +1237,138 @@ fn in_person_cleanup_work_runs_no_summary_writer() {
     }
     assert!(code.contains("    pub(crate) speakers: AfterWork,"));
     assert!(code.contains("    pub(crate) retranscribe: Box<dyn Fn() -> RunWork + Send>,"));
+}
+
+#[test]
+fn in_person_cleanup_verdict_puts_a_left_step_first_then_a_stop_then_a_failure() {
+    let base = || CleanupReport::new(None);
+    let done = CleanupReport {
+        outcome: Some(CleanupOutcome::Complete {
+            retranscribed: false,
+        }),
+        ..base()
+    };
+    assert_eq!(done.verdict(), CleanupVerdict::Done);
+    let dropped = CleanupReport {
+        outcome: Some(CleanupOutcome::LiveWordsStand(DropReason::Deadline)),
+        ..base()
+    };
+    assert_eq!(
+        dropped.verdict(),
+        CleanupVerdict::Done,
+        "the live words stand"
+    );
+    let failed = CleanupReport {
+        outcome: Some(CleanupOutcome::SpeakersFailed),
+        ..base()
+    };
+    assert_eq!(failed.verdict(), CleanupVerdict::Failed);
+    let panicked = CleanupReport {
+        panicked: true,
+        ..base()
+    };
+    assert_eq!(panicked.verdict(), CleanupVerdict::Failed);
+    let stopped = CleanupReport {
+        stopped: true,
+        ..base()
+    };
+    assert_eq!(stopped.verdict(), CleanupVerdict::Stopped);
+    // A left step wins over everything else.
+    for left in [
+        CleanupReport {
+            left_before: Some(LeftUnprocessed::LiveLoadStalled),
+            ..base()
+        },
+        CleanupReport {
+            speakers_missing: Some(NoOutcome::Left),
+            stopped: true,
+            ..base()
+        },
+        CleanupReport {
+            retranscription_missing: Some(NoOutcome::Left),
+            outcome: Some(CleanupOutcome::LiveWordsStand(DropReason::Failed)),
+            ..base()
+        },
+    ] {
+        assert_eq!(left.verdict(), CleanupVerdict::Left, "{left:?}");
+    }
+    // A run that could not start or panicked is not a left one.
+    let run_failed = CleanupReport {
+        retranscription_missing: Some(NoOutcome::Panicked),
+        outcome: Some(CleanupOutcome::LiveWordsStand(DropReason::Failed)),
+        ..base()
+    };
+    assert_eq!(run_failed.verdict(), CleanupVerdict::Done);
+}
+
+/// Readings that, at their second look (after a final pass that could not start), record whether
+/// a newer meeting's final pass may go already, before the cleanup returns.
+struct WatchesTheQueue {
+    looks: AtomicUsize,
+    newer: QueueTicket,
+    newer_may_go: Mutex<Option<bool>>,
+}
+
+impl Readings for WatchesTheQueue {
+    fn thermal(&self) -> ThermalState {
+        if self.looks.fetch_add(1, Ordering::SeqCst) == 1 {
+            // Bounded: a token cancelled after a few seconds ends the wait as "not yet".
+            let token = CancelToken::new();
+            let cancel = token.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(5));
+                cancel.cancel();
+            });
+            *self.newer_may_go.lock().unwrap() = Some(self.newer.wait_final_passes(&token));
+        }
+        ThermalState::Cool
+    }
+    fn power(&self) -> PowerSupply {
+        PowerSupply::Mains
+    }
+    fn live_backlog(&self) -> Duration {
+        Duration::ZERO
+    }
+}
+
+#[test]
+fn in_person_cleanup_whose_final_pass_cannot_start_lets_newer_final_passes_go_at_once() {
+    // The review of T10.4: with a re-transcription still due (a stepped-down plan), the
+    // NotStarted arm marks the final pass done before the cleanup looks again, not only when its
+    // place ends.
+    let dir = TempDir::new("in-person-not-started-due");
+    let (svc, _) = services(&dir);
+    let plan = plan_on(ThermalState::Hot, PowerSupply::Mains);
+    assert!(matches!(plan.retranscription, Retranscription::With(_)));
+    let outcome = recorded_in_room(&svc, &plan);
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let queue = MeetingQueue::new();
+    let (t1, t2) = (queue.enter(), queue.enter());
+    let readings = WatchesTheQueue {
+        looks: AtomicUsize::new(0),
+        newer: t2,
+        newer_may_go: Mutex::new(None),
+    };
+    let report = cleanup(
+        &svc,
+        &outcome,
+        &plan,
+        work(&log, |_, _| panic!("no run")),
+        &CleanupContext {
+            readings: &readings,
+            clocks: &CleanupClocks {
+                spawn: no_thread,
+                ..clocks()
+            },
+            ticket: &t1,
+            stop: &CancelToken::new(),
+        },
+    );
+    assert_eq!(report.speakers_missing, Some(NoOutcome::NotStarted));
+    assert_eq!(report.verdict(), CleanupVerdict::Failed);
+    assert_eq!(
+        *readings.newer_may_go.lock().unwrap(),
+        Some(true),
+        "the newer meeting's final pass could go while this cleanup still ran"
+    );
 }

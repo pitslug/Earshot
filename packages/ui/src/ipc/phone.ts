@@ -35,8 +35,9 @@ export type PhoneRecordingState = "idle" | "starting" | "recording" | "stopping"
  * shape pinned by `fixtures/ui/phone_recording_view_cases.json`): the audio heard so far, the
  * mic's level over the last 100 ms (dBFS, `null` before the first reading and after the end),
  * whether the voice-activity indicator is on, why the last recording ended by itself (fixed
- * copy), and a note about a meeting outside its recording (fixed copy: a speech library
- * replaced, a meeting's cleanup left or failed). */
+ * copy), a note about a meeting outside its recording (fixed copy: a speech library replaced
+ * while it starts or records, otherwise a meeting's cleanup left or failed), and whether a
+ * meeting's cleanup runs now (the screen asks again every few seconds meanwhile). */
 export type PhoneRecordingView = {
   state: PhoneRecordingState;
   elapsed_ms: number;
@@ -44,6 +45,7 @@ export type PhoneRecordingView = {
   speaking: boolean;
   problem: string | null;
   note: string | null;
+  finishing: boolean;
 };
 
 /** The phone's recording commands (earshot-android's `start_phone_recording`,

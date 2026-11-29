@@ -203,33 +203,37 @@ fn call(readings: &Readings, method: &str) -> Option<i32> {
 /// call fails or the answer is empty.
 pub(crate) fn library_dir() -> Option<String> {
     let readings = READINGS.get()?;
-    catch_unwind(AssertUnwindSafe(|| call_library_dir(readings)))
-        .ok()
-        .flatten()
-}
-
-fn call_library_dir(readings: &Readings) -> Option<String> {
     // Detaches on drop only if this call attached the thread; the exception guard drops first.
     let mut attached = readings.vm.attach_current_thread().ok()?;
     let mut env = ClearOnDrop(&mut attached);
+    // As `asset`: the panic is caught inside the local frame, so the frame is always popped; any
+    // exception left pending is cleared by the guard.
     env.with_local_frame(4, |env| -> jni::errors::Result<Option<String>> {
-        let class: &JClass<'_> = readings.class.as_obj().into();
-        let answer = env
-            .call_static_method(
-                class,
-                crate::LIBRARY_DIR_METHOD,
-                crate::LIBRARY_DIR_SIGNATURE,
-                &[JValue::Object(readings.context.as_obj())],
-            )?
-            .l()?;
-        if answer.is_null() {
-            return Ok(None);
-        }
-        let text: String = env.get_string(&JString::from(answer))?.into();
-        Ok(Some(text).filter(|t| !t.is_empty()))
+        catch_unwind(AssertUnwindSafe(|| call_library_dir(env, readings))).unwrap_or(Ok(None))
     })
     .ok()
     .flatten()
+}
+
+/// `DeviceReadings.nativeLibraryDir(context)` inside the caller's local frame.
+fn call_library_dir(
+    env: &mut JNIEnv<'_>,
+    readings: &Readings,
+) -> jni::errors::Result<Option<String>> {
+    let class: &JClass<'_> = readings.class.as_obj().into();
+    let answer = env
+        .call_static_method(
+            class,
+            crate::LIBRARY_DIR_METHOD,
+            crate::LIBRARY_DIR_SIGNATURE,
+            &[JValue::Object(readings.context.as_obj())],
+        )?
+        .l()?;
+    if answer.is_null() {
+        return Ok(None);
+    }
+    let text: String = env.get_string(&JString::from(answer))?.into();
+    Ok(Some(text).filter(|t| !t.is_empty()))
 }
 
 /// How many bytes one `InputStream.read` of an asset asks for.

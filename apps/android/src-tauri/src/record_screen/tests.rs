@@ -142,8 +142,8 @@ struct FakeCapture {
     /// What each start answers, in order; a start past the end is refused `Failed`.
     answers: Mutex<VecDeque<Result<Arc<SourceLog>, StartError>>>,
     starts: AtomicUsize,
-    /// When set, a start waits for a message here before answering.
-    gate: Mutex<Option<mpsc::Receiver<()>>>,
+    /// Each start takes the next entry: `Some` waits for a message there before answering.
+    gate: Mutex<VecDeque<Option<mpsc::Receiver<()>>>>,
     /// A start panics.
     panic: AtomicBool,
 }
@@ -162,7 +162,7 @@ impl Capture for FakeCapture {
 
     fn start(&self) -> Result<FakeSource, StartError> {
         self.starts.fetch_add(1, Ordering::SeqCst);
-        let gate = self.gate.lock().unwrap().take();
+        let gate = self.gate.lock().unwrap().pop_front().flatten();
         if let Some(gate) = gate {
             gate.recv_timeout(GUARD).unwrap();
         }
@@ -208,6 +208,7 @@ struct FakeMeeting<S: AudioSource<Error = CaptureError>> {
     source: ProblemTap<S>,
     note: Option<&'static str>,
     cleanup: Option<CleanupEnd>,
+    cleanup_gate: Arc<Mutex<Option<mpsc::Receiver<()>>>>,
     /// The session ends in an error instead of an outcome.
     session_error: bool,
     cleanups: Arc<AtomicUsize>,
@@ -263,10 +264,15 @@ impl<S: AudioSource<Error = CaptureError> + Send> Meeting for FakeMeeting<S> {
         on(screen_update(&saved, problem.get()).unwrap());
         let end = self.cleanup;
         let cleanups = Arc::clone(&self.cleanups);
+        let gate = Arc::clone(&self.cleanup_gate);
         Finished {
             problem: None,
             cleanup: end.map(|end| -> CleanupFn {
                 Box::new(move || {
+                    let gate = gate.lock().unwrap().take();
+                    if let Some(gate) = gate {
+                        gate.recv_timeout(GUARD).unwrap();
+                    }
                     cleanups.fetch_add(1, Ordering::SeqCst);
                     end
                 })
@@ -282,6 +288,10 @@ struct FakeMeetings<S> {
     starts: Mutex<VecDeque<Result<(), PhoneError>>>,
     /// When set, a start waits for a message here before answering.
     start_gate: Mutex<Option<mpsc::Receiver<()>>>,
+    /// When set, a plan waits for a message here before answering.
+    prepare_gate: Mutex<Option<mpsc::Receiver<()>>>,
+    /// When set, a cleanup waits for a message here before ending.
+    cleanup_gate: Arc<Mutex<Option<mpsc::Receiver<()>>>>,
     /// Starts asked of the meetings (counted before the gate).
     started: AtomicUsize,
     note: Option<&'static str>,
@@ -298,6 +308,8 @@ impl<S> Default for FakeMeetings<S> {
             prepared: AtomicUsize::new(0),
             starts: Mutex::default(),
             start_gate: Mutex::default(),
+            prepare_gate: Mutex::default(),
+            cleanup_gate: Arc::default(),
             started: AtomicUsize::new(0),
             note: None,
             cleanup: Mutex::new(Some(CleanupEnd::Done)),
@@ -314,6 +326,10 @@ impl<S: AudioSource<Error = CaptureError> + Send + 'static> Meetings for FakeMee
 
     fn prepare(&self) -> Result<(), PhoneError> {
         self.prepared.fetch_add(1, Ordering::SeqCst);
+        let gate = self.prepare_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.recv_timeout(GUARD).unwrap();
+        }
         self.prepares.lock().unwrap().pop_front().unwrap_or(Ok(()))
     }
 
@@ -328,6 +344,7 @@ impl<S: AudioSource<Error = CaptureError> + Send + 'static> Meetings for FakeMee
             source: ProblemTap::new(source),
             note: self.note,
             cleanup: *self.cleanup.lock().unwrap(),
+            cleanup_gate: Arc::clone(&self.cleanup_gate),
             session_error: self.session_error.load(Ordering::SeqCst),
             cleanups: Arc::clone(&self.cleanups),
         }))
@@ -367,7 +384,8 @@ fn record_screen_starts_shows_the_meetings_readings_and_ends_on_stop() {
 
     let stopping = s.stop();
     assert_eq!(stopping.state, ScreenState::Stopping);
-    assert!(s.wait_until(GUARD, |v| v.state == ScreenState::Ended));
+    // Ended, and its cleanup (which says nothing) done.
+    assert!(s.wait_until(GUARD, |v| v.state == ScreenState::Ended && !v.finishing));
     let ended = s.view();
     assert_eq!(
         ended,
@@ -378,6 +396,7 @@ fn record_screen_starts_shows_the_meetings_readings_and_ends_on_stop() {
             speaking: false,
             problem: None,
             note: None,
+            finishing: false,
         }
     );
     assert_eq!(log.stops.load(Ordering::SeqCst), 1);
@@ -563,7 +582,7 @@ fn record_screen_a_session_that_ends_in_an_error_says_so() {
 fn waiting_start(log: &Arc<SourceLog>) -> (Arc<Screen>, mpsc::Sender<()>) {
     let capture = FakeCapture::answering(vec![Ok(Arc::clone(log))]);
     let (open, gate) = mpsc::channel();
-    *capture.gate.lock().unwrap() = Some(gate);
+    capture.gate.lock().unwrap().push_back(Some(gate));
     (Arc::new(screen(capture)), open)
 }
 
@@ -691,7 +710,11 @@ fn record_screen_a_lost_start_leaves_the_screen_idle() {
         let s = Arc::clone(&s);
         std::thread::spawn(move || s.start())
     };
-    assert!(s.wait_until(GUARD, |v| v.state == ScreenState::Starting));
+    // The recorder was asked (it waits for the person).
+    let asked = std::time::Instant::now();
+    while s.capture.starts.load(Ordering::SeqCst) == 0 && asked.elapsed() < GUARD {
+        std::thread::yield_now();
+    }
     // The caller's thread was lost (lib.rs hears a JoinError): the screen is idle at once.
     s.start_lost();
     assert_eq!(s.view().state, ScreenState::Idle);
@@ -1044,6 +1067,7 @@ fn record_screen_view_serialises_as_the_shared_table_says() {
             speaking: false,
             problem: None,
             note: None,
+            finishing: false,
         },
         PhoneRecordingView {
             state: ScreenState::Recording,
@@ -1052,6 +1076,7 @@ fn record_screen_view_serialises_as_the_shared_table_says() {
             speaking: true,
             problem: None,
             note: Some(LIBRARY_FALLBACK_COPY.into()),
+            finishing: false,
         },
         PhoneRecordingView {
             state: ScreenState::Ended,
@@ -1060,6 +1085,7 @@ fn record_screen_view_serialises_as_the_shared_table_says() {
             speaking: false,
             problem: Some(MIC_IN_USE_COPY.into()),
             note: Some(CLEANUP_LEFT_COPY.into()),
+            finishing: true,
         },
     ];
     let cases = table["cases"].as_array().unwrap();
@@ -1091,4 +1117,301 @@ fn record_screen_view_serialises_as_the_shared_table_says() {
         .map(|s| s.as_str().unwrap().to_owned())
         .collect();
     assert_eq!(states, words);
+}
+
+// ---- the review of T10.4 ----
+
+/// Waits (bounded) until `done` holds.
+fn until(done: impl Fn() -> bool) {
+    let asked = std::time::Instant::now();
+    while !done() && asked.elapsed() < GUARD {
+        std::thread::yield_now();
+    }
+    assert!(done(), "never happened");
+}
+
+#[test]
+fn record_screen_a_start_that_lost_the_screen_never_claims_a_newer_starts_state() {
+    // The reviewer's probe: Record (its meeting's start held), Stop, Record again (its recorder
+    // held), then the first meeting's start returns. It must not take the newer start's screen.
+    let (first, second) = (
+        Arc::new(SourceLog::default()),
+        Arc::new(SourceLog::default()),
+    );
+    let capture = FakeCapture::answering(vec![Ok(Arc::clone(&first)), Ok(Arc::clone(&second))]);
+    let (open_second, second_gate) = mpsc::channel();
+    capture.gate.lock().unwrap().push_back(None);
+    capture.gate.lock().unwrap().push_back(Some(second_gate));
+    let meetings = FakeMeetings::default();
+    let (open_meeting, meeting_gate) = mpsc::channel();
+    *meetings.start_gate.lock().unwrap() = Some(meeting_gate);
+    let s = Arc::new(screen_with(capture, meetings));
+    let starter = {
+        let s = Arc::clone(&s);
+        std::thread::spawn(move || s.start())
+    };
+    until(|| s.meetings.started.load(Ordering::SeqCst) == 1);
+    assert_eq!(s.stop().state, ScreenState::Ended);
+    let restarter = {
+        let s = Arc::clone(&s);
+        std::thread::spawn(move || s.start())
+    };
+    until(|| s.capture.starts.load(Ordering::SeqCst) == 2);
+    assert_eq!(s.view().state, ScreenState::Starting);
+    // The first meeting's start returns: it is stopped and finished, the screen untouched.
+    open_meeting.send(()).unwrap();
+    assert_eq!(
+        starter.join().unwrap().unwrap().state,
+        ScreenState::Starting
+    );
+    until(|| s.meetings.cleanups.load(Ordering::SeqCst) == 1);
+    assert_eq!(
+        first.stops.load(Ordering::SeqCst),
+        1,
+        "the first meeting stopped"
+    );
+    assert_eq!(
+        s.view().state,
+        ScreenState::Starting,
+        "still the newer start's"
+    );
+    // The newer start goes on and records.
+    open_second.send(()).unwrap();
+    assert_eq!(
+        restarter.join().unwrap().unwrap().state,
+        ScreenState::Recording
+    );
+    second.push(300);
+    assert!(s.wait_until(GUARD, |v| v.elapsed_ms == 300));
+    stop_and_end(&s);
+    assert_eq!(second.stops.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn record_screen_a_lost_start_answering_late_never_claims_a_newer_starts_state() {
+    // The second route: a start whose thread is lost while its recorder waits; Record starts
+    // afresh (its recorder held too), and the lost start's late answer, coming while the newer
+    // start is still starting, owns nothing. The fake recorder hands out its answers in the order
+    // the starts answer.
+    let (late, newer) = (
+        Arc::new(SourceLog::default()),
+        Arc::new(SourceLog::default()),
+    );
+    let capture = FakeCapture::answering(vec![Ok(Arc::clone(&late)), Ok(Arc::clone(&newer))]);
+    let (open_first, first_gate) = mpsc::channel();
+    let (open_second, second_gate) = mpsc::channel();
+    capture.gate.lock().unwrap().push_back(Some(first_gate));
+    capture.gate.lock().unwrap().push_back(Some(second_gate));
+    let s = Arc::new(screen(capture));
+    let starter = {
+        let s = Arc::clone(&s);
+        std::thread::spawn(move || s.start())
+    };
+    until(|| s.capture.starts.load(Ordering::SeqCst) == 1);
+    s.start_lost();
+    assert_eq!(s.view().state, ScreenState::Idle);
+    // Record asks the recorder afresh (no takeover of the lost start).
+    let restarter = {
+        let s = Arc::clone(&s);
+        std::thread::spawn(move || s.start())
+    };
+    until(|| s.capture.starts.load(Ordering::SeqCst) == 2);
+    assert_eq!(s.view().state, ScreenState::Starting);
+    open_first.send(()).unwrap();
+    starter.join().unwrap().unwrap();
+    assert!(
+        late.dropped.load(Ordering::SeqCst),
+        "the late source is dropped"
+    );
+    assert_eq!(
+        s.view().state,
+        ScreenState::Starting,
+        "still the newer start's"
+    );
+    open_second.send(()).unwrap();
+    assert_eq!(
+        restarter.join().unwrap().unwrap().state,
+        ScreenState::Recording
+    );
+    newer.push(200);
+    assert!(s.wait_until(GUARD, |v| v.elapsed_ms == 200));
+    stop_and_end(&s);
+}
+
+#[test]
+fn record_screen_stop_during_the_plan_never_asks_for_the_microphone() {
+    let meetings = FakeMeetings::default();
+    let (open, gate) = mpsc::channel();
+    *meetings.prepare_gate.lock().unwrap() = Some(gate);
+    let s = Arc::new(screen_with(
+        FakeCapture::answering(vec![Ok(Arc::default())]),
+        meetings,
+    ));
+    let starter = {
+        let s = Arc::clone(&s);
+        std::thread::spawn(move || s.start())
+    };
+    until(|| s.meetings.prepared.load(Ordering::SeqCst) == 1);
+    assert_eq!(s.stop().state, ScreenState::Ended);
+    open.send(()).unwrap();
+    assert_eq!(starter.join().unwrap().unwrap().state, ScreenState::Ended);
+    assert_eq!(s.capture.starts.load(Ordering::SeqCst), 0, "no prompt");
+    // Nothing is left pending: the next Record plans afresh.
+    s.start().unwrap();
+    assert_eq!(s.meetings.prepared.load(Ordering::SeqCst), 2);
+    stop_and_end(&s);
+}
+
+#[test]
+fn record_screen_a_refusal_after_a_takeover_reaches_the_screen_with_its_copy() {
+    let capture = FakeCapture::answering(vec![Err(StartError::Busy)]);
+    let (open, gate) = mpsc::channel();
+    capture.gate.lock().unwrap().push_back(Some(gate));
+    let s = Arc::new(screen(capture));
+    let starter = {
+        let s = Arc::clone(&s);
+        std::thread::spawn(move || s.start())
+    };
+    until(|| s.capture.starts.load(Ordering::SeqCst) == 1);
+    s.stop();
+    // Record takes the waiting start over; its caller answers now.
+    assert_eq!(s.start().unwrap().state, ScreenState::Starting);
+    open.send(()).unwrap();
+    assert!(starter.join().unwrap().is_err());
+    // The refusal is the screen's now, in its copy.
+    let v = s.view();
+    assert_eq!(v.state, ScreenState::Ended);
+    assert_eq!(v.problem.as_deref(), Some(ALREADY_RECORDING_COPY));
+}
+
+#[test]
+fn record_screen_a_cleanups_note_waits_for_nothing_recording_and_is_kept_until_shown() {
+    let (first, second) = (
+        Arc::new(SourceLog::default()),
+        Arc::new(SourceLog::default()),
+    );
+    let meetings = FakeMeetings::default();
+    *meetings.cleanup.lock().unwrap() = Some(CleanupEnd::Left);
+    let (release, gate) = mpsc::channel();
+    *meetings.cleanup_gate.lock().unwrap() = Some(gate);
+    let s = screen_with(
+        FakeCapture::answering(vec![Ok(Arc::clone(&first)), Ok(Arc::clone(&second))]),
+        meetings,
+    );
+    s.start().unwrap();
+    stop_and_end(&s);
+    // The meeting's work runs on (its cleanup held): the view says so from the moment it reads
+    // Ended, so the screen goes on asking every few seconds.
+    assert!(s.view().finishing);
+    // A new meeting records meanwhile; the first one's cleanup ends while it records.
+    s.start().unwrap();
+    release.send(()).unwrap();
+    until(|| s.meetings.cleanups.load(Ordering::SeqCst) == 1);
+    until(|| !s.shared.lock().cleanup_notes.is_empty());
+    let v = s.view();
+    assert_eq!(v.state, ScreenState::Recording);
+    assert_eq!(v.note, None, "never over another meeting's recording");
+    // Once nothing records it shows, and a fresh Record after that drops it.
+    stop_and_end(&s);
+    assert_eq!(s.view().note.as_deref(), Some(CLEANUP_LEFT_COPY));
+    s.capture
+        .answers
+        .lock()
+        .unwrap()
+        .push_back(Ok(Arc::default()));
+    assert_eq!(s.start().unwrap().note, None);
+    stop_and_end(&s);
+}
+
+#[test]
+fn record_screen_an_unread_cleanup_note_survives_the_next_record() {
+    let meetings = FakeMeetings::default();
+    *meetings.cleanup.lock().unwrap() = Some(CleanupEnd::Failed);
+    let (release, gate) = mpsc::channel();
+    *meetings.cleanup_gate.lock().unwrap() = Some(gate);
+    let s = screen_with(
+        FakeCapture::answering(vec![Ok(Arc::default()), Ok(Arc::default())]),
+        meetings,
+    );
+    s.start().unwrap();
+    s.stop();
+    // The note arrives unread and Record comes before any view shows it.
+    release.send(()).unwrap();
+    until(|| s.meetings.cleanups.load(Ordering::SeqCst) == 1);
+    until(|| !s.shared.lock().cleanup_notes.is_empty());
+    assert_eq!(s.start().unwrap().note, None);
+    stop_and_end(&s);
+    assert_eq!(s.view().note.as_deref(), Some(CLEANUP_FAILED_COPY));
+}
+
+#[test]
+fn record_screen_backlogs_are_each_meetings_own() {
+    let backlogs = Arc::new(Backlogs::default());
+    assert_eq!(backlogs.largest(), Duration::ZERO);
+    let older = backlogs.track();
+    let newer = backlogs.track();
+    older.set(Duration::from_secs(3));
+    newer.set(Duration::from_secs(8));
+    assert_eq!(backlogs.largest(), Duration::from_secs(8));
+    // The newer meeting's lag stands whatever the older one does.
+    older.set(Duration::ZERO);
+    drop(older);
+    assert_eq!(backlogs.largest(), Duration::from_secs(8));
+    newer.set(Duration::from_secs(1));
+    assert_eq!(backlogs.largest(), Duration::from_secs(1));
+    drop(newer);
+    assert_eq!(backlogs.largest(), Duration::ZERO);
+}
+
+#[test]
+fn record_screen_a_meeting_that_cannot_start_says_why_in_fixed_copy() {
+    use earshot_runtime::RuntimeError;
+    let missing = [
+        RuntimeError::UnknownModel("an-invented-model".into()),
+        RuntimeError::ModelMissing {
+            path: "nowhere".into(),
+            fetch_set: None,
+        },
+    ];
+    for e in &missing {
+        assert_eq!(meeting_refusal(e), models_missing(), "{e:?}");
+    }
+    assert_eq!(
+        meeting_refusal(&RuntimeError::Internal("an invented failure")),
+        start_error(StartError::Failed)
+    );
+}
+
+#[test]
+fn record_screen_copy_is_the_owners_words() {
+    // Each line verbatim (the owner, 2026-11-29: accepted, the speech-library line replaced).
+    let pinned = [
+        (
+            MODELS_MISSING_COPY,
+            "Earshot needs its speech models to record. Download them in Settings, under Models, then try again.",
+        ),
+        (
+            SAVE_PROBLEM_COPY,
+            "Earshot could not save all of this recording. Check that the phone has free space.",
+        ),
+        (
+            RECORDING_NOT_FINISHED_COPY,
+            "Earshot could not finish this recording.",
+        ),
+        (
+            LIBRARY_FALLBACK_COPY,
+            "Earshot could not load one of its speech libraries. Close Earshot and open it again.",
+        ),
+        (
+            CLEANUP_LEFT_COPY,
+            "The recording is saved, but finishing the transcript stopped answering, so Earshot left this meeting unprocessed. Close Earshot and open it again.",
+        ),
+        (
+            CLEANUP_FAILED_COPY,
+            "The recording is saved, but Earshot could not finish the transcript or find the speakers.",
+        ),
+    ];
+    for (copy, words) in pinned {
+        assert_eq!(copy, words);
+    }
 }

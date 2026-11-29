@@ -99,6 +99,9 @@ export const RECORD_AGAIN = "Record again";
 /** How often the recording screen asks Rust what it shows while a recording is on (a
  * judgement: the level changes every 100 ms on the Rust side). */
 export const RECORD_POLL_MS = 200;
+/** How often it asks while a meeting's cleanup runs and nothing records, so the cleanup's note
+ * shows without reopening the screen (the owner, 2026-11-29). */
+export const FINISHING_POLL_MS = 5_000;
 
 /** The about line on Settings. */
 export const PHONE_ABOUT = "Earshot for Android, an early version.";
@@ -1104,9 +1107,13 @@ function useMeterReading(meter: RecordingMeter): MeterReading {
 }
 
 /** The recording's state and why it ended, the part of an answer the shell renders. */
-/** The view's state and fixed copy. The screen stops asking once a recording ended, so a note a
- * meeting's cleanup leaves later shows the next time the Record screen opens. */
-type RecordingStatus = { state: PhoneRecordingState; problem: string | null; note: string | null };
+/** The view's state, fixed copy and whether a meeting's cleanup runs. */
+type RecordingStatus = {
+  state: PhoneRecordingState;
+  problem: string | null;
+  note: string | null;
+  finishing: boolean;
+};
 
 type PhoneRecording = {
   /** What Rust last said, `null` until the first answer. */
@@ -1128,6 +1135,7 @@ const STARTING: PhoneRecordingView = {
   speaking: false,
   problem: null,
   note: null,
+  finishing: false,
 };
 
 /** The recording screen's state, held by the shell so a recording goes on while another tab is
@@ -1157,8 +1165,14 @@ function usePhoneRecording(timer: Timer): PhoneRecording {
       applied.current = n;
       meter.set({ elapsedMs: v.elapsed_ms, level: v.level_dbfs, speaking: v.speaking });
       const was = statusRef.current;
-      if (was === null || was.state !== v.state || was.problem !== v.problem || was.note !== v.note) {
-        const next = { state: v.state, problem: v.problem, note: v.note };
+      if (
+        was === null ||
+        was.state !== v.state ||
+        was.problem !== v.problem ||
+        was.note !== v.note ||
+        was.finishing !== v.finishing
+      ) {
+        const next = { state: v.state, problem: v.problem, note: v.note, finishing: v.finishing };
         statusRef.current = next;
         setStatus(next);
       }
@@ -1188,10 +1202,12 @@ function usePhoneRecording(timer: Timer): PhoneRecording {
     };
   }, [poll]);
   const on = recordingOn(status?.state ?? null);
+  const finishing = status?.finishing ?? false;
   useEffect(() => {
-    if (!on) return;
-    return timer.setInterval(poll, RECORD_POLL_MS);
-  }, [on, timer, poll]);
+    if (on) return timer.setInterval(poll, RECORD_POLL_MS);
+    // A meeting's cleanup runs: ask now and then, so its note shows.
+    if (finishing) return timer.setInterval(poll, FINISHING_POLL_MS);
+  }, [on, finishing, timer, poll]);
   const refused = useCallback(
     (e: unknown) => {
       if (!live.current) return;

@@ -26,10 +26,19 @@
 //! - A start that panics, or whose thread is lost ([`RecordControl::start_lost`]), leaves the
 //!   screen idle, never stuck starting, and asks any recording it had begun to stop, so no idle
 //!   screen sits over a live microphone.
-//! - Updates reach the screen only from the current recording (each start that asks the recorder
-//!   is a new generation), so a late update of an earlier meeting never changes a newer one.
-//! - What the user must hear about the meeting outside its recording (an engine library replaced,
-//!   a cleanup left or failed) is the view's `note`, fixed copy.
+//! - One ownership rule ([`Inner::owns`]: the screen is starting and the generation is the
+//!   start's) is checked after every blocking call of a start (the plan, the recorder, the
+//!   meeting's start): a start that lost the screen to Stop or to a newer start changes nothing
+//!   on it. Each fresh start is a new generation; a takeover keeps its generation, and a refusal
+//!   after a takeover ends the screen with its copy, so the caller that is waiting hears it. A
+//!   Stop during the plan never asks for the microphone. Updates reach the screen only from the
+//!   current recording, so a late update of an earlier meeting never changes a newer one.
+//! - What the user must hear about a meeting outside its recording is the view's `note`, fixed
+//!   copy: the recording's own (an engine library replaced) while it starts or records, a
+//!   cleanup's (left or failed) only when nothing records; a cleanup's note stays until a view has
+//!   shown it. While a cleanup runs the view says `finishing`, and the screen asks again every
+//!   few seconds.
+//! - Each meeting keeps its own live transcript lag ([`Backlogs`]); a cleanup reads the largest.
 
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -66,10 +75,11 @@ pub const SAVE_PROBLEM_COPY: &str = "Earshot could not save all of this recordin
      the phone has free space.";
 /// What the phone says when a meeting's session ended in an error (T10.4).
 pub const RECORDING_NOT_FINISHED_COPY: &str = "Earshot could not finish this recording.";
-/// The note while a meeting transcribes on the processor because a speech library did not load
-/// (T10.4: the phone has only the processor's, so this is not expected).
-pub const LIBRARY_FALLBACK_COPY: &str = "Earshot could not load one of its speech libraries, so \
-     this meeting is transcribed on the processor.";
+/// The note while a meeting records after a speech library did not load and the processor's was
+/// used instead (T10.4, the owner's words; the phone has only the processor's, so this is not
+/// expected, and a new start of the app tries again).
+pub const LIBRARY_FALLBACK_COPY: &str =
+    "Earshot could not load one of its speech libraries. Close Earshot and open it again.";
 /// The note when a meeting's cleanup stopped answering and was left (T10.4, the desktop's
 /// T9.22): its work holds the meeting until Earshot starts again.
 pub const CLEANUP_LEFT_COPY: &str = "The recording is saved, but finishing the transcript \
@@ -89,6 +99,17 @@ pub fn start_error(e: StartError) -> PhoneError {
         StartError::NotAllowed => PhoneError::new("not_allowed", NOT_ALLOWED_COPY, true),
         StartError::Busy => PhoneError::new("busy", ALREADY_RECORDING_COPY, true),
         StartError::Failed => PhoneError::new("internal", START_FAILED_COPY, false),
+    }
+}
+
+/// Why a meeting could not start, in the phone's words: its models not all on the phone
+/// ([`models_missing`]), else a failed start.
+#[must_use]
+pub fn meeting_refusal(e: &earshot_runtime::RuntimeError) -> PhoneError {
+    if e.is_missing_models() {
+        models_missing()
+    } else {
+        start_error(StartError::Failed)
     }
 }
 
@@ -332,11 +353,17 @@ pub struct PhoneRecordingView {
     pub level_dbfs: Option<f32>,
     /// Whether the voice-activity indicator is on.
     pub speaking: bool,
-    /// Why the last recording ended by itself (fixed copy); `None` otherwise.
+    /// Why the last recording ended by itself, or why a start taken over was refused (fixed
+    /// copy); `None` otherwise.
     pub problem: Option<String>,
-    /// Something to know about a meeting outside its recording (fixed copy): a speech library
-    /// replaced, or a meeting's cleanup left or failed. `None` otherwise.
+    /// Something to know about a meeting outside its recording (fixed copy): while a meeting
+    /// starts or records, its own (a speech library replaced); otherwise the newest note a
+    /// meeting's cleanup left (left or failed), else the last recording's own. `None` otherwise.
     pub note: Option<String>,
+    /// A meeting's work runs now: from its thread's start through its live transcript's end and
+    /// its cleanup, so it already holds when the recording ends (the screen asks again every few
+    /// seconds while nothing records, so a cleanup's note shows).
+    pub finishing: bool,
 }
 
 /// What the screen has read so far.
@@ -350,38 +377,84 @@ pub struct Reading {
     pub speaking: bool,
 }
 
+/// A note a meeting's cleanup left, and whether a view has shown it.
+#[derive(Debug)]
+struct CleanupNote {
+    text: &'static str,
+    seen: bool,
+}
+
 #[derive(Debug)]
 struct Inner {
     state: ScreenState,
     reading: Reading,
-    problem: Option<&'static str>,
-    note: Option<&'static str>,
-    /// Stop was pressed for the current recording (or its start was lost).
+    problem: Option<String>,
+    /// The current recording's own note (fixed copy).
+    live_note: Option<&'static str>,
+    /// Notes meetings' cleanups left, oldest first; a fresh Record drops only the ones shown.
+    cleanup_notes: Vec<CleanupNote>,
+    /// How many meetings' work runs now (their thread, then their cleanup).
+    finishing: usize,
+    /// Stop was pressed for the current recording.
     stop: bool,
-    /// A call to the recorder's start has not returned yet (the screen may have given it up).
+    /// A start of the current generation has not answered from the recorder yet (the screen
+    /// may have given it up); Record then takes it over.
     start_pending: bool,
+    /// Record took over an abandoned start of the current generation: its caller has already
+    /// answered, so a later refusal is shown in the view.
+    taken_over: bool,
     /// The current recording's thread has run (it owns the meeting and the end).
     running: bool,
-    /// The current recording's generation: only its updates change the view.
+    /// The current recording's generation: only its start and its updates change the screen.
     generation: u64,
 }
 
 impl Inner {
-    fn view(&self) -> PhoneRecordingView {
+    fn view(&mut self) -> PhoneRecordingView {
+        let recording = matches!(
+            self.state,
+            ScreenState::Starting | ScreenState::Recording | ScreenState::Stopping
+        );
+        let note = if recording {
+            self.live_note
+        } else if let Some(last) = self.cleanup_notes.last() {
+            let text = last.text;
+            for n in &mut self.cleanup_notes {
+                n.seen = true;
+            }
+            Some(text)
+        } else {
+            self.live_note
+        };
         PhoneRecordingView {
             state: self.state,
             elapsed_ms: u64::try_from(self.reading.elapsed.as_millis()).unwrap_or(u64::MAX),
             level_dbfs: self.reading.level_dbfs,
             speaking: self.reading.speaking,
-            problem: self.problem.map(str::to_owned),
-            note: self.note.map(str::to_owned),
+            problem: self.problem.clone(),
+            note: note.map(str::to_owned),
+            finishing: self.finishing > 0,
         }
+    }
+
+    /// The ownership rule of a start: the screen is starting and the generation is `generation`'s.
+    /// Every check after a blocking call in a start uses it.
+    fn owns(&self, generation: u64) -> bool {
+        self.generation == generation && self.state == ScreenState::Starting
     }
 
     /// Whether `generation`'s recording is the one on screen and still running.
     fn live(&self, generation: u64) -> bool {
         self.generation == generation
             && matches!(self.state, ScreenState::Recording | ScreenState::Stopping)
+    }
+
+    /// `generation`'s call to the recorder has answered: it is no longer pending, when the
+    /// generation is still the screen's (a newer start owns its own).
+    fn answered(&mut self, generation: u64) {
+        if self.generation == generation {
+            self.start_pending = false;
+        }
     }
 }
 
@@ -413,7 +486,7 @@ impl Shared {
                     i.reading.level_dbfs = Some(dbfs);
                 }
                 ScreenUpdate::Speaking(on) => i.reading.speaking = on,
-                ScreenUpdate::Saved(problem) => end(i, problem),
+                ScreenUpdate::Saved(problem) => end(i, problem.map(str::to_owned)),
             }
         });
     }
@@ -446,9 +519,12 @@ impl<C: Capture, M: Meetings<Source = C::Source>> RecordScreen<C, M> {
                     state: ScreenState::Idle,
                     reading: Reading::default(),
                     problem: None,
-                    note: None,
+                    live_note: None,
+                    cleanup_notes: Vec::new(),
+                    finishing: 0,
                     stop: false,
                     start_pending: false,
+                    taken_over: false,
                     running: false,
                     generation: 0,
                 }),
@@ -480,16 +556,20 @@ impl<C: Capture, M: Meetings<Source = C::Source>> RecordScreen<C, M> {
                     inner.state = ScreenState::Starting;
                     inner.reading = Reading::default();
                     inner.problem = None;
-                    inner.note = None;
+                    inner.live_note = None;
+                    inner.cleanup_notes.retain(|n| !n.seen);
                     inner.stop = false;
                     inner.running = false;
                     if inner.start_pending {
-                        // An abandoned start still waits for the person: it is this one now.
+                        // An abandoned start of this generation still waits: it is this one now,
+                        // its generation kept, and its caller has already answered.
+                        inner.taken_over = true;
                         let view = inner.view();
                         drop(inner);
                         self.shared.changed.notify_all();
                         return Ok(view);
                     }
+                    inner.taken_over = false;
                     inner.start_pending = true;
                     inner.generation += 1;
                     inner.generation
@@ -506,71 +586,94 @@ impl<C: Capture, M: Meetings<Source = C::Source>> RecordScreen<C, M> {
         })
     }
 
-    /// Back to idle after a refused start of `generation`, answering `e`.
-    fn refused(&self, e: PhoneError) -> Result<PhoneRecordingView, PhoneError> {
+    /// A refused start of `generation`: when the screen is still that start's, it is idle again,
+    /// or, when Record took the start over (its caller already answered), it ends with the
+    /// refusal's copy so the current caller hears it.
+    fn refused(&self, generation: u64, e: PhoneError) -> Result<PhoneRecordingView, PhoneError> {
         self.shared.update(|i| {
-            i.start_pending = false;
-            if i.state == ScreenState::Starting {
-                i.state = ScreenState::Idle;
+            i.answered(generation);
+            if i.owns(generation) {
+                if i.taken_over {
+                    end(i, Some(e.message.clone()));
+                } else {
+                    i.state = ScreenState::Idle;
+                }
             }
         });
         Err(e)
     }
 
+    /// Whether `generation`'s start still owns the screen, deciding it under one lock: a start
+    /// that does not, or whose call to the recorder has `answered`, is no longer pending, so
+    /// Record can never take over a start that is giving up. The view of a start that lost the
+    /// screen is `Some`.
+    fn still_owned(&self, generation: u64, answered: bool) -> Option<PhoneRecordingView> {
+        let view = {
+            let mut i = self.shared.lock();
+            let owned = i.owns(generation);
+            if answered || !owned {
+                i.answered(generation);
+            }
+            (!owned).then(|| i.view())
+        };
+        self.shared.changed.notify_all();
+        view
+    }
+
     /// The start after the screen claimed it: plans the meeting, asks the recorder, starts the
-    /// meeting, then starts its thread.
+    /// meeting, then starts its thread. After each blocking call it goes on only while it owns
+    /// the screen ([`Inner::owns`]).
     fn begin(&self, generation: u64) -> Result<PhoneRecordingView, PhoneError> {
         let ready = match self.meetings.prepare() {
             Ok(ready) => ready,
-            Err(e) => return self.refused(e),
+            Err(e) => return self.refused(generation, e),
         };
+        if let Some(view) = self.still_owned(generation, false) {
+            // Stop came during the plan: the microphone is never asked for.
+            drop(ready);
+            return Ok(view);
+        }
         let capture = Arc::clone(&self.capture);
         let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| capture.start()))
             .unwrap_or(Err(StartError::Failed));
-        {
-            let mut inner = self.shared.lock();
-            inner.start_pending = false;
-            if inner.state != ScreenState::Starting {
-                // Stop came first: the source (if any) is dropped below, stopping its session.
-                let view = inner.view();
-                drop(inner);
-                drop(started);
-                self.shared.changed.notify_all();
-                return Ok(view);
-            }
+        if let Some(view) = self.still_owned(generation, true) {
+            // The source (if any) is dropped, stopping its session.
+            drop(started);
+            return Ok(view);
         }
         let source = match started {
             Ok(source) => source,
-            Err(e) => return self.refused(start_error(e)),
+            Err(e) => return self.refused(generation, start_error(e)),
         };
         let meeting = match self.meetings.start(ready, source) {
             Ok(meeting) => meeting,
-            Err(e) => return self.refused(e),
+            Err(e) => return self.refused(generation, e),
         };
         let note = meeting.note();
-        let view = {
-            let mut inner = self.shared.lock();
-            if inner.state == ScreenState::Starting {
-                inner.state = ScreenState::Recording;
-                inner.note = note;
-            } else {
-                // Stop came while the meeting started: it is stopped at once and still finished.
-                inner.stop = true;
+        let (view, forced) = {
+            let mut i = self.shared.lock();
+            let owned = i.owns(generation);
+            if owned {
+                i.state = ScreenState::Recording;
+                i.live_note = note;
             }
-            inner.view()
+            // A meeting that lost the screen while it started is stopped at once and still
+            // finished (its recording kept, its cleanup run), changing nothing on screen.
+            (i.view(), !owned)
         };
         self.shared.changed.notify_all();
         let shared = Arc::clone(&self.shared);
         let spawn = self.spawn;
         let body = Box::new(move || {
             shared.update(|i| {
+                i.finishing += 1;
                 if i.generation == generation {
                     i.running = true;
                 }
             });
             let stop = || {
                 let i = shared.lock();
-                i.generation != generation || i.stop
+                forced || i.generation != generation || i.stop
             };
             let worker = Arc::clone(&shared);
             let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -584,19 +687,19 @@ impl<C: Capture, M: Meetings<Source = C::Source>> RecordScreen<C, M> {
             // A session that ended without saying its recording was saved ends here.
             shared.update(|i| {
                 if i.live(generation) {
-                    end(i, finished.problem);
+                    end(i, finished.problem.map(str::to_owned));
                 }
             });
-            if let Some(cleanup) = finished.cleanup {
-                run_cleanup(&shared, spawn, cleanup);
+            match finished.cleanup {
+                // The meeting's count passes to its cleanup.
+                Some(cleanup) => run_cleanup(&shared, spawn, cleanup),
+                None => shared.update(|i| i.finishing -= 1),
             }
         });
         if (self.spawn)("earshot-record-screen", body).is_err() {
             // The body, and with it the meeting, was dropped unrun: its session stops itself.
             self.shared.update(|i| {
-                if i.generation == generation
-                    && matches!(i.state, ScreenState::Recording | ScreenState::Stopping)
-                {
+                if i.live(generation) {
                     i.state = ScreenState::Idle;
                 }
             });
@@ -606,16 +709,17 @@ impl<C: Capture, M: Meetings<Source = C::Source>> RecordScreen<C, M> {
     }
 
     /// A start whose caller never heard how it ended (it panicked, or the thread running it was
-    /// lost): a screen still starting, or recording with no thread run, is idle again, so the
-    /// next Record starts afresh, and any recording that start had begun is asked to stop, so a
-    /// thread that runs it late never records under an idle screen.
+    /// lost): a screen still starting, or recording with no thread run (its source went with the
+    /// panic), is idle again under a new generation, so the next Record starts afresh and any
+    /// start or thread of the lost one, answering late, owns nothing and stops what it began.
     pub fn start_lost(&self) {
         self.shared.update(|i| {
-            i.start_pending = false;
             let orphan = i.state == ScreenState::Recording && !i.running;
             if i.state == ScreenState::Starting || orphan {
                 i.state = ScreenState::Idle;
+                i.start_pending = false;
                 i.stop = true;
+                i.generation += 1;
             }
         });
     }
@@ -663,19 +767,28 @@ impl<C: Capture, M: Meetings<Source = C::Source>> RecordScreen<C, M> {
     }
 }
 
-/// Runs a meeting's cleanup on a thread of its own, its end told as the screen's note; a cleanup
-/// whose thread cannot start is a failed one.
+/// Runs a meeting's cleanup on a thread of its own, its end left as a note; a cleanup whose thread
+/// cannot start is a failed one. The meeting's count in the view's `finishing` ends with it.
 fn run_cleanup(shared: &Arc<Shared>, spawn: Spawn, cleanup: CleanupFn) {
+    let note = |i: &mut Inner, end: CleanupEnd| {
+        if let Some(text) = cleanup_note(end) {
+            i.cleanup_notes.push(CleanupNote { text, seen: false });
+        }
+    };
     let worker = Arc::clone(shared);
     let body = Box::new(move || {
         let end = std::panic::catch_unwind(std::panic::AssertUnwindSafe(cleanup))
             .unwrap_or(CleanupEnd::Failed);
-        if let Some(note) = cleanup_note(end) {
-            worker.update(|i| i.note = Some(note));
-        }
+        worker.update(|i| {
+            i.finishing -= 1;
+            note(i, end);
+        });
     });
     if spawn("earshot-meeting-cleanup", body).is_err() {
-        shared.update(|i| i.note = cleanup_note(CleanupEnd::Failed));
+        shared.update(|i| {
+            i.finishing -= 1;
+            note(i, CleanupEnd::Failed);
+        });
     }
 }
 
@@ -713,12 +826,80 @@ impl<C: Capture, M: Meetings<Source = C::Source>> RecordControl for RecordScreen
 }
 
 /// The recording has ended: no level, not speaking, the elapsed time kept.
-fn end(inner: &mut Inner, problem: Option<&'static str>) {
+fn end(inner: &mut Inner, problem: Option<String>) {
     inner.state = ScreenState::Ended;
     inner.reading.level_dbfs = None;
     inner.reading.speaking = false;
     inner.problem = problem;
     inner.stop = false;
+}
+
+/// The live transcript lag of every meeting recording now (T10.4): each meeting keeps its own
+/// ([`Backlogs::track`]), and a cleanup reads the largest, so an older meeting's end never zeroes
+/// a newer one's lag.
+#[derive(Debug, Default)]
+pub struct Backlogs {
+    lags: Mutex<std::collections::BTreeMap<u64, Duration>>,
+    next: std::sync::atomic::AtomicU64,
+}
+
+impl Backlogs {
+    /// A meeting's own entry, zero until it says otherwise; dropping it removes it.
+    pub fn track(self: &Arc<Self>) -> BacklogSlot {
+        let id = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.lags
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id, Duration::ZERO);
+        BacklogSlot {
+            backlogs: Arc::clone(self),
+            id,
+        }
+    }
+
+    /// The largest lag of any meeting recording now (zero when none records).
+    #[must_use]
+    pub fn largest(&self) -> Duration {
+        self.lags
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .copied()
+            .max()
+            .unwrap_or_default()
+    }
+}
+
+/// One meeting's entry in [`Backlogs`].
+#[derive(Debug)]
+pub struct BacklogSlot {
+    backlogs: Arc<Backlogs>,
+    id: u64,
+}
+
+impl BacklogSlot {
+    /// This meeting's live transcript lag now.
+    pub fn set(&self, lag: Duration) {
+        if let Some(entry) = self
+            .backlogs
+            .lags
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_mut(&self.id)
+        {
+            *entry = lag;
+        }
+    }
+}
+
+impl Drop for BacklogSlot {
+    fn drop(&mut self) {
+        self.backlogs
+            .lags
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.id);
+    }
 }
 
 #[cfg(test)]

@@ -730,6 +730,17 @@ fn record_not_here() -> PhoneError {
     PhoneError::new("not_on_phone", RECORD_NOT_HERE_COPY, false)
 }
 
+/// Why recording is unavailable when the screen was not registered: on the phone (`on_phone`)
+/// only because its data folder could not be found at start (the recorder plugin always
+/// registers), so the data folder copy; elsewhere [`RECORD_NOT_HERE_COPY`].
+fn record_unavailable(on_phone: bool) -> PhoneError {
+    if on_phone {
+        data_folder_error(None)
+    } else {
+        record_not_here()
+    }
+}
+
 /// The recording screen's control, if the plugin registered it.
 fn record_host(app: &tauri::AppHandle) -> Option<Arc<dyn record_screen::RecordControl>> {
     app.try_state::<RecordHost>().map(|h| Arc::clone(&h.0))
@@ -741,7 +752,7 @@ fn record_host(app: &tauri::AppHandle) -> Option<Arc<dyn record_screen::RecordCo
 async fn start_recording_on(
     control: Option<Arc<dyn record_screen::RecordControl>>,
 ) -> Result<record_screen::PhoneRecordingView, PhoneError> {
-    let control = control.ok_or_else(record_not_here)?;
+    let control = control.ok_or_else(|| record_unavailable(cfg!(target_os = "android")))?;
     let worker = Arc::clone(&control);
     match tauri::async_runtime::spawn_blocking(move || worker.start()).await {
         Ok(answer) => answer,
@@ -768,7 +779,7 @@ fn stop_phone_recording(
 ) -> Result<record_screen::PhoneRecordingView, PhoneError> {
     record_host(&app)
         .map(|c| c.stop())
-        .ok_or_else(record_not_here)
+        .ok_or_else(|| record_unavailable(cfg!(target_os = "android")))
 }
 
 /// What the recording screen shows now: its state, the time heard, the level and voice
@@ -777,7 +788,7 @@ fn stop_phone_recording(
 fn phone_recording(app: tauri::AppHandle) -> Result<record_screen::PhoneRecordingView, PhoneError> {
     record_host(&app)
         .map(|c| c.view())
-        .ok_or_else(record_not_here)
+        .ok_or_else(|| record_unavailable(cfg!(target_os = "android")))
 }
 
 // ---- the models page (T10.4g) ----
@@ -888,6 +899,18 @@ async fn third_party_notices() -> Result<String, PhoneError> {
         .map_err(|_| Job::Read.failed())?
 }
 
+/// The app is closing (T10.4): a recording meeting is asked to stop (its session saves what it
+/// has), and every meeting cleanup stops at once.
+fn exiting(app: &tauri::AppHandle) {
+    if let Some(control) = record_host(app) {
+        control.stop();
+    }
+    #[cfg(target_os = "android")]
+    if let Some(host) = app.try_state::<MeetingsHost>() {
+        host.0.stop_cleanups();
+    }
+}
+
 /// Starts the app: the entry point Android calls, and `main` on a desktop build.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -963,13 +986,9 @@ pub fn run() {
         ])
         .build(tauri::generate_context!());
     match built {
-        Ok(app) => app.run(|_app, _event| {
-            // The app closing stops every meeting cleanup at once (T10.4).
-            #[cfg(target_os = "android")]
-            if let tauri::RunEvent::Exit = _event
-                && let Some(host) = _app.try_state::<MeetingsHost>()
-            {
-                host.0.stop_cleanups();
+        Ok(app) => app.run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                exiting(app);
             }
         }),
         Err(e) => {

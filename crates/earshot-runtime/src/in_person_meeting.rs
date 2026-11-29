@@ -222,12 +222,7 @@ pub fn plan_for_meeting(
 /// missing or an incomplete copy): the host tells the user to download the models.
 #[must_use]
 pub fn is_models_refusal(error: &RuntimeError) -> bool {
-    matches!(
-        error,
-        RuntimeError::ModelMissing { .. }
-            | RuntimeError::ModelIncomplete { .. }
-            | RuntimeError::UnknownModel(_)
-    )
+    error.is_missing_models()
 }
 
 /// The live factory of `plan` (module docs, step 2): its live model with its threads on every
@@ -273,6 +268,8 @@ pub struct StartedMeeting {
 
 /// Starts the recording of an in-person meeting on the production paths (module docs, step 2):
 /// ONNX Runtime for the plan's model first, then [`start_in_person`] with [`live_factory_for`].
+/// The meeting stores this device's UTC offset at its start ([`crate::live::UtcOffset::ThisComputer`]),
+/// whatever `config` says: this is a recording funnel, as `backends::start_wasapi_session_on`.
 ///
 /// # Errors
 /// ONNX Runtime cannot be loaded (nothing records); as [`start_in_person`].
@@ -289,6 +286,13 @@ where
 {
     let mut init = |on_fallback: &mut dyn FnMut(Accelerator, &RuntimeError)| {
         host::init_onnx_for(models, &plan.live.model, &plan.order, on_fallback)
+    };
+    // A recording on a real microphone: the meeting stores this device's UTC offset at its start
+    // (T14.67, docs/sync-spec.md 18.4; the phone's in-person start, the owner 2026-11-29). Tests
+    // start through `start_meeting_on`, which keeps the config's explicit offset.
+    let config = LiveConfig {
+        utc_offset: crate::live::UtcOffset::ThisComputer,
+        ..config
     };
     start_meeting_on(source, services, plan, config, &mut init, &|p| {
         Some(live_factory_for(services, models, p))
@@ -554,6 +558,9 @@ pub struct CleanupReport {
     pub skipped: Option<NoRetranscription>,
     /// How many re-transcription runs started.
     pub runs: usize,
+    /// Why the last re-transcription run that was due gave no outcome (`None`: it answered, or
+    /// none was due). A left run keeps its lease until it ends, so the host asks for a restart.
+    pub retranscription_missing: Option<NoOutcome>,
     /// The last re-transcription run that answered: its pass or error, missing tracks and whether
     /// the summary is out of date (`None`: none answered).
     pub retranscription: Option<RunResult>,
@@ -572,9 +579,45 @@ impl CleanupReport {
             outcome: None,
             skipped,
             runs: 0,
+            retranscription_missing: None,
             retranscription: None,
             stopped: false,
             panicked: false,
+        }
+    }
+}
+
+/// How a cleanup ended, as a host tells its user ([`CleanupReport::verdict`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CleanupVerdict {
+    /// It ran to its end (a dropped re-transcription included: the live words stand).
+    Done,
+    /// The stop token ended it: nothing to tell.
+    Stopped,
+    /// A step was left by the watch, or the meeting's live work had stalled: its work holds the
+    /// meeting until the app starts again (T9.22's restart copy).
+    Left,
+    /// The final pass could not start, panicked or failed, or the driver panicked.
+    Failed,
+}
+
+impl CleanupReport {
+    /// How this cleanup ended for its user: a left step first (whatever else happened, its
+    /// thread still holds the meeting), then a stop, then a failure.
+    #[must_use]
+    pub fn verdict(&self) -> CleanupVerdict {
+        let left = Some(NoOutcome::Left);
+        if self.left_before.is_some()
+            || self.speakers_missing == left
+            || self.retranscription_missing == left
+        {
+            CleanupVerdict::Left
+        } else if self.stopped {
+            CleanupVerdict::Stopped
+        } else if self.panicked || self.outcome == Some(CleanupOutcome::SpeakersFailed) {
+            CleanupVerdict::Failed
+        } else {
+            CleanupVerdict::Done
         }
     }
 }
@@ -781,7 +824,8 @@ fn drive(
                 match spawn_step(running, after, services, outcome, clocks) {
                     Some(s) => current.0 = Some(s),
                     None => {
-                        scheduler.finished(CleanupStep::Retranscription(run), RunReport::Failed)
+                        scheduler.finished(CleanupStep::Retranscription(run), RunReport::Failed);
+                        report.retranscription_missing = Some(NoOutcome::NotStarted);
                     }
                 }
             }
@@ -818,6 +862,7 @@ fn drive(
                     }
                     Running::Retranscription { run, stale, .. } => {
                         scheduler.finished(CleanupStep::Retranscription(*run), finished);
+                        report.retranscription_missing = missing;
                         if let Some(host) = host {
                             let summary_stale = stale
                                 .lock()

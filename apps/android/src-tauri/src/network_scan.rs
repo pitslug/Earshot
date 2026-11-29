@@ -148,28 +148,62 @@ fn network_requests_go_only_through_the_models_download() {
     assert!(forbidden().iter().any(|w| runtime.contains(w.as_str())));
 }
 
-/// What the phone's Rust names of `in_person_meeting`: each item of a `use ...::{...}` group, and
-/// each single `in_person_meeting::<name>`.
+/// What the phone's Rust names of `in_person_meeting`, comment lines skipped: every identifier
+/// of a `use ...::{...}` group (nested groups included) and each single `in_person_meeting::<name>`.
+/// An alias (`x as y`) and the module itself named without `::` (`use ... in_person_meeting as
+/// m;`, `use ...::in_person_meeting;`) are named as `<alias ...>` / `<module>`, which no reviewed
+/// list holds: their later uses would not be seen.
 fn in_person_names(text: &str) -> Vec<String> {
+    let module = concat!("in_person", "_meeting");
+    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
     let mut out = Vec::new();
-    let marker = concat!("in_person", "_meeting::");
-    let mut rest = text;
-    while let Some(at) = rest.find(marker) {
-        rest = &rest[at + marker.len()..];
-        if let Some(group) = rest.strip_prefix('{') {
-            let end = group.find('}').expect("a closed group");
+    let code: String = text
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    let mut rest = code.as_str();
+    while let Some(at) = rest.find(module) {
+        let before = rest[..at].chars().next_back();
+        rest = &rest[at + module.len()..];
+        if before.is_some_and(ident) || rest.starts_with(ident) {
+            continue;
+        }
+        let Some(after) = rest.strip_prefix("::") else {
+            out.push("<module>".to_owned());
+            continue;
+        };
+        if let Some(group) = after.strip_prefix('{') {
+            let mut depth = 1usize;
+            let end = group
+                .char_indices()
+                .find(|&(_, c)| {
+                    match c {
+                        '{' => depth += 1,
+                        '}' => depth -= 1,
+                        _ => {}
+                    }
+                    depth == 0
+                })
+                .map(|(i, _)| i)
+                .expect("a closed group");
+            let body = &group[..end];
+            for item in body.split(',') {
+                if item.split_whitespace().any(|w| w == "as") {
+                    out.push(format!("<alias {}>", item.trim()));
+                }
+            }
             out.extend(
-                group[..end]
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|n| !n.is_empty())
+                body.split(|c: char| !ident(c))
+                    .filter(|w| !w.is_empty() && *w != "as" && *w != "self")
                     .map(str::to_owned),
             );
         } else {
-            let end = rest
-                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                .unwrap_or(rest.len());
-            out.push(rest[..end].to_owned());
+            let end = after.find(|c: char| !ident(c)).unwrap_or(after.len());
+            out.push(after[..end].to_owned());
+            if after[end..].trim_start().starts_with("as ") {
+                out.push(format!("<alias {}>", &after[..end]));
+            }
         }
     }
     out
@@ -181,14 +215,12 @@ fn in_person_names(text: &str) -> Vec<String> {
 const REVIEWED_IN_PERSON: &[&str] = &[
     "CleanupClocks",
     "CleanupContext",
-    "CleanupReport",
+    "CleanupVerdict",
     "DeviceReadings",
     "InPersonPlan",
-    "NoOutcome",
     "Retranscription",
     "StartedMeeting",
     "cleanup",
-    "is_models_refusal",
     "plan_for_meeting",
     "production_work",
     "run_session",
@@ -221,14 +253,37 @@ fn phone_meetings_call_only_the_reviewed_runtime_entry_points() {
         named, REVIEWED_IN_PERSON,
         "a new entry point is reviewed first"
     );
-    // The scan reads both forms.
+    // The scan reads every form, and names what it cannot follow.
+    let read = |parts: &[&str]| in_person_names(&parts.concat());
     assert_eq!(
-        in_person_names(concat!(
+        read(&[
             "use a::in_person",
             "_meeting::{Plan, run};\n x = in_person",
             "_meeting::cleanup(1);"
-        )),
+        ]),
         ["Plan", "run", "cleanup"]
+    );
+    assert_eq!(
+        read(&["use a::in_person", "_meeting::{Plan, sub::{Deep, Er}};"]),
+        ["Plan", "sub", "Deep", "Er"]
+    );
+    assert_eq!(
+        read(&["use a::in_person", "_meeting::{run as go};"]),
+        ["<alias run as go>", "run", "go"]
+    );
+    assert_eq!(
+        read(&["use a::in_person", "_meeting::cleanup as tidy;"]),
+        ["cleanup", "<alias cleanup>"]
+    );
+    assert_eq!(read(&["use a::in_person", "_meeting as m;"]), ["<module>"]);
+    assert_eq!(read(&["use a::in_person", "_meeting;"]), ["<module>"]);
+    assert_eq!(
+        read(&["// in_person", "_meeting::cleanup in a comment"]),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        read(&["x::in_person", "_meetings::y"]),
+        Vec::<String>::new()
     );
 }
 

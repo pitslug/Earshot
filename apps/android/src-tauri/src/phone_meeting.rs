@@ -25,7 +25,6 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
 
 use earshot_capture_android::AndroidSource;
 use earshot_core::asr::CancelToken;
@@ -34,11 +33,9 @@ use earshot_device_android::{PhonePower, PhoneThermal};
 use earshot_runtime::Services;
 use earshot_runtime::backends::{ANDROID_ONNX, ModelDir};
 use earshot_runtime::host::{self, ModelUse};
-use earshot_runtime::in_person::CleanupOutcome;
 use earshot_runtime::in_person_meeting::{
-    CleanupClocks, CleanupContext, CleanupReport, DeviceReadings, InPersonPlan, NoOutcome,
-    Retranscription, StartedMeeting, is_models_refusal, plan_for_meeting, production_work,
-    run_session, start_meeting,
+    CleanupClocks, CleanupContext, CleanupVerdict, DeviceReadings, InPersonPlan, Retranscription,
+    StartedMeeting, plan_for_meeting, production_work, run_session, start_meeting,
 };
 use earshot_runtime::live::{LiveConfig, RuntimeEvent};
 use earshot_runtime::meeting_queue::{MeetingQueue, QueueTicket};
@@ -46,9 +43,9 @@ use earshot_runtime::model_names::HELPERS_MODEL;
 
 use crate::models::ModelJobs;
 use crate::record_screen::{
-    CleanupEnd, CleanupFn, Finished, LIBRARY_FALLBACK_COPY, LastProblem, Meeting, Meetings,
-    ProblemTap, RECORDING_NOT_FINISHED_COPY, START_FAILED_COPY, ScreenUpdate, models_missing,
-    screen_update,
+    BacklogSlot, Backlogs, CleanupEnd, CleanupFn, Finished, LIBRARY_FALLBACK_COPY, LastProblem,
+    Meeting, Meetings, ProblemTap, RECORDING_NOT_FINISHED_COPY, START_FAILED_COPY, ScreenUpdate,
+    meeting_refusal, screen_update,
 };
 use crate::{OPEN_WAIT, PhoneError, StoreSlot};
 
@@ -73,14 +70,31 @@ fn start_failed() -> PhoneError {
     PhoneError::new("internal", START_FAILED_COPY, false)
 }
 
-/// The phone's thermal and power readings, with the recording meeting's backlog.
-fn readings(backlog: &Arc<AtomicU64>) -> DeviceReadings<PhoneThermal, PhonePower> {
-    let backlog = Arc::clone(backlog);
+impl PhoneMeetings {
+    /// Stops every running cleanup at once (the app closing).
+    pub fn stop_cleanups(&self) {
+        self.stops.cancel_all();
+    }
+}
+
+/// The phone's thermal and power readings, with the largest backlog of the meetings recording.
+fn readings(backlogs: &Arc<Backlogs>) -> DeviceReadings<PhoneThermal, PhonePower> {
+    let backlogs = Arc::clone(backlogs);
     DeviceReadings::new(
         PhoneThermal,
         PhonePower,
-        Box::new(move || Duration::from_millis(backlog.load(Ordering::Acquire))),
+        Box::new(move || backlogs.largest()),
     )
+}
+
+/// How a cleanup's verdict reads to the screen.
+fn end_of(verdict: CleanupVerdict) -> CleanupEnd {
+    match verdict {
+        CleanupVerdict::Done => CleanupEnd::Done,
+        CleanupVerdict::Stopped => CleanupEnd::Stopped,
+        CleanupVerdict::Left => CleanupEnd::Left,
+        CleanupVerdict::Failed => CleanupEnd::Failed,
+    }
 }
 
 /// The stop tokens of the cleanups running now.
@@ -118,8 +132,8 @@ pub struct PhoneMeetings {
     models: ModelDir,
     jobs: Arc<ModelJobs>,
     queue: MeetingQueue,
-    /// The recording meeting's live transcript lag (ms; zero when none records).
-    backlog: Arc<AtomicU64>,
+    /// The live transcript lag of each meeting recording.
+    backlogs: Arc<Backlogs>,
     stops: Arc<Stops>,
 }
 
@@ -131,14 +145,9 @@ impl PhoneMeetings {
             models,
             jobs,
             queue: MeetingQueue::new(),
-            backlog: Arc::new(AtomicU64::new(0)),
+            backlogs: Arc::new(Backlogs::default()),
             stops: Arc::new(Stops::default()),
         }
-    }
-
-    /// Cancels every running cleanup at once (the app closing).
-    pub fn stop_cleanups(&self) {
-        self.stops.cancel_all();
     }
 }
 
@@ -158,15 +167,10 @@ impl Meetings for PhoneMeetings {
         if !register_onnx() {
             return Err(start_failed());
         }
-        let readings = readings(&self.backlog);
+        let readings = readings(&self.backlogs);
         self.jobs.without_removal(|| {
-            let plan = plan_for_meeting(&services, &self.models, &readings).map_err(|e| {
-                if is_models_refusal(&e) {
-                    models_missing()
-                } else {
-                    start_failed()
-                }
-            })?;
+            let plan = plan_for_meeting(&services, &self.models, &readings)
+                .map_err(|e| meeting_refusal(&e))?;
             let mut uses = vec![
                 host::use_model(&self.models, &plan.live.model),
                 host::use_model(&self.models, HELPERS_MODEL),
@@ -191,20 +195,15 @@ impl Meetings for PhoneMeetings {
             ..LiveConfig::default()
         };
         let started = start_meeting(source, &ready.services, &self.models, &ready.plan, config)
-            .map_err(|e| {
-                if is_models_refusal(&e) {
-                    models_missing()
-                } else {
-                    start_failed()
-                }
-            })?;
+            .map_err(|e| meeting_refusal(&e))?;
         Ok(Box::new(PhoneMeeting {
             started,
             ready,
             ticket,
             problem,
             models: self.models.clone(),
-            backlog: Arc::clone(&self.backlog),
+            backlog: self.backlogs.track(),
+            backlogs: Arc::clone(&self.backlogs),
             stops: Arc::clone(&self.stops),
         }))
     }
@@ -217,7 +216,9 @@ struct PhoneMeeting {
     ticket: QueueTicket,
     problem: LastProblem,
     models: ModelDir,
-    backlog: Arc<AtomicU64>,
+    /// This meeting's own lag, removed when its run ends.
+    backlog: BacklogSlot,
+    backlogs: Arc<Backlogs>,
     stops: Arc<Stops>,
 }
 
@@ -234,18 +235,18 @@ impl Meeting for PhoneMeeting {
             problem,
             models,
             backlog,
+            backlogs,
             stops,
         } = *self;
         let ran = run_session(started.session, stop, &mut |event| {
             if let RuntimeEvent::TranscriptLag { behind, .. } = event {
-                let ms = u64::try_from(behind.as_millis()).unwrap_or(u64::MAX);
-                backlog.store(ms, Ordering::Release);
+                backlog.set(*behind);
             }
             if let Some(update) = screen_update(event, problem.get()) {
                 on(update);
             }
         });
-        backlog.store(0, Ordering::Release);
+        drop(backlog);
         let Ok(outcome) = ran else {
             return Finished {
                 problem: Some(RECORDING_NOT_FINISHED_COPY),
@@ -259,7 +260,7 @@ impl Meeting for PhoneMeeting {
                 uses,
             } = ready;
             let (id, stop) = stops.add();
-            let readings = readings(&backlog);
+            let readings = readings(&backlogs);
             let clocks = CleanupClocks::default();
             let report = earshot_runtime::in_person_meeting::cleanup(
                 &services,
@@ -275,24 +276,11 @@ impl Meeting for PhoneMeeting {
             );
             stops.remove(id);
             drop(uses);
-            end_of(&report)
+            end_of(report.verdict())
         });
         Finished {
             problem: None,
             cleanup: Some(cleanup),
         }
-    }
-}
-
-/// How a cleanup's report reads to the screen.
-fn end_of(report: &CleanupReport) -> CleanupEnd {
-    if report.left_before.is_some() || report.speakers_missing == Some(NoOutcome::Left) {
-        CleanupEnd::Left
-    } else if report.stopped {
-        CleanupEnd::Stopped
-    } else if report.panicked || report.outcome == Some(CleanupOutcome::SpeakersFailed) {
-        CleanupEnd::Failed
-    } else {
-        CleanupEnd::Done
     }
 }

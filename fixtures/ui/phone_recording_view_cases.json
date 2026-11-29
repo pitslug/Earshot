@@ -1,9 +1,9 @@
 {
-  "about": "The shape of earshot-android's PhoneRecordingView (record_screen.rs) and the UI's PhoneRecordingView type (packages/ui/src/ipc/phone.ts), T10.4h, with the note of T10.4. Both suites read every case and the state words: Rust serialises its views to exactly these values; the UI's mock answers only in this shape. A field or state change edits both types and this table.",
+  "about": "The shape of earshot-android's PhoneRecordingView (record_screen.rs) and the UI's PhoneRecordingView type (packages/ui/src/ipc/phone.ts), T10.4h, with the note and finishing of T10.4. Both suites read every case and the state words: Rust serialises its views to exactly these values; the UI's mock answers only in this shape. A field or state change edits both types and this table.",
   "states": ["idle", "starting", "recording", "stopping", "ended"],
   "cases": [
-    { "state": "idle", "elapsed_ms": 0, "level_dbfs": null, "speaking": false, "problem": null, "note": null },
-    { "state": "recording", "elapsed_ms": 61250, "level_dbfs": -23.5, "speaking": true, "problem": null, "note": "Earshot could not load one of its speech libraries, so this meeting is transcribed on the processor." },
-    { "state": "ended", "elapsed_ms": 4000, "level_dbfs": null, "speaking": false, "problem": "Earshot could not open the microphone. Another app may be using it. Close that app, then try again.", "note": "The recording is saved, but finishing the transcript stopped answering, so Earshot left this meeting unprocessed. Close Earshot and open it again." }
+    { "state": "idle", "elapsed_ms": 0, "level_dbfs": null, "speaking": false, "problem": null, "note": null, "finishing": false },
+    { "state": "recording", "elapsed_ms": 61250, "level_dbfs": -23.5, "speaking": true, "problem": null, "note": "Earshot could not load one of its speech libraries. Close Earshot and open it again.", "finishing": false },
+    { "state": "ended", "elapsed_ms": 4000, "level_dbfs": null, "speaking": false, "problem": "Earshot could not open the microphone. Another app may be using it. Close that app, then try again.", "note": "The recording is saved, but finishing the transcript stopped answering, so Earshot left this meeting unprocessed. Close Earshot and open it again.", "finishing": true }
   ]
 }

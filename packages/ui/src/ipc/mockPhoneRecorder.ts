@@ -15,6 +15,8 @@ export type MockPhoneRecorderOptions = {
   failAfter?: { ms: number; problem: string };
   /** The view's note (fixed copy) from the start of a recording on. */
   note?: string;
+  /** After a recording ends its cleanup runs this long (`finishing`), then leaves `note`. */
+  cleanup?: { ms: number; note: string | null };
 };
 
 /** The mock's level while it "speaks", and between. */
@@ -33,6 +35,7 @@ const IDLE: PhoneRecordingView = {
   speaking: false,
   problem: null,
   note: null,
+  finishing: false,
 };
 
 /** A recorder that records nothing. */
@@ -41,15 +44,26 @@ export function createMockPhoneRecorder(options: MockPhoneRecorderOptions = {}):
   let view: PhoneRecordingView = { ...IDLE };
   let startedAt = 0;
   let stopping = false;
-  const ended = (elapsed: number, problem: string | null): PhoneRecordingView => ({
-    state: "ended",
-    elapsed_ms: elapsed,
-    level_dbfs: null,
-    speaking: false,
-    problem,
-    note: options.note ?? null,
-  });
+  // When the last recording's cleanup ends (ms on `now`), while one runs.
+  let cleanupEndsAt: number | null = null;
+  const ended = (elapsed: number, problem: string | null): PhoneRecordingView => {
+    const cleanup = options.cleanup;
+    cleanupEndsAt = cleanup === undefined ? null : now() + cleanup.ms;
+    return {
+      state: "ended",
+      elapsed_ms: elapsed,
+      level_dbfs: null,
+      speaking: false,
+      problem,
+      note: options.note ?? null,
+      finishing: cleanup !== undefined,
+    };
+  };
   const current = (): PhoneRecordingView => {
+    if (cleanupEndsAt !== null && now() >= cleanupEndsAt) {
+      cleanupEndsAt = null;
+      view = { ...view, finishing: false, note: options.cleanup?.note ?? view.note };
+    }
     if (view.state !== "recording" && view.state !== "stopping") return { ...view };
     const elapsed = Math.max(0, now() - startedAt);
     if (stopping && view.state === "stopping") {
@@ -85,6 +99,7 @@ export function createMockPhoneRecorder(options: MockPhoneRecorderOptions = {}):
         speaking: false,
         problem: null,
         note: options.note ?? null,
+        finishing: false,
       };
       return { ...view };
     },

@@ -65,6 +65,7 @@ import {
   RECORD_AGAIN,
   RECORD_KEPT,
   RECORD_POLL_MS,
+  FINISHING_POLL_MS,
   RECORD_STARTING,
   RECORD_STOPPED,
   vaultFolderLine,
@@ -237,7 +238,7 @@ async function inPolls(timer: ManualTimer, ms: number) {
 
 /** A recording view in `state` (`elapsed` ms heard). */
 function recView(state: PhoneRecordingState, elapsed = 0): PhoneRecordingView {
-  return { state, elapsed_ms: elapsed, level_dbfs: null, speaking: false, problem: null, note: null };
+  return { state, elapsed_ms: elapsed, level_dbfs: null, speaking: false, problem: null, note: null, finishing: false };
 }
 
 type Waiting = { method: "start" | "stop" | "poll"; answer(v: PhoneRecordingView): void };
@@ -426,6 +427,35 @@ describe("phone shell", () => {
     await act(async () => timer.advance(RECORD_POLL_MS));
     expect(await within(main()).findByText(RECORD_STOPPED)).toBeInTheDocument();
     expect(within(main()).getByText(note)).toBeInTheDocument();
+  });
+
+  it("phone shell: while a meeting's cleanup runs the screen asks every few seconds, so its note shows", async () => {
+    const note = "An invented note a cleanup left.";
+    const timer = createManualTimer(SAMPLE_NOW);
+    const { user, calls } = renderPhone(undefined, timer, {
+      recorder: createMockPhoneRecorder({ now: timer.now, cleanup: { ms: 12_000, note } }),
+    });
+    await listLoaded();
+    await user.click(within(nav()).getByRole("button", { name: "Record" }));
+    await within(main()).findByText("Listening");
+    await user.click(within(main()).getByRole("button", { name: "Stop" }));
+    await act(async () => timer.advance(RECORD_POLL_MS));
+    expect(await within(main()).findByText(RECORD_STOPPED)).toBeInTheDocument();
+    expect(within(main()).queryByText(note)).toBeNull();
+    // Not every RECORD_POLL_MS any more: once per FINISHING_POLL_MS.
+    const asked = calls.filter((c) => c === "phoneRecording").length;
+    await act(async () => timer.advance(FINISHING_POLL_MS - RECORD_POLL_MS));
+    expect(calls.filter((c) => c === "phoneRecording").length).toBe(asked);
+    await act(async () => timer.advance(RECORD_POLL_MS));
+    expect(calls.filter((c) => c === "phoneRecording").length).toBe(asked + 1);
+    // The cleanup ends: its note shows without reopening the screen, and the asking stops.
+    await act(async () => timer.advance(FINISHING_POLL_MS));
+    expect(within(main()).queryByText(note)).toBeNull();
+    await act(async () => timer.advance(FINISHING_POLL_MS));
+    expect(await within(main()).findByText(note)).toBeInTheDocument();
+    const after = calls.filter((c) => c === "phoneRecording").length;
+    for (let i = 0; i < 3; i++) await act(async () => timer.advance(FINISHING_POLL_MS));
+    expect(calls.filter((c) => c === "phoneRecording").length).toBe(after);
   });
 
   it("phone shell: while a start is unsettled an idle answer is not shown, and Stop is offered", async () => {

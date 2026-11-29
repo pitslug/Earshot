@@ -666,6 +666,17 @@ fn phone_recording_start_whose_thread_is_lost_tells_the_screen_and_fails() {
 }
 
 #[test]
+fn phone_recording_without_its_screen_is_the_data_folder_copy_on_the_phone() {
+    // On the phone the screen is missing only when the data folder could not be found.
+    assert_eq!(record_unavailable(true), data_folder_error(None));
+    assert_eq!(record_unavailable(true).message, DATA_FOLDER_COPY);
+    assert_eq!(
+        record_unavailable(false),
+        PhoneError::new("not_on_phone", RECORD_NOT_HERE_COPY, false)
+    );
+}
+
+#[test]
 fn phone_notices_are_the_apks_asset_or_fixed_copy() {
     let mut asked = None;
     let text = notices_from(|name| {
