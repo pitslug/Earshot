@@ -3695,6 +3695,78 @@ fn offload_a_withdrawal_at_the_claims_instant_reaches_the_helper_a_tick_later() 
     assert_eq!(b.request(request).state, RequestState::Withdrawn);
 }
 
+/// T10.8p, the coordinator's case: at the exact tie the claim wins at the relay, and the
+/// helper's running write finishes during the extra tick the withdrawal needs, before the
+/// withdrawal reaches it. What happens, asserted as it is: the helper stores its summary (the
+/// request still reads claimed there) and marks the request done. The asker's re-stamped
+/// withdrawal and the helper's done answer then carry equal stamps but for their device ids,
+/// so either may be the later write: the done answer (last writer wins, docs/sync-spec.md 10.1)
+/// leaves the request done on both, the withdrawal leaves it withdrawn on both. Either way the
+/// helper's summary is the one live summary on both devices. (Rule 7.2 would choose between two
+/// summaries if the asker also wrote its own after withdrawing, its host's `write_here`, not
+/// run here.)
+#[test]
+fn offload_a_tie_claim_can_store_before_the_withdrawal_lands_and_the_withdrawal_is_still_final() {
+    let relay = relay();
+    let (a, b) = pair(&relay);
+    let (ca, cb) = (a.client(), b.client());
+    let m = meeting(&a.svc, "Invented quarterly", 19);
+    let request = ask(&a.svc, m, b.id()).unwrap().unwrap();
+    sync(&ca, &cb);
+    let (server, arrived, release) = held_endpoint();
+    let s = Arc::clone(&server);
+    let (host, outcomes) = WritingHost::new(&b.svc, Arc::new(move |svc| remote_writer(svc, &s)));
+    let helper = Offload::new();
+    helper.step(&b.svc, &mut || None, &*host).unwrap();
+    arrived.recv_timeout(GUARD).expect("the endpoint is asked");
+    // The tie: withdrawn at the claim's instant; the claim wins at the relay.
+    withdraw(&a, request);
+    ca.tick().unwrap();
+    let r = cb.tick().unwrap();
+    assert!(r.pushed > 0 && r.superseded == 0, "the claim won: {r:?}");
+    // The extra tick: the asker hears the claim and stamps its withdrawal again.
+    ca.tick().unwrap();
+    assert_eq!(a.request(request).state, RequestState::Withdrawn);
+    // Meanwhile the helper's write ends: still claimed there, so it stores and marks done.
+    let _ = release.send(());
+    let out = outcomes.recv_timeout(GUARD).unwrap();
+    assert!(matches!(out, HelperOutcome::Done { .. }), "{out:?}");
+    assert_eq!(b.live_summaries(m), 1, "stored while still claimed");
+    assert_eq!(b.request(request).state, RequestState::Done);
+    // The asker's withdrawal, stamped again, goes out; the helper's done answer follows. The two
+    // are stamped at one instant with equal logical counters, so which wins at the relay falls
+    // to the devices' ids (random per run): both orders are asserted.
+    let r = ca.tick().unwrap();
+    assert_eq!(r.pushed, 1, "the withdrawal stamped again: {r:?}");
+    let r = cb.tick().unwrap();
+    let done_won = r.superseded == 0;
+    for _ in 0..3 {
+        ca.tick().unwrap();
+        cb.tick().unwrap();
+    }
+    let end = if done_won {
+        // The done answer is the later write: last writer wins, the withdrawal does not land.
+        RequestState::Done
+    } else {
+        // The withdrawal is the later write and lands on the helper over its done answer.
+        assert_eq!(r.written, 1, "the withdrawal written on the helper: {r:?}");
+        RequestState::Withdrawn
+    };
+    assert_eq!(a.request(request).state, end, "done_won {done_won}");
+    assert_eq!(b.request(request).state, end, "done_won {done_won}");
+    let live = |d: &Device| -> Vec<EntityId> {
+        d.svc
+            .store()
+            .summaries(m)
+            .unwrap()
+            .iter()
+            .filter(|s| !s.meta.deleted)
+            .map(|s| s.id)
+            .collect()
+    };
+    assert_eq!(live(&a).len(), 1);
+    assert_eq!(live(&a), live(&b), "the helper's summary on both");
+}
 #[test]
 fn offload_a_new_sync_threads_second_hand_starts_no_second_write_and_still_cancels_it() {
     let relay = relay();

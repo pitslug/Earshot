@@ -407,9 +407,20 @@ fn sync_own_rows_a_restored_store_gets_back_what_it_pushed_after_the_copy() {
     );
     // It writes the kept meeting again, stamped before the rename it no longer holds.
     restored.rename(kept, "Invented Ashcombe review, from the copy");
+    // And one new row, so the tick names a range and its last page moves the cursor from the
+    // copy's older value.
+    let fresh = person(&restored, "Invented Fairholme");
+    let older = stored_cursor(&restored).pull_seq;
     let cr = restored.client();
     let r = cr.tick().unwrap();
     assert!(r.superseded > 0, "the older copy was superseded: {r:?}");
+    assert!(!cr.own_ranges_for_test().is_empty(), "it named its new row");
+    let c = stored_cursor(&restored);
+    assert!(
+        c.pull_seq > older && c.pull_seq == c.seen(),
+        "{older} -> {c:?}"
+    );
+    assert!(has_person(&restored, fresh));
     assert_eq!(
         restored.title(later).as_deref(),
         Some("Invented Rookwood plan"),
@@ -589,4 +600,86 @@ fn sync_own_rows_a_cursor_rewound_under_the_last_page_refuses_the_move() {
             assert_eq!(c.pull_seq, c.seen());
         }
     }
+}
+
+/// A push answer judged a changed vault records no range: the tick reads the vault from the
+/// start next time, and this answer's numbers mean nothing in the history it starts over in.
+/// The stored epoch is set to another vault's, so the push answer reads as a changed history.
+/// Control: the same push without the changed epoch records its range.
+#[test]
+fn sync_own_rows_a_push_answer_judged_a_changed_vault_records_no_range() {
+    for changed in [true, false] {
+        let relay = relay();
+        let (a, _b) = pair(&relay);
+        let ca = a.client();
+        ca.tick().unwrap();
+        if changed {
+            let mut c = stored_cursor(&a);
+            assert!(c.epoch.is_some(), "an epoch to differ from");
+            c.epoch = Some(B64(vec![0xEE; earshot_sync::wire::EPOCH_LEN]));
+            let mut db = a.svc.store();
+            local::set(
+                &mut db,
+                &DeviceRecord::SyncCursor.key(),
+                &encode_cursor_record(&c),
+            )
+            .unwrap();
+        }
+        person(&a, "Invented Holloway");
+        let r = ca.tick().unwrap();
+        assert!(r.pushed > 0, "{r:?}");
+        assert_eq!(r.vault_reset, changed, "{r:?}");
+        assert_eq!(
+            ca.own_ranges_for_test().is_empty(),
+            changed,
+            "changed {changed}: {:?}",
+            ca.own_ranges_for_test()
+        );
+    }
+}
+
+/// A push the relay accepted whose answer never reached this device (the process ended first)
+/// is not recorded: the rows stay queued, the next push of them is answered superseded, and the
+/// pull brings the relay's copy back, as before T10.8p. Control: the copy really was on the
+/// relay under this device's id before the tick.
+#[test]
+fn sync_own_rows_a_lost_push_answer_brings_its_rows_back() {
+    let relay = relay();
+    let (a, _b) = pair(&relay);
+    let ca = a.client();
+    ca.tick().unwrap();
+    let id = person(&a, "Invented Pendry");
+    // The push as the client makes it, its answer dropped: the row stays queued here.
+    let row = earshot_store::SyncedRow::Person(a.svc.store().person(id).unwrap().unwrap());
+    let secrets = a.vault.load().unwrap().unwrap();
+    let sealed = engine::seal_for_test(&secrets.key.keys(), &row).unwrap();
+    let wire = WireRow {
+        key: B64(sealed.key.0.to_vec()),
+        wall_ms: sealed.stamp.wall_ms,
+        logical: sealed.stamp.logical,
+        node: B64(sealed.stamp.node.as_uuid().as_bytes().to_vec()),
+        body: B64(sealed.body),
+    };
+    let lost = client::Relay::new(
+        check_address(&relay.relay.url()).unwrap(),
+        Arc::clone(&a.svc.clock),
+    )
+    .unwrap()
+    .push(
+        &secrets.token,
+        &PushRequest {
+            format: earshot_sync::ENVELOPE_FORMAT,
+            rows: vec![wire],
+            seen_seq: None,
+            epoch: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(lost.accepted, 1, "control: on the relay");
+    assert!(a.svc.store().outbox_len().unwrap() > 0, "still queued here");
+    let r = ca.tick().unwrap();
+    assert_eq!((r.pushed, r.superseded), (0, 1), "{r:?}");
+    assert!(ca.own_ranges_for_test().is_empty(), "nothing was accepted");
+    assert_eq!(r.pulled, 1, "the relay's copy comes back: {r:?}");
+    assert_eq!(a.svc.store().outbox_len().unwrap(), 0);
 }
