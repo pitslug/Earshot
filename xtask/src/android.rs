@@ -426,7 +426,7 @@ pub fn apk_list_findings(
     let raw = std::fs::read(apk).with_context(|| format!("read {}", apk.display()))?;
     let mut out = ListFindings::default();
     let mut names = String::new();
-    let mut masked: Vec<std::ops::Range<u64>> = Vec::new();
+    let mut masked: Vec<std::ops::Range<usize>> = Vec::new();
     let at = |found: &mut Vec<String>, place: &str, bytes: &[u8]| {
         for line in hits_in_bytes(bytes, list) {
             found.push(format!(
@@ -438,14 +438,24 @@ pub fn apk_list_findings(
     crate::archive::each_zip_entry_at(
         std::io::Cursor::new(&raw),
         PATH_SCAN_MAX_BYTES,
-        |name, bytes, range| {
+        |name, bytes, data| {
             names.push_str(name);
             names.push('\n');
-            let pinned = notices.iter().any(|(entry, sha)| {
-                entry == name
-                    && crate::download::hex(&<sha2::Sha256 as sha2::Digest>::digest(bytes))
-                        .eq_ignore_ascii_case(sha)
-            });
+            let range = usize::try_from(data.range.start)?..usize::try_from(data.range.end)?;
+            // The reader read exactly this range (a deflate stream ending at its end), and a
+            // stored entry's range must hold exactly the hashed bytes: only then is the masked
+            // range the pinned notice and nothing else.
+            let whole = match data.method {
+                crate::archive::ZIP_STORED => raw.get(range.clone()) == Some(bytes),
+                crate::archive::ZIP_DEFLATED => raw.get(range.clone()).is_some(),
+                _ => false,
+            };
+            let pinned = whole
+                && notices.iter().any(|(entry, sha)| {
+                    entry == name
+                        && crate::download::hex(&<sha2::Sha256 as sha2::Digest>::digest(bytes))
+                            .eq_ignore_ascii_case(sha)
+                });
             if pinned {
                 let lines = hits_in_bytes(bytes, list).len();
                 if lines > 0 {
@@ -460,14 +470,52 @@ pub fn apk_list_findings(
     )
     .with_context(|| format!("scan {} against the private names list", apk.display()))?;
     at(&mut out.hits, ENTRY_NAMES_FINDING, names.as_bytes());
-    let mut view = raw;
-    for range in masked {
-        let start = usize::try_from(range.start)?;
-        let end = usize::try_from(range.end)?;
-        view[start..end].fill(0);
+    let mut view = raw.clone();
+    for range in &masked {
+        view[range.clone()].fill(0);
     }
-    at(&mut out.hits, RAW_BYTES_FINDING, &view);
+    let mut lines = hits_in_bytes(&view, list);
+    lines.extend(edge_hits(&raw, &masked, list));
+    lines.sort_unstable();
+    lines.dedup();
+    for line in lines {
+        out.hits.push(format!(
+            "names list line {line} in {}",
+            safe_label(RAW_BYTES_FINDING, list)
+        ));
+    }
     Ok(out)
+}
+
+/// The list lines found across an edge of a masked range in the unmasked `raw` bytes and in
+/// neither side alone: a word made of bytes just outside a pinned notice's data and its first
+/// or last bytes (T10.6h's review). The window reaches [`crate::public_guard::longest_entry_bytes`]
+/// either side of each edge. A line that straddles an edge while the same line also lies whole
+/// inside that edge's notice side is not found again here; the outside side is always scanned
+/// in the masked view.
+fn edge_hits(
+    raw: &[u8],
+    masked: &[std::ops::Range<usize>],
+    list: &[crate::public_guard::Entry],
+) -> Vec<usize> {
+    use crate::public_guard::hits_in_bytes;
+    let reach = crate::public_guard::longest_entry_bytes(list);
+    let mut found = Vec::new();
+    for range in masked {
+        for edge in [range.start, range.end] {
+            let lo = edge.saturating_sub(reach);
+            let hi = edge.saturating_add(reach).min(raw.len());
+            let (before, after) = (&raw[lo..edge], &raw[edge..hi]);
+            let mut alone = hits_in_bytes(before, list);
+            alone.extend(hits_in_bytes(after, list));
+            found.extend(
+                hits_in_bytes(&raw[lo..hi], list)
+                    .into_iter()
+                    .filter(|line| !alone.contains(line)),
+            );
+        }
+    }
+    found
 }
 
 /// [`scan`] with its needles, names list and notice pins given: [`check_apk_paths`] (with no
@@ -3669,6 +3717,61 @@ Symbol table '.dynsym' contains 7 entries:
             scan_with(&apk, &needles, Ok(list.clone()), &pins).unwrap_err()
         );
         no_text(&err);
+        // T10.6h's review, B1: a deflated pinned notice whose declared compressed size is bumped
+        // to run on over the signing block after it. The reader refuses it, so the block's name
+        // is never masked away: the scan fails.
+        let block = signing_block(b"\x30\x82 CN=Vexmor");
+        let mut entries = base.to_vec();
+        entries.push(spec(license, notice, true));
+        let mut z = with_signing_block(crate::archive::tests::zip_bytes(&entries), &block);
+        let by = u32::try_from(block.len()).unwrap();
+        let cd = u32::from_le_bytes(z[z.len() - 6..z.len() - 2].try_into().unwrap()) as usize;
+        let mut at = cd;
+        loop {
+            let n = u16::from_le_bytes(z[at + 28..at + 30].try_into().unwrap()) as usize;
+            let e = u16::from_le_bytes(z[at + 30..at + 32].try_into().unwrap()) as usize;
+            let c = u16::from_le_bytes(z[at + 32..at + 34].try_into().unwrap()) as usize;
+            if &z[at + 46..at + 46 + n] == license.as_bytes() {
+                let size = u32::from_le_bytes(z[at + 20..at + 24].try_into().unwrap()) + by;
+                z[at + 20..at + 24].copy_from_slice(&size.to_le_bytes());
+                break;
+            }
+            at += 46 + n + e + c;
+        }
+        std::fs::write(&apk, &z).unwrap();
+        assert!(apk_list_findings(&apk, &list, &pins).is_err());
+        let err = format!(
+            "{:#}",
+            scan_with(&apk, &needles, Ok(list.clone()), &pins).unwrap_err()
+        );
+        no_text(&err);
+        // A1: a name split across a mask edge is found in the raw bytes. End to end: a stored
+        // notice's data follows its local header's entry name ("...LICENSE"), so an invented
+        // list word made of that name's end and the notice's first letters straddles the edge.
+        let straddle = parse_list("# invented\nvexmor\nlicensequix\n");
+        let quix: &'static [u8] = b"quix notes\n";
+        let quix_pins = vec![(license.to_owned(), crate::download::hex(&sha256(quix)))];
+        write(&[spec(license, quix, false)]);
+        let found = apk_list_findings(&apk, &straddle, &quix_pins).unwrap();
+        assert_eq!(
+            found.hits,
+            [format!("names list line 3 in {RAW_BYTES_FINDING}")],
+            "{found:?}"
+        );
+        assert!(found.allowed.is_empty(), "{found:?}");
+        no_text(&format!("{found:?}"));
+        // And `edge_hits` on raw bytes, at the start and at the end edge.
+        let raw = b"header bytes Vexmor and contributors\nVex".to_vec();
+        let masked = std::slice::from_ref(&(16..37));
+        assert_eq!(edge_hits(&raw, masked, &list), [2]);
+        let raw = b"MIT Licence, Vexmor then zip".to_vec();
+        let masked = std::slice::from_ref(&(0..16));
+        assert_eq!(edge_hits(&raw, masked, &list), [2]);
+        // Whole on the notice side, or whole outside it: not an edge hit (the outside one is
+        // found by the masked view).
+        let raw = b"header: Vexmor\nnotice Vexmor".to_vec();
+        assert!(edge_hits(&raw, std::slice::from_ref(&(15..raw.len())), &list).is_empty());
+        assert!(edge_hits(&raw, std::slice::from_ref(&(14..raw.len())), &list).is_empty());
         // The allowance is for the names list only: the same notice naming the account fails
         // the path scan whatever its pin.
         let needles = Needles::new("vexmor", r"D:\home\vexmor").unwrap();
@@ -3709,9 +3812,13 @@ Symbol table '.dynsym' contains 7 entries:
     #[test]
     fn android_apk_scan_command_runs_the_build_scan_on_any_file() {
         let body = function_body("pub fn scan(");
+        // Compared without white space: rustfmt decides where the call breaks.
+        let flat: String = body.split_whitespace().collect();
         assert!(
-            body.contains(
-                "scan_with(apk, &crate::bundle::paths::Needles::of_this_user()?, list, &pins)"
+            flat.contains(
+                "scan_with(apk,&crate::bundle::paths::Needles::of_this_user()?,list,&pins,)"
+            ) || flat.contains(
+                "scan_with(apk,&crate::bundle::paths::Needles::of_this_user()?,list,&pins)"
             ),
             "{body}"
         );
