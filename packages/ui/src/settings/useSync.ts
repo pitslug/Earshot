@@ -169,6 +169,8 @@ export function useSync(timer: Timer): SyncPageState {
       try {
         const now = await ipc.syncView();
         if (now.set_up) {
+          // Shown above the parts instead, never left under a form that comes back.
+          put({ ...EMPTY_FORM, address: form.address });
           setError(message);
           shown(now);
         }

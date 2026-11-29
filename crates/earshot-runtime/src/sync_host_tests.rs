@@ -857,3 +857,119 @@ fn sync_host_scan_pins_find_what_they_look_for() {
     );
     assert_eq!(free_removal_uses(&format!("pub fn {REMOVE}(")), 0);
 }
+
+/// The calls that keep a vault, by name: only the checked join and set up, which hold the
+/// lifecycle lock, and the worker (a headless device with no host) may call them.
+const VAULT_KEEPERS: [&str; 2] = ["set_up_first_device", "join_with_code"];
+
+/// Where [`VAULT_KEEPERS`] may be called in shipped code (T10.8l review).
+const VAULT_KEEPER_CALLERS: [&str; 2] = [
+    "crates/earshot-runtime/src/sync/host.rs",
+    "crates/earshot-worker/src/worker.rs",
+];
+
+/// The calls of `name` in `src`: `name(` not preceded by an identifier character (so not
+/// `fn name(` either), outside `//` comment lines.
+fn sync_calls_of(src: &str, name: &str) -> usize {
+    let pattern = format!("{name}(");
+    src.lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .map(|line| {
+            line.match_indices(&pattern)
+                .filter(|(at, _)| {
+                    let before = &line[..*at];
+                    let ident = before
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| c.is_alphanumeric() || c == '_');
+                    !ident && !before.trim_end().ends_with("fn")
+                })
+                .count()
+        })
+        .sum()
+}
+
+/// Every shipped `.rs` file: `crates/*/src` and `apps/*/src-tauri/src`, leaving out test files
+/// (a name ending in `tests.rs`). Files are read whole, so an inline `#[cfg(test)]` module
+/// counts as shipped code; T10.8k's shared reader of shipped code replaces this once it is on
+/// this branch.
+fn sync_shipped_sources(root: &std::path::Path) -> Vec<(String, String)> {
+    fn walk(dir: &std::path::Path, root: &std::path::Path, out: &mut Vec<(String, String)>) {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        entries.sort();
+        for path in entries {
+            if path.is_dir() {
+                walk(&path, root, out);
+            } else if path.extension().is_some_and(|e| e == "rs")
+                && !path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with("tests.rs"))
+            {
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.push((rel, std::fs::read_to_string(&path).unwrap()));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (parent, inner) in [("crates", "src"), ("apps", "src-tauri/src")] {
+        let mut members: Vec<_> = std::fs::read_dir(root.join(parent))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        members.sort();
+        for member in members {
+            let src = member.join(inner);
+            if src.is_dir() {
+                walk(&src, root, &mut out);
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn sync_vault_keepers_are_called_only_by_the_checked_calls_and_the_worker() {
+    // The rule sees a call, and leaves a definition, a doc link and a longer name alone.
+    let control = "let x = super::join_with_code(a, b);\n    sync::set_up_first_device(\n";
+    assert_eq!(sync_calls_of(control, "join_with_code"), 1);
+    assert_eq!(sync_calls_of(control, "set_up_first_device"), 1);
+    let not_calls = "pub fn join_with_code(\n/// [`join_with_code`] or join_with_code(..)\nmy_join_with_code(x)\n";
+    assert_eq!(sync_calls_of(not_calls, "join_with_code"), 0);
+
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let sources = sync_shipped_sources(&root);
+    let mut found = Vec::new();
+    for (path, src) in &sources {
+        for name in VAULT_KEEPERS {
+            if sync_calls_of(src, name) > 0 {
+                found.push(format!("{path}: {name}"));
+            }
+        }
+    }
+    found.sort();
+    // The scan reads the allowed callers too: the host calls both, the worker joins.
+    assert_eq!(
+        found,
+        [
+            format!("{}: join_with_code", VAULT_KEEPER_CALLERS[0]),
+            format!("{}: set_up_first_device", VAULT_KEEPER_CALLERS[0]),
+            format!("{}: join_with_code", VAULT_KEEPER_CALLERS[1]),
+        ],
+        "join and set up go through SyncHost::join_unless_set_up / set_up_unless_set_up"
+    );
+    // And it read the desktop's and the phone's page code, where a direct call would be.
+    for page in [
+        "apps/desktop/src-tauri/src/sync_settings.rs",
+        "apps/android/src-tauri/src/phone_sync.rs",
+    ] {
+        assert!(sources.iter().any(|(p, _)| p == page), "{page} not scanned");
+    }
+}

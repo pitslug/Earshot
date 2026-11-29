@@ -1868,6 +1868,8 @@ function SyncSection() {
         try {
           const now = await ipc.syncView();
           if (now.set_up) {
+            // Shown above the parts instead: a later removal brings back a clean join form.
+            setJoin({ ...EMPTY_JOIN, address: join.address });
             setError(message);
             setView(now);
           }
@@ -1974,7 +1976,13 @@ function SyncSection() {
                   disabled={busy}
                   onClick={() => {
                     setConfirming(false);
-                    change(() => ipc.removeSyncDevice());
+                    change(() =>
+                      ipc.removeSyncDevice().then((v) => {
+                        // A removed phone comes back to an empty join form.
+                        if (!v.set_up) setJoin(EMPTY_JOIN);
+                        return v;
+                      }),
+                    );
                   }}
                 >
                   Remove

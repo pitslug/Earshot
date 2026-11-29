@@ -159,6 +159,13 @@ describe("the Sync page", () => {
     expect(screen.queryByRole("form", { name: "Join with a pairing code" })).toBeNull();
     expect(screen.queryByRole("form", { name: "Set up the first computer" })).toBeNull();
     expect(calls.filter((c) => c === "syncView").length).toBeGreaterThanOrEqual(2);
+    // Removed as the copy says: both forms come back without the refusal.
+    await user.click(screen.getByRole("button", { name: "Remove this computer" }));
+    const dialog = await screen.findByRole("alertdialog", { name: "Remove this computer from sync?" });
+    await user.click(within(dialog).getByRole("button", { name: "Remove" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(await screen.findByRole("form", { name: "Join with a pairing code" })).toBeInTheDocument();
+    expect(screen.queryByText(table.already_set_up)).toBeNull();
   });
 
   it("shows a set up refused because this computer was set up meanwhile, with Remove (T10.8l)", async () => {
