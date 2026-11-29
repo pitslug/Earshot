@@ -805,6 +805,12 @@ impl SyncClient {
         self
     }
 
+    /// Whether a presence listener was given ([`Self::with_presence`]; tests).
+    #[cfg(test)]
+    pub(crate) fn hears_presence(&self) -> bool {
+        self.presence.is_some()
+    }
+
     /// Tells the listener ([`Self::with_presence`]) what `peers` said, this device left out;
     /// returns the devices it names as newly or differently named (none without a listener, or
     /// when it panics).

@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::local::tests::{
-    production_files, production_lines, test_support_packages, workspace_members,
+    blank, production_files, production_lines, test_support_packages, workspace_members,
 };
 
 /// Functions allowed to change a speaker row's person or tombstone one, each with its reason.
@@ -56,95 +56,6 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "the repository contract, run only by tests, writes rows directly",
     ),
 ];
-
-/// `src` with every comment, string, raw string, byte string and character literal blanked to
-/// spaces (newlines kept, so offsets and line numbers stay), so SQL text or prose never counts.
-fn blank(src: &str) -> String {
-    let b = src.as_bytes();
-    let mut out = b.to_vec();
-    let mut i = 0;
-    let wipe = |out: &mut Vec<u8>, from: usize, to: usize| {
-        for c in &mut out[from..to] {
-            if *c != b'\n' {
-                *c = b' ';
-            }
-        }
-    };
-    while i < b.len() {
-        let rest = &b[i..];
-        if rest.starts_with(b"//") {
-            let end = rest
-                .iter()
-                .position(|&c| c == b'\n')
-                .map_or(b.len(), |e| i + e);
-            wipe(&mut out, i, end);
-            i = end;
-        } else if rest.starts_with(b"/*") {
-            let mut depth = 0;
-            let mut j = i;
-            while j < b.len() {
-                if b[j..].starts_with(b"/*") {
-                    depth += 1;
-                    j += 2;
-                } else if b[j..].starts_with(b"*/") {
-                    depth -= 1;
-                    j += 2;
-                    if depth == 0 {
-                        break;
-                    }
-                } else {
-                    j += 1;
-                }
-            }
-            wipe(&mut out, i, j);
-            i = j;
-        } else if let Some(hashes) = raw_string_start(rest) {
-            // r"..", r#".."#, br#".."#: ends at a quote followed by the same hashes.
-            let open = rest.iter().position(|&c| c == b'"').unwrap() + 1;
-            let close = format!("\"{}", "#".repeat(hashes));
-            let end = b[i + open..]
-                .windows(close.len())
-                .position(|w| w == close.as_bytes())
-                .map_or(b.len(), |e| i + open + e + close.len());
-            wipe(&mut out, i, end);
-            i = end;
-        } else if rest[0] == b'"' || rest.starts_with(b"b\"") {
-            let mut j = i + if rest[0] == b'"' { 1 } else { 2 };
-            while j < b.len() && b[j] != b'"' {
-                j += if b[j] == b'\\' { 2 } else { 1 };
-            }
-            wipe(&mut out, i, (j + 1).min(b.len()));
-            i = j + 1;
-        } else if rest[0] == b'\'' {
-            // A character literal ('x', '\n', '\u{..}'), not a lifetime ('a).
-            let close = if rest.get(1) == Some(&b'\\') {
-                rest[2..].iter().position(|&c| c == b'\'').map(|p| p + 3)
-            } else {
-                let ch_len = src[i + 1..].chars().next().map_or(1, char::len_utf8);
-                (rest.get(1 + ch_len) == Some(&b'\'')).then_some(2 + ch_len)
-            };
-            match close {
-                Some(n) => {
-                    wipe(&mut out, i, i + n);
-                    i += n;
-                }
-                None => i += 1,
-            }
-        } else {
-            i += 1;
-        }
-    }
-    String::from_utf8(out).unwrap_or_default()
-}
-
-/// The number of `#` of a raw string starting at `rest` (`r"`, `r#"`, `br#"`), if it is one.
-fn raw_string_start(rest: &[u8]) -> Option<usize> {
-    let body = rest
-        .strip_prefix(b"br")
-        .or_else(|| rest.strip_prefix(b"r"))?;
-    let hashes = body.iter().take_while(|&&c| c == b'#').count();
-    (body.get(hashes) == Some(&b'"')).then_some(hashes)
-}
 
 fn is_ident(c: u8) -> bool {
     c.is_ascii_alphanumeric() || c == b'_'

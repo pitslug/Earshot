@@ -16,6 +16,7 @@ mod meeting;
 pub mod offload;
 pub mod speakers;
 pub mod summary_order;
+pub mod sync;
 
 pub use list::{MeetingListItem, MeetingListView, MeetingState, meeting_list};
 pub use meeting::{CaptureMode, backend_label, needs_name};

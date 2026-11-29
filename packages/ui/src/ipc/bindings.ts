@@ -2844,7 +2844,7 @@ export type SyncDeviceView = {
 	writer: string | null,
 	/**
 	 *  Its whole id (hyphenated UUID, as the summary helper list gives it): what
-	 *  [`remove_other_sync_device`] names. Not a secret (the server lists it to every device of
+	 *  the desktop's `remove_other_sync_device` command names. Not a secret (the server lists it to every device of
 	 *  the vault).
 	 */
 	id: string,

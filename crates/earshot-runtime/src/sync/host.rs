@@ -1,0 +1,620 @@
+//! A host's one sync thread ([`SyncHost`]; T11.3a, moved here from the desktop app in T10.8b
+//! so the phone runs the same lifecycle).
+//!
+//! The thread is started at the host's start when sync is on and set up, after setting up or
+//! joining, and when turned on; stopped when turned off (on a thread of its own, so the caller
+//! does not wait for a request in flight) and before this device is removed. On quit it is not
+//! joined: the process exits under it, which is safe because every write of a tick is one
+//! store transaction and a tick replayed after a restart changes nothing.
+//!
+//! Nothing here knows the platform: the vault key and token come through [`SyncVault`]
+//! (Credential Manager in the desktop app), and a host that hears the device going to sleep or
+//! quitting calls [`SyncHost::say_gone_within`] and [`SyncHost::back`] itself (the desktop's
+//! power notifications). Who hears what a tick changed, damaged rows and other devices'
+//! presence is set by the host before the first start.
+
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use super::{
+    ChangeListener, DamageListener, PresenceListener, RemovalRepaired, Superseder, SyncClient,
+    SyncDevice, SyncProblem, SyncThread, SyncTiming, SyncVault,
+};
+use crate::Services;
+use crate::offload::OffloadHost;
+
+/// Printed when a start-up step before the sync thread (the ignore copy or the removal repair)
+/// panicked; fixed words, and the steps after it still run.
+pub const START_STEP_PANICKED: &str = "earshot-sync: a start-up step panicked";
+
+/// Tests: the bit of [`SyncHost::panic_in_start_steps_for_test`] that makes the ignore copy panic.
+#[cfg(test)]
+pub const START_COPY_PANICS: u8 = 1;
+
+/// Tests: the bit of [`SyncHost::panic_in_start_steps_for_test`] that makes the repair panic.
+#[cfg(test)]
+pub const START_REPAIR_PANICS: u8 = 2;
+
+/// Runs one start-up step, catching a panic in it (printed as [`START_STEP_PANICKED`]) so the
+/// steps after it still run; `None` when it panicked.
+fn start_step<T>(step: impl FnOnce() -> T) -> Option<T> {
+    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(step));
+    if ran.is_err() {
+        eprintln!("{START_STEP_PANICKED}");
+    }
+    ran.ok()
+}
+
+/// The host's sync thread and the vault it reads.
+pub struct SyncHost {
+    vault: Arc<dyn SyncVault>,
+    thread: Mutex<Option<SyncThread>>,
+    /// Held across deciding and replacing the thread, and across the whole of a removal, so a
+    /// start cannot slip in between a removal's stop and its deletions (lock order: this, then
+    /// the slot, then the store).
+    lifecycle: Mutex<()>,
+    timing: SyncTiming,
+    /// Who does summary offload's work (T11.3db): set once the app's meeting driver and job
+    /// runner exist; a thread started without it runs no offload step.
+    offload: Mutex<Option<Arc<dyn OffloadHost>>>,
+    /// Who hears what a tick changed here (T12.81): the desktop's window, through its
+    /// `SyncEvent`. A thread started without it tells no one.
+    changes: Mutex<Option<ChangeListener>>,
+    /// Who hears what each tick says of damaged rows here (T14.65): the desktop's damage scans.
+    /// A thread started without it tells no one.
+    damage: Mutex<Option<DamageListener>>,
+    /// Who hears the other devices' presence whenever the thread reads it for its own work
+    /// (T14.50): the desktop's cache of computer names. A thread started without it tells no
+    /// one.
+    presence: Mutex<Option<PresenceListener>>,
+    /// The threads that were turned off and may still be finishing (handing back summaries
+    /// this computer asked for, for up to half an hour): each is told to stop for good the
+    /// moment a new thread starts, which then owns that work (T14.45 review). Taken alone,
+    /// never with the slot or the store.
+    retired: Mutex<Vec<Superseder>>,
+    /// The client the pages ask the server through while no sync thread is in place (sync is
+    /// off, or it never started), made at the first such ask and kept (T14.50: the open Sync
+    /// page asks every few seconds). Dropped whenever the thread is started or this computer is
+    /// removed, so it never outlives the address it was made for. Taken alone, after the slot.
+    spare: Mutex<Option<Arc<SyncClient>>>,
+    /// Moved on, under the `spare` lock, every time the pages' client is dropped (a start, a
+    /// removal). An ask notes it before building a client and keeps the client only when it has
+    /// not moved, so a client built across a removal is never kept for the address being left.
+    spare_generation: std::sync::atomic::AtomicU64,
+    /// Tests: the next threads cannot be started, as when the system has no thread to give.
+    #[cfg(test)]
+    refuse_start: std::sync::atomic::AtomicBool,
+    /// Tests: start-up steps made to panic ([`START_COPY_PANICS`], [`START_REPAIR_PANICS`]).
+    #[cfg(test)]
+    start_panics: std::sync::atomic::AtomicU8,
+    /// Tests: how many clients were made for the pages' asks.
+    #[cfg(test)]
+    spares_made: std::sync::atomic::AtomicUsize,
+    /// Tests: run once a page's client is built and before it is kept.
+    #[cfg(test)]
+    spare_built: Mutex<Option<SpareBuiltHook>>,
+}
+
+/// Tests: what runs between building a page's client and keeping it.
+#[cfg(test)]
+pub type SpareBuiltHook = Box<dyn FnOnce() + Send>;
+
+impl std::fmt::Debug for SyncHost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyncHost").finish_non_exhaustive()
+    }
+}
+
+impl SyncHost {
+    /// A host over `vault` (Credential Manager in the app).
+    #[must_use]
+    pub fn new(vault: Arc<dyn SyncVault>) -> Self {
+        Self::with_timing(vault, SyncTiming::default())
+    }
+
+    /// A host with other thread timings (tests).
+    #[must_use]
+    pub fn with_timing(vault: Arc<dyn SyncVault>, timing: SyncTiming) -> Self {
+        Self {
+            vault,
+            thread: Mutex::new(None),
+            lifecycle: Mutex::new(()),
+            timing,
+            offload: Mutex::new(None),
+            changes: Mutex::new(None),
+            damage: Mutex::new(None),
+            presence: Mutex::new(None),
+            retired: Mutex::new(Vec::new()),
+            spare: Mutex::new(None),
+            spare_generation: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            refuse_start: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            start_panics: std::sync::atomic::AtomicU8::new(0),
+            #[cfg(test)]
+            spares_made: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            spare_built: Mutex::new(None),
+        }
+    }
+
+    fn spare(&self) -> std::sync::MutexGuard<'_, Option<Arc<SyncClient>>> {
+        self.spare.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Drops the pages' client and moves the generation on, so an ask building one meanwhile
+    /// does not keep it.
+    fn drop_spare(&self) {
+        let mut spare = self.spare();
+        *spare = None;
+        self.spare_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether a client is kept for the pages (tests).
+    #[cfg(test)]
+    pub fn keeps_page_client_for_test(&self) -> bool {
+        self.spare().is_some()
+    }
+
+    /// Sets what runs once a page's client is built and before it is kept (tests).
+    #[cfg(test)]
+    pub fn on_spare_built_for_test(&self, hook: SpareBuiltHook) {
+        *self
+            .spare_built
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(hook);
+    }
+
+    /// How many clients were made for the pages' asks (tests).
+    #[cfg(test)]
+    pub fn spares_made_for_test(&self) -> usize {
+        self.spares_made.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The client a page asks the server through (T14.50): the sync thread's own when a thread
+    /// is in place (running, or ended on a problem: its client still answers), else one kept
+    /// for the pages. Never a new client for every ask: each has its own HTTP client and
+    /// runtime, and the open Sync page asks every few seconds.
+    ///
+    /// Using the thread's client beside its ticks is safe: an ask reads the vault and makes its
+    /// requests, and takes neither the tick lock nor any lock of the thread's
+    /// ([`SyncClient::vault_devices`]). The slot is not held while asking.
+    fn page_client(&self, services: &Services) -> Result<Arc<SyncClient>, SyncProblem> {
+        let generation = self
+            .spare_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let running = self.slot().as_ref().map(SyncThread::client);
+        if let Some(client) = running {
+            return Ok(client);
+        }
+        if let Some(client) = self.spare().as_ref() {
+            return Ok(Arc::clone(client));
+        }
+        let client = Arc::new(SyncClient::new(services.clone(), self.vault())?);
+        #[cfg(test)]
+        self.spares_made
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        #[cfg(test)]
+        {
+            let hook = self
+                .spare_built
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        let mut spare = self.spare();
+        // Kept only when nothing dropped the pages' client while this one was built: a start
+        // or a removal in between may have changed or left the address it was made for. It
+        // still answers this one ask.
+        if self
+            .spare_generation
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == generation
+        {
+            if let Some(kept) = spare.as_ref() {
+                return Ok(Arc::clone(kept));
+            }
+            *spare = Some(Arc::clone(&client));
+        }
+        Ok(client)
+    }
+
+    /// The vault's devices, from the server ([`super::vault_devices`]), asked through
+    /// [`Self::page_client`].
+    ///
+    /// # Errors
+    /// [`SyncProblem::Vault`] when this computer is not set up; the relay's problems.
+    pub fn list_devices(&self, services: &Services) -> Result<Vec<SyncDevice>, SyncProblem> {
+        if !self.vault.has()? {
+            return Err(SyncProblem::Vault);
+        }
+        self.page_client(services)?.vault_devices()
+    }
+
+    fn retired(&self) -> std::sync::MutexGuard<'_, Vec<Superseder>> {
+        self.retired.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What would tell the running thread it has been replaced, when one is in place (tests).
+    #[cfg(test)]
+    pub fn running_superseder_for_test(&self) -> Option<Superseder> {
+        self.slot().as_ref().map(SyncThread::superseder)
+    }
+
+    /// Makes every start fail to get a thread, or lets them through again (tests).
+    #[cfg(test)]
+    pub fn refuse_start_for_test(&self, refuse: bool) {
+        self.refuse_start
+            .store(refuse, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Makes the start-up steps named by `steps` panic (a mask of [`START_COPY_PANICS`] and
+    /// [`START_REPAIR_PANICS`]; tests).
+    #[cfg(test)]
+    pub fn panic_in_start_steps_for_test(&self, steps: u8) {
+        self.start_panics
+            .store(steps, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Panics when a test asked this start-up step to (tests only).
+    #[cfg(test)]
+    fn panic_if_asked(&self, step: u8) {
+        if self.start_panics.load(std::sync::atomic::Ordering::SeqCst) & step != 0 {
+            panic!("a start-up step made to panic by a test");
+        }
+    }
+
+    /// The threads turned off and not yet replaced (tests).
+    #[cfg(test)]
+    pub fn retired_for_test(&self) -> Vec<Superseder> {
+        self.retired().clone()
+    }
+
+    /// Sets who hears what each tick says of damaged rows here (T14.65); threads started from
+    /// now on tell it after every tick ([`SyncClient::with_damage`]).
+    pub fn set_damage_listener(&self, listener: DamageListener) {
+        *self.damage.lock().unwrap_or_else(PoisonError::into_inner) = Some(listener);
+    }
+
+    /// Sets who hears what a tick changed here; threads started from now on tell it after every
+    /// tick that changed rows ([`SyncClient::with_changes`]).
+    pub fn set_change_listener(&self, listener: ChangeListener) {
+        *self.changes.lock().unwrap_or_else(PoisonError::into_inner) = Some(listener);
+    }
+
+    /// Sets who hears the other devices' presence whenever a thread reads it for its own work
+    /// (T14.50); threads started from now on tell it ([`SyncClient::with_presence`]).
+    pub fn set_presence_listener(&self, listener: PresenceListener) {
+        *self.presence.lock().unwrap_or_else(PoisonError::into_inner) = Some(listener);
+    }
+
+    /// Sets who does summary offload's work; threads started from now on run its step after
+    /// every tick ([`crate::offload::Offload::step`]).
+    pub fn set_offload_host(&self, host: Arc<dyn OffloadHost>) {
+        *self.offload.lock().unwrap_or_else(PoisonError::into_inner) = Some(host);
+    }
+
+    /// The vault.
+    #[must_use]
+    pub fn vault(&self) -> Arc<dyn SyncVault> {
+        Arc::clone(&self.vault)
+    }
+
+    fn slot(&self) -> std::sync::MutexGuard<'_, Option<SyncThread>> {
+        self.thread.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lifecycle(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.lifecycle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// At app start, before the sync thread: when this device has no vault at all, its legacy
+    /// ignores go onto the speaker rows now (T12.93, [`crate::ignore_copy`]), since nothing can
+    /// arrive from another computer. With a vault (or when the vault cannot be read) the sync
+    /// thread runs the copy after its first completed pull instead, whatever the switch.
+    /// Returns whether the copy ran here. A store failure only means it is tried again at the
+    /// next start.
+    pub fn copy_ignores_without_vault(&self, services: &Services) -> bool {
+        #[cfg(test)]
+        self.panic_if_asked(START_COPY_PANICS);
+        if self.vault.has().unwrap_or(true) {
+            return false;
+        }
+        crate::ignore_copy::copy_once(services).is_ok()
+    }
+
+    /// At app start, before the sync thread, whether sync is on or off: the one-off removal
+    /// repair (docs/sync-spec.md 7A.2, [`super::removal_repair`]). What it changed reaches the
+    /// change listener ([`Self::set_change_listener`]) once, as the sync thread tells it; a
+    /// panic in it is caught, as the thread catches one. Returns what the repair did, `None`
+    /// when it failed (the next start tries again).
+    pub fn repair_removals(&self, services: &Services) -> Option<RemovalRepaired> {
+        #[cfg(test)]
+        self.panic_if_asked(START_REPAIR_PANICS);
+        let repaired = super::removal_repair(services).ok()?;
+        if let Some(changes) = repaired.changes() {
+            let listener = self
+                .changes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if let Some(listener) = listener {
+                let told =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| listener(&changes)));
+                if told.is_err() {
+                    eprintln!("{}", super::LISTENER_PANICKED);
+                }
+            }
+        }
+        Some(repaired)
+    }
+
+    /// Everything the app's `earshot-sync-start` thread does, in this order: the legacy ignore
+    /// copy without a vault ([`Self::copy_ignores_without_vault`]), the removal repair whether
+    /// sync is on or off ([`Self::repair_removals`]), then the sync thread
+    /// ([`Self::start_if_on`]). A panic in the copy or the repair is caught and printed as
+    /// [`START_STEP_PANICKED`], so sync still starts at every start; a repair that panicked
+    /// counts as failed (`None`) and runs again at the next start. Returns what the repair did.
+    pub fn start_up(&self, services: &Services) -> Option<RemovalRepaired> {
+        start_step(|| self.copy_ignores_without_vault(services));
+        let repaired = start_step(|| self.repair_removals(services)).flatten();
+        self.start_if_on(services);
+        repaired
+    }
+
+    /// Starts the thread when sync is on and this device is set up, replacing a running one
+    /// (the old one is told and stopped only once the new one exists, and joined on a thread
+    /// of its own; when no thread can be started the old one stays in place). A device that
+    /// cannot start (no usable address) stays stopped; the page says why.
+    pub fn start_if_on(&self, services: &Services) {
+        let _lifecycle = self.lifecycle();
+        self.start_locked(services);
+    }
+
+    /// A new sync thread, held: it exists and has done nothing yet ([`SyncThread::start_held`]).
+    /// `None` when the thread could not be started.
+    fn spawn_held(
+        &self,
+        client: SyncClient,
+        offload: Option<Arc<dyn OffloadHost>>,
+    ) -> Option<SyncThread> {
+        #[cfg(test)]
+        if self.refuse_start.load(std::sync::atomic::Ordering::SeqCst) {
+            return None;
+        }
+        SyncThread::start_held(client, self.timing, offload).ok()
+    }
+
+    /// Remembers a thread that is being stopped and may still be finishing, so the next
+    /// thread that really starts can tell it so.
+    fn remember_retired(&self, thread: &SyncThread) {
+        let mut retired = self.retired();
+        retired.retain(|s| !s.is_superseded());
+        retired.push(thread.superseder());
+    }
+
+    fn start_locked(&self, services: &Services) {
+        // Whatever follows, the pages' own client is made anew when next needed: the address
+        // may be another (this runs after setting up and joining), and a thread about to start
+        // brings its own.
+        self.drop_spare();
+        let on = {
+            let db = services.store();
+            super::sync_settings(&db).is_ok_and(|s| s.on)
+        };
+        let ready = on && self.vault.has().unwrap_or(false);
+        let offload = self
+            .offload
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let changes = self
+            .changes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let damage = self
+            .damage
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let presence = self
+            .presence
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let client = if ready {
+            SyncClient::new(services.clone(), self.vault()).ok()
+        } else {
+            None
+        };
+        let Some(client) = client else {
+            // Nothing is to run: sync is off, this computer is not set up, or it has no usable
+            // address. A thread still running is stopped (it says nothing and hands nothing
+            // back, as a replaced thread always did) and remembered until it has ended, so a
+            // thread started later tells it before either works the store.
+            let old = self.slot().take();
+            if let Some(t) = &old {
+                self.remember_retired(t);
+            }
+            retire(old);
+            return;
+        };
+        let client = match changes {
+            Some(l) => client.with_changes(l),
+            None => client,
+        };
+        let client = match damage {
+            Some(l) => client.with_damage(l),
+            None => client,
+        };
+        // The names the other computers give themselves, whenever the thread reads presence
+        // for its own work (T14.50): a meeting waiting for another computer names it after a
+        // restart without anyone opening the Sync page.
+        let client = match presence {
+            Some(l) => client.with_presence(l),
+            None => client,
+        };
+        let Some(new) = self.spawn_held(client, offload) else {
+            // No thread could be started. Nothing was told and nothing was stopped, so
+            // whatever runs keeps what it owns: the running thread stays in the slot and goes
+            // on ticking and stepping, and a thread that was turned off goes on handing
+            // summaries back. The next start tries again.
+            return;
+        };
+        // The new thread exists and has done nothing yet. Only now are the threads it takes
+        // over from told: the running one (at once, not when the thread that joins it gets to
+        // run) and any that was turned off and is still handing summaries back. Each starts no
+        // further tick and runs no further offload step, so none works the store together
+        // with the new thread, which owns the hand-backs from its first offload step (it hands
+        // back what is still owed, as after a restart).
+        let old = self.slot().take();
+        if let Some(t) = &old {
+            t.superseder().supersede();
+        }
+        for earlier in self.retired().drain(..) {
+            earlier.supersede();
+        }
+        new.begin();
+        retire(old);
+        *self.slot() = Some(new);
+    }
+
+    /// Stops the thread without waiting for it.
+    pub fn stop_soon(&self) {
+        let _lifecycle = self.lifecycle();
+        let old = self.slot().take();
+        if let Some(t) = &old {
+            // It may go on handing summaries back for a while: remembered, so a thread started
+            // meanwhile can take that over.
+            self.remember_retired(t);
+        }
+        retire_saying_gone(old);
+    }
+
+    /// Stops the thread and waits for it (a request in flight ends at its timeout). The slot
+    /// is not held while waiting, so the page's reads go on.
+    fn stop_and_wait_locked(&self) {
+        let old = self.slot().take();
+        if let Some(t) = old {
+            t.stop();
+        }
+    }
+
+    /// Stops the thread and waits for it, joining under the lifecycle lock: for tests only (a
+    /// removal waits under its own lock, [`Self::remove_this_device`]). Public because the
+    /// desktop's tests use it; no shipped source calls it
+    /// (`sync_host_stop_thread_and_wait_is_called_by_no_shipped_code`).
+    pub fn stop_thread_and_wait(&self) {
+        let _lifecycle = self.lifecycle();
+        self.stop_and_wait_locked();
+    }
+
+    /// Removes this device from sync ([`super::remove_this_device`]): the thread is stopped and
+    /// waited for first, under the lifecycle lock, so no start slips in between the stop and
+    /// the deletions. When the removal fails the device is still set up and the thread starts
+    /// again.
+    ///
+    /// # Errors
+    /// The removal's problem; nothing is deleted when the server cannot be told.
+    pub fn remove_this_device(&self, services: &Services) -> Result<(), SyncProblem> {
+        // No start may slip in between the stop and the deletions.
+        let _lifecycle = self.lifecycle();
+        self.stop_and_wait_locked();
+        // The pages' own client was made for the address this computer is leaving.
+        self.drop_spare();
+        let removed = super::remove_this_device(services, self.vault());
+        if removed.is_err() {
+            // Still set up: carry on syncing.
+            self.start_locked(services);
+        } else {
+            // Again once the address is gone: an ask that began building during the removal
+            // keeps nothing either.
+            self.drop_spare();
+        }
+        removed
+    }
+
+    /// Starts the thread if it should run and does not (it ended on a problem, or never
+    /// started), else asks it for a tick now.
+    pub fn sync_now(&self, services: &Services) {
+        if self.running() {
+            self.nudge();
+        } else {
+            self.start_if_on(services);
+        }
+    }
+
+    /// Asks the running thread for one tick now, even while it backs off after failures (T14.66:
+    /// a Stop's withdrawal). With no thread running it does nothing: the withdrawal waits in the
+    /// outbox.
+    pub fn tick_now(&self) {
+        if let Some(t) = self.slot().as_ref() {
+            t.tick_now();
+        }
+    }
+
+    /// Asks the running thread for a tick now.
+    pub fn nudge(&self) {
+        if let Some(t) = self.slot().as_ref() {
+            t.nudge();
+        }
+    }
+
+    /// Whether a thread is running.
+    #[must_use]
+    pub fn running(&self) -> bool {
+        self.slot().as_ref().is_some_and(|t| !t.ended())
+    }
+
+    /// This computer is going away (the app quits, Windows sleeps; T11.3ca): the running
+    /// thread says gone from a thread of its own and stops its beats. Waits at most `wait` for
+    /// the send (the slot is not held while waiting); never longer, whatever the network does.
+    pub fn say_gone_within(&self, wait: Duration) {
+        if let Some(rx) = self.say_gone() {
+            let _ = rx.recv_timeout(wait);
+        }
+    }
+
+    /// [`Self::say_gone_within`] without the wait: the receiver hears once the send has
+    /// finished; `None` when nothing is sent (no thread, or never seen online).
+    #[must_use]
+    pub fn say_gone(&self) -> Option<std::sync::mpsc::Receiver<()>> {
+        self.slot().as_ref().and_then(SyncThread::say_gone)
+    }
+
+    /// This computer is back from sleep: the running thread says online and ticks now.
+    pub fn back(&self) {
+        if let Some(t) = self.slot().as_ref() {
+            t.back();
+        }
+    }
+}
+
+/// Stops a thread for good on a thread of its own, telling the other devices it is gone.
+fn retire_saying_gone(old: Option<SyncThread>) {
+    if let Some(t) = old {
+        let _ = std::thread::Builder::new()
+            .name("earshot-sync-stop".into())
+            .spawn(move || t.stop_saying_gone());
+    }
+}
+
+/// Stops a replaced thread on a thread of its own, so no caller waits for its request.
+fn retire(old: Option<SyncThread>) {
+    if let Some(t) = old {
+        let _ = std::thread::Builder::new()
+            .name("earshot-sync-stop".into())
+            .spawn(move || t.stop());
+    }
+}
+
+#[cfg(test)]
+#[path = "../sync_host_tests.rs"]
+mod tests;
