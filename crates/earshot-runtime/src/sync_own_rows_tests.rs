@@ -734,3 +734,55 @@ fn sync_own_rows_an_empty_last_page_from_zero_with_a_rewind_under_it_is_not_comp
         }
     }
 }
+
+/// The stop drop (T10.8g) for a pull that named this tick's own rows: the client is stopped
+/// while its named last page is on the way, so the page is not applied, the cursor does not
+/// move (no jump to `max_seq`) and the pull is not complete. Control: without the stop the same
+/// tick applies the page and ends complete with the cursor at the vault's highest.
+#[test]
+fn sync_own_rows_a_stop_under_a_named_last_page_applies_nothing_and_moves_nothing() {
+    for stop in [true, false] {
+        let relay = relay();
+        let (a, b) = pair(&relay);
+        let theirs = meeting(&b.svc, "Invented Wrenhaven review", 44);
+        b.client().tick().unwrap();
+        let before = stored_cursor(&a);
+        let client = a.client();
+        let flag = client.stop_flag();
+        let fired = Arc::new(AtomicBool::new(false));
+        let ca = {
+            let fired = Arc::clone(&fired);
+            client.with_after_pull(Arc::new(move || {
+                if stop && !fired.swap(true, Ordering::SeqCst) {
+                    flag.store(true, Ordering::SeqCst);
+                }
+            }))
+        };
+        meeting(&a.svc, "Invented Saltmarsh plan", 45);
+        let (r, outcome) = ca.tick_reporting();
+        outcome.unwrap();
+        assert!(r.pushed > 0, "{r:?}");
+        assert!(
+            !ca.own_ranges_for_test().is_empty(),
+            "the pull named its rows"
+        );
+        let c = stored_cursor(&a);
+        if stop {
+            assert!(fired.load(Ordering::SeqCst));
+            assert_eq!((r.pulled, r.written), (0, 0), "not applied: {r:?}");
+            assert!(!r.pull_complete, "{r:?}");
+            assert_eq!(c.pull_seq, before.pull_seq, "no move, no jump to max_seq");
+            assert_eq!(a.title(theirs), None);
+        } else {
+            assert!(r.pulled > 0 && r.pull_complete, "{r:?}");
+            assert!(
+                c.pull_seq > before.pull_seq && c.pull_seq == c.seen(),
+                "{c:?}"
+            );
+            assert_eq!(
+                a.title(theirs).as_deref(),
+                Some("Invented Wrenhaven review")
+            );
+        }
+    }
+}
