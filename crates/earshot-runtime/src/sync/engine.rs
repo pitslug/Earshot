@@ -422,6 +422,9 @@ pub struct SyncClient {
     /// Test only: called inside a tick after its pages, just before C1 decides on its extra push.
     #[cfg(test)]
     before_extra_push: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Test only: called after each pull page has come back and before it is applied.
+    #[cfg(test)]
+    after_pull: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 /// How often a tick waiting for another tick on its store looks again (and whether it was
@@ -672,6 +675,8 @@ impl SyncClient {
             in_tick: None,
             #[cfg(test)]
             before_extra_push: None,
+            #[cfg(test)]
+            after_pull: None,
         })
     }
 
@@ -687,6 +692,14 @@ impl SyncClient {
     #[cfg(test)]
     pub(crate) fn with_before_extra_push(mut self, hook: Arc<dyn Fn() + Send + Sync>) -> Self {
         self.before_extra_push = Some(hook);
+        self
+    }
+
+    /// Test only: `hook` runs after each pull page has come back, before it is applied and the
+    /// cursor moves (to change a switch or the cursor while the page is on the way).
+    #[cfg(test)]
+    pub(crate) fn with_after_pull(mut self, hook: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.after_pull = Some(hook);
         self
     }
 
@@ -1539,6 +1552,10 @@ impl SyncClient {
                 epoch,
                 max_seq,
             } = self.relay.pull(token, after, self.pull_limit, &cursor)?;
+            #[cfg(test)]
+            if let Some(hook) = &self.after_pull {
+                hook();
+            }
             if vault_format > ENVELOPE_FORMAT {
                 return Err(SyncProblem::UpdateNeeded);
             }
@@ -1575,9 +1592,10 @@ impl SyncClient {
                 && last > after
                 && !self
                     .services
-                    .guarded_write(|w| advance_cursor(w, after, last))?
+                    .guarded_write(|w| advance_cursor(w, &cursor, last))?
             {
-                // The cursor was reset meanwhile (a switch turned on): read from there next tick.
+                // The cursor was rewound meanwhile (a switch turned on, a Repair): read from
+                // there next tick.
                 return Ok(());
             }
             if !more {

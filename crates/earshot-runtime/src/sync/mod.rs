@@ -604,6 +604,15 @@ pub(crate) struct Cursor {
     /// relay's history had changed, oldest first, at most [`MAX_VAULT_RESETS`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) resets: Vec<u64>,
+    /// How many times the pull has been sent back to the start (T10.8s), bumped only by
+    /// [`Cursor::rewind`]. [`advance_cursor`] compares it with the count the page was pulled
+    /// under, so a rewind made while a page from 0 is on the way wins even though `pull_seq`
+    /// reads 0 before and after it. Left out of the record while 0, so a record without it is
+    /// what earlier builds wrote; an earlier build ignores it and drops it when it writes the
+    /// record back, which only costs this build the count across a restart (a page on the way
+    /// never outlives its process).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) rewinds: u64,
 }
 
 impl Cursor {
@@ -612,6 +621,28 @@ impl Cursor {
     /// the relay once named).
     pub(crate) fn seen(&self) -> u64 {
         self.seen_seq.max(self.pull_seq)
+    }
+
+    /// The one rule for sending the pull back to the start (T10.8s): `pull_seq` to 0 and
+    /// [`Self::rewinds`] bumped, so a page already on the way cannot move the cursor past rows
+    /// the rewind asked for. Every writer that puts the cursor back goes through it: a switch
+    /// turned on ([`restart_pull_tx`]), a Repair's start and mark, a vault reset
+    /// ([`judge_vault`]), setting up or joining and removing this device
+    /// ([`Self::for_new_vault`]).
+    pub(crate) fn rewind(&mut self) {
+        self.pull_seq = 0;
+        self.rewinds = self.rewinds.wrapping_add(1);
+    }
+
+    /// The record for a vault this device has just set up, joined or left: nothing known of
+    /// any vault, the pull at the start, rewound from this record (so the count goes on).
+    pub(crate) fn for_new_vault(&self) -> Self {
+        let mut next = Self {
+            rewinds: self.rewinds,
+            ..Self::default()
+        };
+        next.rewind();
+        next
     }
 }
 
@@ -625,6 +656,7 @@ pub const MAX_VAULT_RESETS: usize = 3;
 /// The window [`MAX_VAULT_RESETS`] is counted in: 24 hours by this device's clock, a judgement.
 pub const VAULT_RESET_WINDOW_MS: u64 = 24 * 60 * 60 * 1000;
 
+#[cfg(test)]
 fn encode_cursor(pull_seq: u64) -> Vec<u8> {
     encode_cursor_record(&Cursor {
         pull_seq,
@@ -667,17 +699,18 @@ pub fn pull_cursor(store: &Store) -> Result<u64, SyncProblem> {
     Ok(cursor_record(store)?.pull_seq)
 }
 
-/// Moves the cursor from `after` to `to` only if it still reads `after` (the caller holds the
-/// store lock across both): a reset made while the page was on the way wins. Returns whether
+/// Moves the cursor from `from` (the record the page was pulled under) to `to` only if it
+/// still reads `from`'s `pull_seq` and [`Cursor::rewinds`] (one transaction): a rewind made
+/// while the page was on the way wins, a rewind from 0 to 0 included (T10.8s). Returns whether
 /// it moved. What the record holds beside the cursor is kept.
 pub(crate) fn advance_cursor(
     w: &mut crate::services::ServicesWrite<'_>,
-    after: u64,
+    from: &Cursor,
     to: u64,
 ) -> Result<bool, SyncProblem> {
     w.transaction(|g, _| -> Result<bool, SyncProblem> {
         let mut cursor = cursor_of(&|k| g.local_value(k))?;
-        if cursor.pull_seq != after {
+        if cursor.pull_seq != from.pull_seq || cursor.rewinds != from.rewinds {
             return Ok(false);
         }
         cursor.pull_seq = to;
@@ -696,7 +729,7 @@ pub(crate) fn advance_cursor(
 /// noticed.
 pub(crate) fn restart_pull_tx(tx: &mut earshot_store::StoreTx<'_>) -> Result<(), SyncProblem> {
     let mut cursor = decode_cursor(tx.local_value(SYNC_CURSOR_KEY)?);
-    cursor.pull_seq = 0;
+    cursor.rewind();
     local::set_tx(
         tx,
         &DeviceRecord::SyncCursor.key(),
@@ -752,15 +785,18 @@ pub(crate) fn judge_vault(stored: &Cursor, seen: VaultSeen<'_>, now_ms: u64) -> 
             return VaultVerdict::TooOften;
         }
         resets.push(now_ms);
-        return VaultVerdict::Reset(Cursor {
-            pull_seq: 0,
+        let mut next = Cursor {
+            pull_seq: stored.pull_seq,
             seen_seq: seen.now.unwrap_or(0),
             epoch: seen
                 .epoch
                 .map(|e| earshot_sync::wire::B64(e.to_vec()))
                 .or_else(|| stored.epoch.clone()),
             resets,
-        });
+            rewinds: stored.rewinds,
+        };
+        next.rewind();
+        return VaultVerdict::Reset(next);
     }
     let mut next = stored.clone();
     if next.epoch.is_none()
