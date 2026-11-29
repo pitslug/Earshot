@@ -22,12 +22,15 @@
 //!   ([`PhoneMeetings::stop_cleanups`]) and the recording meeting's backlog; a newer meeting's
 //!   needs reach it through that backlog (a re-transcription waits while a meeting falls behind)
 //!   and the queue (its final pass waits for older ones). The models stay in use until it ends.
-//!   The meeting is claimed in [`Cleaning`] from its start to the end of its cleanup.
+//!   The meeting is claimed in [`Cleaning`] from its start ([`Phase::Recording`]) to the end of
+//!   its cleanup ([`Phase::Cleaning`] once its recording has ended).
 //! - **Finish** ([`Finisher::prepare_finish`], T10.4m): a stored meeting whose cleanup did not
-//!   complete gets the same cleanup: `unfinished_outcome` (only a meeting reading Unprocessed),
-//!   a plan on the phone's readings now inside `ModelJobs::without_removal` (as a start), ONNX
-//!   Runtime loaded for it (`load_onnx_for`: after the app started again nothing has loaded it),
-//!   then a new place at the end of the queue and the cleanup above, stopped by the same exit.
+//!   complete gets the same cleanup: `unfinished_outcome` (only an in-person meeting reading
+//!   Unprocessed with its recording here), `plan_for_finish` inside `ModelJobs::without_removal`
+//!   (the model its live stretches ran, never a smaller one, else refused; the readings give its
+//!   threads), ONNX Runtime loaded for it (`load_onnx_for`: after the app started again nothing
+//!   has loaded it; a library replaced by the processor's is the start's note), then a new place
+//!   at the end of the queue and the cleanup above, stopped by the same exit.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -40,16 +43,19 @@ use earshot_device_android::{PhonePower, PhoneThermal};
 use earshot_runtime::backends::{ANDROID_ONNX, ModelDir};
 use earshot_runtime::host::{self, ModelUse};
 use earshot_runtime::in_person_meeting::{
-    CleanupClocks, CleanupContext, CleanupVerdict, DeviceReadings, InPersonPlan, Retranscription,
-    StartedMeeting, load_onnx_for, plan_for_meeting, production_work, run_session, start_meeting,
-    unfinished_outcome,
+    CleanupClocks, CleanupContext, CleanupVerdict, DeviceReadings, FinishCheck, FinishPlan,
+    InPersonPlan, Readings, Retranscription, StartedMeeting, load_onnx_for, plan_for_finish,
+    plan_for_meeting, production_work, run_session, start_meeting, unfinished_outcome,
 };
 use earshot_runtime::live::{LiveConfig, LiveOutcome, RuntimeEvent};
 use earshot_runtime::meeting_queue::{MeetingQueue, QueueTicket};
 use earshot_runtime::model_names::HELPERS_MODEL;
 use earshot_runtime::{RuntimeError, Services};
 
-use crate::finish_meeting::{Cleaning, CleaningClaim, Finisher, finish_refusal, not_needed};
+use crate::finish_meeting::{
+    Cleaning, CleaningClaim, Finisher, Phase, Prepared, finish_refusal, no_audio, not_in_person,
+    not_needed, recorded_model_missing,
+};
 use crate::models::ModelJobs;
 use crate::record_screen::{
     BacklogSlot, Backlogs, CleanupEnd, CleanupFn, Finished, LIBRARY_FALLBACK_COPY, LastProblem,
@@ -168,17 +174,16 @@ impl PhoneMeetings {
         }
     }
 
-    /// The plan for a meeting on the phone's readings now, with its models taken in use inside
-    /// `ModelJobs::without_removal`; a refusal in `refuse`'s copy.
+    /// The plan `make` gives on the phone's readings now, with its models taken in use inside
+    /// `ModelJobs::without_removal`.
     fn plan(
         &self,
         services: Services,
-        refuse: fn(&RuntimeError) -> PhoneError,
+        make: impl FnOnce(&Services, &ModelDir, &dyn Readings) -> Result<InPersonPlan, PhoneError>,
     ) -> Result<Ready, PhoneError> {
         let readings = readings(&self.backlogs);
         self.jobs.without_removal(|| {
-            let plan =
-                plan_for_meeting(&services, &self.models, &readings).map_err(|e| refuse(&e))?;
+            let plan = make(&services, &self.models, &readings)?;
             let mut uses = vec![
                 host::use_model(&self.models, &plan.live.model),
                 host::use_model(&self.models, HELPERS_MODEL),
@@ -271,7 +276,9 @@ impl Meetings for PhoneMeetings {
         if !register_onnx() {
             return Err(start_failed());
         }
-        self.plan(services, meeting_refusal)
+        self.plan(services, |s, m, r| {
+            plan_for_meeting(s, m, r).map_err(|e| meeting_refusal(&e))
+        })
     }
 
     fn start(&self, ready: Ready, source: AndroidSource) -> Result<Box<dyn Meeting>, PhoneError> {
@@ -285,7 +292,9 @@ impl Meetings for PhoneMeetings {
         let started = start_meeting(source, &ready.services, &self.models, &ready.plan, config)
             .map_err(|e| meeting_refusal(&e))?;
         // A new meeting: nothing else holds it, so the claim is always given.
-        let claim = self.cleaning.claim(started.session.meeting());
+        let claim = self
+            .cleaning
+            .claim(started.session.meeting(), Phase::Recording);
         Ok(Box::new(PhoneMeeting {
             started,
             claim,
@@ -299,22 +308,37 @@ impl Meetings for PhoneMeetings {
 }
 
 impl Finisher for PhoneMeetings {
-    fn prepare_finish(&self, meeting: EntityId) -> Result<CleanupFn, PhoneError> {
+    fn prepare_finish(&self, meeting: EntityId) -> Result<Prepared, PhoneError> {
         let services = self.slot.services(OPEN_WAIT)?;
         if !register_onnx() {
             return Err(finish_refusal(&RuntimeError::Internal(
                 "no ONNX Runtime folder",
             )));
         }
-        let outcome = unfinished_outcome(&services, meeting)
-            .map_err(|e| finish_refusal(&e))?
-            .ok_or_else(not_needed)?;
-        let ready = self.plan(services, finish_refusal)?;
-        load_onnx_for(&self.models, &ready.plan).map_err(|e| finish_refusal(&e))?;
+        let (outcome, recorded) =
+            match unfinished_outcome(&services, meeting).map_err(|e| finish_refusal(&e))? {
+                FinishCheck::Unfinished {
+                    outcome,
+                    recorded_model,
+                } => (*outcome, recorded_model),
+                FinishCheck::NotUnfinished => return Err(not_needed()),
+                FinishCheck::NotInPerson => return Err(not_in_person()),
+                FinishCheck::NoAudio => return Err(no_audio()),
+            };
+        let ready = self.plan(services, |s, m, r| {
+            match plan_for_finish(s, m, r, recorded.as_deref()).map_err(|e| finish_refusal(&e))? {
+                FinishPlan::Ready(plan) => Ok(plan),
+                FinishPlan::RecordedModelMissing => Err(recorded_model_missing()),
+            }
+        })?;
+        let replaced = load_onnx_for(&self.models, &ready.plan).map_err(|e| finish_refusal(&e))?;
         // The claim is the caller's (`FinishJobs::start`), held until the cleanup ends.
-        Ok(self
-            .parts()
-            .cleanup(ready, outcome, self.queue.enter(), None))
+        Ok(Prepared {
+            cleanup: self
+                .parts()
+                .cleanup(ready, outcome, self.queue.enter(), None),
+            note: (!replaced.is_empty()).then_some(LIBRARY_FALLBACK_COPY),
+        })
     }
 }
 
@@ -355,6 +379,10 @@ impl Meeting for PhoneMeeting {
             }
         });
         drop(backlog);
+        // The recording has ended: from here the page reads the meeting as finishing.
+        if let Some(claim) = &claim {
+            claim.recording_ended();
+        }
         let Ok(outcome) = ran else {
             return Finished {
                 problem: Some(RECORDING_NOT_FINISHED_COPY),

@@ -887,7 +887,7 @@ describe("phone shell", () => {
 
   it("phone finish: a cleanup already running when the page opens shows as running, even on a settled-looking meeting", async () => {
     const timer = createManualTimer(SAMPLE_NOW);
-    let view: PhoneFinishView = { finishing: true, problem: null };
+    let view: PhoneFinishView = { finishing: true, problem: null, note: null };
     const asked: string[] = [];
     const finish: PhoneFinishIpc = {
       finishPhoneMeeting: () => Promise.reject(new Error("never pressed")),
@@ -902,12 +902,65 @@ describe("phone shell", () => {
     await user.click(within(main()).getAllByRole("button")[1]);
     expect(await screen.findByRole("status")).toHaveTextContent(PHONE_FINISHING);
     expect(asked).toEqual([item.id]);
-    view = { finishing: false, problem: null };
+    view = { finishing: false, problem: null, note: null };
     await act(async () => timer.advance(FINISHING_POLL_MS));
     await waitFor(() => expect(calls.filter((c) => c === "getMeeting")).toHaveLength(2));
     expect(screen.queryByRole("status")).toBeNull();
     // A Ready meeting offers nothing once its cleanup has ended.
     expect(screen.queryByRole("button", { name: PHONE_FINISH })).toBeNull();
+  });
+
+  it("phone finish: a meeting that records never shows a finish, even if Rust read it finishing", async () => {
+    const timer = createManualTimer(SAMPLE_NOW);
+    const asked: string[] = [];
+    const finish: PhoneFinishIpc = {
+      finishPhoneMeeting: () => Promise.reject(new Error("never pressed")),
+      phoneMeetingFinish: async (meeting) => {
+        asked.push(meeting);
+        return { finishing: true, problem: null, note: null };
+      },
+    };
+    const samples = sampleMeetings(SAMPLE_NOW);
+    const meetings = samples.map((m, i) => (i === 1 ? { ...m, state: "Recording" as const } : m));
+    const { user } = renderPhone(createMockIpc({ now: SAMPLE_NOW, meetings }), timer, { finish });
+    await listLoaded();
+    await user.click(within(main()).getAllByRole("button")[1]);
+    await screen.findByRole("heading", { level: 1, name: samples[1].title });
+    await screen.findByRole("tab", { name: "Summary" });
+    await act(async () => timer.advance(FINISHING_POLL_MS * 2));
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(screen.queryByText(PHONE_FINISHING)).toBeNull();
+    expect(asked).toEqual([]);
+  });
+
+  it("phone finish: a left finish says so though its meeting reads Processing", async () => {
+    const problem = "An invented account of a cleanup that was left.";
+    const finish: PhoneFinishIpc = {
+      finishPhoneMeeting: () => Promise.reject(new Error("never pressed")),
+      phoneMeetingFinish: async () => ({ finishing: false, problem, note: null }),
+    };
+    const samples = sampleMeetings(SAMPLE_NOW);
+    const meetings = samples.map((m, i) => (i === 1 ? { ...m, state: "Processing" as const } : m));
+    const { user } = renderPhone(createMockIpc({ now: SAMPLE_NOW, meetings }), undefined, { finish });
+    await listLoaded();
+    await user.click(within(main()).getAllByRole("button")[1]);
+    expect(await screen.findByText(problem)).toBeInTheDocument();
+    // Not offered: the meeting does not read Unprocessed.
+    expect(screen.queryByRole("button", { name: PHONE_FINISH })).toBeNull();
+  });
+
+  it("phone finish: a finish's note shows while it runs", async () => {
+    const timer = createManualTimer(SAMPLE_NOW);
+    const note = "An invented note about a speech library.";
+    const meetings = sampleMeetings(SAMPLE_NOW).map((m, i) => (i === 1 ? { ...m, state: "Unprocessed" as const } : m));
+    const { user } = renderPhone(createMockIpc({ now: SAMPLE_NOW, meetings }), timer, {
+      finish: createMockPhoneFinish({ now: timer.now, note }),
+    });
+    await listLoaded();
+    await user.click(within(main()).getAllByRole("button")[1]);
+    await user.click(await screen.findByRole("button", { name: PHONE_FINISH }));
+    expect(await screen.findByRole("status")).toHaveTextContent(PHONE_FINISHING);
+    expect(screen.getByText(note)).toBeInTheDocument();
   });
 
   it("phone finish: the Finish button is a 48 px touch target", async () => {

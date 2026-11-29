@@ -6,7 +6,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use super::*;
-use crate::record_screen::{CLEANUP_FAILED_COPY, CLEANUP_LEFT_COPY};
+use crate::record_screen::{CLEANUP_FAILED_COPY, CLEANUP_LEFT_COPY, LIBRARY_FALLBACK_COPY};
 
 /// Bounds a failing case only.
 const GUARD: Duration = Duration::from_secs(600);
@@ -20,6 +20,7 @@ fn meeting(n: u8) -> EntityId {
 struct Fake {
     prepared: AtomicUsize,
     refuse: Option<PhoneError>,
+    note: Option<&'static str>,
     started: Mutex<mpsc::Sender<EntityId>>,
     ends: Arc<Mutex<mpsc::Receiver<Option<CleanupEnd>>>>,
 }
@@ -31,11 +32,16 @@ struct Driver {
 }
 
 fn fake(refuse: Option<PhoneError>) -> (Arc<Fake>, Driver) {
+    fake_noting(refuse, None)
+}
+
+fn fake_noting(refuse: Option<PhoneError>, note: Option<&'static str>) -> (Arc<Fake>, Driver) {
     let (started_tx, started) = mpsc::channel();
     let (ends, ends_rx) = mpsc::channel();
     let fake = Arc::new(Fake {
         prepared: AtomicUsize::new(0),
         refuse,
+        note,
         started: Mutex::new(started_tx),
         ends: Arc::new(Mutex::new(ends_rx)),
     });
@@ -43,20 +49,23 @@ fn fake(refuse: Option<PhoneError>) -> (Arc<Fake>, Driver) {
 }
 
 impl Finisher for Fake {
-    fn prepare_finish(&self, meeting: EntityId) -> Result<CleanupFn, PhoneError> {
+    fn prepare_finish(&self, meeting: EntityId) -> Result<Prepared, PhoneError> {
         self.prepared.fetch_add(1, Ordering::SeqCst);
         if let Some(e) = &self.refuse {
             return Err(e.clone());
         }
         let started = self.started.lock().unwrap().clone();
         let ends = Arc::clone(&self.ends);
-        Ok(Box::new(move || {
-            started.send(meeting).unwrap();
-            match ends.lock().unwrap().recv_timeout(GUARD).unwrap() {
-                Some(end) => end,
-                None => panic!("the cleanup panics"),
-            }
-        }))
+        Ok(Prepared {
+            cleanup: Box::new(move || {
+                started.send(meeting).unwrap();
+                match ends.lock().unwrap().recv_timeout(GUARD).unwrap() {
+                    Some(end) => end,
+                    None => panic!("the cleanup panics"),
+                }
+            }),
+            note: self.note,
+        })
     }
 }
 
@@ -95,7 +104,8 @@ fn finish_runs_the_prepared_cleanup_on_its_own_thread_and_reads_finishing_until_
         answer,
         PhoneFinishView {
             finishing: true,
-            problem: None
+            problem: None,
+            note: None
         }
     );
     assert_eq!(driver.started.recv_timeout(GUARD).unwrap(), m);
@@ -106,7 +116,8 @@ fn finish_runs_the_prepared_cleanup_on_its_own_thread_and_reads_finishing_until_
         settled(&jobs, m),
         PhoneFinishView {
             finishing: false,
-            problem: None
+            problem: None,
+            note: None
         }
     );
     assert_eq!(fake.prepared.load(Ordering::SeqCst), 1);
@@ -145,7 +156,8 @@ fn finish_refusal_answers_the_press_and_runs_nothing() {
         jobs.view(m),
         PhoneFinishView {
             finishing: false,
-            problem: None
+            problem: None,
+            note: None
         }
     );
     // A later press prepares again.
@@ -164,13 +176,63 @@ fn finish_of_a_meeting_a_cleanup_runs_on_prepares_nothing_and_reads_finishing() 
     assert_eq!(fake.prepared.load(Ordering::SeqCst), 1, "a second press");
     driver.ends.send(Some(CleanupEnd::Done)).unwrap();
     settled(&jobs, m);
-    // The cleanup after a recording claims its meeting too: a finish then waits for nothing.
-    let recording = cleaning.claim(m).unwrap();
+    // The cleanup after a recording claims its meeting too: a finish then starts nothing.
+    let recording = cleaning.claim(m, Phase::Cleaning).unwrap();
     assert!(jobs.start(&*fake, m).unwrap().finishing);
     assert_eq!(fake.prepared.load(Ordering::SeqCst), 1);
-    assert!(cleaning.claim(m).is_none(), "one claim per meeting");
+    assert!(
+        cleaning.claim(m, Phase::Cleaning).is_none(),
+        "one claim per meeting"
+    );
     drop(recording);
     assert!(!jobs.view(m).finishing);
+}
+
+#[test]
+fn finish_reads_a_recording_meeting_as_not_finishing_until_its_recording_ends() {
+    let (jobs, cleaning) = jobs();
+    let (fake, _driver) = fake(None);
+    let m = meeting(9);
+    let claim = cleaning.claim(m, Phase::Recording).unwrap();
+    assert_eq!(cleaning.phase(m), Some(Phase::Recording));
+    assert!(
+        !jobs.view(m).finishing,
+        "a meeting that records is not finishing"
+    );
+    // Nothing finishes a meeting that records.
+    assert!(!jobs.start(&*fake, m).unwrap().finishing);
+    assert_eq!(fake.prepared.load(Ordering::SeqCst), 0);
+    claim.recording_ended();
+    assert_eq!(cleaning.phase(m), Some(Phase::Cleaning));
+    assert!(jobs.view(m).finishing, "its cleanup runs now");
+    assert!(!jobs.view(meeting(10)).finishing, "only that meeting");
+    drop(claim);
+    assert_eq!(cleaning.phase(m), None);
+    assert!(!jobs.view(m).finishing);
+}
+
+#[test]
+fn finish_note_shows_while_it_runs_and_after() {
+    let (jobs, _) = jobs();
+    let (noting, driver) = fake_noting(None, Some(LIBRARY_FALLBACK_COPY));
+    let m = meeting(11);
+    assert_eq!(
+        jobs.start(&*noting, m).unwrap().note.as_deref(),
+        Some(LIBRARY_FALLBACK_COPY)
+    );
+    driver.started.recv_timeout(GUARD).unwrap();
+    driver.ends.send(Some(CleanupEnd::Done)).unwrap();
+    assert_eq!(
+        settled(&jobs, m).note.as_deref(),
+        Some(LIBRARY_FALLBACK_COPY)
+    );
+    // A finish with no note forgets the last one's.
+    let (quiet, driver) = fake(None);
+    jobs.start(&*quiet, m).unwrap();
+    driver.started.recv_timeout(GUARD).unwrap();
+    assert_eq!(jobs.view(m).note, None);
+    driver.ends.send(Some(CleanupEnd::Done)).unwrap();
+    settled(&jobs, m);
 }
 
 #[test]
@@ -183,7 +245,8 @@ fn finish_whose_thread_cannot_start_is_a_failed_finish_and_runs_nothing() {
         jobs.start(&*fake, m).unwrap(),
         PhoneFinishView {
             finishing: false,
-            problem: Some(CLEANUP_FAILED_COPY.into())
+            problem: Some(CLEANUP_FAILED_COPY.into()),
+            note: None
         }
     );
     assert!(!cleaning.holds(m));
@@ -203,7 +266,8 @@ fn finish_started_again_forgets_the_last_ones_problem() {
         jobs.start(&*fake, m).unwrap(),
         PhoneFinishView {
             finishing: true,
-            problem: None
+            problem: None,
+            note: None
         }
     );
     driver.started.recv_timeout(GUARD).unwrap();
@@ -238,7 +302,22 @@ fn finish_refusals_are_fixed_copy() {
         not_needed(),
         PhoneError::new("not_unfinished", FINISH_NOT_NEEDED_COPY, false)
     );
+    assert_eq!(
+        not_in_person(),
+        PhoneError::new("not_in_person", FINISH_NOT_IN_PERSON_COPY, false)
+    );
+    assert_eq!(
+        no_audio(),
+        PhoneError::new("no_audio", FINISH_NO_AUDIO_COPY, false)
+    );
+    assert_eq!(
+        recorded_model_missing(),
+        PhoneError::new("models_missing", FINISH_RECORDED_MODEL_MISSING_COPY, false)
+    );
     for copy in [
+        FINISH_NOT_IN_PERSON_COPY,
+        FINISH_NO_AUDIO_COPY,
+        FINISH_RECORDED_MODEL_MISSING_COPY,
         FINISH_NOT_NEEDED_COPY,
         FINISH_MODELS_MISSING_COPY,
         FINISH_FAILED_COPY,
@@ -259,14 +338,22 @@ fn finish_view_shape_is_the_shared_fixture() {
         PhoneFinishView {
             finishing: false,
             problem: None,
+            note: None,
         },
         PhoneFinishView {
             finishing: true,
             problem: None,
+            note: None,
         },
         PhoneFinishView {
             finishing: false,
             problem: Some(CLEANUP_FAILED_COPY.into()),
+            note: None,
+        },
+        PhoneFinishView {
+            finishing: true,
+            problem: None,
+            note: Some(LIBRARY_FALLBACK_COPY.into()),
         },
     ];
     assert_eq!(cases.len(), views.len());

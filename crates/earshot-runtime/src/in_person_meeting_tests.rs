@@ -1375,15 +1375,51 @@ fn in_person_cleanup_whose_final_pass_cannot_start_lets_newer_final_passes_go_at
 
 // ---- finishing a stored meeting (T10.4m) ----
 
+/// The outcome and recorded model of an unfinished meeting.
+fn unfinished(svc: &Services, meeting: EntityId) -> (LiveOutcome, Option<String>) {
+    match unfinished_outcome(svc, meeting).unwrap() {
+        FinishCheck::Unfinished {
+            outcome,
+            recorded_model,
+        } => (*outcome, recorded_model),
+        other => panic!("not unfinished: {other:?}"),
+    }
+}
+
+/// A stretch record of the mic track of `meeting` that ran `model` with `options`.
+fn store_stretches(
+    svc: &Services,
+    meeting: EntityId,
+    model: &str,
+    options: earshot_core::asr::TranscribeOptions,
+) {
+    use earshot_core::asr::{BackendInfo, DecodedPieces, PieceConfig};
+    let record = crate::stretches::StretchRecord {
+        backend: BackendInfo {
+            kind: BackendKind::Cpu,
+            device: "cpu".into(),
+            model: model.into(),
+        },
+        options,
+        pieces: PieceConfig::default(),
+        vad: "invented-vad".into(),
+        vad_frame: 512,
+        decoded: DecodedPieces {
+            pieces: Vec::new(),
+            through: 0,
+        },
+        stopped: None,
+    };
+    crate::stretches::record_stretches(&mut svc.store(), meeting, TrackId::Mic, &record).unwrap();
+}
+
 #[test]
 fn in_person_unfinished_outcome_of_a_recorded_meeting_asks_for_its_tracks() {
     let dir = TempDir::new("in-person-unfinished");
     let (svc, _) = services(&dir);
     let plan = plan_on(ThermalState::Cool, PowerSupply::Mains);
     let recorded = recorded_in_room(&svc, &plan);
-    let stored = unfinished_outcome(&svc, recorded.meeting)
-        .unwrap()
-        .expect("a recorded meeting without its final pass is unfinished");
+    let (stored, model) = unfinished(&svc, recorded.meeting);
     assert_eq!(stored.meeting, recorded.meeting);
     assert_eq!(stored.tracks, recorded.tracks);
     assert_eq!(stored.end, recorded.end, "the stored duration");
@@ -1401,7 +1437,7 @@ fn in_person_unfinished_outcome_of_a_recorded_meeting_asks_for_its_tracks() {
     assert_eq!(asked, live);
     assert_eq!(stored.final_pass.end, recorded.end);
     // No stretch record (the session decoded nothing live): the batch options, as a session
-    // that failed asks for.
+    // that failed asks for, and no recorded model.
     assert!(
         stored
             .final_pass
@@ -1409,6 +1445,7 @@ fn in_person_unfinished_outcome_of_a_recorded_meeting_asks_for_its_tracks() {
             .iter()
             .all(|t| t.options == earshot_core::asr::TranscribeOptions::batch())
     );
+    assert_eq!(model, None);
     assert!(stored.problems.is_empty());
     assert_eq!(
         left_unprocessed(&stored),
@@ -1418,52 +1455,56 @@ fn in_person_unfinished_outcome_of_a_recorded_meeting_asks_for_its_tracks() {
 }
 
 #[test]
-fn in_person_unfinished_outcome_asks_with_the_stored_stretches_own_options() {
-    use earshot_core::asr::{BackendInfo, DecodedPieces, PieceConfig, TranscribeOptions};
+fn in_person_unfinished_outcome_asks_with_the_stored_stretches_own_options_and_model() {
+    use earshot_core::asr::TranscribeOptions;
     let dir = TempDir::new("in-person-unfinished-stretches");
     let (svc, _) = services(&dir);
     let plan = plan_on(ThermalState::Cool, PowerSupply::Mains);
     let recorded = recorded_in_room(&svc, &plan);
-    let record = crate::stretches::StretchRecord {
-        backend: BackendInfo {
-            kind: BackendKind::Cpu,
-            device: "cpu".into(),
-            model: "invented-model".into(),
-        },
-        options: TranscribeOptions::live(),
-        pieces: PieceConfig::default(),
-        vad: "invented-vad".into(),
-        vad_frame: 512,
-        decoded: DecodedPieces {
-            pieces: Vec::new(),
-            through: 0,
-        },
-        stopped: None,
-    };
-    crate::stretches::record_stretches(&mut svc.store(), recorded.meeting, TrackId::Mic, &record)
-        .unwrap();
-    let stored = unfinished_outcome(&svc, recorded.meeting).unwrap().unwrap();
+    store_stretches(
+        &svc,
+        recorded.meeting,
+        "invented-model",
+        TranscribeOptions::live(),
+    );
+    let (stored, model) = unfinished(&svc, recorded.meeting);
     assert_eq!(
         stored.final_pass.tracks[0].options,
         TranscribeOptions::live(),
         "the stretches' options, so the final pass can reuse them"
     );
-    // A record this build cannot read: the batch options.
+    assert_eq!(model.as_deref(), Some("invented-model"));
+    // A record whose options are not live ones (beam search) is not a live decode's: the batch
+    // options and no recorded model.
+    store_stretches(
+        &svc,
+        recorded.meeting,
+        "invented-model",
+        TranscribeOptions::batch(),
+    );
+    let (stored, model) = unfinished(&svc, recorded.meeting);
+    assert_eq!(
+        stored.final_pass.tracks[0].options,
+        TranscribeOptions::batch()
+    );
+    assert_eq!(model, None);
+    // A record this build cannot read: the same.
     crate::local::set(
         &mut svc.store(),
         &crate::stretches::record_key(recorded.meeting, TrackId::Mic),
         b"not a record",
     )
     .unwrap();
-    let stored = unfinished_outcome(&svc, recorded.meeting).unwrap().unwrap();
+    let (stored, model) = unfinished(&svc, recorded.meeting);
     assert_eq!(
         stored.final_pass.tracks[0].options,
         TranscribeOptions::batch()
     );
+    assert_eq!(model, None);
 }
 
 #[test]
-fn in_person_unfinished_outcome_is_none_while_a_job_holds_the_meeting() {
+fn in_person_unfinished_outcome_is_not_unfinished_while_a_job_holds_the_meeting() {
     let dir = TempDir::new("in-person-unfinished-busy");
     let (svc, _) = services(&dir);
     let plan = plan_on(ThermalState::Cool, PowerSupply::Mains);
@@ -1474,19 +1515,93 @@ fn in_person_unfinished_outcome_is_none_while_a_job_holds_the_meeting() {
         crate::MeetingJob::Recording,
     ] {
         let lease = svc.lease_meeting_for(recorded.meeting, job).unwrap();
-        assert!(
-            unfinished_outcome(&svc, recorded.meeting)
-                .unwrap()
-                .is_none(),
+        assert_eq!(
+            unfinished_outcome(&svc, recorded.meeting).unwrap(),
+            FinishCheck::NotUnfinished,
             "{job:?}"
         );
         drop(lease);
     }
-    assert!(
-        unfinished_outcome(&svc, recorded.meeting)
-            .unwrap()
-            .is_some()
+    unfinished(&svc, recorded.meeting);
+}
+
+#[test]
+fn in_person_unfinished_outcome_of_a_finished_or_interrupted_meeting_is_not_unfinished() {
+    let dir = TempDir::new("in-person-unfinished-ready");
+    let (svc, _) = services(&dir);
+    // Ready: final segments stored.
+    let ready = crate::testutil::meeting(&svc, "Invented review", 7);
+    assert_eq!(
+        svc.meeting_activity(ready).unwrap(),
+        Some(crate::MeetingActivity::Ready)
     );
+    assert_eq!(
+        unfinished_outcome(&svc, ready).unwrap(),
+        FinishCheck::NotUnfinished
+    );
+    // Interrupted: no duration (recovery could not finish its audio).
+    let plan = plan_on(ThermalState::Cool, PowerSupply::Mains);
+    let recorded = recorded_in_room(&svc, &plan);
+    {
+        let mut db = svc.store();
+        let (store, _) = db.parts();
+        let mut m = store.meeting(recorded.meeting).unwrap().unwrap();
+        m.duration_ms = None;
+        store.put_meeting(m).unwrap();
+    }
+    assert_eq!(
+        svc.meeting_activity(recorded.meeting).unwrap(),
+        Some(crate::MeetingActivity::Interrupted)
+    );
+    assert_eq!(
+        unfinished_outcome(&svc, recorded.meeting).unwrap(),
+        FinishCheck::NotUnfinished
+    );
+}
+
+#[test]
+fn in_person_unfinished_outcome_refuses_a_call_and_a_meeting_without_its_recording() {
+    use earshot_core::model::{AudioFileRepo, MeetingRepo};
+    let dir = TempDir::new("in-person-unfinished-kind");
+    let (svc, clock) = services(&dir);
+    let plan = plan_on(ThermalState::Cool, PowerSupply::Mains);
+    // A call: a reference track beside the mic.
+    let call = recorded_in_room(&svc, &plan);
+    {
+        let mut db = svc.store();
+        let (store, hlc) = db.parts();
+        let mut rng = os_seeded_rng();
+        let mut stamp = earshot_core::model::Stamp {
+            clock: &*clock,
+            hlc,
+            rng: &mut rng,
+        };
+        let reference = earshot_core::model::Track::new(
+            call.meeting,
+            TrackId::Reference,
+            None,
+            ClockDomain::Replay,
+            &mut stamp,
+        );
+        store.put_track(reference).unwrap();
+    }
+    assert_eq!(
+        unfinished_outcome(&svc, call.meeting).unwrap(),
+        FinishCheck::NotInPerson
+    );
+    // In the room, but its recording is not on this device.
+    let away = recorded_in_room(&svc, &plan);
+    unfinished(&svc, away.meeting);
+    let files = svc.store().audio_files(away.meeting).unwrap();
+    assert!(!files.is_empty(), "a control: the recording was there");
+    for f in files {
+        std::fs::remove_file(svc.data.resolve(&f.path).unwrap()).unwrap();
+    }
+    assert_eq!(
+        unfinished_outcome(&svc, away.meeting).unwrap(),
+        FinishCheck::NoAudio
+    );
+    assert!(svc.store().meeting(away.meeting).unwrap().is_some());
 }
 
 #[test]
@@ -1501,12 +1616,99 @@ fn in_person_unfinished_outcome_of_an_unknown_meeting_is_not_found() {
 }
 
 #[test]
+fn in_person_finish_plan_keeps_the_recorded_model_and_never_steps_below_it() {
+    let ladder = cpu_english();
+    // Hot now: the rule steps down a rung. The meeting was recorded on the chosen model: the
+    // finish keeps it (with the rule's threads) and wants no re-transcription.
+    let hot = plan_on(ThermalState::Hot, PowerSupply::Mains);
+    assert_eq!(hot.live.model, ladder[1], "a control: the rule steps down");
+    let plan = finish_plan(hot.clone(), &ladder, ladder[0]);
+    assert_eq!(plan.live.model, ladder[0]);
+    assert_eq!(plan.live.threads, hot.live.threads);
+    assert_eq!(plan.live.steps_down, 0);
+    assert_eq!(
+        plan.retranscription,
+        Retranscription::Skipped(NoRetranscription::SameModel)
+    );
+    // Recorded on a stepped-down model, cool now: the live stretches' model, then a
+    // re-transcription with the chosen one, as after that recording.
+    let cool = plan_on(ThermalState::Cool, PowerSupply::Mains);
+    let plan = finish_plan(cool.clone(), &ladder, ladder[1]);
+    assert_eq!(plan.live.model, ladder[1]);
+    assert_eq!(plan.live.steps_down, 1);
+    assert_eq!(
+        plan.retranscription,
+        Retranscription::With(ladder[0].to_owned())
+    );
+    // Recorded on a model above the chosen one: kept, nothing after.
+    let low = plan_over(&ladder[1..], ThermalState::Cool, PowerSupply::Mains);
+    let plan = finish_plan(low, &ladder, ladder[0]);
+    assert_eq!(plan.live.model, ladder[0]);
+    assert_eq!(
+        plan.retranscription,
+        Retranscription::Skipped(NoRetranscription::RecordedNotBelow)
+    );
+    assert_eq!(plan.chosen.model, ladder[1]);
+}
+
+/// A models folder holding the speech helpers and stand-ins of `names`.
+fn with_helpers(dir: &TempDir, names: &[&str]) -> ModelDir {
+    let models = stand_in_models(dir, names);
+    for rel in [
+        crate::backends::SILERO,
+        crate::backends::SEGMENTATION,
+        crate::backends::CAMPPLUS,
+    ] {
+        let path = dir.0.join("models").join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"stand-in").unwrap();
+    }
+    models
+}
+
+#[test]
+fn in_person_plan_for_finish_runs_the_recorded_model_or_refuses_without_it() {
+    let dir = TempDir::new("in-person-finish-plan");
+    let (svc, _) = services(&dir);
+    let ladder = cpu_english();
+    let fallback = crate::host::FALLBACK_MODEL;
+    let recorded = ladder
+        .iter()
+        .copied()
+        .find(|m| *m != fallback)
+        .expect("another model on the ladder");
+    // The recorded model is not here: refused, never decoded with another in its place.
+    let models = with_helpers(&dir, &[fallback]);
+    let readings = Fixed::cool();
+    assert_eq!(
+        plan_for_finish(&svc, &models, &*readings, Some(recorded)).unwrap(),
+        FinishPlan::RecordedModelMissing
+    );
+    // A control: the rule alone plans the host's model, which is not the recorded one.
+    let rule = plan_for_meeting(&svc, &models, &*readings).unwrap();
+    assert_eq!(rule.live.model, fallback);
+    // Once it is here, the finish's final pass runs it.
+    let models = with_helpers(&dir, &[fallback, recorded]);
+    let FinishPlan::Ready(plan) =
+        plan_for_finish(&svc, &models, &*readings, Some(recorded)).unwrap()
+    else {
+        panic!("refused");
+    };
+    assert_eq!(plan.live.model, recorded);
+    // Without a recorded model: the rule's plan.
+    assert_eq!(
+        plan_for_finish(&svc, &models, &*readings, None).unwrap(),
+        FinishPlan::Ready(plan_for_meeting(&svc, &models, &*readings).unwrap())
+    );
+}
+
+#[test]
 fn in_person_cleanup_of_a_stored_meeting_hands_its_final_pass_the_stored_tracks() {
     let dir = TempDir::new("in-person-finish-stored");
     let (svc, _) = services(&dir);
     let plan = plan_on(ThermalState::Cool, PowerSupply::Mains);
     let recorded = recorded_in_room(&svc, &plan);
-    let stored = unfinished_outcome(&svc, recorded.meeting).unwrap().unwrap();
+    let (stored, _) = unfinished(&svc, recorded.meeting);
     let seen = Arc::new(Mutex::new(None));
     let into = Arc::clone(&seen);
     let work = CleanupWork {

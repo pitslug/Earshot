@@ -822,8 +822,11 @@ fn phone_store_open_recovers_with_the_runtimes_recovery() {
 struct DoneAtOnce;
 
 impl finish_meeting::Finisher for DoneAtOnce {
-    fn prepare_finish(&self, _: EntityId) -> Result<record_screen::CleanupFn, PhoneError> {
-        Ok(Box::new(|| record_screen::CleanupEnd::Done))
+    fn prepare_finish(&self, _: EntityId) -> Result<finish_meeting::Prepared, PhoneError> {
+        Ok(finish_meeting::Prepared {
+            cleanup: Box::new(|| record_screen::CleanupEnd::Done),
+            note: None,
+        })
     }
 }
 
@@ -860,7 +863,8 @@ fn phone_finish_commands_answer_on_the_phone_only_and_read_the_id() {
         finish_view_from(Some(&jobs), &id.to_string()).unwrap(),
         finish_meeting::PhoneFinishView {
             finishing: false,
-            problem: None
+            problem: None,
+            note: None
         }
     );
 }

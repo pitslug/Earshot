@@ -129,10 +129,10 @@ export const PHONE_MODEL_COMMANDS = [
 ] as const;
 
 /** What a meeting's page shows of its finish (earshot-android's `PhoneFinishView`, T10.4m; the
- * shape pinned by `fixtures/ui/phone_finish_view_cases.json`): whether a cleanup runs on the
- * meeting now (a finish, or the cleanup after its recording), and how the app's last finish of
- * it ended when it did not finish it (fixed copy). */
-export type PhoneFinishView = { finishing: boolean; problem: string | null };
+ * shape pinned by `fixtures/ui/phone_finish_view_cases.json`): whether its cleanup runs now (a
+ * finish, or the cleanup after its recording; never while it records), how the app's last finish
+ * of it ended when it did not finish it, and a note about that finish (fixed copy each). */
+export type PhoneFinishView = { finishing: boolean; problem: string | null; note: string | null };
 
 /** Finishing a meeting whose cleanup did not complete (earshot-android's `finish_phone_meeting`,
  * `phone_meeting_finish`, T10.4m). */

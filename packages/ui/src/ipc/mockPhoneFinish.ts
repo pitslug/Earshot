@@ -16,6 +16,8 @@ export type MockPhoneFinishOptions = {
   ms?: number;
   /** How every finish ends (fixed copy), none when it finished the meeting. */
   problem?: string;
+  /** The note every finish carries (fixed copy), none by default. */
+  note?: string;
   /** Every Finish is refused with this error. */
   refuse?: IpcError;
 };
@@ -27,9 +29,10 @@ export function createMockPhoneFinish(options: MockPhoneFinishOptions = {}): Pho
   const runs = new Map<string, number>();
   const view = (meeting: string): PhoneFinishView => {
     const until = runs.get(meeting);
-    if (until === undefined) return { finishing: false, problem: null };
-    if (now() < until) return { finishing: true, problem: null };
-    return { finishing: false, problem: options.problem ?? null };
+    if (until === undefined) return { finishing: false, problem: null, note: null };
+    const note = options.note ?? null;
+    if (now() < until) return { finishing: true, problem: null, note };
+    return { finishing: false, problem: options.problem ?? null, note };
   };
   return {
     finishPhoneMeeting: async (meeting) => {

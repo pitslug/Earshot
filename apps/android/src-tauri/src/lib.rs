@@ -307,7 +307,8 @@ fn start_opening(slot: &Arc<StoreSlot>, root: Result<PathBuf, PhoneError>) {
 /// command waits for the open, so no recording starts and nothing else reads or deletes audio
 /// before a recording the app stopped during has its audio adopted. A panic in `recover` leaves
 /// the store usable (its rows and files stay for the next start). What it found is not shown on
-/// the phone yet: its notices stay stored.
+/// the phone yet: its notices stay stored. Recovery's time counts against each command's
+/// [`OPEN_WAIT`], as the open's own does.
 fn opener(root: Result<PathBuf, PhoneError>, recover: Recover) -> Opener {
     Box::new(move || {
         let services = root.and_then(|root| open_services(&root))?;

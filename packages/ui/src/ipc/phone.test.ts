@@ -509,12 +509,13 @@ describe("phone ipc", () => {
   });
 
   it("phone ipc: the finish view has the shape earshot-android serialises", async () => {
-    // The table's cases are the type (checked by tsc) and exactly its two keys.
+    // The table's cases are the type (checked by tsc) and exactly its three keys.
     const cases: PhoneFinishView[] = finishViewTable.cases;
     for (const c of cases) {
-      expect(Object.keys(c).sort()).toEqual(["finishing", "problem"]);
+      expect(Object.keys(c).sort()).toEqual(["finishing", "note", "problem"]);
       expect(typeof c.finishing).toBe("boolean");
       expect(c.problem === null || typeof c.problem === "string").toBe(true);
+      expect(c.note === null || typeof c.note === "string").toBe(true);
     }
     // The mock answers in the same shape: nothing, running, then how it ended.
     let now = 0;

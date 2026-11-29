@@ -118,6 +118,9 @@ impl<T: ThermalSource, P: PowerSource> Readings for DeviceReadings<T, P> {
 pub enum NoRetranscription {
     /// The live words came from the chosen model: D20 makes a re-decode with it identical.
     SameModel,
+    /// A finish (T10.4m) keeps the model the meeting was recorded with, which is not below the
+    /// chosen one on the ladder (or not on it): a re-decode would not be better.
+    RecordedNotBelow,
 }
 
 /// The re-transcription a meeting wants after its final pass.
@@ -192,13 +195,25 @@ pub fn plan_for_meeting(
     models: &ModelDir,
     readings: &dyn Readings,
 ) -> Result<InPersonPlan, RuntimeError> {
+    let (plan, _) = rule_plan(services, models, readings)?;
+    require_plan(models, &plan)?;
+    Ok(plan)
+}
+
+/// The rule's plan on `readings` with the backend's installed ladder (best first), nothing
+/// checked present yet.
+fn rule_plan(
+    services: &Services,
+    models: &ModelDir,
+    readings: &dyn Readings,
+) -> Result<(InPersonPlan, Vec<&'static str>), RuntimeError> {
     let (chosen, source) = {
         let store = services.store();
         host::choose_model(None, &store, models, DEFAULT_LANGUAGES)?
     };
     let order = chosen.order(&host::settled_order());
     let backend = chosen.backend.unwrap_or(BackendKind::Cpu);
-    let ladder: Vec<&str> = crate::model_check::candidates(backend, DEFAULT_LANGUAGES)
+    let ladder: Vec<&'static str> = crate::model_check::candidates(backend, DEFAULT_LANGUAGES)
         .into_iter()
         .filter(|m| host::require_transcription_model(models, m).is_ok())
         .collect();
@@ -211,11 +226,84 @@ pub fn plan_for_meeting(
         (readings.thermal(), readings.power()),
         cores,
     );
+    Ok((plan, ladder))
+}
+
+/// Every model `plan` loads is present (the speech helpers with its live model).
+fn require_plan(models: &ModelDir, plan: &InPersonPlan) -> Result<(), RuntimeError> {
     host::require_models(models, &plan.live.model, true)?;
     if let Retranscription::With(model) = &plan.retranscription {
         host::require_models(models, model, true)?;
     }
-    Ok(plan)
+    Ok(())
+}
+
+/// What a finish runs with (T10.4m, [`plan_for_finish`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FinishPlan {
+    /// The plan.
+    Ready(InPersonPlan),
+    /// The model the meeting was recorded with is not on this device: a finish never decodes the
+    /// meeting with another (smaller) one in its place.
+    RecordedModelMissing,
+}
+
+/// The plan of a finish (T10.4m) of a meeting whose live stretches ran `recorded` (from
+/// [`FinishCheck::Unfinished`]): the final pass runs that model, so the live stretches are
+/// reused and the meeting is never decoded again with a smaller model than the one that recorded
+/// it ([`finish_plan`]); the readings decide only its threads. Without a recorded model it is
+/// [`plan_for_meeting`] on the readings.
+///
+/// # Errors
+/// As [`plan_for_meeting`]; a missing chosen model when a re-transcription with it is due.
+pub fn plan_for_finish(
+    services: &Services,
+    models: &ModelDir,
+    readings: &dyn Readings,
+    recorded: Option<&str>,
+) -> Result<FinishPlan, RuntimeError> {
+    let Some(recorded) = recorded else {
+        return plan_for_meeting(services, models, readings).map(FinishPlan::Ready);
+    };
+    // Only the recorded model is named here; a missing speech helper is the plan's own refusal.
+    match host::require_transcription_model(models, recorded) {
+        Ok(()) => {}
+        Err(e) if e.is_missing_models() => return Ok(FinishPlan::RecordedModelMissing),
+        Err(e) => return Err(e),
+    }
+    let (rule, ladder) = rule_plan(services, models, readings)?;
+    let plan = finish_plan(rule, &ladder, recorded);
+    require_plan(models, &plan)?;
+    Ok(FinishPlan::Ready(plan))
+}
+
+/// [`plan_for_finish`]'s rule, pure: the live model is `recorded` with the rule's threads; a
+/// re-transcription with the chosen model follows only when `recorded` is below it on `ladder`
+/// (the meeting was recorded on a stepped-down model), as after a recording.
+#[must_use]
+pub fn finish_plan(rule: InPersonPlan, ladder: &[&str], recorded: &str) -> InPersonPlan {
+    let at = |m: &str| ladder.iter().position(|l| *l == m);
+    let steps_down = match (at(recorded), at(&rule.chosen.model)) {
+        (Some(r), Some(c)) if r > c => r - c,
+        _ => 0,
+    };
+    let retranscription = if steps_down > 0 {
+        Retranscription::With(rule.chosen.model.clone())
+    } else if recorded == rule.chosen.model {
+        Retranscription::Skipped(NoRetranscription::SameModel)
+    } else {
+        Retranscription::Skipped(NoRetranscription::RecordedNotBelow)
+    };
+    InPersonPlan {
+        live: InPersonChoice {
+            model: recorded.to_owned(),
+            threads: rule.live.threads,
+            steps_down,
+            reasons: Vec::new(),
+        },
+        retranscription,
+        ..rule
+    }
 }
 
 /// Whether `error` is the refusal of a meeting whose models are not all present (unknown,
@@ -400,19 +488,40 @@ pub fn run_session(
     session.wait()
 }
 
-/// The outcome a stored meeting's cleanup runs on (T10.4m: finishing a meeting whose cleanup
-/// did not complete, as a recording that started again after the app stopped, or a cleanup that
-/// was stopped, failed or left): `None` unless the meeting reads
-/// [`MeetingActivity::Unprocessed`](crate::MeetingActivity::Unprocessed), so never while a job
-/// of this process holds it (recording, processing, waiting) and never for an interrupted
-/// recording that start-up recovery could not finish.
+/// What [`unfinished_outcome`] found of a stored meeting (T10.4m).
+#[derive(Debug, Clone, PartialEq)]
+pub enum FinishCheck {
+    /// Its cleanup did not complete and can run on `outcome`; `recorded_model` is the model its
+    /// live stretches ran, from this app's own record of them (`None`: no record that reads).
+    Unfinished {
+        /// What the cleanup runs on.
+        outcome: Box<LiveOutcome>,
+        /// The model the live stretches ran.
+        recorded_model: Option<String>,
+    },
+    /// It does not read Unprocessed now: finished, recording, an interrupted recording that
+    /// start-up recovery could not finish, or a job of this process holds it.
+    NotUnfinished,
+    /// It is not an in-person meeting (a mic track alone): the in-person cleanup is not its.
+    NotInPerson,
+    /// None of its recording is on this device.
+    NoAudio,
+}
+
+/// The stored meeting a finish cleans up (T10.4m: a recording the app stopped during, whose
+/// audio start-up recovery adopted, or a meeting whose cleanup was stopped, failed or left).
+/// Only a meeting that reads [`MeetingActivity::Unprocessed`](crate::MeetingActivity::Unprocessed)
+/// (never while a job of this process holds it), is an in-person meeting (its live Track rows are
+/// the mic alone) and has a recording on this device is unfinished.
 ///
 /// [`cleanup`] reads only an outcome's meeting, final-pass request and problems: the request
-/// asks for every live Track row, ending at the stored duration, each with the options of its
-/// stored stretch record when one reads (so the final pass can reuse what the live decode kept,
-/// as it does after a recording), else [`TranscribeOptions::batch`], as a session that failed
-/// asks; there are no problems (a stall belongs to the process it happened in). The other fields
-/// are what the rows say (`reason` [`EndReason::Finished`], no device or echo facts).
+/// asks for the mic track up to the stored duration, with the options of its stretch record when
+/// one reads and they are live options (greedy decoding, as `backends::check_live_options`
+/// requires of a live decode; the record is this app's own, written at the end of its live
+/// session, so the final pass reuses what the live decode kept), else
+/// [`TranscribeOptions::batch`], as a session that failed asks, and no recorded model; there are
+/// no problems (a stall belongs to the process it happened in). The other fields are what the
+/// rows say (`reason` [`EndReason::Finished`], no device or echo facts).
 ///
 /// # Errors
 /// [`crate::edit::EditError::MeetingNotFound`] for an unknown or deleted meeting; store errors.
@@ -422,50 +531,71 @@ pub fn run_session(
 pub fn unfinished_outcome(
     services: &Services,
     meeting: earshot_core::identity::EntityId,
-) -> Result<Option<LiveOutcome>, RuntimeError> {
-    use earshot_core::asr::{MeetingTime, TranscribeOptions};
-    use earshot_core::model::MeetingRepo;
+) -> Result<FinishCheck, RuntimeError> {
+    use earshot_core::asr::{DecodingStrategy, MeetingTime, TranscribeOptions};
+    use earshot_core::capture::TrackId;
+    use earshot_core::model::{AudioFileRepo, MeetingRepo};
     use earshot_core::pipeline::{FinalPassRequest, FinalPassTrack};
     match services.meeting_activity(meeting)? {
         None => return Err(crate::edit::EditError::MeetingNotFound(meeting).into()),
         Some(crate::MeetingActivity::Unprocessed) => {}
-        Some(_) => return Ok(None),
+        Some(_) => return Ok(FinishCheck::NotUnfinished),
     }
     let db = services.store();
     let Some(m) = db.meeting(meeting)?.filter(|m| !m.meta.deleted) else {
         return Err(crate::edit::EditError::MeetingNotFound(meeting).into());
     };
-    let end = MeetingTime::from_millis(m.duration_ms.unwrap_or(0));
-    let mut rows: Vec<_> = db
+    let rows: Vec<_> = db
         .tracks(meeting)?
         .into_iter()
         .filter(|t| !t.meta.deleted)
         .collect();
-    rows.sort_by_key(|t| t.kind);
-    let mut tracks = Vec::with_capacity(rows.len());
-    for t in &rows {
-        let options = match crate::stretches::stretch_record(&db, meeting, t.kind)? {
-            Some(crate::stretches::StoredStretches::Record(r)) => r.options,
-            _ => TranscribeOptions::batch(),
-        };
-        tracks.push(FinalPassTrack {
-            track: t.kind,
-            track_entity: Some(t.id),
-            options,
-        });
+    let [mic] = rows.as_slice() else {
+        return Ok(FinishCheck::NotInPerson);
+    };
+    if mic.kind != TrackId::Mic {
+        return Ok(FinishCheck::NotInPerson);
     }
-    Ok(Some(LiveOutcome {
-        meeting,
-        tracks: rows.iter().map(|t| (t.kind, t.id)).collect(),
-        end,
-        reason: earshot_core::capture::EndReason::Finished,
-        final_pass: FinalPassRequest { end, tracks },
-        audio_files: Vec::new(),
-        unavailable_at_end: Vec::new(),
-        problems: Vec::new(),
-        echo_words_removed: 0,
-        echo_locks: Vec::new(),
-    }))
+    let kept = db
+        .audio_files(meeting)?
+        .iter()
+        .any(|f| services.data.resolve(&f.path).is_ok_and(|p| p.exists()));
+    if !kept {
+        return Ok(FinishCheck::NoAudio);
+    }
+    let end = MeetingTime::from_millis(m.duration_ms.unwrap_or(0));
+    let live = match crate::stretches::stretch_record(&db, meeting, mic.kind)? {
+        Some(crate::stretches::StoredStretches::Record(r))
+            if r.options.decoding.strategy == DecodingStrategy::Greedy =>
+        {
+            Some(r)
+        }
+        _ => None,
+    };
+    let (options, recorded_model) = match live {
+        Some(r) => (r.options, Some(r.backend.model)),
+        None => (TranscribeOptions::batch(), None),
+    };
+    let tracks = vec![FinalPassTrack {
+        track: mic.kind,
+        track_entity: Some(mic.id),
+        options,
+    }];
+    Ok(FinishCheck::Unfinished {
+        outcome: Box::new(LiveOutcome {
+            meeting,
+            tracks: vec![(mic.kind, mic.id)],
+            end,
+            reason: earshot_core::capture::EndReason::Finished,
+            final_pass: FinalPassRequest { end, tracks },
+            audio_files: Vec::new(),
+            unavailable_at_end: Vec::new(),
+            problems: Vec::new(),
+            echo_words_removed: 0,
+            echo_locks: Vec::new(),
+        }),
+        recorded_model,
+    })
 }
 
 /// Loads ONNX Runtime for `plan`'s model, as [`start_meeting`] does before a recording, for a

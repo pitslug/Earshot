@@ -874,7 +874,8 @@ function PhoneMeeting({
             </Button>
           </div>
         )}
-        {detail !== null && (
+        {/* A meeting that records is never finishing, whatever an older read says. */}
+        {detail !== null && detail.state !== "Recording" && (
           <PhoneFinish
             meeting={item.id}
             offered={detail.state === "Unprocessed" && detail.audio_kept}
@@ -941,11 +942,12 @@ function PhoneMeeting({
   );
 }
 
-/** Finish on a meeting's page (T10.4m). `offered`: the meeting's cleanup did not complete (it
- * reads Unprocessed) and its recording is on this phone. Whether a cleanup runs on it is asked
- * when the page opens, then every `FINISHING_POLL_MS` while one runs; when it ends, `onFinished`
- * reads the meeting again. A finish that did not finish the meeting leaves its words and the
- * button to try again. */
+/** Finish on a meeting's page (T10.4m), never drawn while the meeting records. `offered`: the
+ * meeting's cleanup did not complete (it reads Unprocessed) and its recording is on this phone.
+ * Whether a cleanup runs on it is asked when the page opens, then every `FINISHING_POLL_MS`
+ * while one runs; when it ends, `onFinished` reads the meeting again. How the last finish went
+ * shows whenever nothing runs, offered or not (a left pass reads Processing), and its note
+ * always; the button only when offered. */
 function PhoneFinish({
   meeting,
   offered,
@@ -1006,31 +1008,41 @@ function PhoneFinish({
       if (live.current) setStarting(false);
     }
   };
-  if (finishing) {
-    return (
-      <div role="status">
-        <Spinner size="tiny" labelPosition="after" label={PHONE_FINISHING} />
-      </div>
-    );
-  }
-  if (!offered) return null;
+  const note = view?.note ?? null;
+  const problem = finishing ? null : (view?.problem ?? null);
+  if (!finishing && !offered && note === null && problem === null) return null;
   return (
     <div className={styles.finish}>
-      {view !== null && view.problem !== null && (
+      {note !== null && (
         <MessageBar intent="warning" layout="multiline">
-          <MessageBarBody>{view.problem}</MessageBarBody>
+          <MessageBarBody>{note}</MessageBarBody>
         </MessageBar>
       )}
-      {error !== null && (
-        <MessageBar intent="error" layout="multiline">
-          <MessageBarBody>{error}</MessageBarBody>
+      {problem !== null && (
+        <MessageBar intent="warning" layout="multiline">
+          <MessageBarBody>{problem}</MessageBarBody>
         </MessageBar>
       )}
-      <Body1>{PHONE_FINISH_INTRO}</Body1>
-      {/* Focusable while off, so focus stays on it while the request runs. */}
-      <Button className={styles.touchButton} disabledFocusable={starting} onClick={() => void finish()}>
-        {PHONE_FINISH}
-      </Button>
+      {finishing ? (
+        <div role="status">
+          <Spinner size="tiny" labelPosition="after" label={PHONE_FINISHING} />
+        </div>
+      ) : (
+        offered && (
+          <>
+            {error !== null && (
+              <MessageBar intent="error" layout="multiline">
+                <MessageBarBody>{error}</MessageBarBody>
+              </MessageBar>
+            )}
+            <Body1>{PHONE_FINISH_INTRO}</Body1>
+            {/* Focusable while off, so focus stays on it while the request runs. */}
+            <Button className={styles.touchButton} disabledFocusable={starting} onClick={() => void finish()}>
+              {PHONE_FINISH}
+            </Button>
+          </>
+        )
+      )}
     </div>
   );
 }
