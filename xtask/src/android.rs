@@ -190,6 +190,60 @@ pub fn check_jni_exports(root: &Path, ndk: &Path, apk: &Path) -> Result<usize> {
     Ok(expected.len())
 }
 
+/// The largest APK entry [`apk_path_findings`] reads (the app's library is the largest, about a
+/// hundred megabytes); a larger one fails the scan rather than going unread.
+const PATH_SCAN_MAX_BYTES: u64 = 1 << 30;
+
+/// Every entry of the zip archive `apk` (decompressed: native libraries, dex, resources, assets,
+/// the manifest, the signature files) scanned for the build machine's paths and user names by
+/// the install's rule ([`crate::bundle::paths::scan_bytes`]: UTF-8 and UTF-16, any case,
+/// Earshot's own copyright line the one allowed sentence), T10.6f. Returns how many entries were
+/// scanned and what names the build machine, each finding named by its entry.
+///
+/// # Errors
+/// An archive that cannot be opened or read, or an entry [`crate::archive::each_zip_entry`]
+/// refuses (one over [`PATH_SCAN_MAX_BYTES`] included): nothing goes unscanned.
+pub fn apk_path_findings(
+    apk: &Path,
+    needles: &crate::bundle::paths::Needles,
+) -> Result<(usize, Vec<crate::bundle::paths::Finding>)> {
+    let file = std::fs::File::open(apk).with_context(|| format!("open {}", apk.display()))?;
+    let mut findings = Vec::new();
+    let scanned = crate::archive::each_zip_entry(
+        std::io::BufReader::new(file),
+        PATH_SCAN_MAX_BYTES,
+        |name, bytes| {
+            findings.extend(crate::bundle::paths::scan_bytes(
+                Path::new(name),
+                bytes,
+                needles,
+            ));
+            Ok(())
+        },
+    )
+    .with_context(|| format!("scan {} for build-machine paths", apk.display()))?;
+    Ok((scanned, findings))
+}
+
+/// [`apk_path_findings`] as a verdict: the number of entries scanned, or an error naming each
+/// entry that names the build machine and what it named, quoted as `bundle-check` quotes it.
+///
+/// # Errors
+/// As [`apk_path_findings`]; an empty archive; any finding.
+pub fn check_apk_paths(apk: &Path, needles: &crate::bundle::paths::Needles) -> Result<usize> {
+    let (scanned, findings) = apk_path_findings(apk, needles)?;
+    ensure!(scanned > 0, "{} holds no entries to scan", apk.display());
+    if !findings.is_empty() {
+        bail!(
+            "{} names the build machine in {} of its {scanned} entries (T10.6f): {}",
+            apk.display(),
+            findings.len(),
+            crate::bundle::paths::describe(&findings)
+        );
+    }
+    Ok(scanned)
+}
+
 /// xtask's own manifest of the APK's build inputs from outside `models/manifest.toml` (T10.4f:
 /// Maven Central, never a host of the manifest the app embeds), relative to the repo root.
 pub const BUILD_MANIFEST: &str = "xtask/android-build.toml";
@@ -679,16 +733,34 @@ fn target_dir(root: &Path) -> PathBuf {
 }
 
 /// Runs the Tauri CLI's APK build once.
+/// The variables of the APK build beside the NDK's ([`crate::build::apply_android_native_env`]):
+/// the NDK's C and C++ release flags, the target folder `dir`, and the neutral `CARGO_HOME` of
+/// `cargo xtask build` (T9.1j), where the crates are unpacked: panic locations and C `__FILE__`
+/// name the folder a crate's source is in, and under the user's own `CARGO_HOME` the app's
+/// library named their home folder (T10.6f). `system_drive` is `SystemDrive`.
+#[must_use]
+pub fn apk_build_env(dir: &Path, system_drive: Option<OsString>) -> Vec<(String, OsString)> {
+    let mut env: Vec<(String, OsString)> = crate::native_flags::release_flags_env(false, false)
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), OsString::from(v)))
+        .collect();
+    env.push(("CARGO_TARGET_DIR".to_owned(), dir.as_os_str().to_owned()));
+    env.push((
+        "CARGO_HOME".to_owned(),
+        crate::build::neutral_cargo_home(system_drive).into_os_string(),
+    ));
+    env
+}
+
 fn run_apk_build(root: &Path, dir: &Path) -> Result<()> {
     let args = apk_build_args();
     let mut cmd = crate::ui::pnpm_command(root, &args);
     // whisper.cpp and llama.cpp build in Gradle's Rust task exactly as `cargo xtask build
     // --target aarch64-linux-android` builds them (T10.4f).
     crate::build::apply_android_native_env(&mut cmd)?;
-    for (k, v) in crate::native_flags::release_flags_env(false, false) {
+    for (k, v) in apk_build_env(dir, std::env::var_os("SystemDrive")) {
         cmd.env(k, v);
     }
-    cmd.env("CARGO_TARGET_DIR", dir);
     eprintln!("xtask android: pnpm {}", args.join(" "));
     let out = run_in_job_with_progress(&mut cmd, APK_TIMEOUT, "the APK build")
         .context("the APK build could not start or did not finish within the deadline")?;
@@ -975,6 +1047,11 @@ pub fn build(root: &Path) -> Result<PathBuf> {
     check_symbols(&ndk, &extracted_library_path(root), &files)?;
     eprintln!(
         "xtask android: one libc++ ({LIBCXX}) and no ggml or gguf export outside llama.cpp's set"
+    );
+    let scanned = check_apk_paths(&apk, &crate::bundle::paths::Needles::of_this_user()?)?;
+    eprintln!(
+        "xtask android: none of the APK's {scanned} entries names the build user or their home \
+         folder"
     );
     eprintln!("xtask android: ok, {}", apk.display());
     Ok(apk)
@@ -1386,6 +1463,35 @@ mod tests {
         }
         let runner = function_body("fn run_in_job_with_progress(");
         assert!(runner.contains("run_in_job_with_timeout(cmd, timeout)"));
+    }
+
+    #[test]
+    fn android_apk_build_unpacks_crates_in_the_neutral_cargo_home() {
+        // T10.6f: under the user's own CARGO_HOME the app's library named their home folder in
+        // every registry crate's panic location.
+        let env = apk_build_env(Path::new(r"C:\eb\lane"), Some("C:".into()));
+        let get = |k: &str| {
+            env.iter()
+                .find(|(n, _)| n == k)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_else(|| panic!("{k} is not set"))
+        };
+        assert_eq!(
+            get("CARGO_HOME"),
+            crate::build::neutral_cargo_home(Some("C:".into())).into_os_string()
+        );
+        assert_eq!(
+            get("CARGO_TARGET_DIR"),
+            std::ffi::OsString::from(r"C:\eb\lane")
+        );
+        for (k, v) in crate::native_flags::release_flags_env(false, false) {
+            assert_eq!(get(k), std::ffi::OsString::from(v), "{k}");
+        }
+        let body = function_body("fn run_apk_build(");
+        assert!(
+            body.contains("apk_build_env(dir, std::env::var_os(\"SystemDrive\"))"),
+            "{body}"
+        );
     }
 
     #[test]
@@ -2019,5 +2125,81 @@ Symbol table '.dynsym' contains 7 entries:
         let clean = nm_exports("0000000000012340 T Java_a_B_kept\n");
         assert!(ggml_exports(&clean).is_empty());
         assert!(shared_with_libcxx(&clean, &libcxx).is_empty());
+    }
+
+    #[test]
+    fn android_apk_path_scan_reads_every_entry_decompressed_in_both_encodings() {
+        use crate::bundle::notices::OWN_COPYRIGHT;
+        use crate::bundle::paths::{NeedleKind, Needles};
+        // The owner's name comes from the allowed sentence itself and the home folder is built at
+        // run time, so no build path is written out in this file.
+        let name = OWN_COPYRIGHT.rsplit(' ').next().unwrap();
+        let home = format!(r"D:\{}\{name}", "home");
+        let needles = Needles::new(name, &home).unwrap();
+        let wide = |s: &str| -> Vec<u8> { s.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+        let utf8 = format!(r"panicked at {home}\.cargo\registry\src\x.rs").into_bytes();
+        let utf16 = wide(&format!(r"{home}\AppData\x.pdb"));
+        // Deflated, with the path only in the decompressed bytes.
+        let deflated = [
+            b"\x00ELF".repeat(500),
+            format!("{}/.cargo/x.rs", home.replace('\\', "/")).into_bytes(),
+            b"\x00ELF".repeat(500),
+        ]
+        .concat();
+        let allowed = format!("MIT License\n\n{OWN_COPYRIGHT}\n").into_bytes();
+        let dir = std::env::temp_dir().join(format!("earshot-apk-paths-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let apk = dir.join("app.apk");
+        let spec = |entry: &'static str, bytes: &'static [u8], deflate: bool| {
+            (entry, bytes, deflate, 0o100_644u32, 0u16)
+        };
+        let leak = |v: Vec<u8>| -> &'static [u8] { Box::leak(v.into_boxed_slice()) };
+        let clean = [
+            spec("AndroidManifest.xml", b"<manifest/>", true),
+            spec("assets/LICENSE.txt", leak(allowed.clone()), true),
+            spec(
+                "lib/arm64-v8a/libearshot_android.so",
+                b"\x7fELF /proc/self",
+                false,
+            ),
+        ];
+        std::fs::write(&apk, crate::archive::tests::zip_bytes(&clean)).unwrap();
+        assert_eq!(check_apk_paths(&apk, &needles).unwrap(), 3);
+        let planted = [
+            ("lib/arm64-v8a/libggml.so", leak(utf8), false),
+            ("classes.dex", leak(utf16), false),
+            ("lib/arm64-v8a/libllama.so", leak(deflated.clone()), true),
+        ];
+        for (entry, bytes, deflate) in planted {
+            let mut entries = clean.to_vec();
+            entries.push(spec(entry, bytes, deflate));
+            let z = crate::archive::tests::zip_bytes(&entries);
+            if deflate {
+                // The path is not in the archive's own bytes: only decompressing finds it.
+                assert!(!z.windows(6).any(|w| w == b".cargo"), "{entry}");
+            }
+            std::fs::write(&apk, &z).unwrap();
+            let (scanned, found) = apk_path_findings(&apk, &needles).unwrap();
+            assert_eq!(scanned, 4, "{entry}");
+            assert_eq!(found.len(), 1, "{entry}: {found:?}");
+            assert_eq!(found[0].file, Path::new(entry), "{entry}");
+            assert!(found[0].kinds.contains(&NeedleKind::HomeFolder), "{entry}");
+            let err = format!("{:#}", check_apk_paths(&apk, &needles).unwrap_err());
+            assert!(err.contains(entry) && err.contains("home folder"), "{err}");
+        }
+        // The name alone, outside the allowed sentence, is found too.
+        let mut entries = clean.to_vec();
+        let lower = leak(format!("by {}", name.to_lowercase()).into_bytes());
+        entries.push(spec("res/raw/x.bin", lower, true));
+        std::fs::write(&apk, crate::archive::tests::zip_bytes(&entries)).unwrap();
+        let (_, found) = apk_path_findings(&apk, &needles).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].kinds, [NeedleKind::UserName]);
+        // An unreadable or missing archive fails; nothing goes unscanned.
+        std::fs::write(&apk, b"not a zip").unwrap();
+        assert!(check_apk_paths(&apk, &needles).is_err());
+        assert!(check_apk_paths(&dir.join("missing.apk"), &needles).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

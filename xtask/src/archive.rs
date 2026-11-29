@@ -501,6 +501,13 @@ pub fn read_zip_entry<R: Read + Seek>(mut r: R, name: &str, max: u64) -> Result<
     if found.next().is_some() {
         bail!("zip entry `{name}` appears twice; refusing");
     }
+    read_checked(&mut r, z, max)
+}
+
+/// The bytes of entry `z`, refused when encrypted or larger than `max`, checked as extraction
+/// checks them.
+fn read_checked<R: Read + Seek>(r: &mut R, z: &ZipEntry, max: u64) -> Result<Vec<u8>> {
+    let name = &z.name;
     if z.flags & 1 != 0 {
         bail!("zip entry `{name}` is encrypted; refusing");
     }
@@ -508,12 +515,38 @@ pub fn read_zip_entry<R: Read + Seek>(mut r: R, name: &str, max: u64) -> Result<
         bail!("zip entry `{name}` is {} bytes, over {max}", z.size);
     }
     let mut out = Vec::with_capacity(usize::try_from(z.size)?);
-    copy_entry(&mut r, z, &mut out)?;
+    copy_entry(r, z, &mut out)?;
     Ok(out)
 }
 
+/// Calls `each` with the name and bytes of every entry of the zip archive `r` (an APK, say), in
+/// central-directory order, each read and checked as [`read_zip_entry`] reads one, and returns
+/// how many entries there were.
+///
+/// # Errors
+/// A name that appears twice, an encrypted entry, one larger than `max` bytes, any read, size or
+/// CRC-32 failure, or an error from `each`.
+pub fn each_zip_entry<R: Read + Seek>(
+    mut r: R,
+    max: u64,
+    mut each: impl FnMut(&str, &[u8]) -> Result<()>,
+) -> Result<usize> {
+    let entries = zip_directory(&mut r)?;
+    let mut seen = std::collections::BTreeSet::new();
+    for z in &entries {
+        if !seen.insert(z.name.as_str()) {
+            bail!("zip entry `{}` appears twice; refusing", z.name);
+        }
+    }
+    for z in &entries {
+        let bytes = read_checked(&mut r, z, max)?;
+        each(&z.name, &bytes)?;
+    }
+    Ok(entries.len())
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn tmp(name: &str) -> PathBuf {
@@ -637,10 +670,10 @@ mod tests {
     }
 
     /// One test zip entry: name, data, deflate, unix mode, general-purpose flags.
-    type ZipSpec<'a> = (&'a str, &'a [u8], bool, u32, u16);
+    pub(crate) type ZipSpec<'a> = (&'a str, &'a [u8], bool, u32, u16);
 
     /// A minimal zip writer for tests (APPNOTE local headers, central directory, EOCD).
-    fn zip_bytes(entries: &[ZipSpec<'_>]) -> Vec<u8> {
+    pub(crate) fn zip_bytes(entries: &[ZipSpec<'_>]) -> Vec<u8> {
         let (mut out, mut cd) = (Vec::new(), Vec::new());
         for (name, data, deflate, mode, flags) in entries {
             let mut crc = flate2::Crc::new();
@@ -893,6 +926,71 @@ mod tests {
             ("lib/a.so", b"two", false, 0o100_644, 0),
         ]);
         assert!(read_zip_entry(std::io::Cursor::new(&twice), "lib/a.so", 100).is_err());
+    }
+
+    #[test]
+    fn zip_each_entry_reads_every_entry_once_in_order() {
+        let z = zip_bytes(&[
+            ("res/", b"", false, 0o040_755, 0),
+            (
+                "lib/arm64-v8a/libx.so",
+                b"stored bytes",
+                false,
+                0o100_644,
+                0,
+            ),
+            (
+                "classes.dex",
+                b"deflated deflated deflated",
+                true,
+                0o100_644,
+                0,
+            ),
+        ]);
+        let mut seen = Vec::new();
+        let n = each_zip_entry(std::io::Cursor::new(&z), 100, |name, bytes| {
+            seen.push((name.to_owned(), bytes.to_vec()));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(n, 3);
+        assert_eq!(
+            seen,
+            [
+                ("res/".to_owned(), Vec::new()),
+                ("lib/arm64-v8a/libx.so".to_owned(), b"stored bytes".to_vec()),
+                (
+                    "classes.dex".to_owned(),
+                    b"deflated deflated deflated".to_vec()
+                ),
+            ]
+        );
+        // Over the limit, a name twice (before anything is read), an encrypted entry, a bad CRC
+        // and the caller's own error all fail.
+        let ok = |_: &str, _: &[u8]| Ok(());
+        assert!(each_zip_entry(std::io::Cursor::new(&z), 3, ok).is_err());
+        let twice = zip_bytes(&[
+            ("lib/a.so", b"one", false, 0o100_644, 0),
+            ("lib/a.so", b"two", false, 0o100_644, 0),
+        ]);
+        let mut calls = 0;
+        assert!(
+            each_zip_entry(std::io::Cursor::new(&twice), 100, |_, _| {
+                calls += 1;
+                Ok(())
+            })
+            .is_err()
+        );
+        assert_eq!(calls, 0);
+        let locked = zip_bytes(&[("a", b"x", false, 0o100_644, 1)]);
+        assert!(each_zip_entry(std::io::Cursor::new(&locked), 100, ok).is_err());
+        let mut bad = zip_bytes(&[("a", b"xyz", false, 0o100_644, 0)]);
+        let at = bad.windows(3).position(|w| w == b"xyz").unwrap();
+        bad[at] = b'q';
+        assert!(each_zip_entry(std::io::Cursor::new(&bad), 100, ok).is_err());
+        assert!(
+            each_zip_entry(std::io::Cursor::new(&z), 100, |_, _| anyhow::bail!("stop")).is_err()
+        );
     }
 
     #[test]

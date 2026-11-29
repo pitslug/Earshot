@@ -26,16 +26,37 @@ const QUOTE_REACH: usize = 96;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Needles(Vec<Needle>);
 
+/// What a needle stands for: the part of a finding that says why it was found, without the text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum NeedleKind {
+    /// The build user's home folder, in any of its spellings.
+    HomeFolder,
+    /// The build user's name, or the last part of their home folder.
+    UserName,
+}
+
+impl NeedleKind {
+    /// The kind in words, for a verdict.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::HomeFolder => "home folder",
+            Self::UserName => "user name",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Needle {
     text: String,
+    kind: NeedleKind,
     /// Per character of `text`, every encoded spelling it may have in an ASCII-folded haystack.
     chars: Vec<Vec<Vec<u8>>>,
     wide: bool,
 }
 
 impl Needle {
-    fn new(text: String, wide: bool) -> Self {
+    fn new(text: String, kind: NeedleKind, wide: bool) -> Self {
         // Folded byte by byte after encoding, exactly as `scan_bytes` folds the haystack: a
         // UTF-16 code unit can hold a byte in A..Z (Ł is `41 01`), which the haystack folds too.
         let encode = |s: &str| -> Vec<u8> {
@@ -63,7 +84,12 @@ impl Needle {
                 forms
             })
             .collect();
-        Self { text, chars, wide }
+        Self {
+            text,
+            kind,
+            chars,
+            wide,
+        }
     }
 
     /// The length of the match of `chars` at the start of `haystack`, if any.
@@ -93,24 +119,26 @@ impl Needles {
         let mut texts = Vec::new();
         let unix = home.replace('\\', "/");
         let doubled = home.replace('\\', "\\\\");
-        texts.extend([home.to_owned(), unix.clone(), doubled]);
+        for text in [home.to_owned(), unix.clone(), doubled] {
+            texts.push((text, NeedleKind::HomeFolder));
+        }
         let leaf = unix.rsplit('/').find(|p| !p.is_empty()).unwrap_or(user);
         for name in [user, leaf] {
             if name.chars().count() >= MIN_BARE_NAME {
-                texts.push(name.to_owned());
+                texts.push((name.to_owned(), NeedleKind::UserName));
             } else {
-                texts.push(format!("\\{name}\\"));
-                texts.push(format!("/{name}/"));
+                texts.push((format!("\\{name}\\"), NeedleKind::UserName));
+                texts.push((format!("/{name}/"), NeedleKind::UserName));
             }
         }
         let mut needles = Vec::new();
-        for text in texts {
+        for (text, kind) in texts {
             let text = text.to_lowercase();
             if needles.iter().any(|n: &Needle| n.text == text) {
                 continue;
             }
-            needles.push(Needle::new(text.clone(), false));
-            needles.push(Needle::new(text, true));
+            needles.push(Needle::new(text.clone(), kind, false));
+            needles.push(Needle::new(text, kind, true));
         }
         Ok(Self(needles))
     }
@@ -132,6 +160,8 @@ pub struct Finding {
     pub file: PathBuf,
     /// How many places, over all needles. A longer needle's place also counts for a shorter one.
     pub places: usize,
+    /// What the needles found stand for, each once, in the needles' order.
+    pub kinds: Vec<NeedleKind>,
     /// What the first few places read, printable characters only.
     pub quotes: Vec<String>,
 }
@@ -197,10 +227,14 @@ pub fn scan_bytes(file: &Path, bytes: &[u8], needles: &Needles) -> Option<Findin
     let bytes = &allowed_masked(bytes);
     let lower = bytes.to_ascii_lowercase();
     let mut places = 0;
+    let mut kinds: Vec<NeedleKind> = Vec::new();
     let mut quotes: Vec<String> = Vec::new();
     for needle in &needles.0 {
         let found = places_of(&lower, needle);
         places += found.len();
+        if !found.is_empty() && !kinds.contains(&needle.kind) {
+            kinds.push(needle.kind);
+        }
         for at in found {
             if quotes.len() == MAX_QUOTES {
                 break;
@@ -214,6 +248,7 @@ pub fn scan_bytes(file: &Path, bytes: &[u8], needles: &Needles) -> Option<Findin
     (places > 0).then(|| Finding {
         file: file.to_path_buf(),
         places,
+        kinds,
         quotes,
     })
 }
@@ -243,7 +278,16 @@ pub fn scan_tree(dir: &Path, skip: &[PathBuf], needles: &Needles) -> Result<(usi
 pub fn describe(findings: &[Finding]) -> String {
     findings
         .iter()
-        .map(|f| format!("{}: {} places, {:?}", f.file.display(), f.places, f.quotes))
+        .map(|f| {
+            let kinds: Vec<&str> = f.kinds.iter().map(|k| k.as_str()).collect();
+            format!(
+                "{}: {} places ({}), {:?}",
+                f.file.display(),
+                f.places,
+                kinds.join(", "),
+                f.quotes
+            )
+        })
         .collect::<Vec<_>>()
         .join("; ")
 }
@@ -331,6 +375,18 @@ mod tests {
         );
         assert!(found.quotes.len() <= MAX_QUOTES);
         assert!(describe(&[found]).contains("x.dll"));
+    }
+
+    #[test]
+    fn build_bundle_scan_says_which_kind_of_needle_it_found() {
+        let home = scan_bytes(Path::new("a"), br"C:\Users\Build Person\x", &needles()).unwrap();
+        // The home folder holds its last part, which counts as a name too.
+        assert_eq!(home.kinds, [NeedleKind::HomeFolder, NeedleKind::UserName]);
+        let name = scan_bytes(Path::new("a"), &wide("by BuildPerson"), &needles()).unwrap();
+        assert_eq!(name.kinds, [NeedleKind::UserName]);
+        let text = describe(&[home, name]);
+        assert!(text.contains("(home folder, user name)"), "{text}");
+        assert!(text.contains("(user name)"), "{text}");
     }
 
     #[test]
