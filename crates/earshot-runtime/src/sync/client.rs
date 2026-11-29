@@ -25,6 +25,9 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// one that says gone.
 const PRESENCE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// The time a bounded pass has left (T10.8g): each request it makes is given at most that.
+pub(crate) type TimeLeft = std::sync::Arc<dyn Fn() -> Duration + Send + Sync>;
+
 /// The relay at one address.
 pub(crate) struct Relay {
     net: NetClient,
@@ -33,6 +36,8 @@ pub(crate) struct Relay {
     /// The envelope format every call announces: [`ENVELOPE_FORMAT`], except in a test that
     /// stands in for an older build.
     format: u32,
+    /// The time left to the client's limit, when it has one ([`Relay::limited`]).
+    left: Option<TimeLeft>,
 }
 
 fn problem_of_net(e: &NetError) -> SyncProblem {
@@ -97,7 +102,23 @@ impl Relay {
             runtime,
             base,
             format: ENVELOPE_FORMAT,
+            left: None,
         })
+    }
+
+    /// This relay giving each request at most `left()` (each redirect hop the same).
+    pub(crate) fn limited(mut self, left: TimeLeft) -> Self {
+        self.left = Some(left);
+        self
+    }
+
+    /// `timeout`, cut to the time left when the client has a limit; `None` when no time is
+    /// left, and the request does not go out.
+    fn within_limit(&self, timeout: Duration) -> Option<Duration> {
+        match &self.left {
+            Some(left) => Some(timeout.min(left())).filter(|t| !t.is_zero()),
+            None => Some(timeout),
+        }
     }
 
     /// This client announcing `format` on every call, as a build that writes that envelope
@@ -135,6 +156,8 @@ impl Relay {
         body: Option<Vec<u8>>,
         timeout: Duration,
     ) -> Result<Resp, SyncProblem> {
+        // A limited client with no time left sends nothing (T10.8g).
+        let timeout = self.within_limit(timeout).ok_or(SyncProblem::Unreachable)?;
         let mut req = NetRequest::new(method, url)
             .header(FORMAT_HEADER, self.format.to_string())
             .timeout(timeout);
@@ -251,5 +274,51 @@ impl Relay {
     /// `GET /v1/vault`.
     pub(crate) fn vault(&self, token: &DeviceToken) -> Result<VaultResponse, SyncProblem> {
         self.call(Method::GET, self.url("v1/vault")?, Some(token), None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    use super::{REQUEST_TIMEOUT, Relay, SyncProblem, TimeLeft};
+
+    /// T10.8g review: a limited client gives each request at most the time left, never more
+    /// than the usual timeout, and sends nothing once no time is left.
+    #[test]
+    fn sync_relay_limited_requests_get_at_most_the_time_left() {
+        let dir = crate::testutil::TempDir::new("sync-relay-limit");
+        let (svc, _clock) = crate::testutil::services(&dir);
+        let base = earshot_net::Url::parse("http://127.0.0.1:9/").unwrap();
+        let plain = Relay::new(base.clone(), Arc::clone(&svc.clock)).unwrap();
+        assert_eq!(plain.within_limit(REQUEST_TIMEOUT), Some(REQUEST_TIMEOUT));
+        let left_ms = Arc::new(AtomicU64::new(90_000));
+        let read = Arc::clone(&left_ms);
+        let left: TimeLeft = Arc::new(move || Duration::from_millis(read.load(Ordering::SeqCst)));
+        let limited = Relay::new(base, Arc::clone(&svc.clock))
+            .unwrap()
+            .limited(left);
+        assert_eq!(limited.within_limit(REQUEST_TIMEOUT), Some(REQUEST_TIMEOUT));
+        left_ms.store(2_500, Ordering::SeqCst);
+        assert_eq!(
+            limited.within_limit(REQUEST_TIMEOUT),
+            Some(Duration::from_millis(2_500))
+        );
+        left_ms.store(0, Ordering::SeqCst);
+        assert_eq!(limited.within_limit(REQUEST_TIMEOUT), None);
+        // With no time left nothing goes out: the call fails before any request.
+        let outcome: Result<serde_json::Value, SyncProblem> = limited.call(
+            earshot_net::Method::GET,
+            limited.url("v1/vault").unwrap(),
+            None,
+            None,
+        );
+        assert_eq!(outcome.unwrap_err(), SyncProblem::Unreachable);
+        assert!(
+            limited.audit_log().entries().is_empty(),
+            "no request was made"
+        );
     }
 }

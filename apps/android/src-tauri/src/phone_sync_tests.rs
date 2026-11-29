@@ -1067,49 +1067,214 @@ fn sync_pass_after_cleanup_runs_nothing_with_sync_off_or_unpaired() {
     assert!(!computer.lists(made.meeting), "nothing went out");
 }
 
-/// A relay that stops answering: the pass stops at the limit (time awake, not time asleep),
-/// nothing goes out after the window, and the next time the screen is in front the meeting goes.
+/// Joins `pass`, failing the test if it has not ended within a bound (a failing case only).
+fn join_within<T>(pass: std::thread::ScopedJoinHandle<'_, T>) -> T {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !pass.is_finished() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the pass never returned"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    pass.join().unwrap()
+}
+
+/// The runtime's push page (`sync::engine::PUSH_PAGE`, crate-private): rows sent per request at
+/// most.
+const PUSH_PAGE: u64 = 200;
+
+/// A relay that stops answering while the first of several push pages is on the wire: the pass
+/// stops at the limit (time awake, not time asleep) and returns at once; once the relay answers,
+/// that page arrives and nothing after it goes out (no second page, no pull), the cut tick records
+/// no success and no problem, and the next time the screen is in front the rest goes.
 #[test]
-fn sync_pass_after_cleanup_past_the_limit_stops_and_the_next_open_finishes_it() {
+fn sync_pass_after_cleanup_past_the_limit_sends_only_the_page_already_on_the_wire() {
     let env = relay();
     let proxy = earshot_views_testkit::gate_proxy::GateProxy::new(env.relay.addr());
     let (computer, phone) = joined_through(&env, Some(&proxy.url()));
-    let made = earshot_views_testkit::call_meeting(&phone.svc, 54);
+    let made: Vec<_> = (0..60)
+        .map(|i| earshot_views_testkit::call_meeting(&phone.svc, 100 + i).meeting)
+        .collect();
+    let before = view(&phone.svc, &phone.sync).unwrap();
+    assert!(
+        before.waiting > 2 * PUSH_PAGE,
+        "more than two push pages wait: {}",
+        before.waiting
+    );
     proxy.shut(true);
+    let earlier = proxy.starts().len();
     let clock = earshot_proc::HandClock::default();
     let awake = clock.awake();
     let outcome = std::thread::scope(|s| {
         let pass = s.spawn(|| phone.sync.pass_after_cleanup_on(&phone.svc, &awake));
         wait_for("the pass never reached the relay", || proxy.waiting() > 0);
+        assert_eq!(
+            proxy.starts().get(earlier).map(String::as_str),
+            Some("POST")
+        );
         clock.sleep(Duration::from_secs(300));
         std::thread::sleep(Duration::from_millis(100));
         assert!(!pass.is_finished(), "time asleep counted against the limit");
         clock.advance(AFTER_MEETING_LIMIT);
-        pass.join().unwrap()
+        join_within(pass)
     });
     assert_eq!(outcome, PassOutcome::LimitReached);
     assert!(
         phone.sync.passing(),
         "the pass returned without waiting for its request"
     );
-    // The request in flight ends (the relay never answered it); the pass's tick ends with it.
-    proxy.drop_waiting();
-    wait_for("the stopped pass never ended", || !phone.sync.passing());
+    // The relay answers the request that was on the wire at the limit.
     proxy.shut(false);
+    wait_for("the stopped pass never ended", || !phone.sync.passing());
+    let after = view(&phone.svc, &phone.sync).unwrap();
+    assert_eq!(after.last_success_unix_ms, before.last_success_unix_ms);
+    assert_eq!(after.problem, None, "the cut tick sent nothing more");
+    assert_eq!(
+        after.waiting,
+        before.waiting - PUSH_PAGE,
+        "exactly the first page went out"
+    );
+    assert_eq!(
+        proxy.starts().len(),
+        earlier + 1,
+        "no connection after the stop"
+    );
     computer_pulls(&computer);
+    assert!(computer.lists(made[0]), "the page on the wire arrived");
     assert!(
-        !computer.lists(made.meeting),
-        "nothing went out after the window"
+        !computer.lists(*made.last().unwrap()),
+        "nothing after that page went out"
     );
     assert!(!phone.sync.running(), "no standing sync after the pass");
     // The next time the app is open.
     let life = run_screen(&phone);
     assert!(life.settled(SETTLE));
-    wait_for("the next open never sent the meeting", || {
+    wait_for("the next open never sent the rest", || {
         computer_pulls(&computer);
-        computer.lists(made.meeting)
+        computer.lists(*made.last().unwrap())
     });
     phone.sync.close(CLOSE_WAIT);
+}
+
+/// A pulled page that arrives after the stop is not applied: the cursor has not moved, so the
+/// next open reads it again.
+#[test]
+fn sync_pass_after_cleanup_applies_no_page_that_arrives_after_the_stop() {
+    let env = relay();
+    let proxy = earshot_views_testkit::gate_proxy::GateProxy::new(env.relay.addr());
+    let (computer, phone) = joined_through(&env, Some(&proxy.url()));
+    // The phone's own rows go out first, so the next pass's first request is its pull.
+    let clock = earshot_proc::HandClock::default();
+    assert_eq!(
+        phone.sync.pass_after_cleanup_on(&phone.svc, &clock.awake()),
+        PassOutcome::Done(Ok(()))
+    );
+    let theirs = earshot_views_testkit::call_meeting(&computer.svc, 57);
+    computer_pulls(&computer);
+    proxy.shut(true);
+    let earlier = proxy.starts().len();
+    let awake = clock.awake();
+    let outcome = std::thread::scope(|s| {
+        let pass = s.spawn(|| phone.sync.pass_after_cleanup_on(&phone.svc, &awake));
+        wait_for("the pass never reached the relay", || proxy.waiting() > 0);
+        assert_eq!(
+            proxy.starts().get(earlier).map(String::as_str),
+            Some("GET "),
+            "the request on the wire is the pull"
+        );
+        clock.advance(AFTER_MEETING_LIMIT);
+        join_within(pass)
+    });
+    assert_eq!(outcome, PassOutcome::LimitReached);
+    proxy.shut(false);
+    wait_for("the stopped pass never ended", || !phone.sync.passing());
+    assert!(
+        !lists(&phone.svc, theirs.meeting),
+        "the page that came after the stop was not applied"
+    );
+    assert_eq!(view(&phone.svc, &phone.sync).unwrap().problem, None);
+    let life = run_screen(&phone);
+    assert!(life.settled(SETTLE));
+    wait_for("the next open never read the page again", || {
+        lists(&phone.svc, theirs.meeting)
+    });
+    phone.sync.close(CLOSE_WAIT);
+}
+
+/// The negative control (AGENTS M14): the same limit on a clock that counts time asleep stops at
+/// a sleep, which the phone's awake clock does not.
+#[test]
+fn sync_pass_after_cleanup_limit_on_a_wall_clock_counts_a_sleep() {
+    let env = relay();
+    let proxy = earshot_views_testkit::gate_proxy::GateProxy::new(env.relay.addr());
+    let (_computer, phone) = joined_through(&env, Some(&proxy.url()));
+    earshot_views_testkit::call_meeting(&phone.svc, 58);
+    proxy.shut(true);
+    let clock = earshot_proc::HandClock::default();
+    let wall = clock.wall();
+    let outcome = std::thread::scope(|s| {
+        let pass = s.spawn(|| phone.sync.pass_after_cleanup_on(&phone.svc, &wall));
+        wait_for("the pass never reached the relay", || proxy.waiting() > 0);
+        clock.sleep(AFTER_MEETING_LIMIT);
+        join_within(pass)
+    });
+    assert_eq!(outcome, PassOutcome::LimitReached);
+    proxy.drop_waiting();
+    wait_for("the stopped pass never ended", || !phone.sync.passing());
+}
+
+/// T10.8g review: what a pass pulls reaches the change listener as a thread's tick does, so a
+/// meeting deleted on another device sweeps the phone's shared notes.
+#[test]
+fn sync_pass_after_cleanup_tells_a_pulled_deletion_and_sweeps_the_shared_notes() {
+    let env = relay();
+    let (computer, phone) = joined_through(&env, None);
+    let cache = TempDir::new("pass-cache");
+    let notes = cache.0.join(crate::vault_folder::SHARED_NOTES_DIR);
+    std::fs::create_dir_all(notes.join("a")).unwrap();
+    std::fs::write(notes.join("a").join("Note.md"), "invented").unwrap();
+    let heard: Arc<Mutex<Vec<SyncEvent>>> = Arc::default();
+    let told = Arc::clone(&heard);
+    let svc = phone.svc.clone();
+    phone.sync.hear_changes(
+        Arc::new(move |e: &SyncEvent| told.lock().unwrap().push(e.clone())),
+        Some(notes.clone()),
+        Arc::new(move || Some(svc.clone())),
+    );
+    let theirs = earshot_views_testkit::call_meeting(&computer.svc, 56);
+    computer_pulls(&computer);
+    let clock = earshot_proc::HandClock::default();
+    assert_eq!(
+        phone.sync.pass_after_cleanup_on(&phone.svc, &clock.awake()),
+        PassOutcome::Done(Ok(()))
+    );
+    let id = theirs.meeting.to_string();
+    let heard_times = || {
+        heard
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.meetings.contains(&id))
+            .count()
+    };
+    assert_eq!(heard_times(), 1, "the pass told what it pulled");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        std::fs::read_dir(&notes).unwrap().count(),
+        1,
+        "a meeting that arrived sweeps nothing"
+    );
+    computer.svc.delete_meeting(theirs.meeting).unwrap();
+    computer_pulls(&computer);
+    assert_eq!(
+        phone.sync.pass_after_cleanup_on(&phone.svc, &clock.awake()),
+        PassOutcome::Done(Ok(()))
+    );
+    assert_eq!(heard_times(), 2, "the pass told the pulled deletion");
+    wait_for("the pulled deletion never swept the shared notes", || {
+        std::fs::read_dir(&notes).unwrap().count() == 0
+    });
 }
 
 /// With the screen in front the running thread does the work: no second client ticks beside it.
@@ -1150,4 +1315,14 @@ fn sync_pass_after_cleanup_is_wired_to_the_recording_screens_cleanups() {
     // The phone's one call of the host's pass is the pass after a meeting.
     let phone_sync = squeezed(include_str!("phone_sync.rs"));
     assert!(phone_sync.contains("self.host.pass_within(services,AFTER_MEETING_LIMIT,clock)"));
+    // On the awake clock (AGENTS M14), never a clock that counts a sleep.
+    assert!(
+        phone_sync
+            .contains("self.pass_after_cleanup_on(services,&earshot_proc::AwakeClock::system())")
+    );
+    assert_eq!(phone_sync.matches("AwakeClock::system()").count(), 1);
+    // A Finish (T10.4m) runs with the app open, where the thread does the work: no pass.
+    let finish = squeezed(include_str!("finish_meeting.rs"));
+    assert!(!finish.contains("pass_after_cleanup"));
+    assert!(!finish.contains("with_after_cleanup"));
 }

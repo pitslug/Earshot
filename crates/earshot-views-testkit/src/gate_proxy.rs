@@ -12,6 +12,8 @@ struct State {
     /// Moved on by [`GateProxy::drop_waiting`]: a connection waiting from before is closed.
     dropped: u64,
     waiting: usize,
+    /// The first bytes of each connection's first request, in arrival order.
+    starts: Vec<String>,
 }
 
 /// A proxy on `127.0.0.1` in front of one address. Its threads end with the test process.
@@ -30,7 +32,12 @@ fn pipe(mut from: TcpStream, mut to: TcpStream) {
 /// waiting connections are dropped).
 fn serve(conn: TcpStream, upstream: SocketAddr, state: &(Mutex<State>, Condvar)) {
     let (lock, cv) = state;
+    // The request's method, read without taking it from the stream.
+    let mut first = [0u8; 4];
+    let read = conn.peek(&mut first).unwrap_or(0);
+    let start = String::from_utf8_lossy(&first[..read]).into_owned();
     let mut s = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    s.starts.push(start);
     let era = s.dropped;
     s.waiting += 1;
     while s.shut && s.dropped == era {
@@ -93,6 +100,12 @@ impl GateProxy {
     #[must_use]
     pub fn waiting(&self) -> usize {
         self.state().waiting
+    }
+
+    /// The first bytes (up to 4, the method) of each connection's first request so far.
+    #[must_use]
+    pub fn starts(&self) -> Vec<String> {
+        self.state().starts.clone()
     }
 
     /// Closes every connection waiting now, unanswered.

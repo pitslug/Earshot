@@ -1027,6 +1027,23 @@ fn pull_once(c: &Computer) {
         .unwrap();
 }
 
+/// `c`'s last sync that completed.
+fn last_success(c: &Computer) -> Option<u64> {
+    crate::sync::sync_status(&c.svc.store())
+        .unwrap()
+        .last_success_unix_ms
+}
+
+/// Joins `pass`, failing the test if it has not ended within a bound (a failing case only).
+fn join_within<T>(pass: std::thread::ScopedJoinHandle<'_, T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !pass.is_finished() {
+        assert!(Instant::now() < deadline, "the pass never returned");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    pass.join().unwrap()
+}
+
 fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(30);
     while !done() {
@@ -1036,7 +1053,7 @@ fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
 }
 
 #[test]
-fn sync_pass_pushes_a_finished_meeting_within_the_limit_and_leaves_no_thread() {
+fn sync_host_pass_pushes_a_finished_meeting_within_the_limit_and_leaves_no_thread() {
     let env = relay();
     let (a, b) = pair_for_pass(&env.relay.url(), "sync-pass-done");
     let made = titled_meeting(&b.svc, "Invented pass meeting");
@@ -1045,12 +1062,16 @@ fn sync_pass_pushes_a_finished_meeting_within_the_limit_and_leaves_no_thread() {
     assert_eq!(outcome, PassOutcome::Done(Ok(())));
     assert!(!b.host.running(), "a pass starts no thread");
     assert!(!b.host.passing());
+    assert!(
+        last_success(&b).is_some(),
+        "a completed pass records its success"
+    );
     pull_once(&a);
     assert!(holds_meeting(&a.svc, made), "the meeting went out");
 }
 
 #[test]
-fn sync_pass_runs_nothing_with_sync_off_or_unpaired() {
+fn sync_host_pass_runs_nothing_with_sync_off_or_unpaired() {
     let env = relay();
     let clock = earshot_proc::HandClock::default();
     // Never set up.
@@ -1076,7 +1097,7 @@ fn sync_pass_runs_nothing_with_sync_off_or_unpaired() {
 /// The limit comes first: the pass is told to stop and returns at once, the tick sends nothing
 /// after the window (it stops at its next page), and the next start sends the rest.
 #[test]
-fn sync_pass_past_its_limit_stops_and_the_next_start_finishes_it() {
+fn sync_host_pass_past_its_limit_stops_and_the_next_start_finishes_it() {
     let env = relay();
     let (a, b) = pair_for_pass(&env.relay.url(), "sync-pass-limit");
     let made = titled_meeting(&b.svc, "Invented long pass meeting");
@@ -1101,17 +1122,24 @@ fn sync_pass_past_its_limit_stops_and_the_next_start_finishes_it() {
         std::thread::sleep(Duration::from_millis(100));
         assert!(!pass.is_finished(), "a sleep counted against the limit");
         clock.advance(PASS_LIMIT);
-        pass.join().unwrap()
+        join_within(pass)
     });
     assert_eq!(outcome, PassOutcome::LimitReached);
     // The tick is still held inside: the pass returned without waiting for it.
     assert!(b.host.passing());
     release.send(()).unwrap();
     wait_until("the stopped pass never ended", || !b.host.passing());
+    // Its tick sent nothing after the stop (it was stopped before its first request), and a tick
+    // cut short records no success and no problem.
+    assert_eq!(last_success(&b), None);
+    assert_eq!(
+        crate::sync::sync_status(&b.svc.store()).unwrap().problem,
+        None
+    );
     pull_once(&a);
     assert!(
         !holds_meeting(&a.svc, made),
-        "nothing went out after the window"
+        "nothing went out after the stop"
     );
     // The next time the app is open.
     b.host.start_if_on(&b.svc);
@@ -1125,7 +1153,7 @@ fn sync_pass_past_its_limit_stops_and_the_next_start_finishes_it() {
 /// No second client ticks beside a running thread: it is asked for a tick instead. A thread
 /// started while a pass runs tells the pass to stop, and its own tick sends the meeting.
 #[test]
-fn sync_pass_never_runs_beside_a_running_thread() {
+fn sync_host_pass_never_runs_beside_a_running_thread() {
     let env = relay();
     let (a, b) = pair_for_pass(&env.relay.url(), "sync-pass-thread");
     b.host.start_if_on(&b.svc);
@@ -1171,4 +1199,35 @@ fn sync_pass_never_runs_beside_a_running_thread() {
         holds_meeting(&a.svc, made)
     });
     b.host.stop_thread_and_wait();
+}
+
+/// The negative control (AGENTS M14): the same limit read on a clock that counts time asleep
+/// stops at a sleep, which the awake clock does not.
+#[test]
+fn sync_host_pass_limit_on_a_wall_clock_counts_a_sleep() {
+    let env = relay();
+    let (_a, b) = pair_for_pass(&env.relay.url(), "sync-pass-wall");
+    titled_meeting(&b.svc, "Invented wall clock meeting");
+    let (entered_tx, entered) = std::sync::mpsc::channel::<()>();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = std::sync::Mutex::new(released);
+    let entered_tx = std::sync::Mutex::new(entered_tx);
+    b.host.in_pass_tick_for_test(Arc::new(move || {
+        let _ = entered_tx.lock().unwrap().send(());
+        let _ = released
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(30));
+    }));
+    let clock = earshot_proc::HandClock::default();
+    let wall = clock.wall();
+    let outcome = std::thread::scope(|s| {
+        let pass = s.spawn(|| b.host.pass_within(&b.svc, PASS_LIMIT, &wall));
+        entered.recv_timeout(Duration::from_secs(30)).unwrap();
+        clock.sleep(PASS_LIMIT);
+        join_within(pass)
+    });
+    assert_eq!(outcome, PassOutcome::LimitReached);
+    release.send(()).unwrap();
+    wait_until("the stopped pass never ended", || !b.host.passing());
 }

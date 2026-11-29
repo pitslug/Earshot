@@ -15,14 +15,18 @@
 //!
 //! A host with no thread running can also ask for one bounded pass ([`SyncHost::pass_within`],
 //! T10.8g: the phone, once a meeting's cleanup ends): one tick on a client of its own, stopped
-//! at a limit on the awake clock, never a standing thread.
+//! at a limit on the awake clock, never a standing thread. The wire is bounded too, not only the
+//! wait: each request is given at most the time left, nothing is sent once the pass is told to
+//! stop, and a pulled page that arrives after the stop is not applied. A request still on the
+//! wire at the limit may finish: the worst case is the limit plus that request's further
+//! redirect hops, each given at most the time that was left when the request was sent.
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use super::{
-    ChangeListener, DamageListener, PresenceListener, RemovalRepaired, Superseder, SyncClient,
-    SyncDevice, SyncProblem, SyncThread, SyncTiming, SyncVault,
+    ChangeListener, DamageListener, PresenceListener, RemovalRepaired, Superseder, SyncChanges,
+    SyncClient, SyncDevice, SyncProblem, SyncThread, SyncTiming, SyncVault,
 };
 use crate::Services;
 use crate::offload::OffloadHost;
@@ -706,7 +710,10 @@ impl SyncHost {
     /// most `limit` of time awake on `clock`. Past the limit the pass is told to stop and this
     /// returns at once: its tick ends at its next page (a request already sent ends by itself
     /// or at its timeout), every page it applied stays applied, and what it did not send stays
-    /// queued for the next tick. A thread running is asked for a tick now instead
+    /// queued for the next tick. Each request is given at most the time left, nothing is sent
+    /// after the stop and a page pulled after it is not applied (module docs: the bound on the
+    /// wire). A tick cut short records no success. What the tick changed reaches the change
+    /// listener, as a thread's tick does. A thread running is asked for a tick now instead
     /// ([`Self::nudge`]): it does the work, and no second client ticks beside it. A thread
     /// started meanwhile ([`Self::start_if_on`]) or sync turned off ([`Self::stop_soon`]) tells
     /// the pass to stop, and a removal waits for it as well. A pause leaves it running (it says
@@ -741,7 +748,10 @@ impl SyncHost {
             let Ok(client) = SyncClient::new(services.clone(), self.vault()) else {
                 return PassOutcome::NotStarted;
             };
-            let client = self.listened(client);
+            let left_clock = clock.clone();
+            let left: super::client::TimeLeft =
+                Arc::new(move || limit.saturating_sub(left_clock.since(begun)));
+            let client = self.listened(client).with_request_limit(left);
             #[cfg(test)]
             let client = {
                 let hook = self
@@ -762,7 +772,13 @@ impl SyncHost {
                 .name("earshot-sync-pass".into())
                 .spawn(move || {
                     let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        client.tick_reporting().1
+                        let (report, outcome) = client.tick_reporting();
+                        // What the tick changed here reaches the host's listener, as a thread's
+                        // tick does (a pulled meeting deletion sweeps the phone's shared notes).
+                        if let Some(changes) = SyncChanges::after(Some(&report), None) {
+                            client.tell_changes(&changes);
+                        }
+                        outcome
                     }));
                     ended_here.store(true, std::sync::atomic::Ordering::SeqCst);
                     let _ = tx.send(ran.unwrap_or(Err(SyncProblem::Internal)));

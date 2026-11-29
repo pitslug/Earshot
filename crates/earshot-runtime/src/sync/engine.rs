@@ -965,6 +965,13 @@ impl SyncClient {
         Ok(super::devices_of(me, answer, &peers))
     }
 
+    /// This client giving each request at most `left()` (the time a bounded pass has left,
+    /// T10.8g), never more than the usual request timeout.
+    pub(crate) fn with_request_limit(mut self, left: super::client::TimeLeft) -> Self {
+        self.relay = self.relay.limited(left);
+        self
+    }
+
     /// The flag that ends a tick at its next page.
     pub(crate) fn stop_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.stop)
@@ -1023,6 +1030,7 @@ impl SyncClient {
         }
         let mut report = TickReport::default();
         let outcome = self.tick_into(&mut report);
+        let stopped = self.stopping();
         record_tick(self.device, outcome.is_ok(), &report);
         self.services.guarded_write(|w| {
             // Text a page took out leaves the write-ahead log too, however the tick ended
@@ -1046,6 +1054,9 @@ impl SyncClient {
                 .unreadable
                 .saturating_add(u64::try_from(report.unreadable).unwrap_or(u64::MAX));
             match &outcome {
+                // A tick cut short by a stop (a bounded pass at its limit, a replaced or paused
+                // thread) did not complete: it records no success and no problem (T10.8g).
+                Ok(()) if stopped => {}
                 Ok(()) => {
                     // A tick that left rows unsent for their far stamps did everything else,
                     // so it counts as a sync; the status still says why those rows wait.
@@ -1063,6 +1074,7 @@ impl SyncClient {
             // A Repair from sync ends with the first tick whose pull reached the relay's last
             // row with nothing held, as the ignore copy requires (docs/sync-spec.md 17.4).
             if outcome.is_ok()
+                && !stopped
                 && report.pull_complete
                 && report.held == 0
                 && w.read()
@@ -1338,6 +1350,10 @@ impl SyncClient {
         sent: &mut Vec<(&'static str, EntityId, HlcTimestamp)>,
         report: &mut TickReport,
     ) -> Result<(), SyncProblem> {
+        // Stopped: nothing more goes out, and the batch's rows stay queued (T10.8g).
+        if self.stopping() {
+            return Ok(());
+        }
         let mut marks = Vec::with_capacity(batch.len());
         let mut rows = Vec::with_capacity(batch.len());
         for (table, id, row) in batch {
@@ -1539,6 +1555,11 @@ impl SyncClient {
                 epoch,
                 max_seq,
             } = self.relay.pull(token, after, self.pull_limit, &cursor)?;
+            // Stopped while the page was on its way: it is not applied, and the cursor has not
+            // moved, so the next tick reads it again (T10.8g).
+            if self.stopping() {
+                return Ok(());
+            }
             if vault_format > ENVELOPE_FORMAT {
                 return Err(SyncProblem::UpdateNeeded);
             }
