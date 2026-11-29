@@ -713,3 +713,158 @@ fn phone_notices_are_the_apks_asset_or_fixed_copy() {
         missing
     );
 }
+
+// ---- start-up recovery and finishing (T10.4m) ----
+
+static RECOVER_ENTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static RECOVER_GATE: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>> =
+    std::sync::Mutex::new(None);
+
+/// A recovery held at a gate: the store it is given is open and reads.
+fn gated_recover(services: &Services) -> earshot_runtime::recover::RecoveryReport {
+    assert_eq!(meeting_list(services).unwrap().meetings, []);
+    RECOVER_ENTERED.store(true, std::sync::atomic::Ordering::SeqCst);
+    let gate = RECOVER_GATE.lock().unwrap().take().unwrap();
+    let _ = gate.recv_timeout(Duration::from_secs(600));
+    earshot_runtime::recover::RecoveryReport::default()
+}
+
+/// T10.4m: recovery runs on the opened store before any command is handed it, so nothing can
+/// start a recording or touch audio first.
+#[test]
+fn phone_store_open_recovers_before_any_command_gets_the_store() {
+    let dir = TempDir::new("recover-first");
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    *RECOVER_GATE.lock().unwrap() = Some(gate);
+    let slot = Arc::new(StoreSlot::default());
+    start_opening_with(
+        &slot,
+        opener(Ok(dir.0.join("app-data")), gated_recover),
+        spawn_named,
+    );
+    let until = std::time::Instant::now() + Duration::from_secs(600);
+    while !RECOVER_ENTERED.load(std::sync::atomic::Ordering::SeqCst) {
+        assert!(std::time::Instant::now() < until, "recovery never ran");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(
+        slot.services(Duration::ZERO).unwrap_err(),
+        opening_error(),
+        "a command waits while recovery runs"
+    );
+    release.send(()).unwrap();
+    let services = slot.services(Duration::from_secs(600)).unwrap();
+    assert_eq!(meeting_list(&services).unwrap().meetings, []);
+}
+
+static PANICKING_RECOVERIES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+fn panicking_recover(_: &Services) -> earshot_runtime::recover::RecoveryReport {
+    PANICKING_RECOVERIES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    panic!("an invented failure inside recovery")
+}
+
+#[test]
+fn phone_store_open_whose_recovery_panics_still_opens() {
+    let dir = TempDir::new("recover-panics");
+    let slot = Arc::new(StoreSlot::default());
+    start_opening_with(
+        &slot,
+        opener(Ok(dir.0.join("app-data")), panicking_recover),
+        spawn_named,
+    );
+    let services = slot.services(Duration::from_secs(600)).unwrap();
+    assert_eq!(meeting_list(&services).unwrap().meetings, []);
+    assert_eq!(
+        PANICKING_RECOVERIES.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+}
+
+static UNOPENED_RECOVERIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn counting_recover(_: &Services) -> earshot_runtime::recover::RecoveryReport {
+    UNOPENED_RECOVERIES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    earshot_runtime::recover::RecoveryReport::default()
+}
+
+#[test]
+fn phone_store_that_cannot_open_runs_no_recovery() {
+    let slot = Arc::new(StoreSlot::default());
+    start_opening_with(
+        &slot,
+        opener(Err(data_folder_error(None)), counting_recover),
+        spawn_named,
+    );
+    assert_eq!(
+        slot.services(Duration::from_secs(600)).unwrap_err(),
+        data_folder_error(None)
+    );
+    assert_eq!(
+        UNOPENED_RECOVERIES.load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+}
+
+#[test]
+fn phone_store_open_recovers_with_the_runtimes_recovery() {
+    let runtime: Recover = earshot_runtime::recover::recover_interrupted;
+    assert!(std::ptr::fn_addr_eq(RECOVER, runtime));
+    // And it runs on a fresh store.
+    let dir = TempDir::new("recover-real");
+    let slot = Arc::new(StoreSlot::default());
+    start_opening(&slot, Ok(dir.0.join("app-data")));
+    assert!(slot.services(Duration::from_secs(600)).is_ok());
+}
+
+/// A finisher whose cleanup ends at once.
+struct DoneAtOnce;
+
+impl finish_meeting::Finisher for DoneAtOnce {
+    fn prepare_finish(&self, _: EntityId) -> Result<finish_meeting::Prepared, PhoneError> {
+        Ok(finish_meeting::Prepared {
+            cleanup: Box::new(|| record_screen::CleanupEnd::Done),
+            note: None,
+        })
+    }
+}
+
+#[test]
+fn phone_finish_commands_answer_on_the_phone_only_and_read_the_id() {
+    let not_here = PhoneError::new("not_on_phone", finish_meeting::FINISH_NOT_HERE_COPY, false);
+    let id = EntityId::from_bytes([5; 16]);
+    assert_eq!(finish_from(None, &id.to_string()), Err(not_here.clone()));
+    assert_eq!(finish_view_from(None, &id.to_string()), Err(not_here));
+    let jobs = Arc::new(finish_meeting::FinishJobs::new(
+        Arc::new(finish_meeting::Cleaning::default()),
+        spawn_named,
+    ));
+    let finisher: Arc<dyn finish_meeting::Finisher> = Arc::new(DoneAtOnce);
+    let bad = finish_from(
+        Some((Arc::clone(&jobs), Arc::clone(&finisher))),
+        "not an id",
+    );
+    assert_eq!(bad.unwrap_err().kind, INVALID_ID_KIND);
+    assert_eq!(
+        finish_view_from(Some(&jobs), "not an id").unwrap_err().kind,
+        INVALID_ID_KIND
+    );
+    finish_from(Some((Arc::clone(&jobs), finisher)), &id.to_string()).unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(600);
+    while finish_view_from(Some(&jobs), &id.to_string())
+        .unwrap()
+        .finishing
+    {
+        assert!(std::time::Instant::now() < until, "the finish never ended");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(
+        finish_view_from(Some(&jobs), &id.to_string()).unwrap(),
+        finish_meeting::PhoneFinishView {
+            finishing: false,
+            problem: None,
+            note: None
+        }
+    );
+}

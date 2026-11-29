@@ -128,8 +128,26 @@ export const PHONE_MODEL_COMMANDS = [
   "removePhoneModel",
 ] as const;
 
+/** What a meeting's page shows of its finish (earshot-android's `PhoneFinishView`, T10.4m; the
+ * shape pinned by `fixtures/ui/phone_finish_view_cases.json`): whether its cleanup runs now (a
+ * finish, or the cleanup after its recording; never while it records), how the app's last finish
+ * of it ended when it did not finish it, and a note about that finish (fixed copy each). */
+export type PhoneFinishView = { finishing: boolean; problem: string | null; note: string | null };
+
+/** Finishing a meeting whose cleanup did not complete (earshot-android's `finish_phone_meeting`,
+ * `phone_meeting_finish`, T10.4m). */
+export interface PhoneFinishIpc {
+  /** Runs the cleanup again on `meeting`; answers while it runs (a refusal rejects). */
+  finishPhoneMeeting(meeting: string): Promise<PhoneFinishView>;
+  /** What `meeting`'s page shows of its finish now. */
+  phoneMeetingFinish(meeting: string): Promise<PhoneFinishView>;
+}
+
+/** The finish commands, by their names in `PhoneFinishIpc`. */
+export const PHONE_FINISH_COMMANDS = ["finishPhoneMeeting", "phoneMeetingFinish"] as const;
+
 /** The commands only the phone registers, by their names in `PhoneVaultIpc`,
- * `PhoneRecordingIpc`, `PhoneAboutIpc` and `PhoneModelsIpc`. */
+ * `PhoneRecordingIpc`, `PhoneAboutIpc`, `PhoneModelsIpc` and `PhoneFinishIpc`. */
 export const PHONE_ONLY_COMMANDS = [
   "phoneVault",
   "choosePhoneVault",
@@ -138,6 +156,7 @@ export const PHONE_ONLY_COMMANDS = [
   ...PHONE_RECORDING_COMMANDS,
   "thirdPartyNotices",
   ...PHONE_MODEL_COMMANDS,
+  ...PHONE_FINISH_COMMANDS,
 ] as const;
 
 /** The commands `earshot-android` registers (`apps/android/src-tauri`), by their `Ipc` (or
@@ -164,11 +183,16 @@ export const PHONE_COMMANDS = [
 type SharedCommand = Exclude<(typeof PHONE_COMMANDS)[number], (typeof PHONE_ONLY_COMMANDS)[number]>;
 
 /** What the phone can ask of Rust. */
-export type PhoneIpc = Pick<Ipc, SharedCommand> & PhoneVaultIpc & PhoneRecordingIpc & PhoneAboutIpc & PhoneModelsIpc;
+export type PhoneIpc = Pick<Ipc, SharedCommand> &
+  PhoneVaultIpc &
+  PhoneRecordingIpc &
+  PhoneAboutIpc &
+  PhoneModelsIpc &
+  PhoneFinishIpc;
 
 /** The whole `Ipc` the phone's app runs on: the desktop's, refused outside the phone's
  * commands, and the phone's own. */
-export type PhoneAppIpc = Ipc & PhoneVaultIpc & PhoneRecordingIpc & PhoneAboutIpc & PhoneModelsIpc;
+export type PhoneAppIpc = Ipc & PhoneVaultIpc & PhoneRecordingIpc & PhoneAboutIpc & PhoneModelsIpc & PhoneFinishIpc;
 
 /** Every other command's answer on the phone: fixed copy in the app's error shape. */
 export const NOT_ON_PHONE: IpcError = {
@@ -186,10 +210,16 @@ export const NO_PHONE_MODELS: PhoneModelsIpc = {
   removePhoneModel: () => Promise.reject(new IpcFailure(NOT_ON_PHONE)),
 };
 
+/** The finish commands where none were given to `phoneIpc`: each refused with `NOT_ON_PHONE`. */
+export const NO_PHONE_FINISH: PhoneFinishIpc = {
+  finishPhoneMeeting: () => Promise.reject(new IpcFailure(NOT_ON_PHONE)),
+  phoneMeetingFinish: () => Promise.reject(new IpcFailure(NOT_ON_PHONE)),
+};
+
 /** The phone's own commands `phoneIpc` may be given besides the vault and the recorder: the
- * third-party notices (T10.6d, `NO_ABOUT` when not given) and the models page (T10.4g,
- * `NO_PHONE_MODELS` when not given). */
-export type PhoneIpcExtras = { about?: PhoneAboutIpc; models?: PhoneModelsIpc };
+ * third-party notices (T10.6d, `NO_ABOUT` when not given), the models page (T10.4g,
+ * `NO_PHONE_MODELS` when not given) and finishing a meeting (T10.4m, `NO_PHONE_FINISH`). */
+export type PhoneIpcExtras = { about?: PhoneAboutIpc; models?: PhoneModelsIpc; finish?: PhoneFinishIpc };
 
 /** A whole `Ipc` that reaches `base` only for `PHONE_COMMANDS`, and `vault`, `recording` and
  * `extras` (`PhoneIpcExtras`) for the phone's own:
@@ -200,7 +230,7 @@ export function phoneIpc(
   base: Pick<Ipc, SharedCommand>,
   vault: PhoneVaultIpc,
   recording: PhoneRecordingIpc,
-  { about = NO_ABOUT, models = NO_PHONE_MODELS }: PhoneIpcExtras = {},
+  { about = NO_ABOUT, models = NO_PHONE_MODELS, finish = NO_PHONE_FINISH }: PhoneIpcExtras = {},
 ): PhoneAppIpc {
   const ipc: Record<string, unknown> = {};
   for (const name of Object.keys(commands)) {
@@ -232,5 +262,7 @@ export function phoneIpc(
   ipc.downloadPhoneModel = (model: string) => models.downloadPhoneModel(model);
   ipc.stopPhoneModelDownload = (model: string) => models.stopPhoneModelDownload(model);
   ipc.removePhoneModel = (model: string) => models.removePhoneModel(model);
+  ipc.finishPhoneMeeting = (meeting: string) => finish.finishPhoneMeeting(meeting);
+  ipc.phoneMeetingFinish = (meeting: string) => finish.phoneMeetingFinish(meeting);
   return ipc as unknown as PhoneAppIpc;
 }

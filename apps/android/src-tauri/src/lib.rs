@@ -8,6 +8,9 @@
 //! T10.5c it exports a meeting there, or to the share sheet when no folder is chosen. Since
 //! T10.6d it reads the APK's third-party notices for Settings. Since T10.4 Record starts a real
 //! in-person meeting (`phone_meeting`), kept in the phone's store and listed with its meetings.
+//! Since T10.4m the store's opening recovers the recordings the app stopped during, before any
+//! command can use it, and a meeting whose cleanup did not complete can be finished from its page
+//! (`finish_meeting`).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -34,6 +37,8 @@ extern crate earshot_device_android;
 /// The phone's real model files (T10.4g): the one network path of the phone.
 #[cfg(target_os = "android")]
 pub mod android_models;
+/// Finishing a meeting whose cleanup did not complete (T10.4m).
+pub mod finish_meeting;
 /// The phone's models page: the folder, downloads, progress and removal (T10.4g).
 pub mod models;
 /// The web view stays on the app's own pages (T10.4g).
@@ -287,13 +292,29 @@ fn spawn_named(name: &'static str, body: Box<dyn FnOnce() + Send>) -> std::io::R
         .map(drop)
 }
 
-/// Opens the store in `root` on a thread of its own and puts the result in `slot`.
+/// Start-up recovery of the recordings the app stopped during (a seam: tests watch its order).
+type Recover = fn(&Services) -> earshot_runtime::recover::RecoveryReport;
+
+/// The production [`Recover`]: the runtime's, as the desktop runs it at its start (T9.18).
+const RECOVER: Recover = earshot_runtime::recover::recover_interrupted;
+
+/// Opens the store in `root` on a thread of its own, recovers, and puts the result in `slot`.
 fn start_opening(slot: &Arc<StoreSlot>, root: Result<PathBuf, PhoneError>) {
-    start_opening_with(
-        slot,
-        Box::new(move || root.and_then(|root| open_services(&root))),
-        spawn_named,
-    );
+    start_opening_with(slot, opener(root, RECOVER), spawn_named);
+}
+
+/// Opens the store in `root`, then runs `recover` on it before handing it out (T10.4m): every
+/// command waits for the open, so no recording starts and nothing else reads or deletes audio
+/// before a recording the app stopped during has its audio adopted. A panic in `recover` leaves
+/// the store usable (its rows and files stay for the next start). What it found is not shown on
+/// the phone yet: its notices stay stored. Recovery's time counts against each command's
+/// [`OPEN_WAIT`], as the open's own does.
+fn opener(root: Result<PathBuf, PhoneError>, recover: Recover) -> Opener {
+    Box::new(move || {
+        let services = root.and_then(|root| open_services(&root))?;
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recover(&services)));
+        Ok(services)
+    })
 }
 
 /// Runs `open` on a thread started by `spawn` and puts its result in `slot`, always exactly
@@ -802,6 +823,76 @@ fn phone_recording(app: tauri::AppHandle) -> Result<record_screen::PhoneRecordin
         .ok_or_else(|| record_unavailable(cfg!(target_os = "android")))
 }
 
+// ---- finishing a meeting (T10.4m) ----
+
+/// The phone's finishes and what prepares them, registered at start on Android.
+pub struct FinishHost {
+    /// The finishes.
+    pub jobs: Arc<finish_meeting::FinishJobs>,
+    /// What prepares each (the phone's meetings).
+    pub finisher: Arc<dyn finish_meeting::Finisher>,
+}
+
+fn finish_not_here() -> PhoneError {
+    PhoneError::new("not_on_phone", finish_meeting::FINISH_NOT_HERE_COPY, false)
+}
+
+/// The finishes and their finisher, if registered.
+fn finish_host(
+    app: &tauri::AppHandle,
+) -> Option<(
+    Arc<finish_meeting::FinishJobs>,
+    Arc<dyn finish_meeting::Finisher>,
+)> {
+    app.try_state::<FinishHost>()
+        .map(|h| (Arc::clone(&h.jobs), Arc::clone(&h.finisher)))
+}
+
+/// Starts finishing `meeting` on `host` (none: not on the phone).
+fn finish_from(
+    host: Option<(
+        Arc<finish_meeting::FinishJobs>,
+        Arc<dyn finish_meeting::Finisher>,
+    )>,
+    meeting: &str,
+) -> Result<finish_meeting::PhoneFinishView, PhoneError> {
+    let (jobs, finisher) = host.ok_or_else(finish_not_here)?;
+    jobs.start(&*finisher, parse_id(meeting)?)
+}
+
+/// What `meeting`'s page shows of its finish on `host` (none: not on the phone).
+fn finish_view_from(
+    host: Option<&finish_meeting::FinishJobs>,
+    meeting: &str,
+) -> Result<finish_meeting::PhoneFinishView, PhoneError> {
+    let jobs = host.ok_or_else(finish_not_here)?;
+    Ok(jobs.view(parse_id(meeting)?))
+}
+
+/// Finish on a meeting's page: runs the in-person cleanup again on a meeting whose cleanup did
+/// not complete; prepared off the main thread (it plans and checks the models), then answers
+/// while the cleanup runs on a thread of its own.
+#[tauri::command]
+async fn finish_phone_meeting(
+    app: tauri::AppHandle,
+    meeting: String,
+) -> Result<finish_meeting::PhoneFinishView, PhoneError> {
+    let host = finish_host(&app);
+    tauri::async_runtime::spawn_blocking(move || finish_from(host, &meeting))
+        .await
+        .map_err(|_| PhoneError::new("internal", finish_meeting::FINISH_FAILED_COPY, false))?
+}
+
+/// Whether a cleanup runs on `meeting` now and how this app's last finish of it ended.
+#[tauri::command]
+fn phone_meeting_finish(
+    app: tauri::AppHandle,
+    meeting: String,
+) -> Result<finish_meeting::PhoneFinishView, PhoneError> {
+    let host = finish_host(&app);
+    finish_view_from(host.as_ref().map(|(j, _)| &**j), &meeting)
+}
+
 // ---- the models page (T10.4g) ----
 
 /// The phone's downloads, registered at start on Android only.
@@ -949,12 +1040,19 @@ pub fn run() {
                 // The recording screen (T10.4h) over the recorder plugin's recorder and the
                 // phone's in-person meetings (T10.4), whose models it takes through the jobs.
                 if let Some(recorder) = recorder::recorder(app.handle()) {
+                    // The meetings a cleanup runs on, a recording's or a finish's (T10.4m).
+                    let cleaning = Arc::new(finish_meeting::Cleaning::default());
                     let meetings = Arc::new(phone_meeting::PhoneMeetings::new(
                         Arc::clone(&slot),
                         earshot_runtime::backends::ModelDir::new(dir),
                         Arc::clone(&jobs),
+                        Arc::clone(&cleaning),
                     ));
                     app.manage(MeetingsHost(Arc::clone(&meetings)));
+                    app.manage(FinishHost {
+                        jobs: Arc::new(finish_meeting::FinishJobs::new(cleaning, spawn_named)),
+                        finisher: Arc::clone(&meetings) as Arc<dyn finish_meeting::Finisher>,
+                    });
                     app.manage(RecordHost(Arc::new(record_screen::RecordScreen::new(
                         recorder, meetings,
                     ))));
@@ -990,6 +1088,8 @@ pub fn run() {
             stop_phone_recording,
             phone_recording,
             phone_recording_note_seen,
+            finish_phone_meeting,
+            phone_meeting_finish,
             phone_models,
             download_phone_model,
             stop_phone_model_download,

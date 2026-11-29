@@ -211,20 +211,30 @@ fn in_person_names(text: &str) -> Vec<String> {
 
 /// The runtime's in-person driver as the phone's meetings may call it (T10.4, reviewed): the
 /// plan, the start, the host loop, the cleanup with its production work (no summary writer) and
-/// the types they take or give. A new entry point joins this list only through a reviewed change.
+/// the types they take or give; since T10.4m the stored meeting a finish cleans up
+/// (`unfinished_outcome` and its `FinishCheck`, reading the store only), its plan
+/// (`plan_for_finish` and its `FinishPlan`: the plan's rule over the recorded model) and ONNX
+/// Runtime loaded for it (`load_onnx_for`, the start's own load); `Readings` is the trait the
+/// plan takes. A new entry point joins this list only through a reviewed change.
 const REVIEWED_IN_PERSON: &[&str] = &[
     "CleanupClocks",
     "CleanupContext",
     "CleanupVerdict",
     "DeviceReadings",
+    "FinishCheck",
+    "FinishPlan",
     "InPersonPlan",
+    "Readings",
     "Retranscription",
     "StartedMeeting",
     "cleanup",
+    "load_onnx_for",
+    "plan_for_finish",
     "plan_for_meeting",
     "production_work",
     "run_session",
     "start_meeting",
+    "unfinished_outcome",
 ];
 
 #[test]
