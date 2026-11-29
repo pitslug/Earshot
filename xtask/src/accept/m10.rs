@@ -2453,7 +2453,8 @@ mod tests {
             "xtask android: pnpm --filter @earshot/android tauri android build",
             "xtask android: the APK holds exactly lib/x.so, assets/licences/y.txt under lib/ and \
              assets/licences/, each carried file with the expected bytes",
-            "xtask android: the merged manifest turns backup off (allowBackup=\"false\"), and of              the 1 xml folders of the merged resources only xml/ holds the rule files",
+            "xtask android: the merged manifest turns backup off (allowBackup=\"false\"); the \
+             linked resource package holds the rule files only as res/xml/",
             "xtask android: the library exports all 12 JNI entry points",
             "xtask android: one libc++ (libc++_shared.so) and no ggml or gguf export outside \
              llama.cpp's set",

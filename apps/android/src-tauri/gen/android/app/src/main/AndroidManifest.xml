@@ -18,9 +18,9 @@
          rule files exclude every domain from cloud backup, device transfer and the transfer to
          iOS (Android 16 QPR2), because from Android 12 turning backup off does not stop a
          device-to-device transfer (earshot_no_backup_rules.xml up to Android 11,
-         earshot_no_backup_extraction.xml from 12; names no library uses, so no library's
-         qualified copy replaces them). `cargo xtask android build` checks the merged release
-         manifest and the merged resources. -->
+         earshot_no_backup_extraction.xml from 12; names no library uses). `cargo xtask android
+         build` checks the merged release manifest, that the linked resources hold no other copy
+         of either file, and the files' merged text. -->
     <application
         android:allowBackup="false"
         android:fullBackupContent="@xml/earshot_no_backup_rules"

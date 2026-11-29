@@ -1514,19 +1514,30 @@ fn build_once(root: &Path, dir: &Path, profile: &Path) -> Result<()> {
             Err(e) => return Err(e).with_context(|| format!("remove {}", path.display())),
         }
     }
-    // And the merged resources, which the backup check reads.
+    // And the merged resources and the linked resource package, which the backup check reads.
     let resources = merged_release_resources(root);
     match std::fs::remove_dir_all(&resources) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e).with_context(|| format!("remove {}", resources.display())),
     }
+    let linked = linked_release_resources(root);
+    match std::fs::remove_file(&linked) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("remove {}", linked.display())),
+    }
     run_apk_build(root, dir)?;
-    ensure!(
-        resources.is_dir(),
-        "the APK build wrote no {} (it was deleted before the build)",
-        resources.display()
-    );
+    for (path, exists) in [
+        (&resources, resources.is_dir()),
+        (&linked, linked.is_file()),
+    ] {
+        ensure!(
+            exists,
+            "the APK build wrote no {} (it was deleted before the build)",
+            path.display()
+        );
+    }
     ensure!(
         dep_info.is_file(),
         "the APK build wrote no {}, so nothing names the llama.cpp build the app was linked \
@@ -1552,7 +1563,7 @@ fn build_once(root: &Path, dir: &Path, profile: &Path) -> Result<()> {
 /// The app's two backup rule files (T10.8j, PLAN 3.9), as resource names: `fullBackupContent`
 /// up to Android 11 and `dataExtractionRules` from 12. Their names are ones no library uses, so
 /// no library's qualified copy (`res/xml-v31/..`) can replace them without
-/// [`backup_resource_problems`] seeing it. Pinned in earshot-android's `android_pins::backup`.
+/// [`linked_rule_problems`] seeing it. Pinned in earshot-android's `android_pins::backup`.
 pub const BACKUP_RULES: &str = "earshot_no_backup_rules";
 /// See [`BACKUP_RULES`].
 pub const EXTRACTION_RULES: &str = "earshot_no_backup_extraction";
@@ -1813,13 +1824,25 @@ pub fn rule_file_problems(name: &str, text: &str) -> Vec<String> {
     }
 }
 
-/// Gradle's merged (not yet compiled) resources of the release APK: the app's and every
-/// library's, by configuration folder. The APK's own resource names are shortened by R8, so
-/// this is where a library's copy of a rule file would show.
+/// Gradle's merged (not yet compiled) file resources of the release APK. It holds the app's own
+/// and its project modules' file resources plus merged `values*`, never a library AAR's file
+/// resources (those come precompiled and are only linked), so it serves only to read the text
+/// of the app's rule files as the build merged them; which rule files the APK holds is read
+/// from [`linked_release_resources`].
 #[must_use]
 pub fn merged_release_resources(root: &Path) -> PathBuf {
     root.join(
         r"apps\android\src-tauri\gen\android\app\build\intermediates\merged-not-compiled-resources\universal\release",
+    )
+}
+
+/// The linked resource package of the release APK (`processUniversalReleaseResources`): every
+/// resource of the app and its libraries, compiled to proto, under its full `res/<config>/`
+/// path (R8 shortens the names only later, in the APK).
+#[must_use]
+pub fn linked_release_resources(root: &Path) -> PathBuf {
+    root.join(
+        r"apps\android\src-tauri\gen\android\app\build\intermediates\linked_resources_proto_format\universalRelease\processUniversalReleaseResources\linked-resources-proto-format-universalRelease.ap_",
     )
 }
 
@@ -1828,81 +1851,108 @@ fn app_resources(root: &Path) -> PathBuf {
     root.join(r"apps\android\src-tauri\gen\android\app\src\main\res")
 }
 
-/// What is wrong with the merged resources at `merged` (T10.8j), empty when nothing, and how
-/// many `xml` configuration folders were looked at: each rule file is in `xml/` only, in no
-/// qualified `xml-*` folder, with the bytes of the app's own file below `app_res`, and that text
-/// passes [`rule_file_problems`].
-///
-/// # Errors
-/// A folder or file that cannot be read.
-pub fn backup_resource_problems(merged: &Path, app_res: &Path) -> Result<(Vec<String>, usize)> {
+/// The prefix both rule files' names share, which no library's resource may use.
+const RULES_PREFIX: &str = "earshot_no_backup";
+
+/// What is wrong with the entry names of a linked resource package (T10.8j), empty when
+/// nothing: among `res/<config>/<file>` entries whose file name starts with
+/// [`RULES_PREFIX`], exactly `res/xml/` [`BACKUP_RULES`] and [`EXTRACTION_RULES`], so no
+/// library's qualified copy (`res/xml-v31/..`) or other copy replaces one on any device.
+#[must_use]
+pub fn linked_rule_problems(names: &[String]) -> Vec<String> {
+    let mut found: Vec<&str> = names
+        .iter()
+        .map(String::as_str)
+        .filter(|n| {
+            n.strip_prefix("res/")
+                .and_then(|r| r.rsplit_once('/'))
+                .is_some_and(|(_, file)| file.starts_with(RULES_PREFIX))
+        })
+        .collect();
+    found.sort_unstable();
+    let mut want = [
+        format!("res/xml/{BACKUP_RULES}.xml"),
+        format!("res/xml/{EXTRACTION_RULES}.xml"),
+    ];
+    want.sort_unstable();
     let mut problems = Vec::new();
-    let mut folders = 0;
-    let mut dirs: Vec<std::fs::DirEntry> = std::fs::read_dir(merged)
-        .with_context(|| format!("read {}", merged.display()))?
-        .collect::<std::io::Result<_>>()
-        .with_context(|| format!("read {}", merged.display()))?;
-    dirs.sort_by_key(std::fs::DirEntry::file_name);
-    for dir in dirs {
-        let folder = dir.file_name().to_string_lossy().into_owned();
-        if folder != "xml" && !folder.starts_with("xml-") {
-            continue;
+    for w in &want {
+        if !found.contains(&w.as_str()) {
+            problems.push(format!("the linked resources hold no {w}"));
         }
-        folders += 1;
-        for name in [BACKUP_RULES, EXTRACTION_RULES] {
-            let path = dir.path().join(format!("{name}.xml"));
-            let present = path.exists();
-            if folder != "xml" {
-                if present {
-                    problems.push(format!("{folder}/{name}.xml replaces the app's rule file"));
-                }
-                continue;
-            }
-            if !present {
-                problems.push(format!("xml/{name}.xml is missing"));
-                continue;
-            }
-            let merged_bytes =
-                std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
-            let own = app_res.join("xml").join(format!("{name}.xml"));
-            let own_bytes =
-                std::fs::read(&own).with_context(|| format!("read {}", own.display()))?;
-            if merged_bytes != own_bytes {
-                problems.push(format!("xml/{name}.xml is not the app's own file"));
-            }
-            problems.extend(rule_file_problems(
-                name,
-                &String::from_utf8_lossy(&merged_bytes),
+    }
+    for f in &found {
+        if !want.iter().any(|w| w == f) {
+            problems.push(format!(
+                "the linked resources hold {f}, a copy that replaces the app's rule file"
             ));
         }
     }
-    if folders == 0 {
-        problems.push("no xml folder in the merged resources".into());
-    }
-    Ok((problems, folders))
+    problems
 }
 
-/// Fails unless the merged release manifest has nothing [`backup_problems`] finds and the
-/// merged resources nothing [`backup_resource_problems`] finds; returns how many `xml`
-/// configuration folders were looked at.
+/// What is wrong with the merged copies of the rule files at `merged` (T10.8j), empty when
+/// nothing: each in `xml/`, with the bytes of the app's own file below `app_res`, and that text
+/// passes [`rule_file_problems`].
 ///
 /// # Errors
-/// An unreadable manifest or resource, or any problem.
-pub fn check_backup_off(root: &Path) -> Result<usize> {
+/// A file that cannot be read.
+pub fn backup_resource_problems(merged: &Path, app_res: &Path) -> Result<Vec<String>> {
+    let mut problems = Vec::new();
+    for name in [BACKUP_RULES, EXTRACTION_RULES] {
+        let path = merged.join("xml").join(format!("{name}.xml"));
+        if !path.exists() {
+            problems.push(format!("the merged xml/{name}.xml is missing"));
+            continue;
+        }
+        let merged_bytes =
+            std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+        let own = app_res.join("xml").join(format!("{name}.xml"));
+        let own_bytes = std::fs::read(&own).with_context(|| format!("read {}", own.display()))?;
+        if merged_bytes != own_bytes {
+            problems.push(format!(
+                "the merged xml/{name}.xml is not the app's own file"
+            ));
+        }
+        problems.extend(rule_file_problems(
+            name,
+            &String::from_utf8_lossy(&merged_bytes),
+        ));
+    }
+    Ok(problems)
+}
+
+/// Fails unless the merged release manifest has nothing [`backup_problems`] finds, the linked
+/// resource package nothing [`linked_rule_problems`] finds and the merged rule files nothing
+/// [`backup_resource_problems`] finds.
+///
+/// # Errors
+/// An unreadable manifest, package or rule file, or any problem.
+pub fn check_backup_off(root: &Path) -> Result<()> {
     let path = merged_release_manifest(root);
     let text =
         std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
     let mut problems = backup_problems(&text);
-    let (more, folders) =
-        backup_resource_problems(&merged_release_resources(root), &app_resources(root))?;
-    problems.extend(more);
+    let linked = linked_release_resources(root);
+    let file =
+        std::fs::File::open(&linked).with_context(|| format!("open {}", linked.display()))?;
+    let names: Vec<String> = crate::archive::zip_entries(std::io::BufReader::new(file))
+        .with_context(|| format!("read {}", linked.display()))?
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    problems.extend(linked_rule_problems(&names));
+    problems.extend(backup_resource_problems(
+        &merged_release_resources(root),
+        &app_resources(root),
+    )?);
     ensure!(
         problems.is_empty(),
         "the release build would let Android back up or transfer the app's data (PLAN 3.9, \
          T10.8j):\n{}",
         problems.join("\n")
     );
-    Ok(folders)
+    Ok(())
 }
 
 /// Builds the release APK and returns its path.
@@ -1916,7 +1966,7 @@ pub fn check_backup_off(root: &Path) -> Result<usize> {
 /// to date). The APK must end up holding under `lib/` and [`NOTICES_DIR`] exactly
 /// [`expected_entries`], each carried file with exactly its bytes ([`apk_carried_problems`]),
 /// the merged manifest must extract native libraries at install ([`extracts_native_libs`]) and
-/// turn backup off, with the merged resources holding only the app's rule files
+/// turn backup off, with the linked resources holding only the app's rule files
 /// ([`check_backup_off`], T10.8j), the
 /// app's library must export every JNI entry point ([`check_jni_exports`]), and no library may
 /// hold a second libc++ or a stray ggml export ([`check_symbols`]), and nothing in it may name
@@ -2061,13 +2111,14 @@ fn build_checked(root: &Path, ndk: &Path, apk: &Path) -> Result<()> {
          and extracts native libraries at install",
         expected_entries().join(", ")
     );
-    let folders = check_backup_off(root)?;
+    check_backup_off(root)?;
     eprintln!(
         "xtask android: the merged manifest turns backup off (allowBackup=\"false\", \
          fullBackupContent and dataExtractionRules on the app's rule files; no backupAgent, \
-         fullBackupOnly, debuggable, sharedUserId or tools: attribute), and of the {folders} xml \
-         folders of the merged resources only xml/ holds the rule files, the app's own bytes, \
-         excluding every domain from cloud backup, device transfer and the transfer to iOS"
+         fullBackupOnly, debuggable, sharedUserId or tools: attribute); the linked resource \
+         package holds the rule files only as res/xml/{BACKUP_RULES}.xml and \
+         res/xml/{EXTRACTION_RULES}.xml, with no other copy; and their merged text is the app's \
+         own, excluding every domain from cloud backup, device transfer and the transfer to iOS"
     );
     let checked = check_jni_exports(root, ndk, apk)?;
     eprintln!("xtask android: the library exports all {checked} JNI entry points");
@@ -3584,7 +3635,45 @@ Symbol table '.dynsym' contains 7 entries:
     }
 
     #[test]
-    fn android_merged_resources_must_hold_only_the_apps_rule_files() {
+    fn android_linked_resources_must_hold_only_the_apps_rule_files() {
+        let names = |extra: &[&str]| -> Vec<String> {
+            [
+                "AndroidManifest.xml",
+                "resources.pb",
+                "res/layout/abc_action_bar_title_item.xml",
+                "res/xml/file_paths.xml",
+                "res/xml/earshot_no_backup_rules.xml",
+                "res/xml/earshot_no_backup_extraction.xml",
+            ]
+            .iter()
+            .chain(extra)
+            .map(|s| (*s).to_owned())
+            .collect()
+        };
+        assert_eq!(linked_rule_problems(&names(&[])), Vec::<String>::new());
+        // A library's qualified copy wins on its API levels; a copy elsewhere is as bad.
+        for copy in [
+            "res/xml-v31/earshot_no_backup_extraction.xml",
+            "res/xml-v26/earshot_no_backup_rules.xml",
+            "res/raw/earshot_no_backup_rules.xml",
+        ] {
+            let problems = linked_rule_problems(&names(&[copy]));
+            assert!(problems.iter().any(|p| p.contains(copy)), "{problems:?}");
+        }
+        // A rule file the package does not hold.
+        let without: Vec<String> = names(&[])
+            .into_iter()
+            .filter(|n| !n.ends_with("earshot_no_backup_rules.xml"))
+            .collect();
+        let problems = linked_rule_problems(&without);
+        assert!(
+            problems.iter().any(|p| p.contains("hold no")),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
+    fn android_merged_rule_files_must_be_the_apps_own() {
         let own = crate::repo_root().join(r"apps\android\src-tauri\gen\android\app\src\main\res");
         let dir = std::env::temp_dir().join(format!(
             "earshot-backup-res-{}-{}",
@@ -3594,30 +3683,21 @@ Symbol table '.dynsym' contains 7 entries:
                 .unwrap()
                 .as_nanos()
         ));
-        let put = |folder: &str, name: &str, bytes: &[u8]| {
-            std::fs::create_dir_all(dir.join(folder)).unwrap();
-            std::fs::write(dir.join(folder).join(format!("{name}.xml")), bytes).unwrap();
+        let put = |name: &str, bytes: &[u8]| {
+            std::fs::create_dir_all(dir.join("xml")).unwrap();
+            std::fs::write(dir.join("xml").join(format!("{name}.xml")), bytes).unwrap();
         };
         let bytes =
             |name: &str| std::fs::read(own.join("xml").join(format!("{name}.xml"))).unwrap();
-        put("xml", BACKUP_RULES, &bytes(BACKUP_RULES));
-        put("xml", EXTRACTION_RULES, &bytes(EXTRACTION_RULES));
-        put("xml", "file_paths", b"<paths />");
-        put("values", "values", b"<resources />");
-        let (problems, folders) = backup_resource_problems(&dir, &own).unwrap();
-        assert_eq!((problems, folders), (Vec::<String>::new(), 1));
-        // A library's qualified copy wins on its API levels: refused.
-        put("xml-v31", EXTRACTION_RULES, &bytes(EXTRACTION_RULES));
-        let (problems, folders) = backup_resource_problems(&dir, &own).unwrap();
-        assert_eq!(folders, 2);
-        assert!(
-            problems.iter().any(|p| p.contains("xml-v31")),
-            "{problems:?}"
+        put(BACKUP_RULES, &bytes(BACKUP_RULES));
+        put(EXTRACTION_RULES, &bytes(EXTRACTION_RULES));
+        assert_eq!(
+            backup_resource_problems(&dir, &own).unwrap(),
+            Vec::<String>::new()
         );
-        std::fs::remove_dir_all(dir.join("xml-v31")).unwrap();
         // Other bytes than the app's own, and a missing file.
-        put("xml", BACKUP_RULES, b"<full-backup-content />");
-        let (problems, _) = backup_resource_problems(&dir, &own).unwrap();
+        put(BACKUP_RULES, b"<full-backup-content />");
+        let problems = backup_resource_problems(&dir, &own).unwrap();
         assert!(
             problems
                 .iter()
@@ -3625,7 +3705,7 @@ Symbol table '.dynsym' contains 7 entries:
             "{problems:?}"
         );
         std::fs::remove_file(dir.join("xml").join(format!("{BACKUP_RULES}.xml"))).unwrap();
-        let (problems, _) = backup_resource_problems(&dir, &own).unwrap();
+        let problems = backup_resource_problems(&dir, &own).unwrap();
         assert!(
             problems.iter().any(|p| p.contains("missing")),
             "{problems:?}"
@@ -3642,6 +3722,7 @@ Symbol table '.dynsym' contains 7 entries:
             once.contains("std::fs::remove_dir_all(&resources)"),
             "{once}"
         );
+        assert!(once.contains("linked_release_resources(root)"), "{once}");
     }
 
     fn file(entry: &str, sha: &str) -> Carried {
