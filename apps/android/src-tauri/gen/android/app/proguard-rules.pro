@@ -42,3 +42,10 @@
 -keep class io.github.pitslug.earshot.SafDocuments {
     public static <methods>;
 }
+
+# The phone's secrets (T10.8c): Rust calls KeystoreSecrets' static functions by class and name over
+# JNI, and the JVM finds its native init the same way (earshot-keystore-android's android.rs and
+# bridge.rs), so R8 keeps the class, its static functions and their names.
+-keep class io.github.pitslug.earshot.KeystoreSecrets {
+    public static <methods>;
+}

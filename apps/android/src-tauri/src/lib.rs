@@ -61,6 +61,11 @@ pub mod vault_folder;
 /// The vault folder's plugin (T10.5bc).
 #[cfg(target_os = "android")]
 pub mod vault_plugin;
+/// The phone's secrets in Android Keystore (T10.8c): the sync vault key, the device token and
+/// the API key. Named here so the crate, and with it the JNI native init
+/// `KeystoreSecrets.nativeInit` that `MainActivity` calls, is linked into this library; pairing
+/// (T10.8d) and the API key (T10.10) use it.
+pub use earshot_keystore_android as keystore;
 /// The Obsidian vault over the Storage Access Framework (T10.5b). Named here so the crate, and
 /// with it the JNI native init `SafDocuments.nativeInit`, is linked into this library before
 /// the vault plugin (T10.5bc) uses it.

@@ -1267,6 +1267,7 @@ dependencies = [
  "earshot-capture-android",
  "earshot-core",
  "earshot-device-android",
+ "earshot-keystore-android",
  "earshot-proc",
  "earshot-runtime",
  "earshot-store",
@@ -1398,6 +1399,15 @@ name = "earshot-hardware"
 version = "0.9.2"
 dependencies = [
  "windows",
+]
+
+[[package]]
+name = "earshot-keystore-android"
+version = "0.9.2"
+dependencies = [
+ "earshot-runtime",
+ "jni 0.21.1",
+ "zeroize",
 ]
 
 [[package]]

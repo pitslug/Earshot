@@ -6,6 +6,8 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+mod backup;
+mod keystore;
 mod saf;
 mod vault;
 
@@ -861,7 +863,9 @@ fn pins_device_readings_jni_names_and_bodies() {
             "the body of `{signature}`"
         );
     }
-    // The activity hands over the context at each start and does nothing else new.
+    // The activity hands over the context at each start (to the readings and to the phone's
+    // secrets, T10.8c, whose `start` touches neither the Keystore nor a file) and does nothing
+    // else new.
     assert_eq!(
         kotlin_body(
             &read(&format!("{KOTLIN_DIR}/MainActivity.kt")),
@@ -871,6 +875,7 @@ fn pins_device_readings_jni_names_and_bodies() {
             "enableEdgeToEdge()",
             "super.onCreate(savedInstanceState)",
             "DeviceReadings.start(this)",
+            "KeystoreSecrets.start(this)",
         ]
     );
 }

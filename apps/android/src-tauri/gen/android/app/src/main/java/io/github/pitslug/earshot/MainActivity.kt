@@ -8,5 +8,6 @@ class MainActivity : TauriActivity() {
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)
     DeviceReadings.start(this)
+    KeystoreSecrets.start(this)
   }
 }

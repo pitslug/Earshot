@@ -1103,8 +1103,12 @@ pub const APK_CHECK_TIMEOUT: Duration = Duration::from_secs(150 * 60);
 /// check. A build that exits 0 without printing every one of them fails the Check, so a check
 /// dropped from `android build` cannot pass unnoticed (the lines are pinned to android.rs by a
 /// test).
-pub const APK_MARKERS: [(&str, &str); 4] = [
+pub const APK_MARKERS: [(&str, &str); 5] = [
     ("exact entries", "xtask android: the APK holds exactly "),
+    (
+        "backup off",
+        "xtask android: the merged manifest turns backup off ",
+    ),
     ("JNI exports", "xtask android: the library exports all "),
     ("libc++", "xtask android: one libc++ "),
     ("path scan", "xtask android: none of the APK's "),
@@ -2461,12 +2465,14 @@ mod tests {
         }
     }
 
-    /// The four summary lines `android build` prints after its checks, as it words them.
+    /// The five summary lines `android build` prints after its checks, as it words them.
     fn apk_report() -> String {
         [
             "xtask android: pnpm --filter @earshot/android tauri android build",
             "xtask android: the APK holds exactly lib/x.so, assets/licences/y.txt under lib/ and \
              assets/licences/, each carried file with the expected bytes",
+            "xtask android: the merged manifest turns backup off (allowBackup=\"false\"); the \
+             linked resource package holds the rule files only as res/xml/",
             "xtask android: the library exports all 12 JNI entry points",
             "xtask android: one libc++ (libc++_shared.so) and no ggml or gguf export outside \
              llama.cpp's set",
@@ -2526,8 +2532,9 @@ mod tests {
 
     /// Each check `android build` makes of the APK, as `build_checked` calls it, in the order of
     /// [`APK_MARKERS`].
-    const CHECK_CALLS: [&str; 4] = [
+    const CHECK_CALLS: [&str; 5] = [
         "entries == want",
+        "check_backup_off(root)",
         "check_jni_exports(root, ndk, apk)",
         "check_symbols(ndk, &extracted_library_path(root), &files)",
         "check_apk_paths(apk, ",
@@ -2619,6 +2626,7 @@ mod tests {
             "{detail}"
         );
         assert!(detail.contains("one libc++"), "{detail}");
+        assert!(detail.contains("turns backup off"), "{detail}");
         assert!(detail.contains("none of the APK's 40 entries"), "{detail}");
         // Never the APK's path (the report is committed).
         assert!(!detail.contains(r"C:\repo"), "{detail}");
