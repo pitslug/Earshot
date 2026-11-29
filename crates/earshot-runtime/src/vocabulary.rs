@@ -58,7 +58,7 @@ pub const STALE_LIST: &str =
     "the dictionary changed since this list was read: look at it again and try once more";
 
 /// Why a Dictionary edit is refused while a word row does not read (`messages.dictionary_damaged.sync_off`).
-pub const DICTIONARY_DAMAGED: &str = "a word in your Dictionary on this computer is damaged, so the list can't be changed. Turning on Dictionary sync can restore it from another computer";
+pub const DICTIONARY_DAMAGED: &str = "a word in your Dictionary on this computer is damaged, so the list can't be changed. Turning on Sync Dictionary words can restore it from another computer";
 
 /// [`DICTIONARY_DAMAGED`] while Dictionary sync is on (`messages.dictionary_damaged.sync_on`).
 pub const DICTIONARY_DAMAGED_SYNCING: &str = "a word in your Dictionary on this computer is damaged, so the list can't be changed. It will be fixed if another computer syncs that word again";
