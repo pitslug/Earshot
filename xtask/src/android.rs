@@ -1079,10 +1079,12 @@ fn print_build_script_warnings(out: &CmdOutput) {
 /// `#[cfg(not(windows))]` in them (earshot-proc, earshot-store, earshot-llm-local, earshot-llm,
 /// earshot-runtime) compiles on Android and is linted neither by the Windows host's clippy nor
 /// by this command.
-pub const CLIPPY_PACKAGES: [&str; 4] = [
+pub const CLIPPY_PACKAGES: [&str; 6] = [
     "earshot-android",
     "earshot-capture-android",
     "earshot-device-android",
+    "earshot-hardware",
+    "earshot-store",
     "earshot-vault-android",
 ];
 
