@@ -527,9 +527,23 @@ fn read_checked<R: Read + Seek>(r: &mut R, z: &ZipEntry, max: u64) -> Result<Vec
 /// A name that appears twice, an encrypted entry, one larger than `max` bytes, any read, size or
 /// CRC-32 failure, or an error from `each`.
 pub fn each_zip_entry<R: Read + Seek>(
-    mut r: R,
+    r: R,
     max: u64,
     mut each: impl FnMut(&str, &[u8]) -> Result<()>,
+) -> Result<usize> {
+    each_zip_entry_at(r, max, |name, bytes, _| each(name, bytes))
+}
+
+/// As [`each_zip_entry`], also giving each entry's stored data as a byte range of the archive:
+/// after its local header's name and extra field, its compressed size long (an APK scan masks a
+/// pinned entry's own bytes in the file's raw view with it, T10.6h).
+///
+/// # Errors
+/// As [`each_zip_entry`]; a local header that is not one, or a range past the archive's end.
+pub fn each_zip_entry_at<R: Read + Seek>(
+    mut r: R,
+    max: u64,
+    mut each: impl FnMut(&str, &[u8], std::ops::Range<u64>) -> Result<()>,
 ) -> Result<usize> {
     let entries = zip_directory(&mut r)?;
     let mut seen = std::collections::BTreeSet::new();
@@ -538,11 +552,31 @@ pub fn each_zip_entry<R: Read + Seek>(
             bail!("zip entry `{}` appears twice; refusing", z.name);
         }
     }
+    let len = r.seek(SeekFrom::End(0))?;
     for z in &entries {
         let bytes = read_checked(&mut r, z, max)?;
-        each(&z.name, &bytes)?;
+        let range = data_range(&mut r, z, len)?;
+        each(&z.name, &bytes, range)?;
     }
     Ok(entries.len())
+}
+
+/// The byte range of entry `z`'s stored data in an archive of `len` bytes (local file header,
+/// APPNOTE 4.3.7: 30 fixed bytes, then name and extra field, then the data).
+fn data_range<R: Read + Seek>(r: &mut R, z: &ZipEntry, len: u64) -> Result<std::ops::Range<u64>> {
+    let raw = &z.name;
+    r.seek(SeekFrom::Start(z.local_offset))?;
+    let mut lh = [0u8; 30];
+    r.read_exact(&mut lh)?;
+    if le32(&lh, 0) != 0x0403_4b50 {
+        bail!("zip entry `{raw}`: bad local header");
+    }
+    let start = z.local_offset + 30 + (le16(&lh, 26) + le16(&lh, 28)) as u64;
+    let end = start
+        .checked_add(z.compressed)
+        .filter(|&e| e <= len)
+        .with_context(|| format!("zip entry `{raw}`: its data runs past the archive's end"))?;
+    Ok(start..end)
 }
 
 #[cfg(test)]
@@ -769,6 +803,48 @@ pub(crate) mod tests {
         end[12..16].copy_from_slice(&(cd.len() as u32).to_le_bytes());
         out.extend_from_slice(&end);
         out
+    }
+
+    #[test]
+    fn zip_entry_ranges_are_each_entrys_stored_data() {
+        let entries: [ZipSpec; 3] = [
+            ("a.txt", b"stored bytes here", false, 0o100_644, 0),
+            (
+                "dir/b.bin",
+                b"deflated deflated deflated deflated",
+                true,
+                0o100_644,
+                0,
+            ),
+            ("c", b"", false, 0o100_644, 0),
+        ];
+        let z = zip_bytes(&entries);
+        let mut seen = Vec::new();
+        let n = each_zip_entry_at(std::io::Cursor::new(&z), 1 << 20, |name, bytes, range| {
+            let start = usize::try_from(range.start).unwrap();
+            let end = usize::try_from(range.end).unwrap();
+            let stored = &z[start..end];
+            if name == "dir/b.bin" {
+                let mut out = Vec::new();
+                flate2::read::DeflateDecoder::new(stored)
+                    .read_to_end(&mut out)
+                    .unwrap();
+                assert_eq!(out, bytes);
+            } else {
+                assert_eq!(stored, bytes, "{name}");
+            }
+            seen.push(name.to_owned());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(n, 3);
+        assert_eq!(seen, ["a.txt", "dir/b.bin", "c"]);
+        // A compressed size past the archive's end is refused, never clamped.
+        let mut bad = z.clone();
+        let eocd = bad.len() - 22;
+        let cd = le32(&bad, eocd + 16) as usize;
+        bad[cd + 20..cd + 24].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(each_zip_entry_at(std::io::Cursor::new(&bad), 1 << 20, |_, _, _| Ok(())).is_err());
     }
 
     /// Qualcomm AI Hub's Genie zip (2.5 GB, written by Python's `zipfile`) gives the

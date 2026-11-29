@@ -324,6 +324,79 @@ pub struct ScanReport {
     pub entries: usize,
     /// Whether the private names list took part.
     pub names_list: NamesList,
+    /// Each pinned notice whose names-list hits were allowed ([`ListFindings::allowed`]).
+    pub allowed: Vec<(String, usize)>,
+}
+
+impl ScanReport {
+    /// What [`ScanReport::allowed`] says, in counts and file names only (never a list entry).
+    #[must_use]
+    pub fn allowed_text(&self) -> String {
+        if self.allowed.is_empty() {
+            return "no names-list hit was allowed".to_owned();
+        }
+        let total: usize = self.allowed.iter().map(|(_, n)| n).sum();
+        let files: Vec<String> = self
+            .allowed
+            .iter()
+            .map(|(entry, n)| format!("{entry} ({n})"))
+            .collect();
+        format!(
+            "{total} names-list hits allowed, only inside third-party notices whose bytes match \
+             their pins in models/manifest.toml: {}",
+            files.join(", ")
+        )
+    }
+}
+
+/// The SHA-256 pin of each notice the APK carries ([`NOTICES`]), as `(APK entry, sha256)` in
+/// [`NOTICES`] order, read from the members of [`NOTICES_ARTEFACT`] in set [`ORT_SET`] of
+/// `models/manifest.toml`: the same pins the build checks the carried files against, never a
+/// second copy. Nothing is fetched.
+///
+/// # Errors
+/// An unreadable manifest, no such artefact in the set, or a notice that is not a pinned member.
+pub fn notice_pins(root: &Path) -> Result<Vec<(String, String)>> {
+    let file = crate::models::manifest_path(root);
+    let m = crate::manifest::Manifest::load(&file)?;
+    let arts: Vec<&crate::manifest::Artefact> = m
+        .select(&[ORT_SET.to_owned()])?
+        .into_iter()
+        .filter(|a| a.id == NOTICES_ARTEFACT)
+        .collect();
+    let [art] = arts.as_slice() else {
+        bail!(
+            "{} has no {NOTICES_ARTEFACT} in set {ORT_SET}",
+            file.display()
+        );
+    };
+    let extract = art
+        .extract
+        .as_ref()
+        .with_context(|| format!("{NOTICES_ARTEFACT} is not extracted"))?;
+    NOTICES
+        .iter()
+        .map(|(member, entry)| {
+            let mm = extract
+                .members
+                .iter()
+                .find(|mm| mm.path == *member)
+                .with_context(|| {
+                    format!("{member} is not a pinned member of {NOTICES_ARTEFACT}")
+                })?;
+            Ok(((*entry).to_owned(), mm.sha256.clone()))
+        })
+        .collect()
+}
+
+/// What [`apk_list_findings`] found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ListFindings {
+    /// Each place holding an entry of the list, as `names list line <n> in <place>`.
+    pub hits: Vec<String>,
+    /// Each pinned notice that held entries of the list and was allowed, with how many list
+    /// lines it held: counts and APK entry names only.
+    pub allowed: Vec<(String, usize)>,
 }
 
 /// The places in the APK at `apk` that hold an entry of `list` by `public_guard`'s rule
@@ -333,14 +406,28 @@ pub struct ScanReport {
 /// name holds an entry is shown as [`crate::public_guard::safe_label`] shows it, so no list text
 /// is ever printed.
 ///
+/// The one allowance (T10.6h, the owner 2026-11-29): an entry named in `notices` (`(APK entry,
+/// sha256)`, [`notice_pins`]) whose decompressed bytes match its pin is a third-party notice
+/// carried byte for byte from its pinned upstream source, so its hits are counted in
+/// [`ListFindings::allowed`] instead, and its stored data is masked with zeros in the raw view
+/// (only that entry's own byte range: its local header, every other entry and everything
+/// between entries are still read; a zero can only end a word, never join two). Entry names are
+/// never allowed, and a notice whose bytes differ from its pin, or the same text in any other
+/// entry, is a hit like any other.
+///
 /// # Errors
 /// As [`apk_path_findings`].
-pub fn apk_list_findings(apk: &Path, list: &[crate::public_guard::Entry]) -> Result<Vec<String>> {
+pub fn apk_list_findings(
+    apk: &Path,
+    list: &[crate::public_guard::Entry],
+    notices: &[(String, String)],
+) -> Result<ListFindings> {
     use crate::public_guard::{hits_in_bytes, safe_label};
     let raw = std::fs::read(apk).with_context(|| format!("read {}", apk.display()))?;
-    let mut found = Vec::new();
+    let mut out = ListFindings::default();
     let mut names = String::new();
-    let mut at = |place: &str, bytes: &[u8]| {
+    let mut masked: Vec<std::ops::Range<u64>> = Vec::new();
+    let at = |found: &mut Vec<String>, place: &str, bytes: &[u8]| {
         for line in hits_in_bytes(bytes, list) {
             found.push(format!(
                 "names list line {line} in {}",
@@ -348,25 +435,45 @@ pub fn apk_list_findings(apk: &Path, list: &[crate::public_guard::Entry]) -> Res
             ));
         }
     };
-    crate::archive::each_zip_entry(
+    crate::archive::each_zip_entry_at(
         std::io::Cursor::new(&raw),
         PATH_SCAN_MAX_BYTES,
-        |name, bytes| {
+        |name, bytes, range| {
             names.push_str(name);
             names.push('\n');
-            at(name, bytes);
+            let pinned = notices.iter().any(|(entry, sha)| {
+                entry == name
+                    && crate::download::hex(&<sha2::Sha256 as sha2::Digest>::digest(bytes))
+                        .eq_ignore_ascii_case(sha)
+            });
+            if pinned {
+                let lines = hits_in_bytes(bytes, list).len();
+                if lines > 0 {
+                    out.allowed.push((name.to_owned(), lines));
+                }
+                masked.push(range);
+            } else {
+                at(&mut out.hits, name, bytes);
+            }
             Ok(())
         },
     )
     .with_context(|| format!("scan {} against the private names list", apk.display()))?;
-    at(ENTRY_NAMES_FINDING, names.as_bytes());
-    at(RAW_BYTES_FINDING, &raw);
-    Ok(found)
+    at(&mut out.hits, ENTRY_NAMES_FINDING, names.as_bytes());
+    let mut view = raw;
+    for range in masked {
+        let start = usize::try_from(range.start)?;
+        let end = usize::try_from(range.end)?;
+        view[start..end].fill(0);
+    }
+    at(&mut out.hits, RAW_BYTES_FINDING, &view);
+    Ok(out)
 }
 
-/// [`scan`] with its needles and names list given: [`check_apk_paths`] and
-/// [`apk_list_findings`] when `list` holds entries. Both run whatever the other finds, and an
-/// error says whether the list took part.
+/// [`scan`] with its needles, names list and notice pins given: [`check_apk_paths`] (with no
+/// allowance: the account's name and home folder fail in any file) and [`apk_list_findings`]
+/// when `list` holds entries. Both run whatever the other finds, and an error says whether the
+/// list took part.
 ///
 /// # Errors
 /// As [`check_apk_paths`] and [`apk_list_findings`]; any finding of either.
@@ -374,17 +481,19 @@ pub fn scan_with(
     apk: &Path,
     needles: &crate::bundle::paths::Needles,
     list: std::result::Result<Vec<crate::public_guard::Entry>, String>,
+    notices: &[(String, String)],
 ) -> Result<ScanReport> {
     let paths = check_apk_paths(apk, needles);
-    let (names_list, hits) = match list {
+    let (names_list, found) = match list {
         Ok(list) => (
             NamesList::Checked {
                 entries: list.len(),
             },
-            apk_list_findings(apk, &list)?,
+            apk_list_findings(apk, &list, notices)?,
         ),
-        Err(reason) => (NamesList::Absent { reason }, Vec::new()),
+        Err(reason) => (NamesList::Absent { reason }, ListFindings::default()),
     };
+    let hits = found.hits;
     let listed = if hits.is_empty() {
         String::new()
     } else {
@@ -399,6 +508,7 @@ pub fn scan_with(
         (Ok(entries), true) => Ok(ScanReport {
             entries,
             names_list,
+            allowed: found.allowed,
         }),
         (Ok(_), false) => bail!("{listed} ({names_list})"),
         (Err(e), true) => Err(e.context(format!("{names_list}"))),
@@ -421,7 +531,13 @@ pub fn scan_with(
 pub fn scan(apk: &Path) -> Result<ScanReport> {
     let config = crate::public_guard::Config::from_env(false);
     let list = crate::public_guard::read_list(config.list_path.as_deref())?;
-    scan_with(apk, &crate::bundle::paths::Needles::of_this_user()?, list)
+    let pins = notice_pins(&crate::repo_root())?;
+    scan_with(
+        apk,
+        &crate::bundle::paths::Needles::of_this_user()?,
+        list,
+        &pins,
+    )
 }
 
 /// The whole `cargo xtask android scan <apk>`: prints the APK's signing certificates' subject
@@ -443,11 +559,13 @@ pub fn scan_command(apk: &Path) -> Result<()> {
     }
     let report = scan(apk)?;
     eprintln!(
-        "xtask android scan: none of the {} entries of {}, their names or the file's own bytes          names the account running this scan or its home folder; {}",
+        "xtask android scan: none of the {} entries of {}, their names or the file's own bytes \
+         names the account running this scan or its home folder; {}",
         report.entries,
         apk.display(),
         report.names_list
     );
+    eprintln!("xtask android scan: {}", report.allowed_text());
     Ok(())
 }
 
@@ -3324,7 +3442,7 @@ Symbol table '.dynsym' contains 7 entries:
             ),
         ];
         std::fs::write(&apk, crate::archive::tests::zip_bytes(&clean)).unwrap();
-        let report = scan_with(&apk, &needles, Ok(list.clone())).unwrap();
+        let report = scan_with(&apk, &needles, Ok(list.clone()), &[]).unwrap();
         assert_eq!(report.entries, 2);
         assert_eq!(report.names_list, NamesList::Checked { entries: 2 });
         assert!(
@@ -3334,7 +3452,7 @@ Symbol table '.dynsym' contains 7 entries:
                 .contains("present and checked")
         );
         // No list: still a pass, and it says plainly what was not checked.
-        let absent = scan_with(&apk, &needles, Err("no names list".to_owned())).unwrap();
+        let absent = scan_with(&apk, &needles, Err("no names list".to_owned()), &[]).unwrap();
         assert!(
             absent
                 .names_list
@@ -3363,7 +3481,7 @@ Symbol table '.dynsym' contains 7 entries:
             true,
         ));
         std::fs::write(&apk, crate::archive::tests::zip_bytes(&entries)).unwrap();
-        let hits = apk_list_findings(&apk, &list).unwrap();
+        let hits = apk_list_findings(&apk, &list, &[]).unwrap().hits;
         assert!(
             hits.contains(&"names list line 4 in META-INF/RELEASE.RSA".to_owned()),
             "{hits:?}"
@@ -3385,7 +3503,7 @@ Symbol table '.dynsym' contains 7 entries:
         );
         let err = format!(
             "{:#}",
-            scan_with(&apk, &needles, Ok(list.clone())).unwrap_err()
+            scan_with(&apk, &needles, Ok(list.clone()), &[]).unwrap_err()
         );
         assert!(
             err.contains("private names list") && err.contains("line 4"),
@@ -3398,12 +3516,12 @@ Symbol table '.dynsym' contains 7 entries:
             "{err}"
         );
         // The same file passes without the list, so the list is what caught it.
-        assert!(scan_with(&apk, &needles, Err("no names list".to_owned())).is_ok());
+        assert!(scan_with(&apk, &needles, Err("no names list".to_owned()), &[]).is_ok());
         // A path finding with no list hit says the list's state too.
         let needles = Needles::new("vexmor", r"D:\home\vexmor").unwrap();
         let err = format!(
             "{:#}",
-            scan_with(&apk, &needles, Err("no names list".to_owned())).unwrap_err()
+            scan_with(&apk, &needles, Err("no names list".to_owned()), &[]).unwrap_err()
         );
         assert!(
             err.contains("NOT present") && err.contains("names the build machine"),
@@ -3413,16 +3531,197 @@ Symbol table '.dynsym' contains 7 entries:
     }
 
     #[test]
+    fn android_apk_scan_allows_names_list_hits_only_in_pinned_notice_bytes() {
+        use crate::bundle::paths::Needles;
+        use crate::public_guard::parse_list;
+        // T10.6h, the owner 2026-11-29: invented needles, an invented list, invented notices.
+        let needles = Needles::new("qxzuser", r"D:\home\qxzuser").unwrap();
+        let list = parse_list("# invented\nvexmor\n");
+        let dir =
+            std::env::temp_dir().join(format!("earshot-apk-scan-notice-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let apk = dir.join("app.apk");
+        let leak = |v: Vec<u8>| -> &'static [u8] { Box::leak(v.into_boxed_slice()) };
+        let spec = |entry: &'static str, bytes: &'static [u8], deflate: bool| {
+            (entry, bytes, deflate, 0o100_644u32, 0u16)
+        };
+        let notice: &'static [u8] = b"Copyright (c) Vexmor and contributors\nMIT License\n";
+        let (license, notices) = (NOTICES[0].1, NOTICES[1].1);
+        let pins = vec![
+            (license.to_owned(), crate::download::hex(&sha256(notice))),
+            (notices.to_owned(), crate::download::hex(&sha256(b"other"))),
+        ];
+        let base = [
+            spec("AndroidManifest.xml", b"<manifest/>", true),
+            spec("classes.dex", b"dex\n035\x00", false),
+        ];
+        let write = |extra: &[(&'static str, &'static [u8], bool, u32, u16)]| {
+            let mut entries = base.to_vec();
+            entries.extend_from_slice(extra);
+            std::fs::write(&apk, crate::archive::tests::zip_bytes(&entries)).unwrap();
+        };
+        let no_text = |s: &str| assert!(!s.to_lowercase().contains("vexmor"), "{s}");
+        // Positive: the pinned notice's own bytes, stored so they also sit in the raw file, and
+        // deflated: allowed, counted by file, the name never printed.
+        for deflate in [false, true] {
+            write(&[spec(license, notice, deflate)]);
+            let found = apk_list_findings(&apk, &list, &pins).unwrap();
+            assert_eq!(found.hits, Vec::<String>::new(), "deflate {deflate}");
+            assert_eq!(
+                found.allowed,
+                [(license.to_owned(), 1)],
+                "deflate {deflate}"
+            );
+            let report = scan_with(&apk, &needles, Ok(list.clone()), &pins).unwrap();
+            assert_eq!(report.allowed, [(license.to_owned(), 1)]);
+            let shown = report.allowed_text();
+            assert!(shown.contains(license) && shown.contains('1'), "{shown}");
+            no_text(&shown);
+        }
+        // A clean notice is not counted as allowing anything.
+        let clean = leak(b"MIT License\n".to_vec());
+        let clean_pins = vec![(license.to_owned(), crate::download::hex(&sha256(clean)))];
+        write(&[spec(license, clean, false)]);
+        let found = apk_list_findings(&apk, &list, &clean_pins).unwrap();
+        assert!(
+            found.hits.is_empty() && found.allowed.is_empty(),
+            "{found:?}"
+        );
+        let fails = |extra: &[(&'static str, &'static [u8], bool, u32, u16)], why: &str| {
+            write(extra);
+            let found = apk_list_findings(&apk, &list, &pins).unwrap();
+            assert!(!found.hits.is_empty(), "{why}");
+            let err = format!(
+                "{:#}",
+                scan_with(&apk, &needles, Ok(list.clone()), &pins).unwrap_err()
+            );
+            assert!(err.contains("line 2"), "{why}: {err}");
+            no_text(&err);
+            found.hits
+        };
+        // The same hit in any other entry fails, there and in the raw bytes (it is stored).
+        let hits = fails(
+            &[
+                spec(license, notice, false),
+                spec("assets/about.txt", notice, false),
+            ],
+            "another entry",
+        );
+        assert!(
+            hits.contains(&"names list line 2 in assets/about.txt".to_owned()),
+            "{hits:?}"
+        );
+        assert!(
+            hits.contains(&format!("names list line 2 in {RAW_BYTES_FINDING}")),
+            "{hits:?}"
+        );
+        // The hit in a notice whose bytes do not match its pin fails: one byte changed, and a
+        // pinned notice under the other notice's name.
+        let changed = leak(b"Copyright (c) Vexmor and contributors\nMIT Licence\n".to_vec());
+        let hits = fails(&[spec(license, changed, false)], "changed bytes");
+        assert!(
+            hits.contains(&format!("names list line 2 in {license}")),
+            "{hits:?}"
+        );
+        assert!(
+            hits.contains(&format!("names list line 2 in {RAW_BYTES_FINDING}")),
+            "{hits:?}"
+        );
+        let hits = fails(&[spec(notices, notice, true)], "pinned to other bytes");
+        assert!(
+            hits.contains(&format!("names list line 2 in {notices}")),
+            "{hits:?}"
+        );
+        // With no pins at all nothing is allowed.
+        write(&[spec(license, notice, false)]);
+        assert!(!apk_list_findings(&apk, &list, &[]).unwrap().hits.is_empty());
+        // The hit in an entry name fails, beside a pinned notice that is allowed.
+        let hits = fails(
+            &[
+                spec(license, notice, true),
+                spec("assets/vexmor.txt", b"x", true),
+            ],
+            "entry name",
+        );
+        assert!(
+            hits.contains(&format!("names list line 2 in {ENTRY_NAMES_FINDING}")),
+            "{hits:?}"
+        );
+        // The hit outside every entry (a signing block spliced before the central directory)
+        // fails in the raw bytes, beside a stored pinned notice whose range is masked.
+        let mut entries = base.to_vec();
+        entries.push(spec(license, notice, false));
+        let z = with_signing_block(
+            crate::archive::tests::zip_bytes(&entries),
+            &signing_block(b"\x30\x82 CN=Vexmor"),
+        );
+        std::fs::write(&apk, &z).unwrap();
+        let found = apk_list_findings(&apk, &list, &pins).unwrap();
+        assert_eq!(
+            found.hits,
+            [format!("names list line 2 in {RAW_BYTES_FINDING}")],
+            "{found:?}"
+        );
+        assert_eq!(found.allowed, [(license.to_owned(), 1)]);
+        let err = format!(
+            "{:#}",
+            scan_with(&apk, &needles, Ok(list.clone()), &pins).unwrap_err()
+        );
+        no_text(&err);
+        // The allowance is for the names list only: the same notice naming the account fails
+        // the path scan whatever its pin.
+        let needles = Needles::new("vexmor", r"D:\home\vexmor").unwrap();
+        write(&[spec(license, notice, false)]);
+        assert!(scan_with(&apk, &needles, Ok(list.clone()), &pins).is_err());
+        assert!(scan_with(&apk, &needles, Err("no list".to_owned()), &pins).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn sha256(bytes: &[u8]) -> Vec<u8> {
+        <sha2::Sha256 as sha2::Digest>::digest(bytes).to_vec()
+    }
+
+    #[test]
+    fn android_notice_pins_are_the_manifests_members_of_the_carried_notices() {
+        // Read from models/manifest.toml, never a second copy: one pin per NOTICES entry, each
+        // the member's own SHA-256.
+        let root = crate::repo_root();
+        let pins = notice_pins(&root).unwrap();
+        let m = crate::manifest::Manifest::load(&crate::models::manifest_path(&root)).unwrap();
+        let art = m
+            .artefacts
+            .iter()
+            .find(|a| a.id == NOTICES_ARTEFACT)
+            .unwrap();
+        let members = &art.extract.as_ref().unwrap().members;
+        assert_eq!(pins.len(), NOTICES.len());
+        for ((member, entry), (pinned_entry, sha)) in NOTICES.iter().zip(&pins) {
+            assert_eq!(entry, pinned_entry);
+            let mm = members.iter().find(|mm| mm.path == *member).unwrap();
+            assert_eq!(&mm.sha256, sha);
+            assert_eq!(sha.len(), 64);
+        }
+        let body = function_body("pub fn scan(");
+        assert!(body.contains("notice_pins(&crate::repo_root())?"), "{body}");
+    }
+
+    #[test]
     fn android_apk_scan_command_runs_the_build_scan_on_any_file() {
         let body = function_body("pub fn scan(");
         assert!(
-            body.contains("scan_with(apk, &crate::bundle::paths::Needles::of_this_user()?, list)"),
+            body.contains(
+                "scan_with(apk, &crate::bundle::paths::Needles::of_this_user()?, list, &pins)"
+            ),
             "{body}"
         );
         assert!(body.contains("crate::public_guard::read_list("), "{body}");
         let with = function_body("pub fn scan_with(");
         assert!(with.contains("check_apk_paths(apk, needles)"), "{with}");
-        assert!(with.contains("apk_list_findings(apk, &list)"), "{with}");
+        assert!(
+            with.contains("apk_list_findings(apk, &list, notices)"),
+            "{with}"
+        );
         let command = function_body("pub fn scan_command(");
         assert!(command.contains("signing_certificates(apk)"), "{command}");
         assert!(command.contains("scan(apk)?"), "{command}");
