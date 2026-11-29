@@ -1620,7 +1620,7 @@ Nothing in these tests reads stderr; every value a test checks comes from a func
 - A stored-0 meeting reads in whatever zone Windows is set to now: after travelling, old meetings show in the new zone.
 - A device without the meeting's export record writes a second note under the corrected name (T14.63's accepted lost-record class).
 
-## 19. A device is not sent back the rows it just pushed (T10.8p, proposed, not built)
+## 19. A device is not sent back the rows it just pushed (T10.8p, built)
 
 ### 19.1 The cost
 
@@ -1671,7 +1671,7 @@ A push accepted whose answer never arrived is never recorded, so its rows come b
 - **The worker** uses the same client and gains the same saving.
 - No envelope format change, no stored record change.
 
-### 19.5 Tests (when built)
+### 19.5 Tests
 
 Relay (`earshot-sync-server`):
 - Rows of the caller in a named range are left out; its rows outside every range, and other devices' rows inside the range, are sent.
@@ -1692,7 +1692,7 @@ Client (`earshot-runtime sync`, through `LocalRelay`):
 - The cursor moves to `max(last, max_seq)` only when the page is the last one (`more` false), never otherwise; a row another device commits after the page's transaction is still pulled on the next tick; the cursor never passes a row the client has not seen; `advance_cursor` never writes a value at or below the one it was given to move from.
 - A pull that ends on `more` true at its page limit leaves the cursor at its last row, and the own rows it did not reach come back on the next tick.
 - A client that names ranges to a relay that ignores them (a relay from before this rule) ends with the right cursor and every row.
-- Repair from sync gets back a damaged row this device last wrote.
+- Repair from sync gets back a damaged row this device last wrote (`sync_repair_heals_rows_another_computer_holds_and_keeps_word_choices`: the damaged line and person were made and pushed on the repairing device).
 - A store rolled back to an earlier copy of itself (with its cursor record) gets back the rows pushed after the copy, including the newer copies of rows it then pushes older (the later-stamp supersede).
 - Copies A and B of one device id each see the other's later pushes; and with A pushing rows 50 to 59, B pushing 60, then A pushing 61 to 70 in the same tick, A is still sent 60.
 - A full cap drops the oldest range, and those rows come back, never skipped.
@@ -1704,6 +1704,7 @@ Client (`earshot-runtime sync`, through `LocalRelay`):
 
 - **A relay restored without a new epoch, with a copied device id.** If, between this device's push and its pull in one tick, the relay is restored to an older copy that keeps the epoch (inside `CLAIM_EVERY_S`, or with nobody yet having claimed) and the second store sharing this device's id pushes enough rows to number them over this tick's range again, this device's pull leaves those rows out. It needs three rare things in a window of seconds; they would also fall under T14.45's own limit ("if such a device pushes enough rows to fill the lost numbers before any other device calls, nobody notices"). Not handled.
 - Rows pushed late in a tick that the tick's pull does not reach come back once on the next tick.
+- A device no longer observes its own stamps coming back, so its logical counter no longer rises on that echo. Two writes of one row made at the same instant on two devices can therefore order the other way at the relay than before. Nothing depends on it in production (clocks move), but a summary request withdrawn at the instant the helper claims it now reaches the helper one tick later, through the asker's re-stamp (`withdrawal` rule 2, section 10.1): pinned by `offload_a_withdrawal_at_the_claims_instant_reaches_the_helper_a_tick_later`. Two offload tests that withdrew at the claim's instant now withdraw a millisecond later, as a person would.
 
 ### 19.7 Decided
 

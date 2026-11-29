@@ -19,6 +19,9 @@ use crate::testutil::{TempDir, meeting, services};
 #[path = "sync_repair_tests.rs"]
 mod repair_tests;
 
+#[path = "sync_own_rows_tests.rs"]
+mod own_rows_tests;
+
 const SECRET: &str = "an-invented-setup-secret-for-tests";
 
 /// A relay with its own data folder, serving on loopback.
@@ -4630,8 +4633,8 @@ fn sync_a_0_4_2_client_is_locked_out_once_this_release_has_pushed_restore_or_not
             pull_seq: after,
             ..Cursor::default()
         };
-        assert_eq!(client::pull_query(after, 200, &record).len(), 2);
-        old().pull(&token, after, 200, &record)
+        assert_eq!(client::pull_query(after, 200, &record, None).len(), 2);
+        old().pull(&token, after, 200, &record, None)
     };
     let old_push = || {
         old().push(

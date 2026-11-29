@@ -54,6 +54,7 @@ pub(crate) fn pull_query(
     after: u64,
     limit: u32,
     seen: &super::Cursor,
+    own: Option<&earshot_sync::wire::OwnRanges>,
 ) -> Vec<(&'static str, String)> {
     let mut query = vec![("after", after.to_string()), ("limit", limit.to_string())];
     if seen.seen() > after {
@@ -61,6 +62,11 @@ pub(crate) fn pull_query(
     }
     if let Some(epoch) = &seen.epoch {
         query.push(("epoch", epoch.text()));
+    }
+    // The rows this tick's own pushes were numbered with (T10.8p): left out by a relay that
+    // knows the parameter, sent as before by one that does not.
+    if let Some(mine) = own.and_then(earshot_sync::wire::OwnRanges::query_value) {
+        query.push(("mine", mine));
     }
     query
 }
@@ -205,11 +211,12 @@ impl Relay {
         after: u64,
         limit: u32,
         seen: &super::Cursor,
+        own: Option<&earshot_sync::wire::OwnRanges>,
     ) -> Result<PullResponse, SyncProblem> {
         let mut url = self.url("v1/rows")?;
         {
             let mut query = url.query_pairs_mut();
-            for (name, value) in pull_query(after, limit, seen) {
+            for (name, value) in pull_query(after, limit, seen, own) {
                 query.append_pair(name, &value);
             }
         }

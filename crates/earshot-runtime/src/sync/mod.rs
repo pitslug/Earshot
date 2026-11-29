@@ -668,8 +668,10 @@ pub fn pull_cursor(store: &Store) -> Result<u64, SyncProblem> {
 }
 
 /// Moves the cursor from `after` to `to` only if it still reads `after` (the caller holds the
-/// store lock across both): a reset made while the page was on the way wins. Returns whether
-/// it moved. What the record holds beside the cursor is kept.
+/// store lock across both): a reset made while the page was on the way wins. Returns `false`
+/// when it no longer reads `after` (a reset won), `true` otherwise. A `to` at or below `after`
+/// writes nothing: the cursor never moves backwards. What the record holds beside the cursor is
+/// kept.
 pub(crate) fn advance_cursor(
     w: &mut crate::services::ServicesWrite<'_>,
     after: u64,
@@ -679,6 +681,11 @@ pub(crate) fn advance_cursor(
         let mut cursor = cursor_of(&|k| g.local_value(k))?;
         if cursor.pull_seq != after {
             return Ok(false);
+        }
+        // Never backwards, and never in place: only a value above the one the pull ran after is
+        // written (docs/sync-spec.md 19.3), whatever the caller passes.
+        if to <= after {
+            return Ok(true);
         }
         cursor.pull_seq = to;
         cursor.seen_seq = cursor.seen_seq.max(to);

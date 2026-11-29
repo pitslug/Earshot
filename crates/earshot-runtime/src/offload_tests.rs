@@ -3633,6 +3633,9 @@ fn offload_a_withdrawal_reaching_a_running_write_cancels_it_and_nothing_is_store
         // The rendezvous: the endpoint has the summary request and holds its answer.
         arrived.recv_timeout(GUARD).expect("the endpoint is asked");
         if withdrawn {
+            // Written a millisecond after the claim, as in
+            // `offload_a_new_sync_threads_second_hand_starts_no_second_write_and_still_cancels_it`.
+            a.clock.advance_ms(1);
             withdraw(&a, request);
             ca.tick().unwrap();
             cb.tick().unwrap();
@@ -3665,6 +3668,33 @@ fn offload_a_withdrawal_reaching_a_running_write_cancels_it_and_nothing_is_store
     }
 }
 
+/// T10.8p: a withdrawal stamped at the same instant as a claim it has not seen, which the claim
+/// beats at the relay, still reaches the helper: the asker refuses the pulled claim, stamps its
+/// withdrawal again (sync.rs `withdrawal` rule 2) and the helper takes it on its next pull.
+/// Control: the claim really did win at the relay first (the helper's push was accepted).
+#[test]
+fn offload_a_withdrawal_at_the_claims_instant_reaches_the_helper_a_tick_later() {
+    let relay = relay();
+    let (a, b) = pair(&relay);
+    let (ca, cb) = (a.client(), b.client());
+    let m = meeting(&a.svc, "Invented budget", 18);
+    let request = ask(&a.svc, m, b.id()).unwrap().unwrap();
+    sync(&ca, &cb);
+    b.step(None, &Recorder::default());
+    assert_eq!(b.request(request).state, RequestState::Claimed);
+    withdraw(&a, request);
+    ca.tick().unwrap();
+    let r = cb.tick().unwrap();
+    assert!(r.pushed > 0 && r.superseded == 0, "the claim won: {r:?}");
+    assert_eq!(b.request(request).state, RequestState::Claimed);
+    // The asker hears the claim, keeps its withdrawal and sends it again.
+    ca.tick().unwrap();
+    assert_eq!(a.request(request).state, RequestState::Withdrawn);
+    ca.tick().unwrap();
+    cb.tick().unwrap();
+    assert_eq!(b.request(request).state, RequestState::Withdrawn);
+}
+
 #[test]
 fn offload_a_new_sync_threads_second_hand_starts_no_second_write_and_still_cancels_it() {
     let relay = relay();
@@ -3685,7 +3715,12 @@ fn offload_a_new_sync_threads_second_hand_starts_no_second_write_and_still_cance
     second.step(&b.svc, &mut || None, &*host).unwrap();
     assert_eq!(host.started(), 1);
     assert_eq!(host.writing.ids(), vec![request]);
-    // The withdrawal, heard by the new thread, cancels the running write.
+    // The withdrawal, heard by the new thread, cancels the running write. It is written after
+    // the claim, a millisecond later: with both clocks still at one instant the two stamps were
+    // ordered only by their logical counters, which the pull of a device's own rows used to
+    // raise (T10.8p left those rows out; an equal-instant claim then wins at the relay, and the
+    // asker sends its withdrawal again on its next tick, sync.rs `withdrawal` rule 2).
+    a.clock.advance_ms(1);
     withdraw(&a, request);
     sync(&ca, &cb);
     second.step(&b.svc, &mut || None, &*host).unwrap();
