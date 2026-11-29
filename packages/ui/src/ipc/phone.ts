@@ -176,6 +176,18 @@ export const PHONE_ONLY_COMMANDS = [
   ...PHONE_RECOVERY_COMMANDS,
 ] as const;
 
+/** The desktop's Sync page commands the phone registers (T10.8d): join with a pairing code, the
+ * devices, the voiceprint and Dictionary switches and removing the phone. Setting up the first
+ * device, pairing codes for others and the rest stay on the desktop. */
+export const PHONE_SYNC_COMMANDS = [
+  "syncView",
+  "syncDevices",
+  "joinSync",
+  "setSyncVoiceprints",
+  "setSyncDictionary",
+  "removeSyncDevice",
+] as const;
+
 /** The commands `earshot-android` registers (`apps/android/src-tauri`), by their `Ipc` (or
  * `PhoneVaultIpc`) names. A command joins this list in the same commit as its registration
  * there. */
@@ -191,6 +203,13 @@ export const PHONE_COMMANDS = [
   "unignoreSpeaker",
   "notThisPerson",
   "speakerSample",
+  // Pairing and the Sync section (T10.8d): the desktop's Sync page commands the phone has.
+  ...PHONE_SYNC_COMMANDS,
+  // Damaged items (T10.8e2b): the desktop's banner, Details and Repair from sync.
+  "damagedItems",
+  "repairFromSync",
+  "damageBanner",
+  "dismissDamageBanner",
   // The Obsidian vault folder (T10.5bc), the recording screen (T10.4h), the third-party
   // notices (T10.6d) and the models page (T10.4g).
   ...PHONE_ONLY_COMMANDS,
@@ -199,8 +218,16 @@ export const PHONE_COMMANDS = [
 /** The desktop's commands the phone registers. */
 type SharedCommand = Exclude<(typeof PHONE_COMMANDS)[number], (typeof PHONE_ONLY_COMMANDS)[number]>;
 
+/** The desktop's events the phone sends: what a sync tick brought, by id (T10.8e), and what the
+ * damaged-items banner and Repair show (T10.8e2b). Every other event subscribes to nothing on the
+ * phone. */
+export const PHONE_EVENTS = ["onSyncEvent", "onDamageEvent"] as const;
+
+/** The desktop's events the phone sends. */
+type SharedEvent = (typeof PHONE_EVENTS)[number];
+
 /** What the phone can ask of Rust. */
-export type PhoneIpc = Pick<Ipc, SharedCommand> &
+export type PhoneIpc = Pick<Ipc, SharedCommand | SharedEvent> &
   PhoneVaultIpc &
   PhoneRecordingIpc &
   PhoneAboutIpc &
@@ -257,13 +284,13 @@ export type PhoneIpcExtras = {
   recovery?: PhoneRecoveryIpc;
 };
 
-/** A whole `Ipc` that reaches `base` only for `PHONE_COMMANDS`, and `vault`, `recording` and
+/** A whole `Ipc` that reaches `base` only for `PHONE_COMMANDS` and `PHONE_EVENTS`, and `vault`, `recording` and
  * `extras` (`PhoneIpcExtras`) for the phone's own:
- * every other command rejects with `NOT_ON_PHONE` and every event subscribes to nothing. The
+ * every other command rejects with `NOT_ON_PHONE` and every other event subscribes to nothing. The
  * command names come from the generated bindings (only their names are read here). The browser
  * preview wraps the mock with it, so the preview reaches what the phone reaches. */
 export function phoneIpc(
-  base: Pick<Ipc, SharedCommand>,
+  base: Pick<Ipc, SharedCommand | SharedEvent>,
   vault: PhoneVaultIpc,
   recording: PhoneRecordingIpc,
   {
@@ -280,6 +307,12 @@ export function phoneIpc(
   for (const name of EVENT_METHODS) {
     ipc[name] = () => Promise.resolve(() => {});
   }
+  ipc.onSyncEvent = (handler: Parameters<Ipc["onSyncEvent"]>[0]) => base.onSyncEvent(handler);
+  ipc.onDamageEvent = (handler: Parameters<Ipc["onDamageEvent"]>[0]) => base.onDamageEvent(handler);
+  ipc.damagedItems = () => base.damagedItems();
+  ipc.repairFromSync = () => base.repairFromSync();
+  ipc.damageBanner = () => base.damageBanner();
+  ipc.dismissDamageBanner = () => base.dismissDamageBanner();
   ipc.listMeetings = () => base.listMeetings();
   ipc.getMeeting = (meeting: string) => base.getMeeting(meeting);
   ipc.appInfo = () => base.appInfo();
@@ -290,6 +323,12 @@ export function phoneIpc(
   ipc.unignoreSpeaker = (meeting: string, speaker: string) => base.unignoreSpeaker(meeting, speaker);
   ipc.notThisPerson = (meeting: string, speaker: string) => base.notThisPerson(meeting, speaker);
   ipc.speakerSample = (meeting: string, speaker: string) => base.speakerSample(meeting, speaker);
+  ipc.syncView = () => base.syncView();
+  ipc.syncDevices = () => base.syncDevices();
+  ipc.joinSync = (address: string, code: string) => base.joinSync(address, code);
+  ipc.setSyncVoiceprints = (on: boolean) => base.setSyncVoiceprints(on);
+  ipc.setSyncDictionary = (on: boolean) => base.setSyncDictionary(on);
+  ipc.removeSyncDevice = () => base.removeSyncDevice();
   ipc.phoneVault = () => vault.phoneVault();
   ipc.choosePhoneVault = () => vault.choosePhoneVault();
   ipc.clearPhoneVault = () => vault.clearPhoneVault();

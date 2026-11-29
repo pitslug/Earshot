@@ -19,6 +19,7 @@ import {
 import {
   NOT_ON_PHONE,
   PHONE_COMMANDS,
+  PHONE_EVENTS,
   type PhoneAboutIpc,
   type PhoneFinishIpc,
   type PhoneFinishView,
@@ -36,6 +37,9 @@ import { createMockPhoneModels } from "../ipc/mockPhoneModels";
 import { MOCK_NOTICES, createMockPhoneAbout } from "../ipc/mockPhoneAbout";
 import { MOCK_FINISH_MS, createMockPhoneFinish } from "../ipc/mockPhoneFinish";
 import { createMockPhoneRecovery } from "../ipc/mockPhoneRecovery";
+import { MOCK_SYNC_CODE } from "../ipc/mockSync";
+import { MOCK_REPAIR_STEP_MS } from "../ipc/mockDamage";
+import { DAMAGED_COPY, PHONE_DAMAGED_COPY } from "../ipc/damagedCopy";
 import { REEXPORT_COPY } from "../detail/reexportCopy";
 import { choiceName, exportedText } from "../detail/detail";
 import { TABSTER_HIDE_PASS_MS } from "../test/meetingDetail";
@@ -65,6 +69,7 @@ import {
   PHONE_NOTICES_INTRO,
   PHONE_STALE_NAMES,
   PHONE_STALE_TRANSCRIPT,
+  PHONE_SYNC,
   PHONE_VAULT_CHOOSE,
   PHONE_VAULT_CLEAR,
   PHONE_VAULT_INTRO,
@@ -734,16 +739,42 @@ describe("phone shell", () => {
     }
   });
 
-  it("phone shell: a tour of every screen calls only the commands the phone registers", async () => {
-    // Its first meeting read is refused, so the tour walks a failed read and Try again too.
+  // The tour of every screen, in four parts so each stays well inside the test timeout; the last
+  // test checks that together they called every command the phone registers, and nothing else.
+  const tourCalls = new Set<string>();
+  const tourNote = "An invented note the tour's cleanup leaves.";
+  const tourMeetings = () =>
+    sampleMeetings(SAMPLE_NOW).map((m, i) => (i === 2 ? { ...m, state: "Unprocessed" as const } : m));
+  /** The phone for one part of the tour; with `failing` its first meeting read is refused, so the
+   * tour walks a failed read and Try again too. */
+  function renderTour(failing = false, damaged = false) {
     const timer = createManualTimer(SAMPLE_NOW);
-    const tourNote = "An invented note the tour's cleanup leaves.";
-    const tourMeetings = sampleMeetings(SAMPLE_NOW).map((m, i) => (i === 2 ? { ...m, state: "Unprocessed" as const } : m));
-    const { calls, user } = renderPhone(failingOnce(createMockIpc({ now: SAMPLE_NOW, meetings: tourMeetings })), timer, {
+    const meetings = tourMeetings();
+    const base = createMockIpc({
+      now: SAMPLE_NOW,
+      meetings,
+      damaged: damaged ? { counts: { meetings: 1 }, syncOn: true } : undefined,
+      // The mock's Repair steps on the tour's timer.
+      timer: damaged ? timer : undefined,
+    });
+    const rendered = renderPhone(failing ? failingOnce(base) : base, timer, {
       models: createMockPhoneModels({ now: timer.now, held: { "parakeet-tdt-110m": 1_000_000 } }),
       recorder: createMockPhoneRecorder({ now: timer.now, cleanup: { ms: 0, note: tourNote } }),
-      recovery: createMockPhoneRecovery({ recovered: [{ meeting: tourMeetings[0].id, saved_ms: 90_000 }] }),
+      recovery: createMockPhoneRecovery({ recovered: [{ meeting: meetings[0].id, saved_ms: 90_000 }] }),
     });
+    return { ...rendered, timer, meetings };
+  }
+  /** What one part called: only what the phone registers, kept for the union. */
+  function keepTour(calls: string[]) {
+    const allowed = new Set<string>([...PHONE_COMMANDS, ...PHONE_EVENTS]);
+    for (const c of calls) {
+      expect(allowed.has(c), c).toBe(true);
+      tourCalls.add(c);
+    }
+  }
+
+  it("phone shell: tour 1, the recovery notice, a meeting's tabs and its Speakers", async () => {
+    const { calls, user } = renderTour(true);
     await listLoaded();
     // The recovery notice (T10.4n): drawn, reported, dismissed.
     await within(main()).findByText("Recording recovered");
@@ -777,6 +808,12 @@ describe("phone shell", () => {
     await user.click(await screen.findByRole("button", { name: "Not Priya Shaw" }));
     await user.click(screen.getByRole("button", { name: "Back to meetings" }));
     await listLoaded();
+    keepTour(calls);
+  });
+
+  it("phone shell: tour 2, recording, the theme and an export", async () => {
+    const { calls, user, timer, meetings } = renderTour();
+    await listLoaded();
     // The recording screen (T10.4h): Record starts, Stop stops; the cleanup's note is drawn and
     // acknowledged (T10.4).
     await user.click(within(nav()).getByRole("button", { name: "Record" }));
@@ -790,9 +827,15 @@ describe("phone shell", () => {
     // Export with no folder chosen: the share sheet (T10.5c).
     await user.click(within(nav()).getByRole("button", { name: "Meetings" }));
     await listLoaded();
-    await user.click(within(main()).getAllByRole("button")[1]);
+    await user.click(within(main()).getByRole("button", { name: new RegExp(`^${meetings[1].title}`) }));
     await user.click(await screen.findByRole("button", { name: PHONE_EXPORT }));
     await waitFor(() => expect(calls).toContain("exportPhoneMeeting"));
+    keepTour(calls);
+  });
+
+  it("phone shell: tour 3, Settings: the vault, the models, Sync and the notices", async () => {
+    const { calls, user } = renderTour();
+    await listLoaded();
     await user.click(within(nav()).getByRole("button", { name: "Settings" }));
     // The Obsidian vault folder (T10.5bc).
     await user.click(await within(main()).findByRole("button", { name: PHONE_VAULT_CHOOSE }));
@@ -803,20 +846,59 @@ describe("phone shell", () => {
     await user.click(await within(main()).findByRole("button", { name: "Remove Parakeet 110M" }));
     await user.click(await within(main()).findByRole("button", { name: "Download Parakeet 110M" }));
     await user.click(await within(main()).findByRole("button", { name: "Stop Parakeet 110M" }));
+    // Sync (T10.8d): join with a pairing code, the devices, both switches, remove the phone.
+    const sync = within(main()).getByRole("region", { name: "Sync" });
+    await user.type(await within(sync).findByRole("textbox", { name: "Server address" }), "https://sync.example.com");
+    await user.type(within(sync).getByRole("textbox", { name: "Pairing code" }), MOCK_SYNC_CODE);
+    await user.click(within(sync).getByRole("button", { name: "Join" }));
+    await within(sync).findByText(PHONE_SYNC.this_device);
+    await user.click(within(sync).getByRole("switch", { name: "Sync Dictionary words" }));
+    await user.click(within(sync).getByRole("switch", { name: "Sync voiceprints" }));
+    await user.click(within(sync).getByRole("button", { name: PHONE_SYNC.remove }));
+    await user.click(within(within(sync).getByRole("group", { name: PHONE_SYNC.remove })).getByRole("button", { name: "Remove" }));
+    await within(sync).findByRole("button", { name: "Join" });
     // The third-party notices (T10.6d).
     await user.click(within(main()).getByRole("button", { name: PHONE_NOTICES }));
     await within(main()).findByRole("document", { name: PHONE_NOTICES });
     await user.click(screen.getByRole("button", { name: "Back to Settings" }));
-    await user.click(within(nav()).getByRole("button", { name: "Meetings" }));
+    keepTour(calls);
+  });
+
+  it("phone shell: tour 4, finishing a meeting whose cleanup did not complete", async () => {
+    const { calls, user, meetings } = renderTour();
     await listLoaded();
-    // Finish on a meeting whose cleanup did not complete (T10.4m), from the list (Meetings
-    // reopened the meeting the tour exported).
-    await user.click(screen.getByRole("button", { name: "Back to meetings" }));
-    await listLoaded();
-    await user.click(within(main()).getByRole("button", { name: new RegExp(`^${tourMeetings[2].title}`) }));
+    // Finish on a meeting whose cleanup did not complete (T10.4m), from the list.
+    await user.click(within(main()).getByRole("button", { name: new RegExp(`^${meetings[2].title}`) }));
     await user.click(await screen.findByRole("button", { name: PHONE_FINISH }));
     await screen.findByRole("status");
-    expect(new Set(calls)).toEqual(new Set(PHONE_COMMANDS));
+    keepTour(calls);
+  });
+
+  it("phone shell: tour 5, damaged items: the banner, Details, Repair and Dismiss", async () => {
+    const { calls, user, timer } = renderTour(false, true);
+    await listLoaded();
+    await user.click(await within(main()).findByRole("button", { name: PHONE_DAMAGED_COPY.details_button }));
+    const dialog = await screen.findByRole("dialog");
+    await user.click(await within(dialog).findByRole("button", { name: PHONE_DAMAGED_COPY.repair_button }));
+    act(() => timer.advance(MOCK_REPAIR_STEP_MS));
+    act(() => timer.advance(MOCK_REPAIR_STEP_MS));
+    await within(dialog).findByText(PHONE_DAMAGED_COPY.result_none);
+    await user.click(within(dialog).getByRole("button", { name: PHONE_DAMAGED_COPY.close }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    keepTour(calls);
+    // Dismiss, on a phone whose damage stays (no Repair).
+    cleanup();
+    const again = renderTour(false, true);
+    await listLoaded();
+    const bar = (await within(main()).findByText(PHONE_DAMAGED_COPY.banner)).closest("[role=status]") as HTMLElement;
+    await again.user.click(within(bar).getByRole("button", { name: PHONE_DAMAGED_COPY.dismiss }));
+    await waitFor(() => expect(again.calls).toContain("dismissDamageBanner"));
+    keepTour(again.calls);
+  });
+
+  it("phone shell: the tour's parts together call every command the phone registers", () => {
+    // Runs after the five parts (tests in a file run in order).
+    expect(tourCalls).toEqual(new Set([...PHONE_COMMANDS, ...PHONE_EVENTS]));
   });
 
   it("phone finish: a meeting whose cleanup did not complete offers Finish, shows it running, then reads the meeting again", async () => {
@@ -1001,6 +1083,89 @@ describe("phone shell", () => {
     expect(line("Today")).toEqual(["10:15 · 30 min"]);
     expect(line("Yesterday")).toEqual(["16:40 · 45 min"]);
     expect(line("Last week")).toEqual(["28 Oct 2026 09:00 · 20 min"]);
+  });
+
+  it("phone damage: the banner in the phone's words opens Details over the page, Back closes it, and Dismiss hides the banner", async () => {
+    const pressed: (() => void)[] = [];
+    const backButton: BackButton = (onBack) => {
+      pressed.push(onBack);
+      return () => {};
+    };
+    const base = createMockIpc({ now: SAMPLE_NOW, damaged: { counts: { meetings: 1 }, syncOn: true } });
+    const { user, calls } = renderPhone(base, undefined, { backButton });
+    await listLoaded();
+    // The banner: the phone's words, never the computer's, at the phone's touch size.
+    const bar = await within(main()).findByRole("status");
+    expect(within(bar).getByText(PHONE_DAMAGED_COPY.banner)).toBeInTheDocument();
+    expect(PHONE_DAMAGED_COPY.banner).not.toBe(DAMAGED_COPY.banner);
+    expect(screen.queryByText(DAMAGED_COPY.banner)).toBeNull();
+    expect(phoneShellSource).toContain("className={mergeClasses(styles.note, styles.dialogTouch)}");
+    // Details lists the damaged meeting; Back closes it first.
+    expect(pressed).toEqual([]);
+    await user.click(within(bar).getByRole("button", { name: PHONE_DAMAGED_COPY.details_button }));
+    const dialog = await screen.findByRole("dialog");
+    expect(await within(dialog).findByText(PHONE_DAMAGED_COPY.kinds.meetings.one)).toBeInTheDocument();
+    expect(within(dialog).getByText(PHONE_DAMAGED_COPY.repair_intro)).toBeInTheDocument();
+    expect(calls).toContain("damagedItems");
+    await waitFor(() => expect(pressed).toHaveLength(1));
+    act(() => pressed[0]());
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    // Dismiss hides the banner, tells Rust, and puts focus on the page (the button is gone).
+    await user.click(within(main()).getByRole("button", { name: PHONE_DAMAGED_COPY.dismiss }));
+    await waitFor(() => expect(within(main()).queryByText(PHONE_DAMAGED_COPY.banner)).toBeNull());
+    expect(calls).toContain("dismissDamageBanner");
+    await waitFor(() => expect(document.activeElement).toBe(main()));
+  });
+
+  it("phone damage: Back after a Repair healed everything puts focus on the page", async () => {
+    const pressed: (() => void)[] = [];
+    const backButton: BackButton = (onBack) => {
+      pressed.push(onBack);
+      return () => {};
+    };
+    const timer = createManualTimer(SAMPLE_NOW);
+    const base = createMockIpc({ now: SAMPLE_NOW, timer, damaged: { counts: { meetings: 1 }, syncOn: true } });
+    const { user } = renderPhone(base, timer, { backButton });
+    await listLoaded();
+    await user.click(await within(main()).findByRole("button", { name: PHONE_DAMAGED_COPY.details_button }));
+    const dialog = await screen.findByRole("dialog");
+    await waitFor(() => expect(pressed).toHaveLength(1));
+    await user.click(await within(dialog).findByRole("button", { name: PHONE_DAMAGED_COPY.repair_button }));
+    act(() => timer.advance(MOCK_REPAIR_STEP_MS));
+    act(() => timer.advance(MOCK_REPAIR_STEP_MS));
+    await within(dialog).findByText(PHONE_DAMAGED_COPY.result_none);
+    await waitFor(() => expect(within(main()).queryByText(PHONE_DAMAGED_COPY.banner)).toBeNull());
+    // Back was registered when Details opened, before the banner went.
+    expect(pressed).toHaveLength(1);
+    act(() => pressed[0]());
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await waitFor(() => expect(document.activeElement).toBe(main()));
+  });
+
+  it("phone damage: Details closed after a Repair healed everything puts focus on the page", async () => {
+    const timer = createManualTimer(SAMPLE_NOW);
+    const base = createMockIpc({ now: SAMPLE_NOW, timer, damaged: { counts: { meetings: 1 }, syncOn: true } });
+    const { user } = renderPhone(base, timer);
+    await listLoaded();
+    await user.click(await within(main()).findByRole("button", { name: PHONE_DAMAGED_COPY.details_button }));
+    const dialog = await screen.findByRole("dialog");
+    await user.click(await within(dialog).findByRole("button", { name: PHONE_DAMAGED_COPY.repair_button }));
+    act(() => timer.advance(MOCK_REPAIR_STEP_MS));
+    act(() => timer.advance(MOCK_REPAIR_STEP_MS));
+    await within(dialog).findByText(PHONE_DAMAGED_COPY.result_none);
+    // The banner went while Details was open: its Details button, the dialog's restore target,
+    // is gone.
+    await waitFor(() => expect(within(main()).queryByText(PHONE_DAMAGED_COPY.banner)).toBeNull());
+    await user.click(within(dialog).getByRole("button", { name: PHONE_DAMAGED_COPY.close }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await waitFor(() => expect(document.activeElement).toBe(main()));
+  });
+
+  it("phone damage: with nothing damaged no banner shows", async () => {
+    renderPhone();
+    await listLoaded();
+    expect(within(main()).queryByText(PHONE_DAMAGED_COPY.banner)).toBeNull();
+    expect(within(main()).queryByRole("button", { name: PHONE_DAMAGED_COPY.details_button })).toBeNull();
   });
 
   it("phone shell: the hardware Back closes an open meeting and is left to Android on the list", async () => {

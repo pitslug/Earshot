@@ -1271,13 +1271,16 @@ dependencies = [
  "earshot-proc",
  "earshot-runtime",
  "earshot-store",
+ "earshot-sync-server",
  "earshot-vault-android",
  "earshot-views",
  "earshot-views-testkit",
+ "rusqlite",
  "serde",
  "serde_json",
  "tauri",
  "tauri-build",
+ "zeroize",
 ]
 
 [[package]]

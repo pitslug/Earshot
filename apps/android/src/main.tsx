@@ -21,6 +21,8 @@ import { createRoot } from "react-dom/client";
 // meeting's cleanup as not completed, so its page offers Finish (T10.4m), which runs 5 s on a mock
 // that finishes nothing; `?finishFails=1` makes it end with the phone's words for a failed one.
 // `?recovered=1` starts with a recovery notice for the second sample meeting on the list (T10.4n).
+// `?damaged=1` shows the damaged-items banner with a few damaged kinds and sync on, so Details
+// offers Repair (T10.8e2b, as the desktop preview's).
 const params = new URLSearchParams(window.location.search);
 
 async function previewIpc(): Promise<PhoneAppIpc> {
@@ -57,6 +59,11 @@ async function previewIpc(): Promise<PhoneAppIpc> {
       meetings: [...samples, ...older],
       details: notes ? { [item.id]: { ...sampleDetail(item), summary_stale: true } } : {},
       keptLocal: notes ? [item.id] : [],
+      // The phone's Sync section (T10.8d): its words, and a join that does not start sync.
+      sync: { phone: true },
+      ...(params.get("damaged") === "1"
+        ? { damaged: { counts: { meetings: 1, parts: 3, voice: 1 }, syncOn: true, switchesOff: { voice: true, words: false } } }
+        : {}),
     }),
     createMockPhoneVault({ chosen: vault === null ? undefined : { name: vault, usable: params.get("vaultLost") !== "1" } }),
     createMockPhoneRecorder(

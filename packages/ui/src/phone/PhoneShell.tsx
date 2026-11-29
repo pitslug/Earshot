@@ -24,6 +24,7 @@ import {
   ProgressBar,
   Spinner,
   Subtitle2,
+  Switch,
   Tab,
   TabList,
   Title2,
@@ -62,12 +63,18 @@ import {
   type PhoneRecordingView,
   type PhoneVaultView,
   type RecoveredRecording,
+  IpcFailure,
+  type SyncDeviceView,
+  type SyncEvent,
+  type SyncView,
   errorText,
 } from "../ipc";
 import { ReadOnlySummary, ReadOnlyTranscript } from "../detail/MeetingDetailView";
 import { SpeakersPanel } from "../detail/SpeakersPanel";
 import { choiceName, exportedText, headerLine, personNameOf, voiceKept } from "../detail/detail";
 import { ReexportQuestion } from "../detail/ReexportQuestion";
+import { PHONE_DAMAGED_COPY } from "../ipc/damagedCopy";
+import { DamageBanner, DamagedDetails, useDamageBanner } from "../shell/DamagedDetails";
 import { useSamplePlayer } from "../detail/samplePlayer";
 import { linkedText, notThisPersonText, savedVoiceText } from "../detail/voiceSampleCopy";
 import { scrollLineIntoView } from "../detail/scrollLine";
@@ -88,6 +95,9 @@ import {
   modelButtonName,
   modelStateLine,
 } from "./models";
+import syncTable from "../../../../fixtures/ui/sync_copy_cases.json";
+import { type JoinState, JoinWithCodeForm, deviceState } from "../settings/SyncPage";
+import type { SyncForm } from "../settings/useSync";
 
 /** What the recording screen says of what it records (T10.4: meetings are kept on the phone;
  * replaces T10.4h's interim line). */
@@ -484,6 +494,11 @@ const useStyles = makeStyles({
   note: {
     flexShrink: 0,
   },
+  // The desktop's join form (T10.8d), at the phone's touch size.
+  syncForm: {
+    "& input": { minHeight: TOUCH },
+    "& button": { minHeight: TOUCH, minWidth: TOUCH },
+  },
   // Finishing a meeting (T10.4m): its words, then its button.
   finish: {
     display: "flex",
@@ -574,6 +589,33 @@ export function PhoneShell({
   const [tab, setTab] = useState<Tab>("summary");
   // The third-party notices, opened from Settings (T10.6d).
   const [noticesOpen, setNoticesOpen] = useState(false);
+  // Damaged items (T10.8e2b): the desktop's banner on every page while the last scan found any,
+  // and its Details as a dialog over the page, both in the phone's words and touch size.
+  const ipc = usePhoneIpc();
+  const [damageShown, setDamageShown] = useDamageBanner(ipc);
+  const [damageDetails, setDamageDetails] = useState(false);
+  const page = useRef<HTMLElement | null>(null);
+  // Details hands focus back to the banner's Details button; when the banner went while it was
+  // open (a Repair healed everything), that target is gone, so focus goes to the page, as the
+  // desktop's `closeDamageDetails` does.
+  const [damageClosedBannerGone, setDamageClosedBannerGone] = useState(false);
+  // Read through a ref: the Android Back handler, registered once when Details opened (so Back
+  // stays registered exactly while it is open), would otherwise see that render's banner.
+  const damageShownRef = useRef(damageShown);
+  damageShownRef.current = damageShown;
+  const closeDamageDetails = () => {
+    setDamageDetails(false);
+    if (!damageShownRef.current) setDamageClosedBannerGone(true);
+  };
+  useEffect(() => {
+    if (!damageClosedBannerGone) return;
+    setDamageClosedBannerGone(false);
+    // Focus is still on the closing dialog's button (it unmounts after this), or already lost.
+    const active = document.activeElement;
+    if (active === null || active === document.body || active.closest('[role="dialog"]') !== null) {
+      page.current?.focus();
+    }
+  }, [damageClosedBannerGone]);
   const choose = (s: Section) => {
     // Meetings pressed on Meetings goes back to the list, as the system's tabs do, and Settings
     // on Settings from the notices.
@@ -585,11 +627,13 @@ export function PhoneShell({
   const recovered = usePhoneRecovered();
   const meetingShown = section === "meetings" && open !== null;
   const noticesShown = section === "settings" && noticesOpen;
-  // What the Android Back closes now, if anything: registered only while there is one.
-  const closable = meetingShown ? "meeting" : noticesShown ? "notices" : null;
+  // What the Android Back closes now, if anything: registered only while there is one. Details
+  // closes first.
+  const closable = damageDetails ? "damage" : meetingShown ? "meeting" : noticesShown ? "notices" : null;
   useEffect(() => {
     if (closable === null || backButton === undefined) return;
     return backButton(() => {
+      if (closable === "damage") return closeDamageDetails();
       if (closable === "notices") return setNoticesOpen(false);
       // The open meeting's question (T10.5c) closes first.
       if (backFirst.current?.() === true) return;
@@ -598,7 +642,26 @@ export function PhoneShell({
   }, [closable, backButton]);
   return (
     <div className={styles.app}>
-      <main className={styles.page}>
+      <main className={styles.page} ref={page} tabIndex={-1}>
+        {damageShown && (
+          <DamageBanner
+            copy={PHONE_DAMAGED_COPY}
+            className={mergeClasses(styles.note, styles.dialogTouch)}
+            onDetails={() => setDamageDetails(true)}
+            onDismiss={() => {
+              setDamageShown(false);
+              ipc.dismissDamageBanner().catch(() => {});
+            }}
+            onGoneWithFocus={() => page.current?.focus()}
+          />
+        )}
+        <DamagedDetails
+          ipc={ipc}
+          copy={PHONE_DAMAGED_COPY}
+          surfaceClassName={styles.dialogTouch}
+          open={damageDetails}
+          onClose={closeDamageDetails}
+        />
         {section === "meetings" ? (
           open === null ? (
             <MeetingsPage timer={timer} now={now} onOpen={setOpen} recovered={recovered} />
@@ -828,12 +891,24 @@ function MeetingsPage({
   const today = useLocalDay(timer, now);
   const [load, setLoad] = useState<ListLoad>({ status: "loading" });
   const [attempt, setAttempt] = useState(0);
+  // Every read of the list is numbered, the first load included, and only the latest is applied
+  // (T10.8e): an older answer never replaces a newer one. What sync brought is read again
+  // without a spinner; a failed read then keeps what is shown.
+  const listReads = useRef(0);
+  useSyncEvents(() => {
+    const n = ++listReads.current;
+    ipc.listMeetings().then(
+      (view) => n === listReads.current && setLoad({ status: "loaded", meetings: view.meetings }),
+      () => {},
+    );
+  });
   useEffect(() => {
     let live = true;
+    const n = ++listReads.current;
     setLoad({ status: "loading" });
     ipc.listMeetings().then(
-      (view) => live && setLoad({ status: "loaded", meetings: view.meetings }),
-      (e: unknown) => live && setLoad({ status: "failed", error: errorText(e) }),
+      (view) => live && n === listReads.current && setLoad({ status: "loaded", meetings: view.meetings }),
+      (e: unknown) => live && n === listReads.current && setLoad({ status: "failed", error: errorText(e) }),
     );
     return () => {
       live = false;
@@ -923,19 +998,33 @@ function PhoneMeeting({
   const rows = useRef(new Map<string, HTMLDivElement>());
   // Read again after a speaker change; a failure is the caller's to show (the change itself was
   // made).
+  // Every read of the meeting is numbered (the first, Try again, a reload and a sync read) and
+  // only the latest is applied (T10.8e): an older answer never replaces a newer one.
+  const detailReads = useRef(0);
   const reload = useCallback(async () => {
-    setDetail(await ipc.getMeeting(item.id));
+    const n = ++detailReads.current;
+    const d = await ipc.getMeeting(item.id);
+    if (n === detailReads.current) setDetail(d);
   }, [ipc, item.id]);
   // A finish ended (T10.4m): read the meeting again; a failed read says so with Try again.
   const finished = useCallback(() => {
     reload().catch((e: unknown) => setError(errorText(e)));
   }, [reload]);
+  // Sync changed this meeting or a person (T10.8e): read it again quietly; a meeting deleted on
+  // another device goes back to the list with no error, as the desktop shows none.
+  useSyncEvents((e) => {
+    if (!e.people && !e.meetings.includes(item.id)) return;
+    reload().catch((err: unknown) => {
+      if (err instanceof IpcFailure && err.error.kind === "meeting_not_found") onBack();
+    });
+  });
   useEffect(() => {
     let live = true;
+    const n = ++detailReads.current;
     setError(null);
     ipc.getMeeting(item.id).then(
-      (d) => live && setDetail(d),
-      (e: unknown) => live && setError(errorText(e)),
+      (d) => live && n === detailReads.current && setDetail(d),
+      (e: unknown) => live && n === detailReads.current && setError(errorText(e)),
     );
     return () => {
       live = false;
@@ -1716,6 +1805,7 @@ function SettingsPage({ timer, onNotices }: { timer: Timer; onNotices(): void })
         <Caption1 className={styles.muted}>{PHONE_THEME_SYSTEM}</Caption1>
       </section>
       <VaultSection />
+      <SyncSection timer={timer} />
       <ModelsSection timer={timer} />
       <section className={styles.section} aria-label="About">
         <Subtitle2 as="h2" className={styles.heading}>
@@ -1780,6 +1870,243 @@ function NoticesPage({ onBack }: { onBack(): void }) {
         </pre>
       )}
     </>
+  );
+}
+
+/** The phone's Sync words (T10.8d): the shared table's `phone.screen`, read by both suites. */
+export const PHONE_SYNC = syncTable.phone.screen;
+
+/** How often the Sync section reads whether sync runs while it is open and the phone is paired
+ * (T10.8e; the desktop's devices refresh). */
+export const SYNC_VIEW_POLL_MS = 10_000;
+
+/** Calls `onChange` with what each sync tick brought to this phone (T10.8e, ids only) while the
+ * calling screen is mounted. */
+function useSyncEvents(onChange: (e: SyncEvent) => void) {
+  const ipc = usePhoneIpc();
+  const latest = useRef(onChange);
+  latest.current = onChange;
+  useEffect(() => {
+    let live = true;
+    let stop: (() => void) | undefined;
+    ipc
+      .onSyncEvent((e) => {
+        if (live) latest.current(e);
+      })
+      .then(
+        (s) => {
+          if (live) stop = s;
+          else s();
+        },
+        () => {},
+      );
+    return () => {
+      live = false;
+      stop?.();
+    };
+  }, [ipc]);
+}
+
+/** A device's name in the phone's list: this phone, the name it gives itself, else its short id. */
+export function phoneDeviceName(d: SyncDeviceView): string {
+  if (d.this_device) return PHONE_SYNC.this_device;
+  return d.name ?? PHONE_SYNC.other_device.replace("{short_id}", () => d.short_id);
+}
+
+const EMPTY_JOIN: SyncForm = { address: "", secret: "", error: null };
+
+/** Sync (T10.8d): join a vault one of the person's computers set up, with its pairing code (the
+ * desktop's own form), then the server, the devices, the Dictionary and voiceprint switches and
+ * removing this phone, confirmed in place. The typed code is cleared after every attempt. Since
+ * T10.8e sync runs while Earshot is open, and the section says whether it runs now, read again
+ * every `SYNC_VIEW_POLL_MS` while the phone is paired. Nothing is shown until it is read. */
+function SyncSection({ timer }: { timer: Timer }) {
+  const styles = useStyles();
+  const ipc = usePhoneIpc();
+  const headingId = useId();
+  const devicesId = useId();
+  const [view, setView] = useState<SyncView | null>(null);
+  const [readError, setReadError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [join, setJoin] = useState<SyncForm>(EMPTY_JOIN);
+  const [devices, setDevices] = useState<SyncDeviceView[] | null>(null);
+  const [devicesError, setDevicesError] = useState<string | null>(null);
+  const [confirming, setConfirming] = useState(false);
+  useEffect(() => {
+    let live = true;
+    ipc.syncView().then(
+      (v) => live && setView(v),
+      (e: unknown) => live && setReadError(errorText(e)),
+    );
+    return () => {
+      live = false;
+    };
+  }, [ipc]);
+  const setUp = view?.set_up ?? false;
+  // Whether sync runs changes with the screen and the relay: read again while paired; a failed
+  // read keeps what is shown.
+  useEffect(() => {
+    if (!setUp) return;
+    let live = true;
+    const stop = timer.setInterval(() => {
+      ipc.syncView().then(
+        (v) => live && setView(v),
+        () => {},
+      );
+    }, SYNC_VIEW_POLL_MS);
+    return () => {
+      live = false;
+      stop();
+    };
+  }, [ipc, setUp, timer]);
+  // The devices are asked of the relay once the phone is paired, and again after each join.
+  useEffect(() => {
+    setDevices(null);
+    setDevicesError(null);
+    if (!setUp) return;
+    let live = true;
+    ipc.syncDevices().then(
+      (d) => live && setDevices(d),
+      (e: unknown) => live && setDevicesError(errorText(e)),
+    );
+    return () => {
+      live = false;
+    };
+  }, [ipc, setUp]);
+  const joinState: JoinState = {
+    join,
+    setJoin,
+    busy,
+    joinWithCode: async () => {
+      setBusy(true);
+      try {
+        const v = await ipc.joinSync(join.address, join.secret);
+        setJoin({ ...EMPTY_JOIN, address: join.address });
+        setView(v);
+        return v.set_up;
+      } catch (e) {
+        setJoin({ address: join.address, secret: "", error: errorText(e) });
+        return false;
+      } finally {
+        setBusy(false);
+      }
+    },
+  };
+  const change = (step: () => Promise<SyncView>) => {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    step().then(
+      (v) => {
+        setView(v);
+        setBusy(false);
+      },
+      (e: unknown) => {
+        setError(errorText(e));
+        setBusy(false);
+        // What Rust holds after a refusal (a removal that failed may have changed what runs)
+        // comes with a fresh read; a failed read keeps what is shown.
+        ipc.syncView().then(setView, () => {});
+      },
+    );
+  };
+  return (
+    <section className={styles.section} aria-labelledby={headingId}>
+      <Subtitle2 as="h2" id={headingId} className={styles.heading}>
+        Sync
+      </Subtitle2>
+      {readError !== null && (
+        <MessageBar intent="error" className={styles.note}>
+          <MessageBarBody>{readError}</MessageBarBody>
+        </MessageBar>
+      )}
+      {view !== null && !view.set_up && (
+        <>
+          <Caption1 className={styles.muted}>{PHONE_SYNC.intro}</Caption1>
+          <Body1>{PHONE_SYNC.join_how}</Body1>
+          <div className={styles.syncForm}>
+            <JoinWithCodeForm state={joinState} />
+          </div>
+        </>
+      )}
+      {view !== null && view.set_up && (
+        <>
+          <Caption1 className={styles.muted}>Server</Caption1>
+          <Body1 className={styles.rowTitle}>{view.address ?? "Not usable"}</Body1>
+          <Body1>{view.running ? PHONE_SYNC.running : PHONE_SYNC.not_running}</Body1>
+          {[view.address_problem, view.problem, view.refused_note, error].map(
+            (text, i) =>
+              text !== null && (
+                <MessageBar key={i} intent={i === 3 ? "error" : "warning"} className={styles.note}>
+                  <MessageBarBody>{text}</MessageBarBody>
+                </MessageBar>
+              ),
+          )}
+          <Subtitle2 as="h3" id={devicesId} className={styles.heading}>
+            {PHONE_SYNC.devices}
+          </Subtitle2>
+          {devicesError !== null && (
+            <MessageBar intent="error" className={styles.note}>
+              <MessageBarBody>{devicesError}</MessageBarBody>
+            </MessageBar>
+          )}
+          {devices !== null && (
+            <ul aria-labelledby={devicesId} className={styles.modelList}>
+              {devices.map((d) => (
+                <li key={d.id}>
+                  <Body1 className={styles.rowTitle}>{phoneDeviceName(d)}</Body1>
+                  <Caption1 className={styles.rowLine}>{deviceState(d, view)}</Caption1>
+                </li>
+              ))}
+            </ul>
+          )}
+          <Switch
+            className={styles.radio}
+            label="Sync Dictionary words"
+            checked={view.dictionary}
+            disabled={busy}
+            onChange={(_, d) => change(() => ipc.setSyncDictionary(d.checked))}
+          />
+          <Caption1 className={styles.muted}>{PHONE_SYNC.dictionary_explained}</Caption1>
+          <Switch
+            className={styles.radio}
+            label="Sync voiceprints"
+            checked={view.voiceprints}
+            disabled={busy}
+            onChange={(_, d) => change(() => ipc.setSyncVoiceprints(d.checked))}
+          />
+          <Caption1 className={styles.muted}>{PHONE_SYNC.voiceprints_explained}</Caption1>
+          {confirming ? (
+            <div role="group" aria-label={PHONE_SYNC.remove} className={styles.section}>
+              <Body1>{PHONE_SYNC.remove_explained}</Body1>
+              <div className={styles.buttons}>
+                <Button
+                  className={styles.touchButton}
+                  appearance="primary"
+                  disabled={busy}
+                  onClick={() => {
+                    setConfirming(false);
+                    change(() => ipc.removeSyncDevice());
+                  }}
+                >
+                  Remove
+                </Button>
+                <Button className={styles.touchButton} onClick={() => setConfirming(false)}>
+                  Cancel
+                </Button>
+              </div>
+            </div>
+          ) : (
+            <div className={styles.buttons}>
+              <Button className={styles.touchButton} disabled={busy} onClick={() => setConfirming(true)}>
+                {PHONE_SYNC.remove}
+              </Button>
+            </div>
+          )}
+        </>
+      )}
+    </section>
   );
 }
 

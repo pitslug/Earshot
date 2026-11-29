@@ -9,6 +9,7 @@ use earshot_runtime::RuntimeError;
 use earshot_views::ViewError;
 
 use super::*;
+use crate::phone_damage::PhoneDamage;
 
 /// A directory under the system temp dir, removed on drop.
 struct TempDir(PathBuf);
@@ -40,7 +41,12 @@ fn phone_store_is_created_in_the_folder_it_is_given_and_lists_no_meetings() {
         root.join("earshot.db").is_file(),
         "the store is in the app's own folder"
     );
-    assert_eq!(meeting_list(&services).unwrap().meetings, []);
+    assert_eq!(
+        meeting_list(&services, &PhoneDamage::default().reports(&services))
+            .unwrap()
+            .meetings,
+        []
+    );
     // Opening again reads the same store.
     drop(services);
     assert!(open_services(&root).is_ok());
@@ -174,7 +180,12 @@ fn phone_store_opens_on_its_own_thread_into_the_slot() {
     let slot = Arc::new(StoreSlot::default());
     start_opening(&slot, Ok(dir.0.join("app-data")));
     let services = slot.services(Duration::from_secs(600)).unwrap();
-    assert_eq!(meeting_list(&services).unwrap().meetings, []);
+    assert_eq!(
+        meeting_list(&services, &PhoneDamage::default().reports(&services))
+            .unwrap()
+            .meetings,
+        []
+    );
     // A folder Android could not name is the data folder error, through the same slot.
     let none = Arc::new(StoreSlot::default());
     start_opening(&none, Err(data_folder_error(None)));
@@ -207,7 +218,12 @@ fn phone_store_open_does_not_run_on_the_callers_thread() {
     );
     release.send(()).unwrap();
     let services = slot.services(Duration::from_secs(600)).unwrap();
-    assert_eq!(meeting_list(&services).unwrap().meetings, []);
+    assert_eq!(
+        meeting_list(&services, &PhoneDamage::default().reports(&services))
+            .unwrap()
+            .meetings,
+        []
+    );
 }
 
 /// A panicking open fills the slot with the data folder error (and the thread ends normally).
@@ -760,7 +776,12 @@ static RECOVER_GATE: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>> =
 
 /// A recovery held at a gate: the store it is given is open and reads.
 fn gated_recover(services: &Services) -> earshot_runtime::recover::RecoveryReport {
-    assert_eq!(meeting_list(services).unwrap().meetings, []);
+    assert_eq!(
+        meeting_list(services, &PhoneDamage::default().reports(services))
+            .unwrap()
+            .meetings,
+        []
+    );
     RECOVER_ENTERED.store(true, std::sync::atomic::Ordering::SeqCst);
     let gate = RECOVER_GATE.lock().unwrap().take().unwrap();
     let _ = gate.recv_timeout(Duration::from_secs(600));
@@ -792,7 +813,12 @@ fn phone_store_open_recovers_before_any_command_gets_the_store() {
     );
     release.send(()).unwrap();
     let services = slot.services(Duration::from_secs(600)).unwrap();
-    assert_eq!(meeting_list(&services).unwrap().meetings, []);
+    assert_eq!(
+        meeting_list(&services, &PhoneDamage::default().reports(&services))
+            .unwrap()
+            .meetings,
+        []
+    );
 }
 
 static PANICKING_RECOVERIES: std::sync::atomic::AtomicUsize =
@@ -813,7 +839,12 @@ fn phone_store_open_whose_recovery_panics_still_opens() {
         spawn_named,
     );
     let services = slot.services(Duration::from_secs(600)).unwrap();
-    assert_eq!(meeting_list(&services).unwrap().meetings, []);
+    assert_eq!(
+        meeting_list(&services, &PhoneDamage::default().reports(&services))
+            .unwrap()
+            .meetings,
+        []
+    );
     assert_eq!(
         PANICKING_RECOVERIES.load(std::sync::atomic::Ordering::SeqCst),
         1
