@@ -128,6 +128,9 @@ impl VaultBridge for FakeBridge {
     fn share(&self, _args: ShareArgs) -> Result<(), PickRefusal> {
         Ok(())
     }
+    fn share_file(&self, _args: ShareFileArgs) -> Result<(), PickRefusal> {
+        Ok(())
+    }
 }
 
 /// The documents: each tree's root name when it reads as a folder, which trees pass

@@ -35,6 +35,8 @@
             android:exported="false"
             android:foregroundServiceType="microphone" />
 
+        <!-- Long notes for the share sheet (T10.5, VaultPlugin.kt shareNoteFile): not exported;
+             the read grant goes with the Intent to the app chosen only; paths in file_paths.xml. -->
         <provider
           android:name="androidx.core.content.FileProvider"
           android:authorities="${applicationId}.fileprovider"

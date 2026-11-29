@@ -6,13 +6,20 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use earshot_core::asr::{MeetingTime, Segment};
+use earshot_core::capture::TrackId;
+use earshot_core::diar::SpeakerRole;
+use earshot_core::model::{
+    ClockDomain, Meeting, MeetingRepo, SegmentRow, Speaker, Stamp, Track, TranscriptPass,
+};
+use earshot_core::prompt::Template;
 use earshot_runtime::phone_vault::PhoneVault;
 use earshot_runtime::{RuntimeError, os_seeded_rng};
 use earshot_store::{StdVaultFs, StoreError};
 
 use super::*;
 use crate::open_services;
-use crate::vault_folder::PickRefusal;
+use crate::vault_folder::{PickRefusal, ShareFileArgs};
 
 const TREE: &str = "content://com.android.externalstorage.documents/tree/primary%3ANotes";
 
@@ -44,6 +51,7 @@ struct FakeBridge {
     held: bool,
     share_fails: bool,
     shared: Mutex<Vec<ShareArgs>>,
+    shared_files: Mutex<Vec<ShareFileArgs>>,
 }
 
 impl FakeBridge {
@@ -53,10 +61,14 @@ impl FakeBridge {
             held: true,
             share_fails: false,
             shared: Mutex::new(Vec::new()),
+            shared_files: Mutex::new(Vec::new()),
         }
     }
     fn shared(&self) -> Vec<ShareArgs> {
         self.shared.lock().unwrap().clone()
+    }
+    fn shared_files(&self) -> Vec<ShareFileArgs> {
+        self.shared_files.lock().unwrap().clone()
     }
 }
 
@@ -79,6 +91,14 @@ impl VaultBridge for FakeBridge {
     }
     fn share(&self, args: ShareArgs) -> Result<(), PickRefusal> {
         self.shared.lock().unwrap().push(args);
+        if self.share_fails {
+            Err(PickRefusal::Failed)
+        } else {
+            Ok(())
+        }
+    }
+    fn share_file(&self, args: ShareFileArgs) -> Result<(), PickRefusal> {
+        self.shared_files.lock().unwrap().push(args);
         if self.share_fails {
             Err(PickRefusal::Failed)
         } else {
@@ -296,6 +316,10 @@ fn phone_export_without_a_folder_shares_the_rendered_note_and_records_nothing() 
     assert_eq!(format!("{}.md", shared[0].title), file_name);
     assert_eq!(tree.runs(), 0, "no vault is touched");
     assert!(!exported(&w), "a share writes no export record");
+    assert!(
+        bridge.shared_files().is_empty(),
+        "a short note goes as text"
+    );
 }
 
 #[test]
@@ -554,4 +578,252 @@ fn phone_export_tree_run_holds_one_attachment_around_the_export() {
         "the attachment is taken before the export runs and lives to its end: {body}"
     );
     assert_eq!(body.matches("export(").count(), 1, "{body}");
+}
+
+// ---- T10.5: long notes as a file, and meetings recorded on the phone ----
+
+/// A meeting stored as the phone records it (T10.4): untitled (the phone asks for no title and
+/// writes no summary), one microphone track on the Android clock, in-room speakers, and `lines`
+/// lines of the given pass (Live while its cleanup has not run, Final after it).
+fn phone_meeting(services: &Services, pass: TranscriptPass, lines: usize) -> EntityId {
+    let clock = std::sync::Arc::clone(&services.clock);
+    let mut rng = os_seeded_rng();
+    let mut db = services.store();
+    let (store, hlc) = db.parts();
+    let mut stamp = Stamp {
+        clock: &*clock,
+        hlc,
+        rng: &mut *rng,
+    };
+    let mut m = Meeting::new(
+        "",
+        earshot_views_testkit::T0,
+        600,
+        Template::General,
+        &mut stamp,
+    );
+    m.duration_ms = Some(60_000 + 4_000 * lines as u64);
+    let mic = Track::new(
+        m.id,
+        TrackId::Mic,
+        None,
+        ClockDomain::AndroidMonotonic,
+        &mut stamp,
+    );
+    let speakers = [
+        Speaker::new(m.id, SpeakerRole::Room, "Speaker 1", None, &mut stamp),
+        Speaker::new(m.id, SpeakerRole::Room, "Speaker 2", None, &mut stamp),
+    ];
+    store.put_meeting(m.clone()).unwrap();
+    store.put_track(mic.clone()).unwrap();
+    for s in &speakers {
+        store.put_speaker(s.clone()).unwrap();
+    }
+    let text = "the pump skid arrives on monday and the crane is booked for the morning so \
+                we can lift it before the concrete crew starts";
+    for i in 0..lines {
+        let start = 1_000 + 4_000 * i as u64;
+        let mut s = Segment::from_words(
+            EntityId::generate(stamp.clock, &mut *stamp.rng),
+            mic.id,
+            earshot_views_testkit::words(text, start, 150),
+            MeetingTime::from_millis(start),
+        );
+        s.speaker_id = Some(speakers[i % 2].id);
+        store
+            .put_segment(SegmentRow::new(m.id, pass, s, stamp.hlc, stamp.clock))
+            .unwrap();
+    }
+    m.id
+}
+
+fn phone_world(pass: TranscriptPass, lines: usize) -> World {
+    let w = world();
+    let meeting = phone_meeting(&w.services, pass, lines);
+    World { meeting, ..w }
+}
+
+fn rendered_text(w: &World) -> (String, String) {
+    let note =
+        earshot_runtime::export::render_note(&w.services, w.meeting, &ExportOptions::default())
+            .unwrap();
+    (note.path.as_str().to_owned(), note.to_file())
+}
+
+#[test]
+fn phone_export_share_route_is_text_up_to_the_limit_and_a_file_above_it() {
+    assert_eq!(SHARE_TEXT_MAX_BYTES, 100 * 1024, "about 100 KB of UTF-8");
+    assert_eq!(share_route(""), ShareRoute::Text);
+    let at = "a".repeat(SHARE_TEXT_MAX_BYTES);
+    assert_eq!(share_route(&at), ShareRoute::Text, "exactly the limit");
+    assert_eq!(
+        share_route(&format!("{at}a")),
+        ShareRoute::File,
+        "one byte over"
+    );
+    // Bytes of UTF-8, not characters: half as many two-byte characters reach the limit.
+    let wide = "\u{e9}".repeat(SHARE_TEXT_MAX_BYTES / 2);
+    assert_eq!(wide.len(), SHARE_TEXT_MAX_BYTES);
+    assert_eq!(share_route(&wide), ShareRoute::Text);
+    assert_eq!(share_route(&format!("{wide}\u{e9}")), ShareRoute::File);
+    let short = "\u{e9}".repeat(SHARE_TEXT_MAX_BYTES / 2 - 1);
+    assert_eq!(share_route(&format!("{short}\u{1F600}")), ShareRoute::File);
+    assert_eq!(share_route(&format!("{short}ab")), ShareRoute::Text);
+}
+
+#[test]
+fn phone_export_the_limit_is_well_under_androids_binder_buffer() {
+    // An Intent's text travels as UTF-16 (two bytes for each byte of ASCII) in a transaction
+    // buffer of about 1 MiB shared by the whole process: the largest text sent stays under a
+    // fifth of it.
+    const BINDER_BUFFER: usize = 1024 * 1024;
+    const { assert!(SHARE_TEXT_MAX_BYTES * 2 <= BINDER_BUFFER / 5) };
+}
+
+#[test]
+fn phone_export_share_file_name_is_one_plain_name() {
+    assert_eq!(
+        share_file_name("Meetings/2026-11-29 Weekly.md").as_deref(),
+        Some("2026-11-29 Weekly.md")
+    );
+    assert_eq!(share_file_name("Top.md").as_deref(), Some("Top.md"));
+    for bad in [
+        "",
+        "Meetings/",
+        "Meetings/..",
+        "Meetings/.",
+        "a\\b.md",
+        "Meetings/.hidden.md",
+        "Meetings/a\u{0}.md",
+    ] {
+        assert_eq!(share_file_name(bad), None, "{bad:?}");
+    }
+}
+
+#[test]
+fn phone_export_a_long_note_without_a_folder_is_shared_as_a_file() {
+    let w = phone_world(TranscriptPass::Final, 900);
+    let (path, text) = rendered_text(&w);
+    assert!(text.len() > SHARE_TEXT_MAX_BYTES, "{}", text.len());
+    let (bridge, tree) = (FakeBridge::new(), TempTree::at(w.vault.clone()));
+    let done = export(
+        &w.services,
+        w.meeting,
+        &FakeRecords::none(),
+        &bridge,
+        &tree,
+        &mut os_seeded_rng(),
+    )
+    .unwrap();
+    assert_eq!(done, PhoneExportDone { note_path: None });
+    assert!(bridge.shared().is_empty(), "no long text in an Intent");
+    let files = bridge.shared_files();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].text, text, "the whole note, unchanged");
+    let name = path.rsplit('/').next().unwrap();
+    assert_eq!(files[0].file_name, name);
+    assert_eq!(format!("{}.md", files[0].title), name);
+    assert_eq!(tree.runs(), 0, "no vault is touched");
+    assert!(!exported(&w), "a share writes no export record");
+}
+
+#[test]
+fn phone_export_a_long_note_with_a_folder_is_written_there_not_shared() {
+    let w = phone_world(TranscriptPass::Final, 900);
+    let (bridge, tree) = (FakeBridge::new(), TempTree::at(w.vault.clone()));
+    let done = export(
+        &w.services,
+        w.meeting,
+        &FakeRecords::chosen(),
+        &bridge,
+        &tree,
+        &mut os_seeded_rng(),
+    )
+    .unwrap();
+    let path = done.note_path.expect("written to the vault folder");
+    let written = std::fs::read_to_string(w.vault.join(&path)).unwrap();
+    assert!(written.len() > SHARE_TEXT_MAX_BYTES);
+    assert_eq!(written, rendered_text(&w).1);
+    assert!(bridge.shared().is_empty() && bridge.shared_files().is_empty());
+}
+
+#[test]
+fn phone_export_a_file_share_that_does_not_open_is_fixed_copy() {
+    let w = phone_world(TranscriptPass::Final, 900);
+    let bridge = FakeBridge {
+        share_fails: true,
+        ..FakeBridge::new()
+    };
+    let e = export(
+        &w.services,
+        w.meeting,
+        &FakeRecords::none(),
+        &bridge,
+        &TempTree::at(w.vault.clone()),
+        &mut os_seeded_rng(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        (e.kind.as_str(), e.message.as_str(), e.retryable),
+        ("share_failed", SHARE_FAILED_COPY, true)
+    );
+    assert_eq!(
+        bridge.shared_files().len(),
+        1,
+        "the file route was the one tried"
+    );
+    assert!(bridge.shared().is_empty());
+}
+
+#[test]
+fn phone_export_a_meeting_recorded_on_the_phone_exports_before_and_after_its_cleanup() {
+    for (pass, word) in [
+        (TranscriptPass::Live, "transcript: draft"),
+        (TranscriptPass::Final, "transcript: final"),
+    ] {
+        let w = phone_world(pass, 3);
+        let (path, text) = rendered_text(&w);
+        let name = path.rsplit('/').next().unwrap();
+        assert!(
+            name.ends_with(".md") && name.len() > ".md".len(),
+            "{name:?}"
+        );
+        assert_eq!(share_file_name(&path).as_deref(), Some(name));
+        // To the vault folder: the desktop's note, recorded for the re-export question.
+        let (bridge, tree) = (FakeBridge::new(), TempTree::at(w.vault.clone()));
+        let done = export(
+            &w.services,
+            w.meeting,
+            &FakeRecords::chosen(),
+            &bridge,
+            &tree,
+            &mut os_seeded_rng(),
+        )
+        .unwrap();
+        let written =
+            std::fs::read_to_string(w.vault.join(done.note_path.expect("written"))).unwrap();
+        assert_eq!(written, text);
+        assert!(written.contains(word), "{pass:?}");
+        assert!(written.contains("Speaker 1") && written.contains("Speaker 2"));
+        assert!(
+            written.contains("pump skid"),
+            "the transcript is in the note"
+        );
+        assert!(exported(&w));
+        // To the share sheet: a short note, as text.
+        let w = phone_world(pass, 3);
+        let bridge = FakeBridge::new();
+        export(
+            &w.services,
+            w.meeting,
+            &FakeRecords::none(),
+            &bridge,
+            &TempTree::at(w.vault.clone()),
+            &mut os_seeded_rng(),
+        )
+        .unwrap();
+        assert_eq!(bridge.shared().len(), 1);
+        assert_eq!(bridge.shared()[0].text, rendered_text(&w).1);
+        assert!(bridge.shared_files().is_empty());
+    }
 }

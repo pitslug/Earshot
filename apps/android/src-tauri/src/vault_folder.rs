@@ -50,6 +50,17 @@ pub const RELEASE_GRANT: &str = "releaseGrant";
 pub const RELEASE_OTHERS: &str = "releaseOthers";
 /// See [`IS_READY`].
 pub const SHARE_NOTE: &str = "shareNote";
+/// See [`IS_READY`].
+pub const SHARE_NOTE_FILE: &str = "shareNoteFile";
+
+/// The folder of the app's private cache a long note is written to for the share sheet
+/// (`VaultPlugin.kt`'s `SHARED_DIR`, the FileProvider's one `cache-path` in `file_paths.xml`).
+/// It is emptied before each file share and when the plugin loads, so a shared note lasts at
+/// most until the next file share or the next start.
+pub const SHARED_NOTES_DIR: &str = "shared-notes";
+/// The FileProvider's authority after the application id (`AndroidManifest.xml`'s
+/// `${applicationId}.fileprovider`, `VaultPlugin.kt`'s `AUTHORITY_SUFFIX`).
+pub const FILE_PROVIDER_SUFFIX: &str = ".fileprovider";
 
 /// The plugin's rejection codes (`VaultPlugin.kt`'s companion constants), each raised on one
 /// path only.
@@ -109,6 +120,26 @@ pub struct ShareArgs {
 impl fmt::Debug for ShareArgs {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ShareArgs").finish_non_exhaustive()
+    }
+}
+
+/// What a file share names (`VaultPlugin.kt`'s `ShareFileArgs`): one long note, written to
+/// [`SHARED_NOTES_DIR`] as `file_name` and shared through the FileProvider.
+#[derive(Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareFileArgs {
+    /// The note's title (the share's subject).
+    pub title: String,
+    /// The note's file name: one plain name, no folder.
+    pub file_name: String,
+    /// The note's Markdown.
+    pub text: String,
+}
+
+/// Leaves the note out (meeting content).
+impl fmt::Debug for ShareFileArgs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ShareFileArgs").finish_non_exhaustive()
     }
 }
 
@@ -178,11 +209,19 @@ pub trait VaultBridge: Send + Sync + 'static {
     /// Releases every persisted grant but `keep`'s (every one with `None`).
     fn release_others(&self, keep: Option<&str>);
 
-    /// Opens the share sheet with one note as `text/markdown` text (T10.5 shares through it).
+    /// Opens the share sheet with one note as `text/markdown` text.
     ///
     /// # Errors
     /// The share sheet could not open.
     fn share(&self, args: ShareArgs) -> Result<(), PickRefusal>;
+
+    /// Opens the share sheet with one long note as a `text/markdown` file (T10.5): written to
+    /// the app's private [`SHARED_NOTES_DIR`] and shared through the FileProvider, read
+    /// permission granted only to the app chosen.
+    ///
+    /// # Errors
+    /// The note could not be written or the share sheet could not open.
+    fn share_file(&self, args: ShareFileArgs) -> Result<(), PickRefusal>;
 }
 
 /// The tree's documents, as the steps read them (off the main thread).
