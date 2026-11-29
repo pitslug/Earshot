@@ -105,12 +105,15 @@ It runs `tauri android build --apk --target aarch64` in `apps/android` (the `@ea
 cargo xtask android clippy
 ```
 
-The one supported way to lint the code a host build never compiles: everything under `#[cfg(target_os = "android")]`. It runs `cargo ndk -t arm64-v8a -P 26 clippy` over `earshot-android`, `earshot-capture-android`, `earshot-device-android` and `earshot-vault-android` (`android::CLIPPY_PACKAGES`, pinned by `android_clippy_packages_are_every_crate_with_android_only_code` to every workspace package with such an attribute) with `--all-targets` and `-D warnings`. Their dependencies (the runtime and its engines) are checked but not linted here: their code is the same on every target and the host's clippy lints it.
+The one supported way to lint the packages whose code a Windows host build never compiles. It runs `cargo ndk -t arm64-v8a -P 26 clippy` over `earshot-android`, `earshot-capture-android`, `earshot-device-android` and `earshot-vault-android` (`android::CLIPPY_PACKAGES`) with `--all-targets` and `-D warnings`. `android_clippy_packages_are_every_crate_with_android_only_code` pins that list to every workspace package whose sources name `target_os = "android"` anywhere outside a `cfg!(...)` expression or a `//` comment line, so an attribute on one line, split over several (rustfmt's shape) or sharing a line counts, and a mention that is not an attribute fails the pin rather than passing quietly.
+
+Their dependencies are only checked here, not linted. Code under `#[cfg(not(windows))]` in earshot-proc, earshot-store, earshot-llm-local, earshot-llm and earshot-runtime compiles on Android and is linted neither by the Windows host's clippy nor by this command.
 
 - **No hand-set variables:** it gives cargo the native environment `cargo xtask build --target aarch64-linux-android` and `cargo xtask android build` use (`build::apply_android_native_env`: the NDK, Ninja, the CMake and bindgen settings above) and the non-MSVC C/C++ release flags, so whisper.cpp's and llama.cpp's build scripts run as they do there. `CLIPPY_CONF_DIR` is the repo root, as in ci's workspace clippy step.
 - **Target folder:** the Android build's (`build::build_target_dir`: `CARGO_TARGET_DIR` when set, else the short folder), in the dev profile (`<target-dir>\aarch64-linux-android\debug` and `<target-dir>\debug` for build scripts). It never touches the release profile the APK is built in, so the next `cargo xtask android build` finds its build as it left it. The first run builds whisper.cpp and llama.cpp once for the dev profile.
 - **Front end first:** `earshot-android` compiles `apps/android/dist` in, so a fresh checkout needs `cmd /c pnpm install --frozen-lockfile` and `cmd /c pnpm -r build` (the command says so when the folder is missing).
-- **Verdict:** a failed exit fails with clippy's output; a clean exit counts only with its output read to the end and cargo's closing `Finished` line.
+- **Verdict:** a failed exit fails with clippy's output; a clean exit counts only with its output read to the end and cargo's closing `Finished` line. Cargo runs with `CARGO_TERM_COLOR=never` and `CARGO_TERM_QUIET=false`, so a cargo config cannot colour or hide that line, and colour codes are stripped before it is read anyway.
+- **Progress:** the output is captured and judged at the end, so the command (like `cargo xtask android build`) prints a "still running" line every 3 minutes, and on success prints any build-script warnings (`warning: <package>@<version>: ...`).
 
 ## Recording (T10.3)
 

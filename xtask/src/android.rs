@@ -685,7 +685,7 @@ fn run_apk_build(root: &Path, dir: &Path) -> Result<()> {
     }
     cmd.env("CARGO_TARGET_DIR", dir);
     eprintln!("xtask android: pnpm {}", args.join(" "));
-    let out = run_in_job_with_timeout(&mut cmd, APK_TIMEOUT)
+    let out = run_in_job_with_progress(&mut cmd, APK_TIMEOUT, "the APK build")
         .context("the APK build could not start or did not finish within the deadline")?;
     if !out.success {
         let hint = if out.stderr.contains("symbolic link") || out.stdout.contains("symbolic link") {
@@ -696,6 +696,7 @@ fn run_apk_build(root: &Path, dir: &Path) -> Result<()> {
         };
         bail!("the APK build failed: {hint}{}", out.describe());
     }
+    print_build_script_warnings(&out);
     let apk = apk_path(root);
     if !apk.is_file() {
         bail!("the build passed but left no APK at {}", apk.display());
@@ -953,11 +954,101 @@ pub fn build(root: &Path) -> Result<PathBuf> {
 /// for its profile through their build scripts.
 const CLIPPY_TIMEOUT: Duration = Duration::from_secs(90 * 60);
 
+/// How often a long Android command (clippy, the APK build) says it is still running, since its
+/// output is captured and shown only at the end.
+const PROGRESS_EVERY: Duration = Duration::from_secs(3 * 60);
+
+/// Calls `progress` with the time so far every `every` while `run` runs on this thread, and
+/// returns what `run` returns.
+pub fn with_progress<T>(
+    every: Duration,
+    progress: impl Fn(Duration) + Send,
+    run: impl FnOnce() -> T,
+) -> T {
+    let (done, wait) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            let start = std::time::Instant::now();
+            while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = wait.recv_timeout(every) {
+                progress(start.elapsed());
+            }
+        });
+        let out = run();
+        drop(done);
+        out
+    })
+}
+
+/// Runs `cmd` in a job object ([`run_in_job_with_timeout`]: cargo-ndk and the Tauri CLI start
+/// cargo, rustc and CMake below them, which a plain deadline would not stop), printing a line
+/// naming `what` every [`PROGRESS_EVERY`].
+fn run_in_job_with_progress(cmd: &mut Command, timeout: Duration, what: &str) -> Option<CmdOutput> {
+    with_progress(
+        PROGRESS_EVERY,
+        |t| {
+            eprintln!(
+                "xtask android: {what} still running ({} min)",
+                t.as_secs() / 60
+            )
+        },
+        || run_in_job_with_timeout(cmd, timeout),
+    )
+}
+
+/// `text` without ANSI escape sequences (`ESC [ ... <final byte>`), so a coloured cargo line
+/// reads as a plain one.
+#[must_use]
+pub fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' && chars.peek() == Some(&'[') {
+            chars.next();
+            for f in chars.by_ref() {
+                if ('\u{40}'..='\u{7e}').contains(&f) {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The build-script warnings (`cargo:warning=`, which cargo prints as
+/// `warning: <package>@<version>: <text>`) in captured output, colour removed.
+#[must_use]
+pub fn build_script_warnings(output: &str) -> Vec<String> {
+    strip_ansi(output)
+        .lines()
+        .map(str::trim)
+        .filter(|l| {
+            l.strip_prefix("warning: ")
+                .and_then(|rest| rest.split_once(": "))
+                .is_some_and(|(pkg, _)| pkg.contains('@') && !pkg.contains(' '))
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Prints the build-script warnings of a finished command.
+fn print_build_script_warnings(out: &CmdOutput) {
+    for line in build_script_warnings(&out.stdout)
+        .into_iter()
+        .chain(build_script_warnings(&out.stderr))
+    {
+        eprintln!("xtask android: {line}");
+    }
+}
+
 /// The packages `cargo xtask android clippy` lints (T10.4l): every workspace package with Rust
-/// under an Android `cfg` attribute ([`android_only_lines`]), which no host clippy ever sees.
+/// under an Android `cfg` attribute ([`android_cfg_mentions`]), which no host clippy ever sees.
 /// Pinned by `android_clippy_packages_are_every_crate_with_android_only_code`, so a new
-/// Android adapter joins it. Crates whose code is the same on every target (the engines, the
-/// runtime) are linted by the host's clippy and are only checked here as dependencies.
+/// Android adapter joins it. Their dependencies are only checked here, not linted: code under
+/// `#[cfg(not(windows))]` in them (earshot-proc, earshot-store, earshot-llm-local, earshot-llm,
+/// earshot-runtime) compiles on Android and is linted neither by the Windows host's clippy nor
+/// by this command.
 pub const CLIPPY_PACKAGES: [&str; 4] = [
     "earshot-android",
     "earshot-capture-android",
@@ -965,17 +1056,35 @@ pub const CLIPPY_PACKAGES: [&str; 4] = [
     "earshot-vault-android",
 ];
 
-/// How many lines of `source` are `cfg` attributes (`#[cfg`, `#![cfg`, `#[cfg_attr`) naming
-/// `target_os = "android"`: code a host build never compiles or lints. `cfg!` expressions and
-/// comments do not count (that code is compiled on every target).
+/// How many times `source` names `target_os = "android"` outside a `cfg!( ... )` expression and
+/// outside a `//` comment line: each one is taken as a `cfg` attribute (or `cfg_attr`, on one
+/// line or split over several as rustfmt writes it), code a host build never compiles or lints.
+/// Deliberately loose: a mention that is not an attribute fails the package pin loudly instead
+/// of an attribute in an unexpected shape passing quietly.
 #[must_use]
-pub fn android_only_lines(source: &str) -> usize {
+pub fn android_cfg_mentions(source: &str) -> usize {
+    const NEEDLE: &str = "target_os = \"android\"";
     source
-        .lines()
-        .map(str::trim_start)
-        .filter(|l| l.starts_with("#[cfg") || l.starts_with("#![cfg"))
-        .filter(|l| l.contains("target_os = \"android\""))
+        .match_indices(NEEDLE)
+        .filter(|&(at, _)| {
+            let line_start = source[..at].rfind('\n').map_or(0, |i| i + 1);
+            !source[line_start..].trim_start().starts_with("//") && !inside_cfg_macro(&source[..at])
+        })
         .count()
+}
+
+/// Whether the text ending at `before` is inside an open `cfg!(` (any depth of parentheses).
+fn inside_cfg_macro(before: &str) -> bool {
+    let mut depth = 0usize;
+    for (i, c) in before.char_indices().rev() {
+        match c {
+            ')' => depth += 1,
+            '(' if depth > 0 => depth -= 1,
+            '(' if before[..i].trim_end().ends_with("cfg!") => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// The cargo arguments of `cargo xtask android clippy` with the target folder `dir`: cargo-ndk
@@ -1004,12 +1113,19 @@ pub fn clippy_args(dir: &Path) -> Vec<String> {
 }
 
 /// The environment `cargo xtask android clippy` sets beside the NDK's ([`clippy`]): the repo
-/// root's neutral `clippy.toml` (as ci's workspace clippy step), and the C/C++ release flags of
+/// root's neutral `clippy.toml` (as ci's workspace clippy step), plain and unquiet cargo output
+/// for the verdict, and the C/C++ release flags of
 /// a non-MSVC toolchain, which replace `.cargo/config.toml`'s MSVC ones for the NDK's clang as
 /// `cargo xtask build` and `android build` do.
 #[must_use]
 pub fn clippy_env(root: &Path) -> Vec<(String, OsString)> {
-    let mut env = vec![("CLIPPY_CONF_DIR".to_owned(), root.as_os_str().to_owned())];
+    let mut env = vec![
+        ("CLIPPY_CONF_DIR".to_owned(), root.as_os_str().to_owned()),
+        // The verdict reads cargo's closing line: no colour codes, and never quiet (a user's
+        // `term.quiet` or `term.color` in a cargo config would otherwise hide or change it).
+        ("CARGO_TERM_COLOR".to_owned(), OsString::from("never")),
+        ("CARGO_TERM_QUIET".to_owned(), OsString::from("false")),
+    ];
     for (k, v) in crate::native_flags::release_flags_env(false, false) {
         env.push((k.to_owned(), OsString::from(v)));
     }
@@ -1039,7 +1155,7 @@ pub fn clippy_verdict(out: &CmdOutput) -> Result<()> {
     }
     out.require_complete("Android clippy")?;
     ensure!(
-        out.stderr
+        strip_ansi(&out.stderr)
             .lines()
             .any(|l| l.trim_start().starts_with("Finished `")),
         "Android clippy exited cleanly but cargo printed no `Finished` line: {}",
@@ -1070,9 +1186,10 @@ pub fn clippy(root: &Path) -> Result<()> {
     let ndk = crate::build::apply_android_native_env(&mut cmd)?;
     eprintln!("xtask android: Android NDK {}", ndk.display());
     eprintln!("xtask android: cargo {}", clippy_args(&dir).join(" "));
-    let out = run_in_job_with_timeout(&mut cmd, CLIPPY_TIMEOUT)
+    let out = run_in_job_with_progress(&mut cmd, CLIPPY_TIMEOUT, "clippy")
         .context("Android clippy could not start or did not finish within the deadline")?;
     clippy_verdict(&out)?;
+    print_build_script_warnings(&out);
     eprintln!(
         "xtask android: clippy ok for {} ({})",
         CLIPPY_PACKAGES.join(", "),
@@ -1150,7 +1267,7 @@ mod tests {
                         }
                     } else if file.ends_with(".rs") {
                         let text = std::fs::read_to_string(&path).unwrap();
-                        android |= android_only_lines(&text) > 0;
+                        android |= android_cfg_mentions(&text) > 0;
                     }
                 }
             }
@@ -1165,14 +1282,80 @@ mod tests {
     }
 
     #[test]
-    fn android_clippy_counts_only_cfg_attributes_naming_android() {
+    fn android_clippy_counts_every_android_cfg_outside_cfg_macros_and_comments() {
         let source = "#[cfg(target_os = \"android\")]\nmod android;\n\
             \x20   #![cfg(all(test, target_os = \"android\"))]\n\
             #[cfg_attr(not(any(target_os = \"android\", test)), allow(dead_code))]\n\
             let on = cfg!(target_os = \"android\");\n\
+            let both = cfg!(all(unix, any(test, target_os = \"android\")));\n\
             // #[cfg(target_os = \"android\")]\n\
+            \x20   /// `#[cfg(target_os = \"android\")]` in a doc comment\n\
             #[cfg(target_os = \"linux\")]\n";
-        assert_eq!(android_only_lines(source), 3);
+        assert_eq!(android_cfg_mentions(source), 3);
+        // rustfmt's shape of a long attribute, and an attribute sharing its line.
+        let split = "#[cfg(all(\n    feature = \"x\",\n    target_os = \"android\"\n))]\nmod a;\n";
+        assert_eq!(android_cfg_mentions(split), 1);
+        let shared = "#[inline] #[cfg(target_os = \"android\")] fn f() {}\n";
+        assert_eq!(android_cfg_mentions(shared), 1);
+        // A `cfg!` closed before the mention does not hide it.
+        let after = "let a = cfg!(test); #[cfg(target_os = \"android\")] fn g() {}\n";
+        assert_eq!(android_cfg_mentions(after), 1);
+    }
+
+    #[test]
+    fn android_progress_is_reported_while_the_command_runs() {
+        let (seen, heard) = std::sync::mpsc::channel::<Duration>();
+        let seen = std::sync::Mutex::new(seen);
+        let out = with_progress(
+            Duration::from_millis(5),
+            move |t| {
+                let _ = seen.lock().unwrap().send(t);
+            },
+            // The command ends only once a progress line has been given.
+            || heard.recv_timeout(Duration::from_secs(60)).is_ok(),
+        );
+        assert!(out, "no progress while the command ran");
+    }
+
+    #[test]
+    fn android_colour_is_stripped_and_build_script_warnings_are_found() {
+        let coloured = "\u{1b}[1m\u{1b}[32m    Finished\u{1b}[0m `dev` profile";
+        assert_eq!(strip_ansi(coloured), "    Finished `dev` profile");
+        let out = "   Compiling x v1\n\
+            warning: whisper-rs-sys@0.15.0: using bundled bindings\n\
+            \u{1b}[33mwarning\u{1b}[0m: llama-cpp-sys-2@0.1.160: note\n\
+            warning: unused variable: `x`\n\
+            warning: `earshot-x` (lib) generated 1 warning\n";
+        assert_eq!(
+            build_script_warnings(out),
+            [
+                "warning: whisper-rs-sys@0.15.0: using bundled bindings",
+                "warning: llama-cpp-sys-2@0.1.160: note"
+            ]
+        );
+    }
+
+    /// The text of the function whose signature starts with `signature` in this file.
+    fn function_body(signature: &str) -> String {
+        let source = include_str!("android.rs");
+        let start = source.find(signature).expect(signature);
+        let end = source[start..].find("\n}\n").expect("function end");
+        source[start..start + end].to_owned()
+    }
+
+    #[test]
+    fn android_clippy_and_apk_build_run_in_a_job_with_the_native_environment() {
+        for name in ["pub fn clippy(", "fn run_apk_build("] {
+            let body = function_body(name);
+            assert!(
+                body.contains("crate::build::apply_android_native_env(&mut cmd)?"),
+                "{name}"
+            );
+            assert!(body.contains("run_in_job_with_progress(&mut cmd"), "{name}");
+            assert!(!body.contains("run_with_timeout("), "{name}");
+        }
+        let runner = function_body("fn run_in_job_with_progress(");
+        assert!(runner.contains("run_in_job_with_timeout(cmd, timeout)"));
     }
 
     #[test]
@@ -1186,6 +1369,8 @@ mod tests {
                 .unwrap_or_else(|| panic!("{k} is not set"))
         };
         assert_eq!(get("CLIPPY_CONF_DIR"), root.as_os_str());
+        assert_eq!(get("CARGO_TERM_COLOR"), "never");
+        assert_eq!(get("CARGO_TERM_QUIET"), "false");
         // `.cargo/config.toml`'s MSVC release flags would reach the NDK's clang otherwise.
         for (k, v) in crate::native_flags::release_flags_env(false, false) {
             assert_eq!(get(k), std::ffi::OsString::from(v), "{k}");
@@ -1227,6 +1412,8 @@ mod tests {
         assert!(clippy_verdict(&clippy_output(true, false, finished)).is_err());
         assert!(clippy_verdict(&clippy_output(true, true, "")).is_err());
         assert!(clippy_verdict(&clippy_output(true, true, "Finished in a comment\n")).is_err());
+        let coloured = "\u{1b}[1m\u{1b}[32m    Finished\u{1b}[0m `dev` profile in 1s\n";
+        assert!(clippy_verdict(&clippy_output(true, true, coloured)).is_ok());
     }
 
     #[test]
