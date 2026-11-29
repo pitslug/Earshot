@@ -207,10 +207,10 @@ pub const ENTRY_NAMES_FINDING: &str = "(the APK's entry names)";
 /// headers, comment and anything between its entries ([`RAW_BYTES_FINDING`]; a path in a stored
 /// entry is found there too). Returns how many entries were scanned and the findings.
 ///
-/// This is the unsigned APK Gradle writes. Signing comes later and adds bytes this does not see
-/// (the APK signing block, and with v1 signing `META-INF/<ALIAS>.SF`, `.RSA` and the like, which
-/// can carry the certificate's names): a signed file needs its own scan before it leaves the
-/// owner's devices.
+/// The build runs it on the unsigned APK Gradle writes. Signing comes later and adds bytes that
+/// scan never saw (the APK signing block, and with v1 signing `META-INF/<ALIAS>.SF`, `.RSA` and
+/// the like, which can carry the certificate's names): [`scan`] runs the same scan on the signed
+/// file before it leaves the owner's devices (T10.6h).
 ///
 /// # Errors
 /// An archive that cannot be opened or read, or an entry [`crate::archive::each_zip_entry`]
@@ -286,6 +286,20 @@ pub fn check_apk_paths(apk: &Path, needles: &crate::bundle::paths::Needles) -> R
         );
     }
     Ok(scanned)
+}
+
+/// `cargo xtask android scan <apk>` (T10.6h): [`check_apk_paths`] with this user's name and home
+/// folder, on any APK file as given, signed or not. A signed APK carries bytes the build's own
+/// scan never saw (the APK signing block, and with v1 signing `META-INF/<ALIAS>.SF`, `.RSA` and
+/// the like, which can hold a certificate's subject or key alias), so the signed file is scanned
+/// this way before it leaves the owner's devices. No certificate line is allowed: a name there
+/// fails like any other, and allowing exact certificate bytes is the owner's decision. The file
+/// is never moved. Returns how many entries were scanned.
+///
+/// # Errors
+/// As [`check_apk_paths`]; this user's name or home folder unreadable.
+pub fn scan(apk: &Path) -> Result<usize> {
+    check_apk_paths(apk, &crate::bundle::paths::Needles::of_this_user()?)
 }
 
 /// xtask's own manifest of the APK's build inputs from outside `models/manifest.toml` (T10.4f:
@@ -1151,8 +1165,8 @@ fn build_checked(root: &Path, ndk: &Path, apk: &Path) -> Result<()> {
     let scanned = check_apk_paths(apk, &crate::bundle::paths::Needles::of_this_user()?)?;
     eprintln!(
         "xtask android: none of the APK's {scanned} entries, their names or the file's own bytes \
-         names the build user or their home folder (the unsigned APK; a signed one needs its \
-         own scan)"
+         names the build user or their home folder (the unsigned APK; scan a signed one with \
+         `cargo xtask android scan`)"
     );
     eprintln!("xtask android: ok, {}", apk.display());
     Ok(())
@@ -2381,6 +2395,141 @@ Symbol table '.dynsym' contains 7 entries:
         std::fs::write(&apk, b"not a zip").unwrap();
         assert!(check_apk_paths(&apk, &needles).is_err());
         assert!(check_apk_paths(&dir.join("missing.apk"), &needles).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `zip` with `block` inserted between its last entry and its central directory, where APK
+    /// signature scheme v2 and v3 put the signing block, and the end record's directory offset
+    /// moved past it: a zip that still reads, with bytes in no entry.
+    fn with_signing_block(mut zip: Vec<u8>, block: &[u8]) -> Vec<u8> {
+        let eocd = zip.len() - 22;
+        assert_eq!(&zip[eocd..eocd + 4], &0x0605_4b50u32.to_le_bytes());
+        let cd_offset = u32::from_le_bytes(zip[eocd + 16..eocd + 20].try_into().unwrap());
+        let moved = cd_offset + u32::try_from(block.len()).unwrap();
+        zip[eocd + 16..eocd + 20].copy_from_slice(&moved.to_le_bytes());
+        let at = usize::try_from(cd_offset).unwrap();
+        zip.splice(at..at, block.iter().copied());
+        zip
+    }
+
+    /// The shape of a signing block (APK signature scheme v2): its size, an id-value pair, its
+    /// size again and the magic, with `value` as the signer's data.
+    fn signing_block(value: &[u8]) -> Vec<u8> {
+        let pair_len = 4 + value.len();
+        let size = u64::try_from(8 + pair_len + 8 + 16).unwrap();
+        [
+            size.to_le_bytes().as_slice(),
+            &u64::try_from(pair_len).unwrap().to_le_bytes(),
+            &0x7109_871au32.to_le_bytes(),
+            value,
+            &size.to_le_bytes(),
+            b"APK Sig Block 42",
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn android_apk_scan_of_a_signed_apk_finds_names_in_v1_files_and_the_signing_block() {
+        use crate::bundle::notices::OWN_COPYRIGHT;
+        use crate::bundle::paths::{NeedleKind, Needles};
+        // As above: the name from the allowed sentence, the home folder built at run time.
+        let name = OWN_COPYRIGHT.rsplit(' ').next().unwrap();
+        let home = format!(r"D:\{}\{name}", "home");
+        let needles = Needles::new(name, &home).unwrap();
+        let dir = std::env::temp_dir().join(format!("earshot-apk-signed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let apk = dir.join("app-signed.apk");
+        let leak = |v: Vec<u8>| -> &'static [u8] { Box::leak(v.into_boxed_slice()) };
+        let spec = |entry: &'static str, bytes: &'static [u8], deflate: bool| {
+            (entry, bytes, deflate, 0o100_644u32, 0u16)
+        };
+        let base = [
+            spec("AndroidManifest.xml", b"<manifest/>", true),
+            spec("classes.dex", b"dex\n035\x00", false),
+            spec("META-INF/MANIFEST.MF", b"Manifest-Version: 1.0\r\n", true),
+        ];
+        let clean_sf = b"Signature-Version: 1.0\r\nCreated-By: 1.0 (Android)\r\n";
+        let clean_rsa = b"\x30\x82\x01\x00 CN=Earshot release, O=Earshot";
+        let signed = |sf: &'static [u8], rsa: &'static [u8]| {
+            let mut entries = base.to_vec();
+            entries.push(spec("META-INF/RELEASE.SF", sf, true));
+            entries.push(spec("META-INF/RELEASE.RSA", rsa, false));
+            crate::archive::tests::zip_bytes(&entries)
+        };
+        // The control: a signed-shaped APK naming nobody passes, block and all, so the spliced
+        // zip still reads and every entry is scanned.
+        let clean_block = signing_block(b"\x30\x82 CN=Earshot release");
+        let z = with_signing_block(signed(clean_sf, clean_rsa), &clean_block);
+        std::fs::write(&apk, &z).unwrap();
+        assert_eq!(check_apk_paths(&apk, &needles).unwrap(), 5);
+        // A v1 signature file naming the signer: found in that entry, and not allowed.
+        let sf = leak(format!("Signature-Version: 1.0\r\nCreated-By: {name}\r\n").into_bytes());
+        std::fs::write(&apk, signed(sf, clean_rsa)).unwrap();
+        let (scanned, found) = apk_path_findings(&apk, &needles).unwrap();
+        assert_eq!(scanned, 5);
+        let sf_finding = found
+            .iter()
+            .find(|f| f.file == Path::new("META-INF/RELEASE.SF"))
+            .unwrap_or_else(|| panic!("{found:?}"));
+        assert_eq!(sf_finding.kinds, [NeedleKind::UserName]);
+        let err = format!("{:#}", check_apk_paths(&apk, &needles).unwrap_err());
+        assert!(err.contains("META-INF/RELEASE.SF"), "{err}");
+        // A certificate whose subject names a person: found in the stored `.RSA` entry.
+        let rsa = leak(
+            [
+                b"\x30\x82\x01\x00 CN=".as_slice(),
+                name.as_bytes(),
+                b", O=Home",
+            ]
+            .concat(),
+        );
+        std::fs::write(&apk, signed(clean_sf, rsa)).unwrap();
+        let (_, found) = apk_path_findings(&apk, &needles).unwrap();
+        let files: Vec<&Path> = found.iter().map(|f| f.file.as_path()).collect();
+        assert_eq!(
+            files,
+            [
+                Path::new("META-INF/RELEASE.RSA"),
+                Path::new(RAW_BYTES_FINDING)
+            ],
+            "{found:?}"
+        );
+        assert!(check_apk_paths(&apk, &needles).is_err());
+        // A signing block, in no entry at all, carrying a path: found in the file's own bytes.
+        let block = signing_block(format!(r"{home}\.android\release.jks").as_bytes());
+        let z = with_signing_block(signed(clean_sf, clean_rsa), &block);
+        std::fs::write(&apk, &z).unwrap();
+        let (scanned, found) = apk_path_findings(&apk, &needles).unwrap();
+        assert_eq!(scanned, 5, "the block leaves every entry readable");
+        let files: Vec<&Path> = found.iter().map(|f| f.file.as_path()).collect();
+        assert_eq!(files, [Path::new(RAW_BYTES_FINDING)], "{found:?}");
+        assert!(
+            found[0].kinds.contains(&NeedleKind::HomeFolder),
+            "{found:?}"
+        );
+        let err = format!("{:#}", check_apk_paths(&apk, &needles).unwrap_err());
+        assert!(err.contains(RAW_BYTES_FINDING), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn android_apk_scan_command_runs_the_build_scan_on_any_file() {
+        let body = function_body("pub fn scan(");
+        assert!(
+            body.contains("check_apk_paths(apk, &crate::bundle::paths::Needles::of_this_user()?)"),
+            "{body}"
+        );
+        // Any file is scanned as given: nothing is set aside or moved, signed or not.
+        assert!(!body.contains("set_aside_unverified"), "{body}");
+        let dir = std::env::temp_dir().join(format!("earshot-apk-scan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let apk = dir.join("missing.apk");
+        assert!(scan(&apk).is_err());
+        std::fs::write(&apk, b"not a zip").unwrap();
+        assert!(scan(&apk).is_err());
+        assert!(apk.exists(), "a failed scan leaves the file where it is");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
