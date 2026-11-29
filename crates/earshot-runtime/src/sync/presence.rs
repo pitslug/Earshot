@@ -172,11 +172,27 @@ pub fn clean_name(name: &str) -> Option<String> {
     (!cleaned.is_empty()).then_some(cleaned)
 }
 
-/// This computer's name as Windows knows it (`COMPUTERNAME`), else a fixed word.
+/// The name a phone gives itself until the person names it (T10.8d): a neutral word, never
+/// the person's name or the phone's model.
+pub const PHONE_NAME: &str = "Phone";
+
+/// This device's own name: on Android always [`PHONE_NAME`]; elsewhere the computer's name as
+/// Windows knows it (`COMPUTERNAME`), else a fixed word.
 #[must_use]
 pub fn computer_name() -> String {
-    std::env::var("COMPUTERNAME")
-        .ok()
+    own_name(
+        cfg!(target_os = "android"),
+        std::env::var("COMPUTERNAME").ok(),
+    )
+}
+
+/// [`computer_name`]'s rule: `android` for a phone, `computer` the name Windows gives.
+#[must_use]
+pub fn own_name(android: bool, computer: Option<String>) -> String {
+    if android {
+        return PHONE_NAME.to_owned();
+    }
+    computer
         .and_then(|n| clean_name(&n))
         .unwrap_or_else(|| "Computer".to_owned())
 }

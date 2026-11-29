@@ -36,6 +36,7 @@ import { createMockPhoneModels } from "../ipc/mockPhoneModels";
 import { MOCK_NOTICES, createMockPhoneAbout } from "../ipc/mockPhoneAbout";
 import { MOCK_FINISH_MS, createMockPhoneFinish } from "../ipc/mockPhoneFinish";
 import { createMockPhoneRecovery } from "../ipc/mockPhoneRecovery";
+import { MOCK_SYNC_CODE } from "../ipc/mockSync";
 import { REEXPORT_COPY } from "../detail/reexportCopy";
 import { choiceName, exportedText } from "../detail/detail";
 import { TABSTER_HIDE_PASS_MS } from "../test/meetingDetail";
@@ -64,6 +65,7 @@ import {
   PHONE_NOTICES_INTRO,
   PHONE_STALE_NAMES,
   PHONE_STALE_TRANSCRIPT,
+  PHONE_SYNC,
   PHONE_VAULT_CHOOSE,
   PHONE_VAULT_CLEAR,
   PHONE_VAULT_INTRO,
@@ -802,6 +804,17 @@ describe("phone shell", () => {
     await user.click(await within(main()).findByRole("button", { name: "Remove Parakeet 110M" }));
     await user.click(await within(main()).findByRole("button", { name: "Download Parakeet 110M" }));
     await user.click(await within(main()).findByRole("button", { name: "Stop Parakeet 110M" }));
+    // Sync (T10.8d): join with a pairing code, the devices, both switches, remove the phone.
+    const sync = within(main()).getByRole("region", { name: "Sync" });
+    await user.type(within(sync).getByRole("textbox", { name: "Server address" }), "https://sync.example.com");
+    await user.type(within(sync).getByRole("textbox", { name: "Pairing code" }), MOCK_SYNC_CODE);
+    await user.click(within(sync).getByRole("button", { name: "Join" }));
+    await within(sync).findByText(PHONE_SYNC.this_device);
+    await user.click(within(sync).getByRole("switch", { name: "Sync Dictionary words" }));
+    await user.click(within(sync).getByRole("switch", { name: "Sync voiceprints" }));
+    await user.click(within(sync).getByRole("button", { name: PHONE_SYNC.remove }));
+    await user.click(within(within(sync).getByRole("group", { name: PHONE_SYNC.remove })).getByRole("button", { name: "Remove" }));
+    await within(sync).findByRole("button", { name: "Join" });
     // The third-party notices (T10.6d).
     await user.click(within(main()).getByRole("button", { name: PHONE_NOTICES }));
     await within(main()).findByRole("document", { name: PHONE_NOTICES });

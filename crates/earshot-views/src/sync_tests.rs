@@ -122,3 +122,83 @@ fn sync_remove_other_copy_matches_the_shared_table() {
         assert!(!s.contains('\u{2014}') && !s.contains("  "), "{s}");
     }
 }
+
+/// T10.8d: the phone's copy is the table's `phone` entries where the shared copy names this
+/// computer, and the shared copy everywhere else; no phone copy names a computer as itself.
+#[test]
+fn sync_phone_copy_matches_the_tables_phone_entries() {
+    let table = table();
+    let phone = &table["phone"];
+    let names_this_computer = |s: &str| s.to_lowercase().contains("this computer");
+    for (key, shared, phone_copy) in [
+        (
+            "problems",
+            problem_copy as fn(SyncProblem) -> &'static str,
+            (|p| problem_copy_in(p, Wording::Phone)) as fn(SyncProblem) -> &'static str,
+        ),
+        ("command_problems", command_copy, |p| {
+            command_copy_in(p, Wording::Phone)
+        }),
+    ] {
+        let words = phone[key].as_object().unwrap();
+        for p in SyncProblem::ALL {
+            match words.get(p.word()) {
+                Some(w) => assert_eq!(w.as_str(), Some(phone_copy(p)), "{key} {p:?}"),
+                None => {
+                    assert_eq!(phone_copy(p), shared(p), "{key} {p:?}");
+                    assert!(
+                        !names_this_computer(shared(p)),
+                        "{key} {p:?} needs phone words"
+                    );
+                }
+            }
+            assert!(!names_this_computer(phone_copy(p)), "{key} {p:?}");
+        }
+        // The desktop's copy is unchanged by the phone's.
+        for p in SyncProblem::ALL {
+            let desktop = if key == "problems" {
+                problem_copy_in(p, Wording::Computer)
+            } else {
+                command_copy_in(p, Wording::Computer)
+            };
+            assert_eq!(desktop, shared(p));
+        }
+    }
+    let note = &phone["refused_note"];
+    assert_eq!(refused_note_in(0, Wording::Phone), None);
+    assert_eq!(
+        refused_note_in(1, Wording::Phone).as_deref(),
+        note["one"].as_str()
+    );
+    assert_eq!(
+        refused_note_in(4, Wording::Phone),
+        Some(note["many"].as_str().unwrap().replace("{count}", "4"))
+    );
+    assert_eq!(refused_note_in(1, Wording::Computer), refused_note(1));
+    use earshot_runtime::sync::AddressRefused;
+    assert_eq!(
+        Some(address_copy_in(AddressRefused::NotHttps, Wording::Phone)),
+        phone["address_not_https"].as_str()
+    );
+    for r in [
+        AddressRefused::Empty,
+        AddressRefused::TooLong,
+        AddressRefused::NotAnAddress,
+        AddressRefused::Credentials,
+        AddressRefused::NotTheRoot,
+    ] {
+        assert_eq!(address_copy_in(r, Wording::Phone), r.copy());
+        assert!(!names_this_computer(r.copy()));
+    }
+    assert_eq!(
+        address_copy_in(AddressRefused::NotHttps, Wording::Computer),
+        AddressRefused::NotHttps.copy()
+    );
+    for v in phone["screen"].as_object().unwrap().values() {
+        let s = v.as_str().unwrap();
+        assert!(
+            !names_this_computer(s) && !s.contains('\u{2014}') && !s.contains("  "),
+            "{s}"
+        );
+    }
+}

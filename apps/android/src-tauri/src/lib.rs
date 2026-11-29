@@ -10,7 +10,9 @@
 //! in-person meeting (`phone_meeting`), kept in the phone's store and listed with its meetings.
 //! Since T10.4m the store's opening recovers the recordings the app stopped during, before any
 //! command can use it, and a meeting whose cleanup did not complete can be finished from its page
-//! (`finish_meeting`).
+//! (`finish_meeting`). Since T10.8d the phone joins a computer's sync vault with a pairing code,
+//! lists the vault's devices, switches voiceprint and Dictionary sync and removes itself
+//! (`phone_sync`); sync itself does not run yet.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -48,6 +50,8 @@ pub mod phone_export;
 /// The phone's in-person meetings over the runtime's driver (T10.4).
 #[cfg(target_os = "android")]
 pub mod phone_meeting;
+/// Pairing and the Sync screen (T10.8d): the phone's second network user, the paired relay.
+pub mod phone_sync;
 /// The recording screen: Record starts an in-person meeting, the mic level and voice activity,
 /// Stop (T10.4h, T10.4).
 pub mod record_screen;
@@ -800,6 +804,100 @@ async fn export_phone_meeting(
     .await
 }
 
+// ---- sync (T10.8d) ----
+//
+// The desktop's Sync page commands the phone has, under their names and result types
+// (`phone_sync`).
+
+/// Runs `step` with the store once it has opened and the phone's sync host, off the main thread
+/// (every step reads the vault or the relay); fixed copy on a build without the vault.
+async fn with_sync<T: Send + 'static>(
+    app: &tauri::AppHandle,
+    state: &PhoneState,
+    kind: Job,
+    step: impl FnOnce(&Services, &phone_sync::PhoneSync) -> Result<T, PhoneError> + Send + 'static,
+) -> Result<T, PhoneError> {
+    let Some(sync) = app.try_state::<Arc<phone_sync::PhoneSync>>() else {
+        return Err(PhoneError::new(
+            "not_on_phone",
+            phone_sync::SYNC_NOT_HERE_COPY,
+            false,
+        ));
+    };
+    let sync = Arc::clone(&sync);
+    off_main(state, kind, move |slot| {
+        step(&slot.services(OPEN_WAIT)?, &sync)
+    })
+    .await
+}
+
+/// The Sync screen (the desktop's `sync_view`).
+#[tauri::command]
+async fn sync_view(
+    app: tauri::AppHandle,
+    state: State<'_, PhoneState>,
+) -> Result<earshot_views::sync::SyncView, PhoneError> {
+    with_sync(&app, &state, Job::Read, phone_sync::view).await
+}
+
+/// The vault's devices, asked of the relay (the desktop's `sync_devices`).
+#[tauri::command]
+async fn sync_devices(
+    app: tauri::AppHandle,
+    state: State<'_, PhoneState>,
+) -> Result<Vec<earshot_views::sync::SyncDeviceView>, PhoneError> {
+    with_sync(&app, &state, Job::Read, phone_sync::devices).await
+}
+
+/// Joins the vault with a pairing code shown on a computer (the desktop's `join_sync`).
+#[tauri::command]
+async fn join_sync(
+    app: tauri::AppHandle,
+    state: State<'_, PhoneState>,
+    address: String,
+    code: String,
+) -> Result<earshot_views::sync::SyncView, PhoneError> {
+    with_sync(&app, &state, Job::Change, move |s, sync| {
+        phone_sync::join(s, sync, &address, code)
+    })
+    .await
+}
+
+/// Turns voiceprint sync on or off (the desktop's `set_sync_voiceprints`).
+#[tauri::command]
+async fn set_sync_voiceprints(
+    app: tauri::AppHandle,
+    state: State<'_, PhoneState>,
+    on: bool,
+) -> Result<earshot_views::sync::SyncView, PhoneError> {
+    with_sync(&app, &state, Job::Change, move |s, sync| {
+        phone_sync::set_voiceprints(s, sync, on)
+    })
+    .await
+}
+
+/// Turns Dictionary sync on or off (the desktop's `set_sync_dictionary`).
+#[tauri::command]
+async fn set_sync_dictionary(
+    app: tauri::AppHandle,
+    state: State<'_, PhoneState>,
+    on: bool,
+) -> Result<earshot_views::sync::SyncView, PhoneError> {
+    with_sync(&app, &state, Job::Change, move |s, sync| {
+        phone_sync::set_dictionary(s, sync, on)
+    })
+    .await
+}
+
+/// Removes this phone from sync (the desktop's `remove_sync_device`).
+#[tauri::command]
+async fn remove_sync_device(
+    app: tauri::AppHandle,
+    state: State<'_, PhoneState>,
+) -> Result<earshot_views::sync::SyncView, PhoneError> {
+    with_sync(&app, &state, Job::Change, phone_sync::remove).await
+}
+
 // ---- the recording screen (T10.4h) ----
 
 /// The recording screen over the recorder and the phone's meetings, registered at start on
@@ -1133,6 +1231,10 @@ pub fn run() {
                 );
                 app.manage(ModelsHost(jobs));
             }
+            // The phone's sync host over its Android Keystore vault (T10.8d); nothing starts its
+            // thread yet (T10.8e).
+            #[cfg(target_os = "android")]
+            app.manage(Arc::new(phone_sync::PhoneSync::on_phone()));
             start_opening(&slot, root);
             Ok(())
         })
@@ -1163,7 +1265,13 @@ pub fn run() {
             download_phone_model,
             stop_phone_model_download,
             remove_phone_model,
-            third_party_notices
+            third_party_notices,
+            sync_view,
+            sync_devices,
+            join_sync,
+            set_sync_voiceprints,
+            set_sync_dictionary,
+            remove_sync_device
         ])
         .build(tauri::generate_context!());
     match built {

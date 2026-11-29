@@ -24,6 +24,7 @@ import {
   ProgressBar,
   Spinner,
   Subtitle2,
+  Switch,
   Tab,
   TabList,
   Title2,
@@ -62,6 +63,8 @@ import {
   type PhoneRecordingView,
   type PhoneVaultView,
   type RecoveredRecording,
+  type SyncDeviceView,
+  type SyncView,
   errorText,
 } from "../ipc";
 import { ReadOnlySummary, ReadOnlyTranscript } from "../detail/MeetingDetailView";
@@ -88,6 +91,9 @@ import {
   modelButtonName,
   modelStateLine,
 } from "./models";
+import syncTable from "../../../../fixtures/ui/sync_copy_cases.json";
+import { type JoinState, JoinWithCodeForm, deviceState } from "../settings/SyncPage";
+import type { SyncForm } from "../settings/useSync";
 
 /** What the recording screen says of what it records (T10.4: meetings are kept on the phone;
  * replaces T10.4h's interim line). */
@@ -483,6 +489,11 @@ const useStyles = makeStyles({
   },
   note: {
     flexShrink: 0,
+  },
+  // The desktop's join form (T10.8d), at the phone's touch size.
+  syncForm: {
+    "& input": { minHeight: TOUCH },
+    "& button": { minHeight: TOUCH, minWidth: TOUCH },
   },
   // Finishing a meeting (T10.4m): its words, then its button.
   finish: {
@@ -1716,6 +1727,7 @@ function SettingsPage({ timer, onNotices }: { timer: Timer; onNotices(): void })
         <Caption1 className={styles.muted}>{PHONE_THEME_SYSTEM}</Caption1>
       </section>
       <VaultSection />
+      <SyncSection />
       <ModelsSection timer={timer} />
       <section className={styles.section} aria-label="About">
         <Subtitle2 as="h2" className={styles.heading}>
@@ -1780,6 +1792,192 @@ function NoticesPage({ onBack }: { onBack(): void }) {
         </pre>
       )}
     </>
+  );
+}
+
+/** The phone's Sync words (T10.8d): the shared table's `phone.screen`, read by both suites. */
+export const PHONE_SYNC = syncTable.phone.screen;
+
+/** A device's name in the phone's list: this phone, the name it gives itself, else its short id. */
+export function phoneDeviceName(d: SyncDeviceView): string {
+  if (d.this_device) return PHONE_SYNC.this_device;
+  return d.name ?? PHONE_SYNC.other_device.replace("{short_id}", () => d.short_id);
+}
+
+const EMPTY_JOIN: SyncForm = { address: "", secret: "", error: null };
+
+/** Sync (T10.8d): join a vault one of the person's computers set up, with its pairing code (the
+ * desktop's own form), then the server, the devices, the Dictionary and voiceprint switches and
+ * removing this phone, confirmed in place. The typed code is cleared after every attempt. Sync
+ * does not run on the phone yet, and the section says so. Nothing is shown until it is read. */
+function SyncSection() {
+  const styles = useStyles();
+  const ipc = usePhoneIpc();
+  const headingId = useId();
+  const devicesId = useId();
+  const [view, setView] = useState<SyncView | null>(null);
+  const [readError, setReadError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [join, setJoin] = useState<SyncForm>(EMPTY_JOIN);
+  const [devices, setDevices] = useState<SyncDeviceView[] | null>(null);
+  const [devicesError, setDevicesError] = useState<string | null>(null);
+  const [confirming, setConfirming] = useState(false);
+  useEffect(() => {
+    let live = true;
+    ipc.syncView().then(
+      (v) => live && setView(v),
+      (e: unknown) => live && setReadError(errorText(e)),
+    );
+    return () => {
+      live = false;
+    };
+  }, [ipc]);
+  const setUp = view?.set_up ?? false;
+  // The devices are asked of the relay once the phone is paired, and again after each join.
+  useEffect(() => {
+    setDevices(null);
+    setDevicesError(null);
+    if (!setUp) return;
+    let live = true;
+    ipc.syncDevices().then(
+      (d) => live && setDevices(d),
+      (e: unknown) => live && setDevicesError(errorText(e)),
+    );
+    return () => {
+      live = false;
+    };
+  }, [ipc, setUp]);
+  const joinState: JoinState = {
+    join,
+    setJoin,
+    busy,
+    joinWithCode: async () => {
+      setBusy(true);
+      try {
+        const v = await ipc.joinSync(join.address, join.secret);
+        setJoin({ ...EMPTY_JOIN, address: join.address });
+        setView(v);
+        return v.set_up;
+      } catch (e) {
+        setJoin({ address: join.address, secret: "", error: errorText(e) });
+        return false;
+      } finally {
+        setBusy(false);
+      }
+    },
+  };
+  const change = (step: () => Promise<SyncView>) => {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    step().then(
+      (v) => {
+        setView(v);
+        setBusy(false);
+      },
+      (e: unknown) => {
+        setError(errorText(e));
+        setBusy(false);
+      },
+    );
+  };
+  return (
+    <section className={styles.section} aria-labelledby={headingId}>
+      <Subtitle2 as="h2" id={headingId} className={styles.heading}>
+        Sync
+      </Subtitle2>
+      {readError !== null && (
+        <MessageBar intent="error" className={styles.note}>
+          <MessageBarBody>{readError}</MessageBarBody>
+        </MessageBar>
+      )}
+      {view !== null && !view.set_up && (
+        <>
+          <Caption1 className={styles.muted}>{PHONE_SYNC.intro}</Caption1>
+          <Body1>{PHONE_SYNC.join_how}</Body1>
+          <div className={styles.syncForm}>
+            <JoinWithCodeForm state={joinState} />
+          </div>
+        </>
+      )}
+      {view !== null && view.set_up && (
+        <>
+          <Caption1 className={styles.muted}>Server</Caption1>
+          <Body1 className={styles.rowTitle}>{view.address ?? "Not usable"}</Body1>
+          {!view.running && <Body1>{PHONE_SYNC.not_running}</Body1>}
+          {[view.address_problem, view.problem, view.refused_note, error].map(
+            (text, i) =>
+              text !== null && (
+                <MessageBar key={i} intent={i === 3 ? "error" : "warning"} className={styles.note}>
+                  <MessageBarBody>{text}</MessageBarBody>
+                </MessageBar>
+              ),
+          )}
+          <Subtitle2 as="h3" id={devicesId} className={styles.heading}>
+            {PHONE_SYNC.devices}
+          </Subtitle2>
+          {devicesError !== null && (
+            <MessageBar intent="error" className={styles.note}>
+              <MessageBarBody>{devicesError}</MessageBarBody>
+            </MessageBar>
+          )}
+          {devices !== null && (
+            <ul aria-labelledby={devicesId} className={styles.modelList}>
+              {devices.map((d) => (
+                <li key={d.id}>
+                  <Body1 className={styles.rowTitle}>{phoneDeviceName(d)}</Body1>
+                  <Caption1 className={styles.rowLine}>{deviceState(d, view)}</Caption1>
+                </li>
+              ))}
+            </ul>
+          )}
+          <Switch
+            className={styles.radio}
+            label="Sync Dictionary words"
+            checked={view.dictionary}
+            disabled={busy}
+            onChange={(_, d) => change(() => ipc.setSyncDictionary(d.checked))}
+          />
+          <Caption1 className={styles.muted}>{PHONE_SYNC.dictionary_explained}</Caption1>
+          <Switch
+            className={styles.radio}
+            label="Sync voiceprints"
+            checked={view.voiceprints}
+            disabled={busy}
+            onChange={(_, d) => change(() => ipc.setSyncVoiceprints(d.checked))}
+          />
+          <Caption1 className={styles.muted}>{PHONE_SYNC.voiceprints_explained}</Caption1>
+          {confirming ? (
+            <div role="group" aria-label={PHONE_SYNC.remove} className={styles.section}>
+              <Body1>{PHONE_SYNC.remove_explained}</Body1>
+              <div className={styles.buttons}>
+                <Button
+                  className={styles.touchButton}
+                  appearance="primary"
+                  disabled={busy}
+                  onClick={() => {
+                    setConfirming(false);
+                    change(() => ipc.removeSyncDevice());
+                  }}
+                >
+                  Remove
+                </Button>
+                <Button className={styles.touchButton} onClick={() => setConfirming(false)}>
+                  Cancel
+                </Button>
+              </div>
+            </div>
+          ) : (
+            <div className={styles.buttons}>
+              <Button className={styles.touchButton} disabled={busy} onClick={() => setConfirming(true)}>
+                {PHONE_SYNC.remove}
+              </Button>
+            </div>
+          )}
+        </>
+      )}
+    </section>
   );
 }
 

@@ -1652,6 +1652,17 @@ fn presence_names_are_cleaned_and_bounded() {
     assert!(!computer_name().is_empty());
 }
 
+/// T10.8d: a phone names itself with a neutral word whatever the environment holds; a computer
+/// with its own name, cleaned, else a fixed word.
+#[test]
+fn presence_a_phone_names_itself_phone_and_a_computer_by_its_name() {
+    assert_eq!(own_name(true, Some("Dana's laptop".into())), PHONE_NAME);
+    assert_eq!(own_name(true, None), "Phone");
+    assert_eq!(own_name(false, Some("  STUDY-PC ".into())), "STUDY-PC");
+    assert_eq!(own_name(false, Some("   ".into())), "Computer");
+    assert_eq!(own_name(false, None), "Computer");
+}
+
 #[test]
 fn presence_round_trip_names_each_device_and_says_who_is_online() {
     let relay = relay();

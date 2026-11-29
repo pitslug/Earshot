@@ -34,8 +34,10 @@ import {
   PHONE_MODEL_COMMANDS,
   PHONE_ONLY_COMMANDS,
   PHONE_RECORDING_COMMANDS,
+  PHONE_SYNC_COMMANDS,
   phoneIpc,
 } from "./phone";
+import { MOCK_SYNC_CODE } from "./mockSync";
 import { androidBackButton, createAndroidIpc } from "./tauri";
 import { recordingIpc } from "../test/recordingIpc";
 import androidLib from "../../../../apps/android/src-tauri/src/lib.rs?raw";
@@ -108,6 +110,13 @@ describe("phone ipc", () => {
     await ipc.linkSpeaker(m, voice.id, { kind: "New", name: "Dana Kowal" });
     await ipc.saveVoice(m, voice.id, { kind: "New", name: "Dana Kowal" });
     await ipc.notThisPerson(m, voice.id);
+    // Pairing and the Sync section (T10.8d), with their arguments passed on.
+    await ipc.syncView();
+    await ipc.joinSync("https://sync.example.com", MOCK_SYNC_CODE);
+    await ipc.syncDevices();
+    await ipc.setSyncVoiceprints(true);
+    await ipc.setSyncDictionary(false);
+    await ipc.removeSyncDevice();
     // The Obsidian vault folder (T10.5bc) reaches the vault, not the base.
     await ipc.phoneVault();
     await ipc.choosePhoneVault();
@@ -160,7 +169,14 @@ describe("phone ipc", () => {
       "linkSpeaker",
       "saveVoice",
       "notThisPerson",
+      "syncView",
+      "joinSync",
+      "syncDevices",
+      "setSyncVoiceprints",
+      "setSyncDictionary",
+      "removeSyncDevice",
     ]);
+    expect([...PHONE_SYNC_COMMANDS].sort()).toEqual(seen.slice(-6).sort());
 
     seen.length = 0;
     for (const name of others) {

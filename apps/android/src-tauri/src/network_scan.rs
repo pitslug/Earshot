@@ -1,16 +1,21 @@
-//! The phone opens a network connection only to download a model (T10.4g, PLAN D26): the
-//! release APK holds INTERNET for that alone.
+//! The phone opens a network connection only to download a model (T10.4g) and to the sync relay
+//! it paired with (T10.8d; PLAN D26): the release APK holds INTERNET for those two alone.
 //!
 //! What these tests prove, and what they do not:
 //! - every HTTP request of a shipped crate goes through `earshot-net` (xtask's `net` ci step:
 //!   Tauri's own HTTP client only beneath `tauri`, compiled out by `custom-protocol`, D26);
 //! - the phone's Rust source (this crate and its Android adapter crates) names no network
 //!   client, no address lookup and none of the runtime entry points known to connect (the
-//!   summary writers' setup, sync setup, join and threads, updates), except the one model
-//!   download, the manifest's downloader in `android_models.rs` (the manifest's hosts on hop 0,
-//!   its redirect hosts after) ([`network_requests_go_only_through_the_models_download`]). It is
-//!   a scan of names: a runtime function that connects inside and is not on the list would pass
-//!   it. A phone meeting (T10.4) runs no summary writer: its cleanup's work is built only by
+//!   summary writers' setup, sync setup, join and threads, updates), except exactly two network
+//!   users ([`network_requests_go_only_through_the_models_download_and_the_sync_relay`]): the
+//!   model download, the manifest's downloader in `android_models.rs` (the manifest's hosts on
+//!   hop 0, its redirect hosts after), and pairing in `phone_sync.rs` (the runtime's sync host,
+//!   join and removal, whose one client's allowlist is exactly the paired relay origin by the
+//!   desktop's address rule: `https://`, or `http://` to a loopback address only). The pairing
+//!   tests (`phone_sync_tests.rs`, compiled only for tests) may also name the computer's side
+//!   of pairing, setting up the first device and offering a code, which the phone never does. It
+//!   is a scan of names: a runtime function that connects inside and is not on the list would
+//!   pass it. A phone meeting (T10.4) runs no summary writer: its cleanup's work is built only by
 //!   `in_person_meeting::production_work` (the runtime keeps `CleanupWork`'s fields to itself,
 //!   so the phone cannot hand it a writer, and its final pass runs with no summary, pinned by the
 //!   runtime's `in_person_cleanup_work_runs_no_summary_writer`), and the runtime entry points the
@@ -51,6 +56,7 @@ fn phone_rust() -> Vec<(PathBuf, String)> {
         "earshot-capture-android",
         "earshot-device-android",
         "earshot-vault-android",
+        "earshot-keystore-android",
     ] {
         rust_files(&root.join("crates").join(adapter).join("src"), &mut files);
     }
@@ -113,19 +119,66 @@ fn forbidden() -> Vec<String> {
     .collect()
 }
 
+/// The sync entry points the phone's pairing calls (T10.8d), named only in `phone_sync.rs`.
+fn sync_words() -> Vec<String> {
+    [
+        ("Sync", "Host"),
+        ("join_with_", "code"),
+        ("remove_this_", "device"),
+    ]
+    .iter()
+    .map(|(a, b)| format!("{a}{b}"))
+    .collect()
+}
+
+/// The computer's side of pairing, which only the pairing tests name.
+fn computer_side_words() -> Vec<String> {
+    [("set_up_first_", "device"), ("offer_pairing_", "code")]
+        .iter()
+        .map(|(a, b)| format!("{a}{b}"))
+        .collect()
+}
+
+/// Whether `path` is the file named `name`.
+fn is(path: &Path, name: &str) -> bool {
+    path.file_name().is_some_and(|n| n == name)
+}
+
 #[test]
-fn network_requests_go_only_through_the_models_download() {
+fn network_requests_go_only_through_the_models_download_and_the_sync_relay() {
     let files = phone_rust();
     assert!(files.len() > 10, "found too few files: {}", files.len());
+    let sync = sync_words();
+    let computer_side = computer_side_words();
     let mut found = Vec::new();
     for (path, text) in &files {
         for word in forbidden() {
-            if text.contains(&word) {
+            let allowed = (is(path, "phone_sync.rs") && sync.contains(&word))
+                || (is(path, "phone_sync_tests.rs")
+                    && (sync.contains(&word) || computer_side.contains(&word)));
+            if text.contains(&word) && !allowed {
                 found.push(format!("{} names {word}", path.display()));
             }
         }
     }
     assert!(found.is_empty(), "{found:#?}");
+    // The second network path: pairing, in `phone_sync.rs`, through the runtime's sync host
+    // (its removal through the host only) and join; the tests' file is compiled for tests only.
+    let lib = &files
+        .iter()
+        .find(|(p, _)| is(p, "phone_sync.rs"))
+        .unwrap()
+        .1;
+    for word in &sync {
+        assert!(lib.contains(word.as_str()), "phone_sync.rs names {word}");
+    }
+    let join = concat!("sync::join_with_", "code(");
+    assert_eq!(lib.matches(join).count(), 1);
+    assert_eq!(lib.matches(concat!(".remove_this_", "device(")).count(), 1);
+    assert!(lib.contains("#[cfg(test)]\n#[path = \"phone_sync_tests.rs\"]\nmod tests;"));
+    for word in &computer_side {
+        assert!(!lib.contains(word.as_str()), "the phone never {word}");
+    }
     // The one network path: one downloader per download, over the manifest's hosts, in
     // `android_models.rs`, handed to `phone_models::download` and nowhere else.
     let entry = concat!("Downloader::", "for_manifest");

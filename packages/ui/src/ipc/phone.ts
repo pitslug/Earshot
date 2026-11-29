@@ -176,6 +176,18 @@ export const PHONE_ONLY_COMMANDS = [
   ...PHONE_RECOVERY_COMMANDS,
 ] as const;
 
+/** The desktop's Sync page commands the phone registers (T10.8d): join with a pairing code, the
+ * devices, the voiceprint and Dictionary switches and removing the phone. Setting up the first
+ * device, pairing codes for others and the rest stay on the desktop. */
+export const PHONE_SYNC_COMMANDS = [
+  "syncView",
+  "syncDevices",
+  "joinSync",
+  "setSyncVoiceprints",
+  "setSyncDictionary",
+  "removeSyncDevice",
+] as const;
+
 /** The commands `earshot-android` registers (`apps/android/src-tauri`), by their `Ipc` (or
  * `PhoneVaultIpc`) names. A command joins this list in the same commit as its registration
  * there. */
@@ -191,6 +203,8 @@ export const PHONE_COMMANDS = [
   "unignoreSpeaker",
   "notThisPerson",
   "speakerSample",
+  // Pairing and the Sync section (T10.8d): the desktop's Sync page commands the phone has.
+  ...PHONE_SYNC_COMMANDS,
   // The Obsidian vault folder (T10.5bc), the recording screen (T10.4h), the third-party
   // notices (T10.6d) and the models page (T10.4g).
   ...PHONE_ONLY_COMMANDS,
@@ -290,6 +304,12 @@ export function phoneIpc(
   ipc.unignoreSpeaker = (meeting: string, speaker: string) => base.unignoreSpeaker(meeting, speaker);
   ipc.notThisPerson = (meeting: string, speaker: string) => base.notThisPerson(meeting, speaker);
   ipc.speakerSample = (meeting: string, speaker: string) => base.speakerSample(meeting, speaker);
+  ipc.syncView = () => base.syncView();
+  ipc.syncDevices = () => base.syncDevices();
+  ipc.joinSync = (address: string, code: string) => base.joinSync(address, code);
+  ipc.setSyncVoiceprints = (on: boolean) => base.setSyncVoiceprints(on);
+  ipc.setSyncDictionary = (on: boolean) => base.setSyncDictionary(on);
+  ipc.removeSyncDevice = () => base.removeSyncDevice();
   ipc.phoneVault = () => vault.phoneVault();
   ipc.choosePhoneVault = () => vault.choosePhoneVault();
   ipc.clearPhoneVault = () => vault.clearPhoneVault();

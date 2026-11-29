@@ -57,6 +57,8 @@ async function previewIpc(): Promise<PhoneAppIpc> {
       meetings: [...samples, ...older],
       details: notes ? { [item.id]: { ...sampleDetail(item), summary_stale: true } } : {},
       keptLocal: notes ? [item.id] : [],
+      // The phone's Sync section (T10.8d): its words, and a join that does not start sync.
+      sync: { phone: true },
     }),
     createMockPhoneVault({ chosen: vault === null ? undefined : { name: vault, usable: params.get("vaultLost") !== "1" } }),
     createMockPhoneRecorder(

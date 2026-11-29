@@ -70,6 +70,13 @@ export function createAndroidIpc(): PhoneAppIpc {
     },
     notThisPerson: async (meeting, speaker) => unwrap(await commands.notThisPerson(meeting, speaker)),
     speakerSample: async (meeting, speaker) => unwrap(await commands.speakerSample(meeting, speaker)),
+    // Pairing and the Sync section (T10.8d).
+    syncView: async () => unwrap(await commands.syncView()),
+    syncDevices: async () => unwrap(await commands.syncDevices()),
+    joinSync: async (address, code) => unwrap(await commands.joinSync(address, code)),
+    setSyncVoiceprints: async (on) => unwrap(await commands.setSyncVoiceprints(on)),
+    setSyncDictionary: async (on) => unwrap(await commands.setSyncDictionary(on)),
+    removeSyncDevice: async () => unwrap(await commands.removeSyncDevice()),
   }, {
     // The Obsidian vault folder (T10.5bc).
     phoneVault: () => phoneCommand("phone_vault"),

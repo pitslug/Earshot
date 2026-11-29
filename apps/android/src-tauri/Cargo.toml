@@ -49,8 +49,10 @@ earshot-device-android = { path = "../../../crates/earshot-device-android" }
 earshot-vault-android = { path = "../../../crates/earshot-vault-android" }
 # The phone's secrets (T10.8c): the vault key, the device token and the API key wrapped by an
 # Android Keystore key. Its JNI native init (KeystoreSecrets.nativeInit) is compiled into this
-# cdylib on Android only; nothing calls it from a command yet (T10.8d, T10.10).
+# cdylib on Android only; the vault for pairing (T10.8d), the API key for T10.10.
 earshot-keystore-android = { path = "../../../crates/earshot-keystore-android" }
+# Wipes a pairing code once used (T10.8d; earshot-keystore-android's version and features).
+zeroize = { version = "1", default-features = false }
 
 [target.'cfg(target_os = "android")'.dependencies]
 # The engines on the phone (T10.4f): whisper.cpp, ONNX Runtime (loaded at run time from the APK's
@@ -64,6 +66,8 @@ earshot-runtime = { path = "../../../crates/earshot-runtime", default-features =
 earshot-views-testkit = { path = "../../../crates/earshot-views-testkit" }
 # The error shape test (same version as earshot-runtime).
 serde_json = "1.0.154"
+# The relay in process for the pairing tests (T10.8d); a dev edge only, as the desktop's.
+earshot-sync-server = { path = "../../../crates/earshot-sync-server" }
 
 [lints]
 workspace = true
