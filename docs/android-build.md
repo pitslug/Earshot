@@ -199,6 +199,14 @@ None has run yet; they need T10.5bc's folder setting and T10.5's export.
 2. **No time.** Confirm the chosen folder's provider gives `COLUMN_LAST_MODIFIED` for a new file; a provider that gives none is refused as a vault (no folder clock).
 3. **What a missing document raises.** In a throwaway debug build, on a document of the chosen tree: delete it, delete the same id again, then query the deleted id, catching each exception and logging only `e.javaClass.name` (never the message, which can hold the name). Record the classes here. Whatever they are, the export must still work, because absence comes from the folder's listing.
 
+### Phone checks for sharing a note
+
+None has run yet. They need a build with T10.5 and no vault folder chosen (Settings, Obsidian vault).
+
+1. **A long note as a file.** Export a meeting whose note is over 100 KB (`SHARE_TEXT_MAX_BYTES`, about two hours of talk) to Obsidian, Google Drive and Gmail in turn. Each must receive the whole note as a `.md` file named after the meeting, and the app must not close. A second share of the same meeting must also work while the first app still holds the file (each share has its own subfolder and URI).
+2. **A note just under 100 KB as text.** Export a meeting whose note is just under the limit to any app that takes text. It must arrive whole as text, without a "transaction too large" error in `adb logcat`.
+3. **Nothing lingers.** A day after a file share, restart the app: `adb shell run-as io.github.pitslug.earshot ls cache/shared-notes` must list nothing older than a day.
+
 ## Third-party notices (T10.6d)
 
 - **What:** `assets/licences/third-party-notices.txt`, assembled by `cargo xtask android build` (`xtask::android::notices`, with the installer's rules from `bundle::notices`): the crates of `earshot-android`'s Android tree, the Rust standard library, native code (whisper.cpp, llama.cpp, SQLite, ONNX Runtime, the NDK's libc++), the phone UI's npm packages and the Gradle runtime classpath. The APK must hold exactly the bytes this checkout assembles; after the first Gradle run the classpath must be the hand list `GRADLE_LIBRARIES`, each library under the licence its POM declares.

@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- The FileProvider shares only long notes the vault plugin writes for the share sheet
+     (T10.5, VaultPlugin.kt shareNoteFile): one folder of the app's private cache, nothing else. -->
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
-  <external-path name="my_images" path="." />
-  <cache-path name="my_cache_images" path="." />
+  <cache-path name="shared_notes" path="shared-notes/" />
 </paths>

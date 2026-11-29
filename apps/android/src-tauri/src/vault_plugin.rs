@@ -20,8 +20,9 @@ use crate::phone_export::{Exported, TreeVault};
 use crate::recording::PLUGIN_PACKAGE;
 use crate::vault_folder::{
     CHOOSE_FOLDER, GRANT_HELD, GrantArgs, Held, IS_READY, KeepArgs, PLUGIN_CLASS, PLUGIN_NAME,
-    PickRefusal, Picked, RELEASE_GRANT, RELEASE_OTHERS, Ready, SHARE_NOTE, ShareArgs, TreeCheck,
-    VAULT_ROOT, VaultBridge, VaultSteps, folder_name_through, validates_through,
+    PickRefusal, Picked, RELEASE_GRANT, RELEASE_OTHERS, Ready, SHARE_NOTE, SHARE_NOTE_FILE,
+    ShareArgs, ShareFileArgs, TreeCheck, VAULT_ROOT, VaultBridge, VaultSteps, folder_name_through,
+    validates_through,
 };
 
 /// The plugin's commands over its handle.
@@ -72,6 +73,13 @@ impl<R: Runtime> VaultBridge for PluginBridge<R> {
     fn share(&self, args: ShareArgs) -> Result<(), PickRefusal> {
         self.0
             .run_mobile_plugin::<IgnoredAny>(SHARE_NOTE, args)
+            .map(drop)
+            .map_err(|e| refusal(&e))
+    }
+
+    fn share_file(&self, args: ShareFileArgs) -> Result<(), PickRefusal> {
+        self.0
+            .run_mobile_plugin::<IgnoredAny>(SHARE_NOTE_FILE, args)
             .map(drop)
             .map_err(|e| refusal(&e))
     }

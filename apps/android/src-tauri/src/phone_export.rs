@@ -11,10 +11,15 @@
 //!   reach now (not ready, the grant taken back) is refused before anything is written.
 //! - **No folder is chosen**: the note is rendered
 //!   ([`earshot_runtime::export::render_note`]: nothing written, no export record) and handed
-//!   to the share sheet ([`VaultBridge::share`]) as the note's file name and its whole Markdown.
-//!   No record means no re-export question after a share: sharing replaces no note. The note
-//!   goes as text today; T10.5 adds the file route for long notes (a shared file through a
-//!   FileProvider), because an Intent's text is bounded by Android's binder limit.
+//!   to the share sheet. No record means no re-export question after a share: sharing replaces
+//!   no note. The route is [`share_route`] (T10.5): a note of at most [`SHARE_TEXT_MAX_BYTES`]
+//!   of UTF-8 goes as plain text ([`VaultBridge::share`]), so it pastes into any app; a longer
+//!   one goes as a file ([`VaultBridge::share_file`]: written to the app's private cache and
+//!   shared through a FileProvider, read permission granted only to the app chosen), because an
+//!   Intent's text travels in Android's binder buffer. Each file share has a subfolder and URI
+//!   of its own, swept after a day ([`crate::vault_folder::SHARED_NOTES_DIR`]). A note that
+//!   could not be written is told apart from a share sheet that could not open
+//!   ([`SHARE_NOT_WRITTEN_COPY`]).
 //!
 //! Whether to ask the re-export question (T14.63) is the UI's: it asks with the shared copy of
 //! `fixtures/ui/reexport_copy_cases.json` when a folder is chosen and the meeting's detail says
@@ -35,7 +40,9 @@ use earshot_store::{ExportReport, StoreError, VaultFs};
 use serde::{Deserialize, Serialize};
 
 use crate::PhoneError;
-use crate::vault_folder::{Records, ShareArgs, StoreFailed, VaultBridge};
+use crate::vault_folder::{
+    PickRefusal, Records, ShareArgs, ShareFileArgs, StoreFailed, VaultBridge,
+};
 
 /// The subfolder of the vault folder notes go into: the desktop's default
 /// ([`earshot_runtime::export_settings::DEFAULT_FOLDER`], `ExportOptions::default()`). The
@@ -75,8 +82,52 @@ pub const EXPORT_VAULT_COPY: &str = "Earshot could not write the note to your Ob
 pub const EXPORT_TRY_AGAIN_COPY: &str =
     "Earshot was busy with this meeting. Try again in a moment.";
 
+/// The largest note, in bytes of UTF-8, shared as plain text; a longer one is shared as a file
+/// (T10.5). A judgement (the coordinator under the owner's delegation, 2026-11-29): about
+/// 100 KB, well under Android's binder buffer of about 1 MiB per process even as UTF-16. Not
+/// yet measured on the phone with a long note.
+pub const SHARE_TEXT_MAX_BYTES: usize = 100 * 1024;
+
+/// How a note goes to the share sheet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShareRoute {
+    /// As the Intent's text.
+    Text,
+    /// As a file through the FileProvider.
+    File,
+}
+
+/// The route of a note whose whole Markdown is `text`: [`ShareRoute::Text`] up to
+/// [`SHARE_TEXT_MAX_BYTES`] bytes of UTF-8, [`ShareRoute::File`] above.
+#[must_use]
+pub fn share_route(text: &str) -> ShareRoute {
+    if text.len() > SHARE_TEXT_MAX_BYTES {
+        ShareRoute::File
+    } else {
+        ShareRoute::Text
+    }
+}
+
+/// The note's file name for a file share: the last part of its vault path, only when it is one
+/// plain name (not empty, no backslash or control character, not starting with a dot), so the
+/// plugin writes it nowhere but its own folder. The export's paths always give one.
+#[must_use]
+pub fn share_file_name(path: &str) -> Option<String> {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let plain = !name.is_empty()
+        && !name.starts_with('.')
+        && !name.contains('\\')
+        && !name.chars().any(char::is_control);
+    plain.then(|| name.to_owned())
+}
+
 /// What the phone says when the share sheet could not open.
 pub const SHARE_FAILED_COPY: &str = "The share sheet could not open. Try again.";
+
+/// What the phone says when a long note could not be written for sharing (T10.5): the file it
+/// is shared as could not be prepared, most likely for want of space.
+pub const SHARE_NOT_WRITTEN_COPY: &str =
+    "Earshot could not prepare the note for sharing. Check that the phone has free space.";
 
 /// What the phone says when an export failed for any other reason.
 pub const EXPORT_FAILED_COPY: &str = "Earshot could not export this meeting. Try again.";
@@ -127,7 +178,8 @@ fn share_title(path: &str) -> String {
 ///
 /// # Errors
 /// Fixed copy: [`EXPORT_VAULT_COPY`] for a folder that cannot be written to now,
-/// [`SHARE_FAILED_COPY`], a busy meeting or store, [`EXPORT_FAILED_COPY`] otherwise.
+/// [`SHARE_FAILED_COPY`], [`SHARE_NOT_WRITTEN_COPY`] (a long note's file), a busy meeting or
+/// store, [`EXPORT_FAILED_COPY`] otherwise.
 pub fn export(
     services: &Services,
     meeting: EntityId,
@@ -146,12 +198,26 @@ pub fn export(
     let Some(kept) = kept else {
         let note = earshot_runtime::export::render_note(services, meeting, &options)
             .map_err(export_error)?;
-        bridge
-            .share(ShareArgs {
-                title: share_title(note.path.as_str()),
-                text: note.to_file(),
-            })
-            .map_err(|_| PhoneError::new("share_failed", SHARE_FAILED_COPY, true))?;
+        let share_failed = || PhoneError::new("share_failed", SHARE_FAILED_COPY, true);
+        let title = share_title(note.path.as_str());
+        let text = note.to_file();
+        match share_route(&text) {
+            ShareRoute::Text => bridge.share(ShareArgs { title, text }),
+            ShareRoute::File => {
+                let file_name = share_file_name(note.path.as_str()).ok_or_else(share_failed)?;
+                bridge.share_file(ShareFileArgs {
+                    title,
+                    file_name,
+                    text,
+                })
+            }
+        }
+        .map_err(|refusal| match refusal {
+            PickRefusal::NotWritten => {
+                PhoneError::new("share_not_written", SHARE_NOT_WRITTEN_COPY, false)
+            }
+            PickRefusal::Cancelled | PickRefusal::NotKept | PickRefusal::Failed => share_failed(),
+        })?;
         return Ok(PhoneExportDone { note_path: None });
     };
     let uri = kept.tree_uri();
