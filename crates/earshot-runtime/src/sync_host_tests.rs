@@ -987,6 +987,19 @@ fn sync_vault_keepers_are_called_only_by_the_checked_calls_and_the_worker() {
         ],
         "join and set up go through SyncHost::join_unless_set_up / set_up_unless_set_up"
     );
+    // The re-export file names each exactly once (its `pub use`), so a call added there fails.
+    let reexport = files
+        .iter()
+        .find(|f| rel(f) == VAULT_KEEPER_REEXPORT)
+        .expect("the sync module is scanned");
+    let code = shipped_code(&std::fs::read_to_string(reexport).unwrap());
+    for name in VAULT_KEEPERS {
+        assert_eq!(
+            vault_keeper_uses(&code, name),
+            1,
+            "{VAULT_KEEPER_REEXPORT} names {name} once"
+        );
+    }
     // And it read the desktop's and the phone's page code, where a direct call would be.
     for page in [
         "apps/desktop/src-tauri/src/sync_settings.rs",
