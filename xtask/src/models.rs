@@ -895,6 +895,37 @@ mod tests {
         assert!(text.contains(first));
         let err = Manifest::parse(&text.replacen(first, "format = \"tar.bz2\"", 1)).unwrap_err();
         assert!(format!("{err:#}").contains("tar.bz2"), "{err:#}");
+        // tar.gz is a format xtask reads (fixtures), but not one the app extracts: refused in
+        // this manifest with the runtime's words, both from text and through `Manifest::load`.
+        assert!(Manifest::parse_models(&text).is_ok());
+        let planted = text.replacen(first, "format = \"tar.gz\"", 1);
+        assert!(
+            Manifest::parse(&planted).is_ok(),
+            "a generic manifest may hold tar.gz"
+        );
+        let err = format!("{:#}", Manifest::parse_models(&planted).unwrap_err());
+        assert!(
+            err.contains("is a `tar.gz` archive; the app extracts only zip"),
+            "{err}"
+        );
+        let dir =
+            std::env::temp_dir().join(format!("earshot-xtask-models-targz-{}", std::process::id()));
+        let file = dir.join("models").join("manifest.toml");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, &planted).unwrap();
+        assert!(crate::manifest::is_models_manifest(&file));
+        let err = format!("{:#}", Manifest::load(&file).unwrap_err());
+        assert!(err.contains("the app extracts only zip"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+        // The control: the fixtures manifest still loads with its tar.gz archives.
+        let fixtures = crate::fixtures::manifest_path(&crate::repo_root());
+        assert!(!crate::manifest::is_models_manifest(&fixtures));
+        let f = Manifest::load(&fixtures).unwrap();
+        assert!(
+            f.artefacts
+                .iter()
+                .any(|a| a.extract.as_ref().is_some_and(|x| x.format == "tar.gz"))
+        );
     }
 
     #[test]

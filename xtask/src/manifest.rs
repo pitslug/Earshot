@@ -286,12 +286,52 @@ fn check_cache_overlaps(artefacts: &[Artefact]) -> Result<()> {
     Ok(())
 }
 
+/// The archive formats the app extracts from `models/manifest.toml` (earshot-runtime
+/// `archive::Format`; zip only since T10.4s).
+pub const APP_FORMATS: [&str; 1] = ["zip"];
+
+/// Whether `path` names a `models/manifest.toml`: the manifest the app embeds, which
+/// [`Manifest::load`] reads with [`Manifest::parse_models`].
+pub fn is_models_manifest(path: &Path) -> bool {
+    path.file_name().is_some_and(|n| n == "manifest.toml")
+        && path
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|n| n == "models")
+}
+
 impl Manifest {
-    /// Loads and validates a manifest file.
+    /// Loads and validates a manifest file; a `models/manifest.toml` ([`is_models_manifest`])
+    /// also by the app's rules ([`Self::parse_models`]), wherever it is read from.
     pub fn load(path: &Path) -> Result<Self> {
         let text =
             std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-        Self::parse(&text).with_context(|| format!("manifest {}", path.display()))
+        let parsed = if is_models_manifest(path) {
+            Self::parse_models(&text)
+        } else {
+            Self::parse(&text)
+        };
+        parsed.with_context(|| format!("manifest {}", path.display()))
+    }
+
+    /// Parses manifest text the app embeds (`models/manifest.toml`): [`Self::parse`], and every
+    /// archive is one the app extracts ([`APP_FORMATS`]), the rule of earshot-runtime's
+    /// `Catalogue::parse` (a rule change edits both). xtask itself still reads tar.gz, for
+    /// `fixtures/manifest.toml`.
+    pub fn parse_models(text: &str) -> Result<Self> {
+        let m = Self::parse(text)?;
+        for a in &m.artefacts {
+            if let Some(x) = &a.extract
+                && !APP_FORMATS.contains(&x.format.as_str())
+            {
+                bail!(
+                    "artefact `{}` is a `{}` archive; the app extracts only zip",
+                    a.id,
+                    x.format
+                );
+            }
+        }
+        Ok(m)
     }
 
     /// Parses and validates manifest text.

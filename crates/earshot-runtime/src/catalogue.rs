@@ -663,7 +663,8 @@ impl Catalogue {
                 None => None,
                 Some(x) => {
                     // Every archive of this manifest is one the app extracts (zip only since
-                    // T10.4s): another format is refused here, never half supported.
+                    // T10.4s): another format is refused here, never half supported. The rule
+                    // of xtask's `Manifest::parse_models` (a rule change edits both).
                     if archive::Format::parse(&x.format).is_none() {
                         return Err(manifest_err(format!(
                             "artefact `{}` is a `{}` archive; the app extracts only zip",
