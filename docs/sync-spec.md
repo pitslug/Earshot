@@ -1654,7 +1654,7 @@ The client names only the rows its pushes of this tick were given, and the relay
 - **Normalised before sending.** Sorted, `lo <= hi`, two ranges merged only when exactly adjacent (`hi + 1 == lo`), at most `wire::MAX_OWN_RANGES` (16, a judgement; a wire constant in earshot-sync). Past the cap the oldest ranges go, and their rows come back as today, never left out.
 - **The request.** `GET /v1/rows?...&mine=<lo>-<hi>[,<lo>-<hi>...]`, left out when the tick has no range.
 - **The relay fails open.** A `mine` value it cannot use (malformed, too many ranges, overlapping or out of order, `lo > hi`) is treated as absent: the answer is today's, never a `400`. A usable value leaves out, in SQL in the read transaction that reads the page, every row whose `device_id` is the caller's (the token's `Caller`, never anything in the request) and whose `seq` lies in a named range. `limit`, the byte bound and `more` count only rows sent. No new answer field.
-- **The cursor.** It moves to the page's last row as today. On the last page only (`more` false) and only when the request named ranges, it moves to `max(last row's seq, max_seq)`. `max_seq` is the vault's highest before the request, read in the same transaction as the rows (`hear_claim` before the row query in `Db::pull`), so every row numbered at or below it was visible to that read and was either sent or left out by `mine`; a row another device commits after the page's transaction is numbered above it and is pulled next tick. The move never goes above `max_seq`, never happens when `more` is true, and goes through the same compare-and-set.
+- **The cursor.** It moves to the page's last row as today. On the last page only (`more` false) and only when the request named ranges, it moves to `max(last row's seq, max_seq)`. `max_seq` is the vault's highest before the request, read in the same transaction as the rows (`hear_claim` before the row query in `Db::pull`), so every row numbered at or below it was visible to that read and was either sent or left out by `mine`; a row another device commits after the page's transaction is numbered above it and is pulled next tick. The move never goes above `max_seq`, never happens when `more` is true, and goes through the same compare-and-set. The cursor never moves backwards: `advance_cursor` itself writes only a value above the one the pull ran after, whatever the caller passes, beside the reset that `observe_vault` makes for a changed vault.
 
 Why the three cases of 19.2 still get their rows:
 
@@ -1680,16 +1680,18 @@ Relay (`earshot-sync-server`):
 - Malformed, over-long, overlapping and reversed `mine` values give the answer with no `mine`, byte for byte.
 - No `mine` gives today's answer byte for byte.
 - The `max_seq` of a pull answer is below the `seq` of every row stored after that pull's transaction.
+- Frozen copies of the released `PullQuery` (v0.4.2, v0.9.0, v0.9.1), parsed through axum's own `Query` as the released relays did, read a query carrying `mine` with their own fields unchanged: older relays ignore it. This is the frozen 0.4.2 case for the new parameter (the AGENTS rule for new relay fields); it lives with the relay, which already parses queries, so earshot-sync gains no query-string dependency.
 
 earshot-sync:
-- Frozen copies of the released `PullQuery` (v0.4.2, v0.9.0, v0.9.1) parse a query carrying `mine` with their own fields unchanged: older relays ignore it.
-- A frozen 0.4.2 case for the new parameter (the AGENTS rule for new relay fields), and the existing frozen 0.4.2 tests stay byte-identical.
+- The existing frozen 0.4.2 tests stay byte-identical.
 - The range normaliser: sorted, `lo <= hi`, merged only when exactly adjacent, capped at `MAX_OWN_RANGES` with the oldest dropped.
 
 Client (`earshot-runtime sync`, through `LocalRelay`):
 - Two and three devices converge row for row with the rule on, in both push orders.
 - A push tick pulls none of its own rows.
-- The cursor moves to `max(last, max_seq)` only when the page is the last one (`more` false), never otherwise; a row another device commits after the page's transaction is still pulled on the next tick; the cursor never passes a row the client has not seen.
+- The cursor moves to `max(last, max_seq)` only when the page is the last one (`more` false), never otherwise; a row another device commits after the page's transaction is still pulled on the next tick; the cursor never passes a row the client has not seen; `advance_cursor` never writes a value at or below the one it was given to move from.
+- A pull that ends on `more` true at its page limit leaves the cursor at its last row, and the own rows it did not reach come back on the next tick.
+- A client that names ranges to a relay that ignores them (a relay from before this rule) ends with the right cursor and every row.
 - Repair from sync gets back a damaged row this device last wrote.
 - A store rolled back to an earlier copy of itself (with its cursor record) gets back the rows pushed after the copy, including the newer copies of rows it then pushes older (the later-stamp supersede).
 - Copies A and B of one device id each see the other's later pushes; and with A pushing rows 50 to 59, B pushing 60, then A pushing 61 to 70 in the same tick, A is still sent 60.
