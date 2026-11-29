@@ -444,7 +444,9 @@ pub fn apk_list_findings(
             let range = usize::try_from(data.range.start)?..usize::try_from(data.range.end)?;
             // The reader read exactly this range (a deflate stream ending at its end), and a
             // stored entry's range must hold exactly the hashed bytes: only then is the masked
-            // range the pinned notice and nothing else.
+            // range the pinned notice and nothing else. The stored comparison is redundant
+            // today (the reader refuses a stored entry whose compressed size is not its size,
+            // so its range is the bytes it returned) and stays as a defensive check.
             let whole = match data.method {
                 crate::archive::ZIP_STORED => raw.get(range.clone()) == Some(bytes),
                 crate::archive::ZIP_DEFLATED => raw.get(range.clone()).is_some(),

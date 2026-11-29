@@ -474,7 +474,9 @@ fn copy_entry<R: Read + Seek>(r: &mut R, z: &ZipEntry, out: &mut impl Write) -> 
 /// checked against its size and CRC-32.
 fn pump(src: &mut impl Read, z: &ZipEntry, out: &mut impl Write) -> Result<()> {
     let raw = &z.name;
-    // Never write more than the declared size (+1 byte to detect an overrun).
+    // Never write more than the declared size (+1 byte to detect an overrun). The guard on
+    // the addition is defensive: `copy_entry` refuses a size of `u64::MAX` before calling this,
+    // so it cannot fail for zip input today, and no test claims to reach it.
     let limit = z
         .size
         .checked_add(1)

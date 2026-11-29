@@ -408,7 +408,10 @@ impl<'a> Entries<'a> {
     /// Writes member `m` from `src` under the temp folder, never past `m.size` bytes, and
     /// checks its size and SHA-256.
     fn write(&mut self, m: &'a Member, src: &mut dyn Read) -> Result<(), ExtractError> {
-        // Never more than the size (+1 byte to detect an overrun).
+        // Never more than the size (+1 byte to detect an overrun). The guard on the addition
+        // is defensive for zip input: `zip_member` refuses a declared size of `u64::MAX` before
+        // calling this, and the size is checked equal to the manifest's first. A tar member
+        // still reaches it when the manifest pins such a size.
         let limit = m.size.checked_add(1).ok_or_else(|| {
             refused(format!(
                 "archive entry `{}`: its size of {} bytes is too large",
