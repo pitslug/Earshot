@@ -17,12 +17,14 @@
 //!   start. A refused start answers fixed copy ([`start_error`], or the meeting's own refusal); a
 //!   recording the capture ends by itself ends with fixed copy ([`capture_problem`]), never an
 //!   error's text.
-//! - Stop while starting ends the screen's recording at once ([`ScreenState::Ended`]), even when
-//!   the prompt never answers: the start still waiting is abandoned, and when it does answer its
-//!   source is dropped, which stops the service's session. A meeting that had already started
-//!   when Stop came is stopped at once and still finished (its recording kept, its cleanup run),
-//!   with the screen left ended. A start pressed while an abandoned one still waits takes it over
-//!   instead of asking the recorder again.
+//! - Stop while starting ends the screen's recording at once ([`ScreenState::Ended`]) while the
+//!   start waits for its plan or the prompt, even when the prompt never answers: the start still
+//!   waiting is abandoned, and when it does answer its source is dropped, which stops the
+//!   service's session. A start pressed while an abandoned one still waits takes it over instead
+//!   of asking the recorder again. Once the recorder has answered, the meeting's start holds a
+//!   live source: Stop then shows Stopping until that source is gone (the meeting is stopped at
+//!   once and still finished, its recording kept and its cleanup run), and Record meanwhile
+//!   answers the Stopping view.
 //! - A start that panics, or whose thread is lost ([`RecordControl::start_lost`]), leaves the
 //!   screen idle, never stuck starting, and asks any recording it had begun to stop, so no idle
 //!   screen sits over a live microphone.
@@ -727,6 +729,10 @@ impl<C: Capture, M: Meetings<Source = C::Source>> RecordScreen<C, M> {
                 } else {
                     i.state = ScreenState::Idle;
                 }
+            } else if i.live(generation) && !i.running {
+                // Stopped while its meeting started, and the meeting never started: its source
+                // is gone with the refusal.
+                end(i, None);
             }
         });
         owned.settle(Err(e))
@@ -871,6 +877,12 @@ impl<C: Capture, M: Meetings<Source = C::Source>> RecordScreen<C, M> {
         let view = {
             let mut inner = self.shared.lock();
             match inner.state {
+                // The meeting's start holds a live source (the recorder answered): the screen
+                // stops until that source is gone, when the stopped meeting ends.
+                ScreenState::Starting if matches!(inner.pending, Pending::Answered { .. }) => {
+                    inner.stop = true;
+                    inner.state = ScreenState::Stopping;
+                }
                 // The start still waiting is given up; its source is dropped when it answers.
                 ScreenState::Starting => end(&mut inner, None),
                 ScreenState::Recording => {
