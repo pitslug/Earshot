@@ -1285,6 +1285,13 @@ fn cuda_wait_scan_reads_shipped_code_only() {
         "#[cfg(test)]\nfn t() {{\n    let o = {wait};\n}}\nfn shipped() {{\n    init_onnx_for(o);\n}}\n"
     );
     assert!(!waits_first(&test_only, wait));
+    // Nor one in a test-only function whose return type or parameter list holds a comma.
+    for head in ["fn t() -> Result<(), E>", "fn t<A, B>(a: A, b: B)"] {
+        let test_only = format!(
+            "#[cfg(test)]\n{head} {{\n    let o = {wait};\n}}\nfn shipped() {{\n    init_onnx_for(o);\n}}\n"
+        );
+        assert!(!waits_first(&test_only, wait), "{test_only}");
+    }
 }
 
 /// `fixture`'s manifest with `[[cuda_retired]]` tables for `names`.
