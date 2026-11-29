@@ -47,9 +47,11 @@
 # Checksum provenance (`publisher_checksum`):
 # - whisper.cpp: sha256 equals the Hugging Face LFS oid of the file at the pinned commit.
 # - Silero VAD: the git blob sha1 of the file at the pinned tag (GitHub contents API).
-# - sherpa-onnx assets: GitHub publishes no digest for these assets; the sha256 of the ONNX
-#   model was checked against the Hugging Face LFS oid of the same file in the sherpa-onnx
-#   author's mirror (csukuangfj/...).
+# - sherpa-onnx release asset (the segmentation archive): GitHub publishes no digest for it; the
+#   sha256 of its ONNX member was checked against the Hugging Face LFS oid of the same file in the
+#   sherpa-onnx author's mirror (csukuangfj/...).
+# - sherpa-onnx models on Hugging Face (CAM++, Parakeet): sha256 equals the Hugging Face LFS oid
+#   of the file at the pinned commit of the author's mirror (csukuangfj/...).
 # - ONNX Runtime: the sha256 digest GitHub publishes for the release asset.
 
 sets = ["ci", "desktop", "choice", "cuda", "eval", "arm64", "qnn", "qnn-x64", "llm-eval", "summary", "helpers-x64", "helpers-arm64", "cuda-libraries", "qnn-models", "stream-eval", "android", "helpers-android"]
@@ -163,6 +165,9 @@ attribution = "Silero VAD v6.2.3, Silero Team, https://github.com/snakers4/siler
 
 # pyannote segmentation-3.0 exported to ONNX by sherpa-onnx (release tag
 # speaker-segmentation-models). Licence: MIT (CNRS, LICENSE file inside the archive).
+# A release asset upstream can replace in place (as it did CAM++'s, T10.4p); no commit-pinned host
+# serves this archive's bytes (checked 2026-11-29, T10.4q), so it is allowed in
+# `models_helpers_come_from_fixed_urls` until a decision moves it.
 
 [[artefact]]
 id = "pyannote-segmentation-3.0"
@@ -190,12 +195,12 @@ path = "sherpa-onnx-pyannote-segmentation-3-0/LICENSE"
 sha256 = "14d7016ad68e7394d6e6b78d96cc2ae431c905287b89674cfdf021e79e62b8ba"
 size = 1061
 
-# CAM++ speaker embedding (3D-Speaker, English VoxCeleb, 16 kHz) as ONNX from sherpa-onnx
-# (release tag speaker-recongition-models, sic). Licence: Apache-2.0 (3D-Speaker / ModelScope
-# iic/speech_campplus_sv_en_voxceleb_16k). Fetched from the Hugging Face mirror at a pinned commit:
-# the sherpa-onnx release asset (tag speaker-recongition-models) and the mirror's main branch were
-# replaced upstream on 2026-11-19 by a different file (29,596,979 bytes); the pinned commit still
-# serves the bytes every calibration was made with.
+# CAM++ speaker embedding (3D-Speaker, English VoxCeleb, 16 kHz), exported to ONNX by sherpa-onnx.
+# Licence: Apache-2.0 (3D-Speaker / ModelScope iic/speech_campplus_sv_en_voxceleb_16k). Fetched from
+# the sherpa-onnx author's Hugging Face mirror at a pinned commit (T10.4p): the sherpa-onnx release
+# asset (tag speaker-recongition-models, sic) and the mirror's main branch were replaced upstream on
+# 2026-11-19 by a different file (29,596,979 bytes); the pinned commit still serves the bytes every
+# calibration was made with.
 
 [[artefact]]
 id = "campplus-en-voxceleb"
