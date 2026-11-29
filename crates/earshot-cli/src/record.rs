@@ -11,13 +11,18 @@
 //!   finalises every recording before the post pass, summary and export. With `--in-room`
 //!   (T6.27) it records the mic alone: no loopback, no echo canceller, one track, speakers
 //!   found on the mic with the in-person policy ("Me" only from the user's voiceprint).
+// Off Windows `devices` and `run` only refuse, so the capture choice and stop rule they would
+// use are unused there (as in `record_raw`).
+#![cfg_attr(not(windows), allow(dead_code))]
 
 use std::io::Write;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use clap::Args;
-use earshot_capture_wasapi::{CaptureMode, LoopbackRequest, MicRole};
+#[cfg(windows)]
+use earshot_capture_wasapi::MicRole;
+use earshot_capture_wasapi::{CaptureMode, LoopbackRequest};
 use earshot_core::identity::EntityId;
 
 use crate::MicRoleArg;

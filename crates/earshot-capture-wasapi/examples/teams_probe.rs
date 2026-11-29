@@ -51,9 +51,11 @@ fn main() -> std::process::ExitCode {
 }
 
 /// The longest `call` run: it captures every Teams process and output for its whole length.
+#[cfg_attr(not(windows), allow(dead_code))]
 const CALL_MAX_SECONDS: u64 = 600;
 /// The longest `sessions` run (4 hours): it only reads session states and meters, so it can be
 /// started before a call and left running through it.
+#[cfg_attr(not(windows), allow(dead_code))]
 const SESSIONS_MAX_SECONDS: u64 = 4 * 60 * 60;
 
 /// `--seconds N` from 1 to `max` (default 45: a Teams test call plays, records you and plays it
