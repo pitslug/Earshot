@@ -3695,18 +3695,50 @@ fn offload_a_withdrawal_at_the_claims_instant_reaches_the_helper_a_tick_later() 
     assert_eq!(b.request(request).state, RequestState::Withdrawn);
 }
 
-/// T10.8p, the coordinator's case: at the exact tie the claim wins at the relay, and the
-/// helper's running write finishes during the extra tick the withdrawal needs, before the
-/// withdrawal reaches it. What happens, asserted as it is: the helper stores its summary (the
-/// request still reads claimed there) and marks the request done. The asker's re-stamped
-/// withdrawal and the helper's done answer then carry equal stamps but for their device ids,
-/// so either may be the later write: the done answer (last writer wins, docs/sync-spec.md 10.1)
-/// leaves the request done on both, the withdrawal leaves it withdrawn on both. Either way the
-/// helper's summary is the one live summary on both devices. (Rule 7.2 would choose between two
-/// summaries if the asker also wrote its own after withdrawing, its host's `write_here`, not
-/// run here.)
-#[test]
-fn offload_a_tie_claim_can_store_before_the_withdrawal_lands_and_the_withdrawal_is_still_final() {
+/// Which write of the tie is the later one (T10.8p).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Later {
+    /// The asker's re-stamped withdrawal: its clock is 1 ms ahead when it stamps it.
+    Withdrawal,
+    /// The helper's done answer: its clock is 1 ms ahead when its write stores.
+    Done,
+}
+
+/// What a tie between a claim and a withdrawal leaves (T10.8p).
+struct TieEnd {
+    /// The helper's tick that pushes its done answer and summary.
+    helper_push: crate::sync::TickReport,
+    /// The asker's tick right after it.
+    asker_pull: crate::sync::TickReport,
+    asker: RequestState,
+    helper: RequestState,
+    asker_summaries: Vec<EntityId>,
+    helper_summaries: Vec<EntityId>,
+    /// The helper's summary, and the asker's own when it wrote one.
+    helper_summary: EntityId,
+    asker_summary: Option<EntityId>,
+}
+
+fn live_summary_ids(d: &Device, m: EntityId) -> Vec<EntityId> {
+    d.svc
+        .store()
+        .summaries(m)
+        .unwrap()
+        .iter()
+        .filter(|s| !s.meta.deleted)
+        .map(|s| s.id)
+        .collect()
+}
+
+/// The coordinator's case: a withdrawal stamped at the instant of a claim it has not seen loses
+/// at the relay to the claim, and the helper's running write finishes during the extra tick the
+/// withdrawal needs (the asker refuses the pulled claim and stamps its withdrawal again,
+/// sync.rs `withdrawal` rule 2), before the withdrawal reaches it: the helper stores its summary
+/// (the request still reads claimed there) and marks the request done. Then the asker's
+/// withdrawal and the helper's done answer meet; `later` sets which is stamped later. With
+/// `asker_writes_here`, the asker's step hands the withdrawn meeting to its host and the asker
+/// stores a summary of its own, a second later than the helper's.
+fn tie(later: Later, asker_writes_here: bool) -> TieEnd {
     let relay = relay();
     let (a, b) = pair(&relay);
     let (ca, cb) = (a.client(), b.client());
@@ -3725,47 +3757,138 @@ fn offload_a_tie_claim_can_store_before_the_withdrawal_lands_and_the_withdrawal_
     let r = cb.tick().unwrap();
     assert!(r.pushed > 0 && r.superseded == 0, "the claim won: {r:?}");
     // The extra tick: the asker hears the claim and stamps its withdrawal again.
+    if later == Later::Withdrawal {
+        a.clock.advance_ms(1);
+    }
     ca.tick().unwrap();
     assert_eq!(a.request(request).state, RequestState::Withdrawn);
     // Meanwhile the helper's write ends: still claimed there, so it stores and marks done.
+    if later == Later::Done {
+        b.clock.advance_ms(1);
+    }
     let _ = release.send(());
     let out = outcomes.recv_timeout(GUARD).unwrap();
-    assert!(matches!(out, HelperOutcome::Done { .. }), "{out:?}");
-    assert_eq!(b.live_summaries(m), 1, "stored while still claimed");
+    let HelperOutcome::Done {
+        summary: helper_summary,
+    } = out
+    else {
+        panic!("{out:?}")
+    };
+    assert_eq!(
+        live_summary_ids(&b, m),
+        vec![helper_summary],
+        "stored while claimed"
+    );
     assert_eq!(b.request(request).state, RequestState::Done);
-    // The asker's withdrawal, stamped again, goes out; the helper's done answer follows. The two
-    // are stamped at one instant with equal logical counters, so which wins at the relay falls
-    // to the devices' ids (random per run): both orders are asserted.
-    let r = ca.tick().unwrap();
-    assert_eq!(r.pushed, 1, "the withdrawal stamped again: {r:?}");
-    let r = cb.tick().unwrap();
-    let done_won = r.superseded == 0;
-    for _ in 0..3 {
-        ca.tick().unwrap();
-        cb.tick().unwrap();
-    }
-    let end = if done_won {
-        // The done answer is the later write: last writer wins, the withdrawal does not land.
-        RequestState::Done
-    } else {
-        // The withdrawal is the later write and lands on the helper over its done answer.
-        assert_eq!(r.written, 1, "the withdrawal written on the helper: {r:?}");
-        RequestState::Withdrawn
-    };
-    assert_eq!(a.request(request).state, end, "done_won {done_won}");
-    assert_eq!(b.request(request).state, end, "done_won {done_won}");
-    let live = |d: &Device| -> Vec<EntityId> {
-        d.svc
-            .store()
-            .summaries(m)
+    let asker_summary = asker_writes_here.then(|| {
+        // The asker's write here: its step hands the withdrawn meeting to its host, which
+        // writes a summary (here stored directly, as the host's job would).
+        let rec = Recorder::default();
+        a.step(None, &rec);
+        assert!(
+            rec.here()
+                .iter()
+                .any(|h| h.meeting == m && h.request == request),
+            "handed to write here"
+        );
+        a.clock.advance_ms(1000);
+        let view = crate::view::MeetingView::load(&**a.svc.store(), m)
             .unwrap()
-            .iter()
-            .filter(|s| !s.meta.deleted)
-            .map(|s| s.id)
-            .collect()
-    };
-    assert_eq!(live(&a).len(), 1);
-    assert_eq!(live(&a), live(&b), "the helper's summary on both");
+            .unwrap();
+        crate::summary::store_summary(
+            &a.svc,
+            &view,
+            "test-model".into(),
+            &SummaryV1 {
+                title: "Invented quarterly".into(),
+                tldr: "Written here after withdrawing.".into(),
+                ..SummaryV1::default()
+            },
+            &mut *crate::os_seeded_rng(),
+        )
+        .unwrap()
+        .0
+    });
+    // The asker's withdrawal goes out, then the helper's done answer and summary.
+    let r = ca.tick().unwrap();
+    assert!(r.pushed >= 1, "the withdrawal stamped again: {r:?}");
+    let helper_push = cb.tick().unwrap();
+    let asker_pull = ca.tick().unwrap();
+    for _ in 0..3 {
+        cb.tick().unwrap();
+        ca.tick().unwrap();
+    }
+    TieEnd {
+        helper_push,
+        asker_pull,
+        asker: a.request(request).state,
+        helper: b.request(request).state,
+        asker_summaries: live_summary_ids(&a, m),
+        helper_summaries: live_summary_ids(&b, m),
+        helper_summary,
+        asker_summary,
+    }
+}
+
+/// The withdrawal is the later write: the helper's done answer is superseded at the relay and
+/// the withdrawal is written on the helper over it (a done answer is last writer wins, sync.rs
+/// `withdrawal`). Withdrawn on both; the helper's summary, pushed beside its done answer, is
+/// the one live summary on both.
+#[test]
+fn offload_a_tie_where_the_withdrawal_is_the_later_write_ends_withdrawn_on_both() {
+    let end = tie(Later::Withdrawal, false);
+    let r = &end.helper_push;
+    assert_eq!(
+        (r.pushed, r.superseded, r.written),
+        (1, 1, 1),
+        "summary in, done superseded, the withdrawal written: {r:?}"
+    );
+    assert_eq!(
+        end.asker_pull.written, 1,
+        "the summary: {:?}",
+        end.asker_pull
+    );
+    assert_eq!(end.asker, RequestState::Withdrawn);
+    assert_eq!(end.helper, RequestState::Withdrawn);
+    assert_eq!(end.helper_summaries, vec![end.helper_summary]);
+    assert_eq!(end.asker_summaries, end.helper_summaries);
+}
+
+/// The done answer is the later write: it replaces the asker's re-stamped withdrawal at the
+/// relay, and the asker takes it (a withdrawn request never reopens, but a done answer is last
+/// writer wins). Done on both; the helper's summary is the one live summary on both.
+#[test]
+fn offload_a_tie_where_done_is_the_later_write_ends_done_on_both() {
+    let end = tie(Later::Done, false);
+    let r = &end.helper_push;
+    assert_eq!(
+        (r.pushed, r.superseded, r.written),
+        (2, 0, 0),
+        "done and summary in: {r:?}"
+    );
+    assert_eq!(
+        end.asker_pull.written, 2,
+        "done and summary: {:?}",
+        end.asker_pull
+    );
+    assert_eq!(end.asker, RequestState::Done);
+    assert_eq!(end.helper, RequestState::Done);
+    assert_eq!(end.helper_summaries, vec![end.helper_summary]);
+    assert_eq!(end.asker_summaries, end.helper_summaries);
+}
+
+/// The asker also writes its own summary after withdrawing, a second after the helper's: rule
+/// 7.2 (one live summary per meeting, the latest `created_at`) keeps exactly one on both, the
+/// asker's, the later one.
+#[test]
+fn offload_a_tie_with_a_summary_written_on_each_side_keeps_the_later_one() {
+    for later in [Later::Withdrawal, Later::Done] {
+        let end = tie(later, true);
+        let mine = end.asker_summary.expect("written here");
+        assert_ne!(mine, end.helper_summary);
+        assert_eq!(end.asker_summaries, vec![mine], "{later:?}");
+        assert_eq!(end.helper_summaries, vec![mine], "{later:?}");
+    }
 }
 #[test]
 fn offload_a_new_sync_threads_second_hand_starts_no_second_write_and_still_cancels_it() {
