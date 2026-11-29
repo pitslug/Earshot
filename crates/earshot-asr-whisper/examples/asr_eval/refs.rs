@@ -313,6 +313,9 @@ pub fn load_ami(
 pub struct AmiWord {
     /// Start time (s).
     pub start: f64,
+    /// End time (s), when the file gives one (`endtime`); only `m2_prod`'s word-timed
+    /// tcORC-WER readings (T10.6e) use it.
+    pub end: Option<f64>,
     /// Word text as it enters the reference.
     pub text: String,
 }
@@ -346,7 +349,8 @@ fn unescape(s: &str) -> String {
 ///   mapped one to one onto chars.
 ///
 /// # Errors
-/// A `<w>` without a parseable `starttime` or without a closing `</w>`.
+/// A `<w>` without a parseable `starttime`, with an unparseable `endtime` or without a
+/// closing `</w>`.
 pub fn parse_ami_words(xml: &str) -> Result<Vec<AmiWord>, String> {
     let mut words = Vec::new();
     let mut rest = xml;
@@ -368,9 +372,13 @@ pub fn parse_ami_words(xml: &str) -> Result<Vec<AmiWord>, String> {
             .ok_or_else(|| format!("word without starttime: {tag}"))?
             .parse()
             .map_err(|e| format!("bad starttime in {tag}: {e}"))?;
+        let end = attr(tag, "endtime")
+            .map(str::parse::<f64>)
+            .transpose()
+            .map_err(|e| format!("bad endtime in {tag}: {e}"))?;
         let text = unescape(body.trim()).replace('_', "");
         if !text.is_empty() {
-            words.push(AmiWord { start, text });
+            words.push(AmiWord { start, end, text });
         }
     }
     Ok(words)

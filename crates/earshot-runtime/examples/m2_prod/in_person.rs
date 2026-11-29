@@ -78,6 +78,12 @@
 //!   segment unscored; the per-segment rule with ties to the segment that started later
 //!   ([`TIES_TO_LATER_START`]); and membership by any overlap of the word's `[start, end)`
 //!   ([`ANY_OVERLAP`]).
+//! - `word_timed` (T10.6e, informational, never the gated value): tcORC-WER at each of
+//!   [`WORD_TIMED_COLLARS_S`] with the gated reading's hypothesis and outside deletions, but
+//!   each reference word its own segment from its `starttime` to its `endtime` in the AMI
+//!   words file ([`word_timed_reference`]: the same words and segments `refs` reads; words the
+//!   normaliser joins in one oracle segment share one segment, so N is the gated N), with the
+//!   counts of what the reference words became.
 //! - `informational.der_ami_sdm_from_lines` (`accept m10` reports it as a Check): the stored
 //!   Final segments' spans with their speaker rows (what the pipeline keeps; its diarisation
 //!   turns are not stored) against the pinned AMI `only_words` RTTMs (`rttm::parse_rttm`, as
@@ -418,17 +424,24 @@ pub fn hypothesis_segments(words: &[Word]) -> Vec<tcorc::Segment> {
 /// as one text, and no join is split however far it reaches. Cost: one normalisation of each
 /// suffix (quadratic in the stream's length; about two thousand words per meeting here).
 fn hypothesis_groups(words: &[Word]) -> Vec<Vec<&Word>> {
-    let all: Vec<&Word> = words.iter().collect();
-    let mut groups: Vec<Vec<&Word>> = Vec::new();
+    normaliser_groups(words, |w| w.text.as_str())
+}
+
+/// [`hypothesis_groups`]' rule over any items with a text (`text`): the hypothesis's words,
+/// and the reference words of one oracle segment ([`word_timed_reference`]).
+fn normaliser_groups<T>(items: &[T], text: impl Fn(&T) -> &str) -> Vec<Vec<&T>> {
+    let joined = |g: &[&T]| g.iter().map(|w| text(w)).collect::<Vec<_>>().join(" ");
+    let all: Vec<&T> = items.iter().collect();
+    let mut groups: Vec<Vec<&T>> = Vec::new();
     let mut start = 0;
     for i in 1..=all.len() {
         if i == all.len() {
             groups.push(all[start..].to_vec());
             break;
         }
-        let mut apart = normalised_tokens(&group_text(&all[start..i]));
-        apart.extend(normalised_tokens(&group_text(&all[i..])));
-        if apart == normalised_tokens(&group_text(&all[start..])) {
+        let mut apart = normalised_tokens(&joined(&all[start..i]));
+        apart.extend(normalised_tokens(&joined(&all[i..])));
+        if apart == normalised_tokens(&joined(&all[start..])) {
             groups.push(all[start..i].to_vec());
             start = i;
         }
@@ -483,6 +496,123 @@ pub fn reference_segments(speakers: &[&refs::AmiHeadset]) -> Vec<tcorc::Segment>
         .collect()
 }
 
+/// The collars (seconds) of the word-timed tcORC-WER readings (T10.6e): informational only,
+/// never gated (the coordinator under the owner's delegation, 2026-11-29).
+pub const WORD_TIMED_COLLARS_S: [f64; 3] = [0.0, 1.0, 5.0];
+/// Where the word-timed readings take each reference word's time: its own `starttime` and
+/// `endtime` in the AMI manual words file ([`word_timed_reference`]); reported and pinned by
+/// `accept m10`.
+pub const WORD_TIMED_REFERENCE_TIMES: &str = "ami_words";
+
+/// What [`word_timed_reference`] made of the reference words (counts only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ReferenceGroups {
+    /// Reference segments given to tcORC-WER (one per word, or per run the normaliser joins).
+    pub segments: usize,
+    /// Of them, segments of two or more words (runs the normaliser joins, such as numbers).
+    pub joined: usize,
+    /// Of them, segments holding two or more tokens, whose tokens meeteval's estimator times
+    /// inside the segment's span (for example one word the normaliser expands to two).
+    pub multi_token: usize,
+}
+
+impl std::ops::AddAssign for ReferenceGroups {
+    fn add_assign(&mut self, o: Self) {
+        self.segments += o.segments;
+        self.joined += o.joined;
+        self.multi_token += o.multi_token;
+    }
+}
+
+/// The reference of the word-timed tcORC-WER readings (T10.6e): the same words and segments
+/// `refs` reads ([`reference_segments`]: each speaker's words starting in each oracle segment,
+/// in start order, checked against `refs`' own reference text), but each word its own segment
+/// spanning its `starttime` to `endtime` in the AMI words file, as meeteval takes word-level
+/// references. Words the Whisper normaliser joins inside one oracle segment (spoken numbers)
+/// form one segment from the earliest start to the latest end, by [`hypothesis_groups`]' rule
+/// ([`normaliser_groups`]), so the tokens of each oracle segment are exactly the gated
+/// reference's and N is the gated N. A segment holding two or more tokens (a word the
+/// normaliser expands) has them timed inside its span by meeteval's estimator.
+///
+/// # Errors
+/// A scored word without an end time or ending before it starts, or words that do not give
+/// `refs`' reference text or tokens.
+pub fn word_timed_reference(
+    speakers: &[&refs::AmiHeadset],
+) -> Result<(Vec<tcorc::Segment>, ReferenceGroups), String> {
+    let mut out = Vec::new();
+    let mut counts = ReferenceGroups::default();
+    for h in speakers {
+        let what = format!("{} speaker {}", h.meeting, h.speaker);
+        for (&(start, end), reference) in h.plan.spans.iter().zip(&h.plan.references) {
+            // `segment_references`' membership and order: UEM, `[start, end)`, stable by start.
+            let mut words: Vec<&refs::AmiWord> = h
+                .words
+                .iter()
+                .filter(|w| w.start >= h.uem.0 && w.start < h.uem.1)
+                .filter(|w| w.start >= start && w.start < end)
+                .collect();
+            words.sort_by(|a, b| a.start.total_cmp(&b.start));
+            let text = words
+                .iter()
+                .map(|w| w.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            if &text != reference {
+                return Err(format!(
+                    "{what}: the word-timed reference words of a segment differ from refs' \
+                     reference"
+                ));
+            }
+            let mut timed = Vec::with_capacity(words.len());
+            for w in words {
+                match w.end {
+                    Some(e) if e >= w.start => timed.push((w.start, e, w.text.as_str())),
+                    Some(_) => {
+                        return Err(format!(
+                            "{what}: a word at {} s ends before it starts",
+                            w.start
+                        ));
+                    }
+                    None => return Err(format!("{what}: a word at {} s has no end time", w.start)),
+                }
+            }
+            let mut tokens = Vec::new();
+            for g in normaliser_groups(&timed, |w| w.2) {
+                let group_start = g.iter().map(|w| w.0).fold(f64::INFINITY, f64::min);
+                let group_end = g.iter().map(|w| w.1).fold(group_start, f64::max);
+                let words = normalised_tokens(&g.iter().map(|w| w.2).collect::<Vec<_>>().join(" "));
+                counts.segments += 1;
+                counts.joined += usize::from(g.len() > 1);
+                counts.multi_token += usize::from(words.len() > 1);
+                tokens.extend(words.iter().cloned());
+                out.push(tcorc::Segment {
+                    start: group_start,
+                    end: group_end,
+                    words,
+                });
+            }
+            if tokens != normalised_tokens(reference) {
+                return Err(format!(
+                    "{what}: the word-timed reference tokens of a segment differ from the gated \
+                     reference's"
+                ));
+            }
+        }
+    }
+    Ok((out, counts))
+}
+
+/// The word-timed tcORC-WER readings of one meeting (T10.6e, informational).
+#[derive(Debug, Default)]
+struct WordTimed {
+    /// tcORC-WER at each of [`WORD_TIMED_COLLARS_S`], the speakers' words outside every
+    /// segment added as deletions (as the gated reading adds them).
+    counts: [WerCounts; 3],
+    /// What the reference words became.
+    groups: ReferenceGroups,
+}
+
 /// tcORC-WER of one meeting (module docs) with `collar` seconds: the reference segments
 /// against the hypothesis as one stream, plus the speakers' words outside every segment as
 /// deletions (`outside`). The gated reading uses [`tcorc::COLLAR_S`].
@@ -506,6 +636,8 @@ struct MeetingScore {
     tcorc_other_collars: [WerCounts; 2],
     /// Why the tighter collars read worse ([`tcorc::collar_diagnostic`]).
     collar_diagnostic: tcorc::CollarDiagnostic,
+    /// Not chosen: tcORC-WER with each reference word at its own time (T10.6e).
+    word_timed: WordTimed,
     /// The hypothesis segments tcORC-WER scored ([`hypothesis_segments`]).
     hypothesis_segments: usize,
     /// Of them, segments of two or more words the normaliser joined.
@@ -581,6 +713,15 @@ fn score_meeting(speakers: &[&refs::AmiHeadset], words: &[Word]) -> MeetingScore
         tcorc::COLLAR_S,
         tcorc::INFORMATIONAL_COLLARS_S,
     );
+    let (word_reference, groups) = word_timed_reference(speakers).unwrap_or_else(|e| fail(e));
+    out.word_timed = WordTimed {
+        counts: WORD_TIMED_COLLARS_S.map(|collar| {
+            let mut c = tcorc::tcorc_counts(&word_reference, &hyp, collar);
+            c += gated.outside;
+            c
+        }),
+        groups,
+    };
     for h in speakers {
         let every: Vec<String> = h
             .plan
@@ -919,6 +1060,7 @@ pub fn run(
     let mut tcorc_total = WerCounts::default();
     let mut tcorc_other_collars = [WerCounts::default(); 2];
     let mut diagnostic = tcorc::CollarDiagnostic::default();
+    let mut word_timed = WordTimed::default();
     let (mut hyp_segments, mut joined_segments, mut hyp_tokens) = (0usize, 0usize, 0usize);
     let mut joins_across = 0usize;
     let mut every_placement = WerCounts::default();
@@ -968,6 +1110,10 @@ pub fn run(
         {
             *t += c;
         }
+        for (t, c) in word_timed.counts.iter_mut().zip(s.word_timed.counts) {
+            *t += c;
+        }
+        word_timed.groups += s.word_timed.groups;
         hyp_segments += s.hypothesis_segments;
         joined_segments += s.joined_segments;
         hyp_tokens += s.hypothesis_tokens;
@@ -1004,6 +1150,7 @@ pub fn run(
         report["tcorc_collar_0"] = counts_json(s.tcorc_other_collars[0]);
         report["tcorc_collar_1"] = counts_json(s.tcorc_other_collars[1]);
         report["collar_diagnostic"] = diagnostic_json(s.collar_diagnostic);
+        report["word_timed"] = word_timed_json(&s.word_timed);
         report["placed_words"] = json!(s.placed);
         report["unsegmented_words"] = json!(s.unsegmented);
         report["unsegmented_insertions"] = json!(s.unsegmented_insertions);
@@ -1115,6 +1262,9 @@ pub fn run(
     metric["collar_s"] = json!(tcorc::COLLAR_S);
     metric["joins_across_reference_boundaries"] = json!(joins_across);
     metric["collar_diagnostic"] = diagnostic_json(diagnostic);
+    metric["word_timed"] = word_timed_json(&word_timed);
+    metric["word_timed_collars_s"] = json!(WORD_TIMED_COLLARS_S);
+    metric["word_timed_reference_times"] = json!(WORD_TIMED_REFERENCE_TIMES);
     metric["informational_collars_s"] = json!(tcorc::INFORMATIONAL_COLLARS_S);
     metric["meeteval"] = json!(tcorc::MEETEVAL_VERSION);
     metric["reference_word_timing"] = json!(tcorc::REFERENCE_WORD_TIMING);
@@ -1122,6 +1272,25 @@ pub fn run(
     metric["reference_sort"] = json!(tcorc::SORT);
     metric["hypothesis_sort"] = json!(tcorc::SORT);
     report
+}
+
+/// The keys of the word-timed readings in the report, one per [`WORD_TIMED_COLLARS_S`].
+pub const WORD_TIMED_KEYS: [&str; 3] = ["tcorc_collar_0", "tcorc_collar_1", "tcorc_collar_5"];
+
+/// The word-timed readings (T10.6e) as the report holds them: counts at each collar and what
+/// the reference words became.
+fn word_timed_json(w: &WordTimed) -> Value {
+    let mut out = json!({
+        "note": "informational: tcORC-WER with each reference word at its own AMI time, never \
+                 the gated value",
+        "reference_segments": w.groups.segments,
+        "joined_reference_segments": w.groups.joined,
+        "multi_token_reference_segments": w.groups.multi_token,
+    });
+    for (key, &c) in WORD_TIMED_KEYS.iter().zip(&w.counts) {
+        out[*key] = counts_json(c);
+    }
+    out
 }
 
 /// A [`tcorc::CollarDiagnostic`] as the report holds it: the words matched as correct at the
@@ -1738,5 +1907,147 @@ mod tests {
         // With no hypothesis, every reference word is a deletion.
         let none = score_meeting(&refs, &[]);
         assert_eq!(sdin(none.tcorc), (5, 0, 5, 0));
+    }
+
+    fn sdin_at(s: &MeetingScore) -> [(usize, usize, usize, usize); 3] {
+        s.word_timed.counts.map(sdin)
+    }
+
+    #[test]
+    fn m2_prod_in_person_word_timed_reference_gives_each_word_its_own_time() {
+        let set = speakers();
+        let refs: Vec<&refs::AmiHeadset> = set.iter().collect();
+        let (segs, groups) = word_timed_reference(&refs).unwrap();
+        let got: Vec<(f64, f64, Vec<&str>)> = segs
+            .iter()
+            .map(|s| (s.start, s.end, s.words.iter().map(String::as_str).collect()))
+            .collect();
+        // Each word at its own start and end from the words file, in load order; "gap" lies
+        // outside every segment and stays a deletion of the meeting, not a segment.
+        assert_eq!(
+            got,
+            [
+                (1.1, 1.3, vec!["alpha"]),
+                (1.6, 1.8, vec!["beta"]),
+                (3.1, 3.3, vec!["gamma"]),
+                (2.1, 2.3, vec!["delta"]),
+            ]
+        );
+        assert_eq!(
+            groups,
+            ReferenceGroups {
+                segments: 4,
+                joined: 0,
+                multi_token: 0
+            }
+        );
+        // The same tokens as the gated reference, segment by segment concatenated.
+        let tokens = |v: &[tcorc::Segment]| -> Vec<String> {
+            v.iter().flat_map(|s| s.words.clone()).collect()
+        };
+        assert_eq!(tokens(&segs), tokens(&reference_segments(&refs)));
+    }
+
+    #[test]
+    fn m2_prod_in_person_word_timed_reference_joins_only_what_the_normaliser_joins() {
+        // A spoken number over three words becomes one segment spanning them; a contraction
+        // the normaliser expands stays one segment of one word holding two tokens.
+        let words = r#"<nite:root>
+   <w nite:id="a1" starttime="1.0" endtime="1.2">two</w>
+   <w nite:id="a2" starttime="1.3" endtime="1.5">point</w>
+   <w nite:id="a3" starttime="1.6" endtime="1.9">five</w>
+   <w nite:id="a4" starttime="2.0" endtime="2.4">I&#39;m</w>
+   <w nite:id="a5" starttime="2.5" endtime="2.9">done</w>
+</nite:root>"#;
+        let segments = r#"<nite:root>
+   <segment nite:id="s1" channel="1" transcriber_start="0.5" transcriber_end="3.0"></segment>
+</nite:root>"#;
+        let audio: Arc<[f32]> = vec![0.0; 16_000 * 6].into();
+        let h = refs::AmiHeadset::new(
+            "IS1009a",
+            (1, "A"),
+            (0.0, 6.0),
+            words,
+            segments,
+            (refs::AmiMic::Sdm, audio),
+        )
+        .unwrap();
+        let (segs, groups) = word_timed_reference(&[&h]).unwrap();
+        let got: Vec<(f64, f64, usize)> = segs
+            .iter()
+            .map(|s| (s.start, s.end, s.words.len()))
+            .collect();
+        assert_eq!(got, [(1.0, 1.9, 1), (2.0, 2.4, 2), (2.5, 2.9, 1)]);
+        assert_eq!(
+            groups,
+            ReferenceGroups {
+                segments: 3,
+                joined: 1,
+                multi_token: 1
+            }
+        );
+        let tokens: Vec<String> = segs.iter().flat_map(|s| s.words.clone()).collect();
+        assert_eq!(tokens, normalised_tokens(&h.plan.references[0]));
+    }
+
+    #[test]
+    fn m2_prod_in_person_word_timed_reference_refuses_a_word_without_an_end_time() {
+        let words = r#"<nite:root>
+   <w nite:id="a1" starttime="1.1">alpha</w>
+</nite:root>"#;
+        let segments = r#"<nite:root>
+   <segment nite:id="s1" channel="1" transcriber_start="1.0" transcriber_end="2.0"></segment>
+</nite:root>"#;
+        let audio: Arc<[f32]> = vec![0.0; 16_000 * 6].into();
+        let h = refs::AmiHeadset::new(
+            "IS1009a",
+            (1, "A"),
+            (0.0, 6.0),
+            words,
+            segments,
+            (refs::AmiMic::Sdm, Arc::clone(&audio)),
+        )
+        .unwrap();
+        assert!(word_timed_reference(&[&h]).is_err());
+        // An end before the start is refused too.
+        let backwards = words.replace(r#"starttime="1.1""#, r#"starttime="1.1" endtime="1.0""#);
+        let h = refs::AmiHeadset::new(
+            "IS1009a",
+            (1, "A"),
+            (0.0, 6.0),
+            &backwards,
+            segments,
+            (refs::AmiMic::Sdm, audio),
+        )
+        .unwrap();
+        assert!(word_timed_reference(&[&h]).is_err());
+    }
+
+    #[test]
+    fn m2_prod_in_person_word_timed_readings_score_the_gated_words_at_each_collar() {
+        let set = speakers();
+        let refs: Vec<&refs::AmiHeadset> = set.iter().collect();
+        // alpha 0.6 s before its word starts (1.1-1.3); beta and delta inside theirs
+        // (1.6-1.8, 2.1-2.3); gamma 1.7 s after its word ends (3.1-3.3); "stray" in no word.
+        let hyp = [
+            named("alpha", 500),
+            named("beta", 1_700),
+            named("delta", 2_200),
+            named("gamma", 5_000),
+            named("stray", 5_800),
+        ];
+        let s = score_meeting(&refs, &hyp);
+        assert_eq!(WORD_TIMED_COLLARS_S, [0.0, 1.0, 5.0]);
+        // N is the gated N (with "gap", outside every segment, a deletion in each).
+        // 0 s: alpha and gamma cannot match (each a deletion and an insertion); 1 s: alpha
+        // matches; 5 s: every word matches. "stray" is an insertion and "gap" a deletion in
+        // every reading.
+        assert_eq!(sdin_at(&s), [(5, 0, 3, 3), (5, 0, 2, 2), (5, 0, 1, 1)]);
+        for c in s.word_timed.counts {
+            assert_eq!(c.ref_words, s.tcorc.ref_words);
+        }
+        // The character-estimated reading at 5 s (gated) agrees here.
+        assert_eq!(sdin(s.tcorc), (5, 0, 1, 1));
+        assert_eq!(s.word_timed.groups.segments, 4);
     }
 }

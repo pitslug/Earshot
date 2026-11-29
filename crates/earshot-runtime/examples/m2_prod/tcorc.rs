@@ -408,7 +408,7 @@ mod tests {
     /// SHA-256 of `fixtures/meeteval/tcorc_expected.json` as `cargo xtask meeteval-cases`
     /// wrote it: a hand edit of the file fails the test until this pin is moved, visibly.
     const EXPECTED_SHA256: &str =
-        "39e82b100229b1eb1bab34768e11084894061c500e50fd47e320b822d9f51015";
+        "eacb06035e6fd7b645da0f8f376e6c2dfb200d5631255bbc180b64b654089147";
 
     #[test]
     fn m2_prod_tcorc_matches_meeteval_on_every_committed_case() {
@@ -477,6 +477,48 @@ mod tests {
             assert!(
                 cases.iter().any(|c| c["collar"].as_f64() == Some(collar)),
                 "no case at collar {collar}"
+            );
+        }
+        // Word-timed cases (T10.6e): every reference word its own segment, as meeteval takes
+        // word-level references (some segments of two, three or four words in one span, as
+        // normaliser joins and expansions give, some of zero length),
+        // at each collar the word-timed readings use, and meeting-sized ones.
+        let word_timed: Vec<&Value> = cases
+            .iter()
+            .filter(|c| c["name"].as_str().unwrap().starts_with("word_timed_"))
+            .collect();
+        assert!(
+            word_timed.len() >= 200,
+            "{} word-timed cases",
+            word_timed.len()
+        );
+        let reference_segments = || {
+            word_timed
+                .iter()
+                .flat_map(|c| segments(&c["reference"]))
+                .collect::<Vec<_>>()
+        };
+        assert!(reference_segments().iter().all(|s| s.words.len() <= 4));
+        for n in [2, 3, 4] {
+            assert!(
+                reference_segments().iter().any(|s| s.words.len() == n),
+                "no word-timed reference segment of {n} words"
+            );
+        }
+        assert!(reference_segments().iter().any(|s| s.start == s.end));
+        let word_errors: usize = word_timed
+            .iter()
+            .map(|c| c["expected"]["errors"].as_u64().unwrap() as usize)
+            .sum();
+        assert!(word_errors > 1000, "{word_errors}");
+        for collar in [0.0, 1.0, COLLAR_S] {
+            assert!(
+                word_timed.iter().any(|c| {
+                    c["collar"].as_f64() == Some(collar)
+                        && c["name"].as_str().unwrap().starts_with("word_timed_scale_")
+                        && segments(&c["reference"]).len() >= 1800
+                }),
+                "no meeting-sized word-timed case at collar {collar}"
             );
         }
     }

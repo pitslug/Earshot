@@ -18,7 +18,9 @@
 //! (`cargo xtask meeteval-cases`), with the AMI oracle segments as the reference, the pipeline's
 //! words as one hypothesis stream, a 5 s collar and meeteval's defaults otherwise. tcORC-WER
 //! at 0 s and 1 s and the per-segment readings (T10.6a's first rule and its variants) stay
-//! informational. What was
+//! informational, as do the word-timed readings (T10.6e: tcORC-WER with each reference word at
+//! its own AMI time, at 0, 1 and 5 s), whose Check states the outcome of T10.6e's rule
+//! ([`word_timed_outcome`]). What was
 //! scored and the readings the owner did not choose reach the committed summary as Checks,
 //! because a measurement's detail does not; the alternatives never replace the gated value.
 //!
@@ -58,6 +60,8 @@ pub const DER_SOURCE: &str = "from stored transcript lines; not comparable with 
 pub const SCORING_CHECK: &str = "WER scoring";
 /// The Check with the informational alternative readings of the WER.
 pub const ALTERNATIVES_CHECK: &str = "informational: alternative WER readings";
+/// The Check of the word-timed tcORC-WER readings (T10.6e).
+pub const WORD_TIMED_CHECK: &str = "informational: word-timed tcORC-WER (T10.6e)";
 /// The Check that the pipeline was the in-person one on every meeting.
 pub const PIPELINE_CHECK: &str = "in-person pipeline";
 /// Runtime warnings (as `m2_prod` names them, `Warning.<RuntimeWarning variant>`) that say a
@@ -296,6 +300,41 @@ pub const SCORING_PARAMETERS: [(&str, &str); 5] = [
     ("hypothesis_sort", "segment"),
 ];
 
+/// The collars (seconds) of the word-timed readings (T10.6e) `m2_prod` must report
+/// (`word_timed_collars_s`), as `word_timed.tcorc_collar_0`, `_1` and `_5`: informational only.
+pub const WORD_TIMED_COLLARS_S: [f64; 3] = [0.0, 1.0, 5.0];
+/// The keys of the word-timed readings, one per [`WORD_TIMED_COLLARS_S`].
+pub const WORD_TIMED_KEYS: [&str; 3] = ["tcorc_collar_0", "tcorc_collar_1", "tcorc_collar_5"];
+/// The word-timed readings' other fixed parameter: each reference word's time is its own
+/// `starttime` and `endtime` in the AMI words file (a label, pinned like
+/// [`SCORING_PARAMETERS`]; the behaviour is held by `m2_prod`'s tests and the meeteval cases).
+pub const WORD_TIMED_PARAMETERS: [(&str, &str); 1] = [("word_timed_reference_times", "ami_words")];
+/// The word-timed readings' counts of what the reference words became.
+const WORD_TIMED_GROUP_KEYS: [&str; 3] = [
+    "reference_segments",
+    "joined_reference_segments",
+    "multi_token_reference_segments",
+];
+
+/// The outcome of T10.6e's rule (PLAN.md T10.6e, fixed before measuring), from the word-timed
+/// WER (%) at 1 s and at 5 s: 1 when the 1 s reading is within 3 points of the 5 s reading, 2
+/// when it is at least 10 points above it, 3 (inconclusive) between. Returns the outcome and
+/// its condition as the rule states it.
+#[must_use]
+pub fn word_timed_outcome(one: f64, five: f64) -> (u8, &'static str) {
+    let d = one - five;
+    if d.abs() <= 3.0 {
+        (1, "word-timed 1 s within 3 points of word-timed 5 s")
+    } else if d >= 10.0 {
+        (2, "word-timed 1 s at least 10 points above word-timed 5 s")
+    } else {
+        (
+            3,
+            "neither within 3 points nor at least 10 points above: inconclusive",
+        )
+    }
+}
+
 /// The scoring parameters as reported, each checked against its pin.
 ///
 /// # Errors
@@ -318,7 +357,21 @@ fn check_parameters(wer: &Value) -> Result<()> {
              {INFORMATIONAL_COLLARS_S:?}"
         );
     }
-    for (key, want) in SCORING_PARAMETERS {
+    let word_collars = wer["word_timed_collars_s"]
+        .as_array()
+        .with_context(|| format!("m2_prod --in-person: {WER_ID} has no word_timed_collars_s"))?
+        .iter()
+        .map(Value::as_f64)
+        .collect::<Option<Vec<f64>>>()
+        .with_context(|| format!("m2_prod --in-person: {WER_ID} word_timed_collars_s"))?;
+    if word_collars != WORD_TIMED_COLLARS_S {
+        bail!(
+            "m2_prod --in-person: {WER_ID} word-timed collars {word_collars:?}, not \
+             {WORD_TIMED_COLLARS_S:?}"
+        );
+    }
+    for (key, want) in SCORING_PARAMETERS.iter().chain(&WORD_TIMED_PARAMETERS) {
+        let (key, want) = (*key, *want);
         let got = wer[key]
             .as_str()
             .with_context(|| format!("m2_prod --in-person: {WER_ID} has no {key}"))?;
@@ -635,6 +688,141 @@ fn check_collar_readings(json: &Value, wer: &Value) -> Result<()> {
     monotone(zero, one, sdin(&wer["score"], WER_ID)?, WER_ID)
 }
 
+/// The word-timed readings (T10.6e, informational), per meeting and in total: each WER
+/// matches its counts, each scores the gated reading's reference words (N), errors never
+/// rise with the collar (`errors(0 s) >= errors(1 s) >= errors(5 s)`), and the totals (counts
+/// and reference segment counts) are the meetings' sums.
+fn check_word_timed(json: &Value, wer: &Value) -> Result<()> {
+    let errors = |[s, d, i, _]: [u64; 4]| s + d + i;
+    let read = |v: &Value, what: &str| -> Result<[[u64; 4]; 3]> {
+        let w = &v["word_timed"];
+        let gated = sdin(&v["score"], what)?;
+        let mut out = [[0u64; 4]; 3];
+        for (o, key) in out.iter_mut().zip(WORD_TIMED_KEYS) {
+            let c = sdin(&w[key], what)?;
+            if (wer_of(c, what)? - num(&w[key], "wer_percent", what)?).abs() > RECOMPUTE_EPSILON {
+                bail!("m2_prod --in-person: {what} word-timed {key} WER does not match its counts");
+            }
+            if c[3] != gated[3] {
+                bail!(
+                    "m2_prod --in-person: {what} word-timed {key} scores {} reference words, \
+                     the gated reading {}",
+                    c[3],
+                    gated[3]
+                );
+            }
+            *o = c;
+        }
+        let [z, o, f] = out.map(errors);
+        if !(z >= o && o >= f) {
+            bail!(
+                "m2_prod --in-person: {what} word-timed errors are not monotone in the collar: \
+                 {z} at 0 s, {o} at 1 s, {f} at 5 s"
+            );
+        }
+        Ok(out)
+    };
+    let groups = |v: &Value, what: &str| -> Result<[u64; 3]> {
+        let w = &v["word_timed"];
+        Ok([
+            uint(w, WORD_TIMED_GROUP_KEYS[0], what)?,
+            uint(w, WORD_TIMED_GROUP_KEYS[1], what)?,
+            uint(w, WORD_TIMED_GROUP_KEYS[2], what)?,
+        ])
+    };
+    let mut sums = [[0u64; 4]; 3];
+    let mut group_sums = [0u64; 3];
+    for m in meetings(json)? {
+        let what = format!("meeting {}", name_of(m)?);
+        for (sum, c) in sums.iter_mut().zip(read(m, &what)?) {
+            for (a, b) in sum.iter_mut().zip(c) {
+                *a += b;
+            }
+        }
+        for (a, b) in group_sums.iter_mut().zip(groups(m, &what)?) {
+            *a += b;
+        }
+    }
+    let total = read(wer, WER_ID)?;
+    if total != sums {
+        bail!(
+            "m2_prod --in-person: {WER_ID} word-timed readings {total:?} are not the meetings' \
+             sums {sums:?}"
+        );
+    }
+    if groups(wer, WER_ID)? != group_sums {
+        bail!(
+            "m2_prod --in-person: {WER_ID} word-timed reference segment counts are not the \
+             meetings' sums {group_sums:?}"
+        );
+    }
+    Ok(())
+}
+
+/// The word-timed readings' Check (T10.6e, informational, always passes): counts only, the
+/// word-timed reading beside the character-estimated one at each collar (the comparison T10.6e's
+/// rule names), per meeting, then the outcome of the rule ([`word_timed_outcome`]) and nothing
+/// about why.
+fn word_timed_check(json: &Value, wer: &Value) -> Result<Check> {
+    let what = format!("{WER_ID} word-timed");
+    let w = &wer["word_timed"];
+    let alt = &wer["alternatives"];
+    let character = [
+        &alt["tcorc_collar_0"],
+        &alt["tcorc_collar_1"],
+        &wer["score"],
+    ];
+    let collar = |i: usize| -> Result<f64> {
+        wer["word_timed_collars_s"][i]
+            .as_f64()
+            .with_context(|| format!("m2_prod --in-person: {WER_ID} word-timed collar {i}"))
+    };
+    let mut parts = vec![format!(
+        "informational, never the gated value: tcORC-WER with each reference word at its own \
+         time from the AMI words files ({}), the same words and oracle segments as the gated \
+         reading; {} reference segments ({} of two or more words joined by the normaliser, {} \
+         holding two or more tokens timed inside their span)",
+        wer["word_timed_reference_times"]
+            .as_str()
+            .with_context(|| format!(
+                "m2_prod --in-person: {WER_ID} has no word_timed_reference_times"
+            ))?,
+        uint(w, WORD_TIMED_GROUP_KEYS[0], &what)?,
+        uint(w, WORD_TIMED_GROUP_KEYS[1], &what)?,
+        uint(w, WORD_TIMED_GROUP_KEYS[2], &what)?,
+    )];
+    for (i, key) in WORD_TIMED_KEYS.iter().enumerate() {
+        parts.push(format!(
+            "at {} s: word-timed {}, character-estimated {}",
+            collar(i)?,
+            counts(&w[*key], &what)?,
+            counts(character[i], &what)?,
+        ));
+    }
+    for m in meetings(json)? {
+        let name = name_of(m)?;
+        let mw = format!("meeting {name} word-timed");
+        parts.push(format!(
+            "{name}: word-timed at {} s {}, at {} s {}, at {} s {}",
+            collar(0)?,
+            counts(&m["word_timed"][WORD_TIMED_KEYS[0]], &mw)?,
+            collar(1)?,
+            counts(&m["word_timed"][WORD_TIMED_KEYS[1]], &mw)?,
+            collar(2)?,
+            counts(&m["word_timed"][WORD_TIMED_KEYS[2]], &mw)?,
+        ));
+    }
+    let one = wer_of(sdin(&w[WORD_TIMED_KEYS[1]], &what)?, &what)?;
+    let five = wer_of(sdin(&w[WORD_TIMED_KEYS[2]], &what)?, &what)?;
+    let (outcome, condition) = word_timed_outcome(one, five);
+    parts.push(format!(
+        "T10.6e rule: word-timed 1 s minus word-timed 5 s is {:.2} points: outcome {outcome} \
+         ({condition})",
+        one - five
+    ));
+    Ok(Check::new(WORD_TIMED_CHECK, true, parts.join("; ")))
+}
+
 /// The keys of a collar diagnostic.
 const DIAGNOSTIC_KEYS: [&str; 3] = ["correct_at_gated", "outside_at_0", "outside_at_1"];
 
@@ -746,6 +934,7 @@ fn check_totals(json: &Value, wer: &Value, value: f64) -> Result<()> {
     }
     check_collar_diagnostic(json, wer)?;
     check_collar_readings(json, wer)?;
+    check_word_timed(json, wer)?;
     let per_segment = sdin(&wer["alternatives"]["per_segment_earlier_tie"], WER_ID)?;
     if per_segment != per_segment_sum {
         bail!(
@@ -872,6 +1061,7 @@ pub fn evaluate(json: &Value, model: &str) -> Result<RunOutput> {
             Check::new(DER_CHECK, true, der_detail),
             scoring_check(json, wer)?,
             alternatives_check(wer, value)?,
+            word_timed_check(json, wer)?,
             pipeline_check(json)?,
         ],
     })
@@ -972,7 +1162,24 @@ mod tests {
             m["joins_across_reference_boundaries"] = json!(1);
             m["tcorc_collar_0"] = wer_counts(45.0, 15, 20, 10, 100);
             m["tcorc_collar_1"] = wer_counts(33.0, 11, 12, 10, 100);
+            m["word_timed"] = json!({
+                "tcorc_collar_0": wer_counts(37.0, 12, 15, 10, 100),
+                "tcorc_collar_1": wer_counts(33.0, 11, 12, 10, 100),
+                "tcorc_collar_5": wer_counts(30.0, 10, 10, 10, 100),
+                "reference_segments": 90, "joined_reference_segments": 2,
+                "multi_token_reference_segments": 3,
+            });
         }
+        let metric = &mut j["metrics"][0];
+        metric["word_timed_collars_s"] = json!([0.0, 1.0, 5.0]);
+        metric["word_timed_reference_times"] = json!("ami_words");
+        metric["word_timed"] = json!({
+            "tcorc_collar_0": wer_counts(37.0, 24, 30, 20, 200),
+            "tcorc_collar_1": wer_counts(33.0, 22, 24, 20, 200),
+            "tcorc_collar_5": wer_counts(30.0, 20, 20, 20, 200),
+            "reference_segments": 180, "joined_reference_segments": 4,
+            "multi_token_reference_segments": 6,
+        });
         j
     }
 
@@ -1523,6 +1730,18 @@ mod tests {
                 .iter()
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned())),
         );
+        want.push((
+            "word_timed_collars_s".to_owned(),
+            format!(
+                "[{:.1}, {:.1}, {:.1}]",
+                WORD_TIMED_COLLARS_S[0], WORD_TIMED_COLLARS_S[1], WORD_TIMED_COLLARS_S[2]
+            ),
+        ));
+        want.extend(
+            WORD_TIMED_PARAMETERS
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned())),
+        );
         assert_eq!(rows, want);
     }
 
@@ -1712,5 +1931,180 @@ mod tests {
                 "{variant} is not a RuntimeWarning variant"
             );
         }
+    }
+
+    #[test]
+    fn m10_word_timed_keys_and_collars_are_m2_prods() {
+        // m2_prod's `in_person.rs` names the same keys and collars; xtask cannot link the
+        // example, so its constants are read from the source.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let src = std::fs::read_to_string(
+            root.join("crates/earshot-runtime/examples/m2_prod/in_person.rs"),
+        )
+        .unwrap();
+        let body = |name: &str| -> String {
+            let at = src
+                .find(&format!("pub const {name}: "))
+                .unwrap_or_else(|| panic!("{name} missing from in_person.rs"));
+            let rest = &src[at..];
+            let open = rest.find("= [").unwrap() + 3;
+            rest[open..open + rest[open..].find("];").unwrap()].to_owned()
+        };
+        let keys: Vec<String> = body("WORD_TIMED_KEYS")
+            .split(',')
+            .map(|k| k.trim().trim_matches('"').to_owned())
+            .filter(|k| !k.is_empty())
+            .collect();
+        assert_eq!(keys, WORD_TIMED_KEYS);
+        let collars: Vec<f64> = body("WORD_TIMED_COLLARS_S")
+            .split(',')
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .map(|c| c.parse().unwrap())
+            .collect();
+        assert_eq!(collars, WORD_TIMED_COLLARS_S);
+    }
+
+    #[test]
+    fn m10_word_timed_outcome_follows_the_rule_fixed_before_measuring() {
+        assert_eq!(word_timed_outcome(33.0, 30.0).0, 1);
+        assert_eq!(word_timed_outcome(30.0, 30.0).0, 1);
+        assert_eq!(word_timed_outcome(33.01, 30.0).0, 3);
+        assert_eq!(word_timed_outcome(39.99, 30.0).0, 3);
+        assert_eq!(word_timed_outcome(40.0, 30.0).0, 2);
+        assert_eq!(word_timed_outcome(55.0, 30.0).0, 2);
+        assert_eq!(
+            word_timed_outcome(40.0, 30.0).1,
+            "word-timed 1 s at least 10 points above word-timed 5 s"
+        );
+    }
+
+    #[test]
+    fn m10_word_timed_readings_reach_their_check_with_the_outcome() {
+        let out = evaluate(&sample("a-model"), "a-model").unwrap();
+        let c = check(&out, WORD_TIMED_CHECK);
+        assert!(c.pass);
+        let d = c.detail.as_deref().unwrap();
+        for want in [
+            "informational, never the gated value",
+            "(ami_words)",
+            "180 reference segments (4 of two or more words joined by the normaliser, 6 \
+             holding two or more tokens timed inside their span)",
+            "at 0 s: word-timed 37.00% (S 24, D 30, I 20, N 200), character-estimated 45.00% \
+             (S 30, D 40, I 20, N 200)",
+            "at 1 s: word-timed 33.00% (S 22, D 24, I 20, N 200), character-estimated 33.00% \
+             (S 22, D 24, I 20, N 200)",
+            "at 5 s: word-timed 30.00% (S 20, D 20, I 20, N 200), character-estimated 30.00% \
+             (S 20, D 20, I 20, N 200)",
+            "IS1009a: word-timed at 0 s 37.00% (S 12, D 15, I 10, N 100), at 1 s 33.00% (S \
+             11, D 12, I 10, N 100), at 5 s 30.00% (S 10, D 10, I 10, N 100)",
+            "word-timed 1 s minus word-timed 5 s is 3.00 points: outcome 1 (word-timed 1 s \
+             within 3 points of word-timed 5 s)",
+        ] {
+            assert!(d.contains(want), "{want} missing from {d}");
+        }
+        // The outcome follows the counts reported, never a literal.
+        let mut j = sample("a-model");
+        j["metrics"][0]["word_timed"]["tcorc_collar_1"] = wer_counts(41.0, 26, 30, 26, 200);
+        j["meetings"][0]["word_timed"]["tcorc_collar_1"] = wer_counts(41.0, 13, 15, 13, 100);
+        j["meetings"][1]["word_timed"]["tcorc_collar_1"] = wer_counts(41.0, 13, 15, 13, 100);
+        j["metrics"][0]["word_timed"]["tcorc_collar_0"] = wer_counts(45.0, 30, 40, 20, 200);
+        j["meetings"][0]["word_timed"]["tcorc_collar_0"] = wer_counts(45.0, 15, 20, 10, 100);
+        j["meetings"][1]["word_timed"]["tcorc_collar_0"] = wer_counts(45.0, 15, 20, 10, 100);
+        let out = evaluate(&j, "a-model").unwrap();
+        let d = check(&out, WORD_TIMED_CHECK).detail.clone().unwrap();
+        assert!(d.contains("is 11.00 points: outcome 2"), "{d}");
+        // The gated measurement is unchanged by the word-timed readings.
+        assert_eq!(out.measurements[0].value, Some(30.0));
+    }
+
+    #[test]
+    fn m10_evaluate_requires_word_timed_readings_consistent_and_pinned() {
+        let good = sample("a-model");
+        assert!(evaluate(&good, "a-model").is_ok());
+        let fails = |f: &dyn Fn(&mut Value)| {
+            let mut j = good.clone();
+            f(&mut j);
+            evaluate(&j, "a-model").is_err()
+        };
+        // Pinned parameters: wrong and missing.
+        assert!(fails(
+            &|j| j["metrics"][0]["word_timed_collars_s"] = json!([0.0, 1.0, 2.0])
+        ));
+        assert!(fails(
+            &|j| j["metrics"][0]["word_timed_collars_s"] = json!([0.0, 1.0])
+        ));
+        assert!(fails(&|j| {
+            j["metrics"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("word_timed_collars_s");
+        }));
+        assert!(fails(
+            &|j| j["metrics"][0]["word_timed_reference_times"] = json!("character_based")
+        ));
+        assert!(fails(&|j| {
+            j["metrics"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("word_timed_reference_times");
+        }));
+        // Missing readings or counts, in total and per meeting.
+        for key in WORD_TIMED_KEYS.iter().chain(&WORD_TIMED_GROUP_KEYS) {
+            assert!(
+                fails(&|j| {
+                    j["metrics"][0]["word_timed"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove(*key);
+                }),
+                "total without {key}"
+            );
+            assert!(
+                fails(&|j| {
+                    j["meetings"][1]["word_timed"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove(*key);
+                }),
+                "meeting without {key}"
+            );
+        }
+        assert!(fails(&|j| {
+            j["meetings"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("word_timed");
+        }));
+        // A WER that is not its counts'.
+        assert!(fails(
+            &|j| j["metrics"][0]["word_timed"]["tcorc_collar_5"]["wer_percent"] = json!(31.0)
+        ));
+        assert!(fails(
+            &|j| j["meetings"][1]["word_timed"]["tcorc_collar_0"]["wer_percent"] = json!(36.0)
+        ));
+        // Another N than the gated reading's, per meeting with the total kept.
+        assert!(fails(&|j| {
+            j["meetings"][0]["word_timed"]["tcorc_collar_5"] = wer_counts(30.0, 11, 11, 11, 110);
+            j["meetings"][1]["word_timed"]["tcorc_collar_5"] = wer_counts(30.0, 9, 9, 9, 90);
+        }));
+        // Errors rising with the collar, per meeting and in total.
+        assert!(fails(&|j| {
+            j["meetings"][0]["word_timed"]["tcorc_collar_5"] = wer_counts(34.0, 12, 12, 10, 100);
+            j["meetings"][1]["word_timed"]["tcorc_collar_5"] = wer_counts(26.0, 8, 8, 10, 100);
+        }));
+        assert!(fails(&|j| {
+            j["metrics"][0]["word_timed"]["tcorc_collar_0"] = wer_counts(31.0, 21, 21, 20, 200);
+            j["meetings"][0]["word_timed"]["tcorc_collar_0"] = wer_counts(31.0, 11, 10, 10, 100);
+            j["meetings"][1]["word_timed"]["tcorc_collar_0"] = wer_counts(31.0, 10, 11, 10, 100);
+        }));
+        // Totals that are not the meetings' sums.
+        assert!(fails(
+            &|j| j["metrics"][0]["word_timed"]["tcorc_collar_1"] =
+                wer_counts(33.5, 23, 24, 20, 200)
+        ));
+        assert!(fails(
+            &|j| j["metrics"][0]["word_timed"]["reference_segments"] = json!(181)
+        ));
     }
 }

@@ -2,6 +2,13 @@
   "note": "Invented tcORC-WER cases for `cargo xtask meeteval-cases` (T10.6a): invented words only, times on a 1/8 s grid so every value is exact in binary. The tool also adds `random.count` cases drawn from `random.seed`, then the `scale` cases (meeting-sized, overlapping speakers, pruning off) from the same generator.",
   "random": {"seed": 20261129, "count": 300},
   "scale": [{"reference_words": 2000, "hypothesis_words": 1800, "collar": 5.0}],
+  "word_timed_note": "T10.6e: then `word_timed.count` word-timed cases (every reference word its own segment, with its own span, as meeteval takes word-level references; some segments of two words in one span) and the word-timed `scale` cases, all drawn from `word_timed.seed` by their own generator.",
+  "word_timed": {"seed": 20261130, "count": 240, "scale": [
+    {"reference_words": 2000, "hypothesis_words": 1800, "collar": 0.0},
+    {"reference_words": 2000, "hypothesis_words": 1800, "collar": 1.0},
+    {"reference_words": 2000, "hypothesis_words": 1800, "collar": 5.0}]},
+  "word_timed_long_note": "T10.6e review: then `word_timed_long.count` word-timed cases whose reference also has segments of three and four words in one span, drawn from their own `word_timed_long.seed`.",
+  "word_timed_long": {"seed": 20261201, "count": 60},
   "cases": [
     {"name": "single_speaker_all_correct", "collar": 5.0,
      "reference": [{"speaker": "A", "start": 1.0, "end": 3.0, "words": "red green blue"}],
