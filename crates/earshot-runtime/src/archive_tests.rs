@@ -576,6 +576,51 @@ fn download_archive_zip_refuses_a_declared_size_of_u64_max() {
     );
 }
 
+/// The one-entry zip `z` with `extra` placed right after its entry's data and counted in the
+/// entry's compressed size, in both headers (the central directory moved along); the helper of
+/// xtask's archive tests.
+fn with_bytes_after_the_data(z: &[u8], extra: &[u8]) -> Vec<u8> {
+    let eocd = z.len() - 22;
+    let cd = le32(z, eocd + 16) as usize;
+    let k = u32::try_from(extra.len()).unwrap();
+    let mut out = z[..cd].to_vec();
+    out.extend_from_slice(extra);
+    out.extend_from_slice(&z[cd..]);
+    let grow = |out: &mut Vec<u8>, at: usize| {
+        let v = le32(out, at) + k;
+        out[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    };
+    grow(&mut out, 18); // local header: compressed size
+    grow(&mut out, cd + extra.len() + 20); // central directory: compressed size
+    let end = out.len() - 22 + 16;
+    grow(&mut out, end); // end record: central directory offset
+    out
+}
+
+/// T10.6h's review: the reader stopped at the deflate end-of-stream, so a compressed size
+/// declared longer than the stream covered bytes nothing decoded. As xtask's reader, it now
+/// refuses them, and a stored entry whose compressed size differs from its size.
+#[test]
+fn download_archive_zip_refuses_bytes_after_a_deflate_stream_inside_its_entry() {
+    let data = b"notice notice notice notice notice";
+    let x = extract("zip", vec![member("top/n.txt", data)]);
+    let deflated = zip_bytes(&[("top/n.txt", data, true, FILE, 0)]);
+    // The control: the same entry with nothing after its stream extracts.
+    let (out, dir) = run("zip-deflate-control", &x, &deflated);
+    out.unwrap();
+    assert_eq!(fs::read(dir.0.join("out/top/n.txt")).unwrap(), data);
+    let bad = with_bytes_after_the_data(&deflated, b"trailing bytes nobody decoded");
+    assert_refused(
+        "zip-deflate-trailing",
+        &x,
+        &bad,
+        "deflate stream ends after",
+    );
+    let stored = zip_bytes(&[("top/n.txt", data, false, FILE, 0)]);
+    let bad = with_bytes_after_the_data(&stored, b"more");
+    assert_refused("zip-stored-trailing", &x, &bad, "not its size");
+}
+
 #[test]
 fn download_archive_refuses_a_zip_whose_size_disagrees_with_the_manifest() {
     let z = zip_bytes(&[("top/a", b"hello", false, FILE, 0)]);

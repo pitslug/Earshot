@@ -408,7 +408,10 @@ impl<'a> Entries<'a> {
     /// Writes member `m` from `src` under the temp folder, never past `m.size` bytes, and
     /// checks its size and SHA-256.
     fn write(&mut self, m: &'a Member, src: &mut dyn Read) -> Result<(), ExtractError> {
-        // Never more than the size (+1 byte to detect an overrun).
+        // Never more than the size (+1 byte to detect an overrun). The guard on the addition
+        // is defensive for zip input: `zip_member` refuses a declared size of `u64::MAX` before
+        // calling this, and the size is checked equal to the manifest's first. A tar member
+        // still reaches it when the manifest pins such a size.
         let limit = m.size.checked_add(1).ok_or_else(|| {
             refused(format!(
                 "archive entry `{}`: its size of {} bytes is too large",
@@ -692,15 +695,45 @@ fn zip_member<'a, R: Read + Seek>(
     let skip = le16(&lh, 26) + le16(&lh, 28);
     r.seek(SeekFrom::Current(i64::try_from(skip).unwrap_or(i64::MAX)))
         .map_err(read_err)?;
-    let data = r.by_ref().take(z.compressed);
-    let src: Box<dyn Read + '_> = if z.method == 8 {
-        Box::new(flate2::read::DeflateDecoder::new(data))
+    // Checked first, as xtask's reader does: a hostile declared size is refused as such.
+    if z.size == u64::MAX {
+        return Err(refused(format!(
+            "archive entry `{raw}`: its size of {} bytes is too large",
+            z.size
+        )));
+    }
+    let mut data = r.by_ref().take(z.compressed);
+    let crc = if z.method == 8 {
+        let mut decoder = flate2::read::DeflateDecoder::new(&mut data);
+        let mut src = flate2::CrcReader::new(&mut decoder);
+        entries.write(m, &mut src)?;
+        let crc = src.crc().sum();
+        // The deflate stream must end exactly at the declared compressed size: bytes after its
+        // end inside the entry would be bytes nothing decoded (xtask's reader has the same rule,
+        // T10.6h).
+        if decoder.total_in() != z.compressed {
+            return Err(refused(format!(
+                "archive entry `{raw}`: its deflate stream ends after {} of its {} compressed bytes",
+                decoder.total_in(),
+                z.compressed
+            )));
+        }
+        crc
     } else {
-        Box::new(data)
+        // A stored entry's data is its bytes: any other compressed size is a lie about where
+        // the entry ends.
+        if z.compressed != z.size {
+            return Err(refused(format!(
+                "archive entry `{raw}` is stored with a compressed size of {} bytes, not its size \
+                 of {}",
+                z.compressed, z.size
+            )));
+        }
+        let mut src = flate2::CrcReader::new(&mut data);
+        entries.write(m, &mut src)?;
+        src.crc().sum()
     };
-    let mut src = flate2::CrcReader::new(src);
-    entries.write(m, &mut src)?;
-    if src.crc().sum() != z.crc {
+    if crc != z.crc {
         return Err(refused(format!("archive entry `{raw}` fails its CRC-32")));
     }
     Ok(())

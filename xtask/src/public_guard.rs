@@ -439,6 +439,21 @@ fn utf16_view(bytes: &[u8], offset: usize, little_endian: bool) -> String {
     .collect()
 }
 
+/// The most bytes one entry of `list` can take in any spelling [`hits_in_bytes`] reads (four
+/// per character covers UTF-8, UTF-16 and a change of case), plus room for a word boundary on
+/// each side and a UTF-16 alignment byte: the reach an APK scan uses either side of a masked
+/// range's edge (T10.6h).
+#[must_use]
+pub fn longest_entry_bytes(list: &[Entry]) -> usize {
+    list.iter()
+        .map(|e| e.text.chars().count())
+        .max()
+        .unwrap_or(0)
+        .saturating_add(2)
+        .saturating_mul(4)
+        .saturating_add(1)
+}
+
 /// The line numbers of the entries found in `bytes` as UTF-8 or as UTF-16 in either byte
 /// order at either alignment, sorted and without repeats.
 pub fn hits_in_bytes(bytes: &[u8], list: &[Entry]) -> Vec<usize> {

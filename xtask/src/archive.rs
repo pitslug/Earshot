@@ -433,13 +433,50 @@ fn copy_entry<R: Read + Seek>(r: &mut R, z: &ZipEntry, out: &mut impl Write) -> 
     }
     let skip = le16(&lh, 26) + le16(&lh, 28);
     r.seek(SeekFrom::Current(i64::try_from(skip)?))?;
-    let data = r.by_ref().take(z.compressed);
-    let src: Box<dyn Read + '_> = match z.method {
-        0 => Box::new(data),
-        8 => Box::new(flate2::read::DeflateDecoder::new(data)),
+    // Checked first: a hostile declared size is refused as such, whatever else is wrong.
+    if z.size == u64::MAX {
+        bail!("zip entry `{raw}`: declared size {} is too large", z.size);
+    }
+    let mut data = r.by_ref().take(z.compressed);
+    match z.method {
+        0 => {
+            // A stored entry's data is its bytes: any other compressed size is a lie about
+            // where the entry ends.
+            if z.compressed != z.size {
+                bail!(
+                    "zip entry `{raw}` is stored with a compressed size of {} bytes, not its size \
+                     of {}",
+                    z.compressed,
+                    z.size
+                );
+            }
+            pump(&mut data, z, out)
+        }
+        8 => {
+            let mut decoder = flate2::read::DeflateDecoder::new(&mut data);
+            pump(&mut decoder, z, out)?;
+            // The deflate stream must end exactly at the declared compressed size: bytes after
+            // its end inside the entry would be bytes nothing decoded (T10.6h's review).
+            if decoder.total_in() != z.compressed {
+                bail!(
+                    "zip entry `{raw}`: its deflate stream ends after {} of its {} compressed bytes",
+                    decoder.total_in(),
+                    z.compressed
+                );
+            }
+            Ok(())
+        }
         m => bail!("zip entry `{raw}` uses unsupported compression method {m}"),
-    };
-    // Never write more than the declared size (+1 byte to detect an overrun).
+    }
+}
+
+/// Writes what `src` gives for entry `z` to `out`: never more than its declared size, and
+/// checked against its size and CRC-32.
+fn pump(src: &mut impl Read, z: &ZipEntry, out: &mut impl Write) -> Result<()> {
+    let raw = &z.name;
+    // Never write more than the declared size (+1 byte to detect an overrun). The guard on
+    // the addition is defensive: `copy_entry` refuses a size of `u64::MAX` before calling this,
+    // so it cannot fail for zip input today, and no test claims to reach it.
     let limit = z
         .size
         .checked_add(1)
@@ -527,9 +564,33 @@ fn read_checked<R: Read + Seek>(r: &mut R, z: &ZipEntry, max: u64) -> Result<Vec
 /// A name that appears twice, an encrypted entry, one larger than `max` bytes, any read, size or
 /// CRC-32 failure, or an error from `each`.
 pub fn each_zip_entry<R: Read + Seek>(
-    mut r: R,
+    r: R,
     max: u64,
     mut each: impl FnMut(&str, &[u8]) -> Result<()>,
+) -> Result<usize> {
+    each_zip_entry_at(r, max, |name, bytes, _| each(name, bytes))
+}
+
+/// Where an entry's data sits in its archive ([`each_zip_entry_at`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZipData {
+    /// The byte range of its stored data: after its local header's name and extra field, its
+    /// compressed size long. The reader has read exactly these bytes: a stored entry's are its
+    /// bytes, and a deflated entry's stream ends exactly at the range's end.
+    pub range: std::ops::Range<u64>,
+    /// Its compression method ([`ZIP_STORED`], [`ZIP_DEFLATED`]).
+    pub method: usize,
+}
+
+/// As [`each_zip_entry`], also giving where each entry's data sits ([`ZipData`]; an APK scan
+/// masks a pinned entry's own bytes in the file's raw view with it, T10.6h).
+///
+/// # Errors
+/// As [`each_zip_entry`]; a local header that is not one.
+pub fn each_zip_entry_at<R: Read + Seek>(
+    mut r: R,
+    max: u64,
+    mut each: impl FnMut(&str, &[u8], ZipData) -> Result<()>,
 ) -> Result<usize> {
     let entries = zip_directory(&mut r)?;
     let mut seen = std::collections::BTreeSet::new();
@@ -538,11 +599,43 @@ pub fn each_zip_entry<R: Read + Seek>(
             bail!("zip entry `{}` appears twice; refusing", z.name);
         }
     }
+    let len = r.seek(SeekFrom::End(0))?;
     for z in &entries {
         let bytes = read_checked(&mut r, z, max)?;
-        each(&z.name, &bytes)?;
+        let range = data_range(&mut r, z, len)?;
+        each(
+            &z.name,
+            &bytes,
+            ZipData {
+                range,
+                method: z.method,
+            },
+        )?;
     }
     Ok(entries.len())
+}
+
+/// The byte range of entry `z`'s stored data in an archive of `len` bytes (local file header,
+/// APPNOTE 4.3.7: 30 fixed bytes, then name and extra field, then the data). Called only after
+/// [`read_checked`] read exactly that range, so the end check cannot fail today: it stays as a
+/// defensive check, with no test claiming to reach it.
+fn data_range<R: Read + Seek>(r: &mut R, z: &ZipEntry, len: u64) -> Result<std::ops::Range<u64>> {
+    let raw = &z.name;
+    r.seek(SeekFrom::Start(z.local_offset))?;
+    let mut lh = [0u8; 30];
+    r.read_exact(&mut lh)?;
+    if le32(&lh, 0) != 0x0403_4b50 {
+        bail!("zip entry `{raw}`: bad local header");
+    }
+    let start = z
+        .local_offset
+        .checked_add(30 + (le16(&lh, 26) + le16(&lh, 28)) as u64)
+        .with_context(|| format!("zip entry `{raw}`: its local header is past any file"))?;
+    let end = start
+        .checked_add(z.compressed)
+        .filter(|&e| e <= len)
+        .with_context(|| format!("zip entry `{raw}`: its data runs past the archive's end"))?;
+    Ok(start..end)
 }
 
 #[cfg(test)]
@@ -769,6 +862,101 @@ pub(crate) mod tests {
         end[12..16].copy_from_slice(&(cd.len() as u32).to_le_bytes());
         out.extend_from_slice(&end);
         out
+    }
+
+    #[test]
+    fn zip_entry_ranges_are_each_entrys_stored_data() {
+        let entries: [ZipSpec; 3] = [
+            ("a.txt", b"stored bytes here", false, 0o100_644, 0),
+            (
+                "dir/b.bin",
+                b"deflated deflated deflated deflated",
+                true,
+                0o100_644,
+                0,
+            ),
+            ("c", b"", false, 0o100_644, 0),
+        ];
+        let z = zip_bytes(&entries);
+        let mut seen = Vec::new();
+        let n = each_zip_entry_at(std::io::Cursor::new(&z), 1 << 20, |name, bytes, at| {
+            let range = at.range;
+            assert_eq!(
+                at.method,
+                if name == "dir/b.bin" {
+                    ZIP_DEFLATED
+                } else {
+                    ZIP_STORED
+                }
+            );
+            let start = usize::try_from(range.start).unwrap();
+            let end = usize::try_from(range.end).unwrap();
+            let stored = &z[start..end];
+            if name == "dir/b.bin" {
+                let mut out = Vec::new();
+                flate2::read::DeflateDecoder::new(stored)
+                    .read_to_end(&mut out)
+                    .unwrap();
+                assert_eq!(out, bytes);
+            } else {
+                assert_eq!(stored, bytes, "{name}");
+            }
+            seen.push(name.to_owned());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(n, 3);
+        assert_eq!(seen, ["a.txt", "dir/b.bin", "c"]);
+    }
+
+    /// The one-entry zip `z` with `extra` placed right after its entry's data and counted in the
+    /// entry's compressed size, in both headers (the central directory moved along).
+    fn with_bytes_after_the_data(z: &[u8], extra: &[u8]) -> Vec<u8> {
+        let eocd = z.len() - 22;
+        let cd = le32(z, eocd + 16) as usize;
+        let k = u32::try_from(extra.len()).unwrap();
+        let mut out = z[..cd].to_vec();
+        out.extend_from_slice(extra);
+        out.extend_from_slice(&z[cd..]);
+        let grow = |out: &mut Vec<u8>, at: usize| {
+            let v = le32(out, at) + k;
+            out[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        grow(&mut out, 18); // local header: compressed size
+        grow(&mut out, cd + extra.len() + 20); // central directory: compressed size
+        let end = out.len() - 22 + 16;
+        grow(&mut out, end); // end record: central directory offset
+        out
+    }
+
+    #[test]
+    fn zip_refuses_bytes_after_a_deflate_stream_inside_its_entry() {
+        // T10.6h's review: the reader stopped at the deflate end-of-stream, so a compressed
+        // size declared longer than the stream covered bytes nothing decoded.
+        let data = b"notice notice notice notice notice";
+        let deflated: [ZipSpec; 1] = [("n.txt", data, true, 0o100_644, 0)];
+        let z = zip_bytes(&deflated);
+        assert_eq!(
+            read_zip_entry(std::io::Cursor::new(&z), "n.txt", 1 << 20).unwrap(),
+            data
+        );
+        let bad = with_bytes_after_the_data(&z, b"trailing bytes nobody decoded");
+        let err = format!(
+            "{:#}",
+            read_zip_entry(std::io::Cursor::new(&bad), "n.txt", 1 << 20).unwrap_err()
+        );
+        assert!(err.contains("deflate stream ends after"), "{err}");
+        assert!(each_zip_entry_at(std::io::Cursor::new(&bad), 1 << 20, |_, _, _| Ok(())).is_err());
+        assert!(zip_extract(bad, &tmp("deflate-trailing").join("out")).is_err());
+        // A stored entry whose compressed size differs from its size is refused too (its CRC
+        // would still match the first `size` bytes).
+        let stored: [ZipSpec; 1] = [("s.txt", data, false, 0o100_644, 0)];
+        let bad = with_bytes_after_the_data(&zip_bytes(&stored), b"more");
+        let err = format!(
+            "{:#}",
+            read_zip_entry(std::io::Cursor::new(&bad), "s.txt", 1 << 20).unwrap_err()
+        );
+        assert!(err.contains("not its size"), "{err}");
     }
 
     /// Qualcomm AI Hub's Genie zip (2.5 GB, written by Python's `zipfile`) gives the
