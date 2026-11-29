@@ -18,9 +18,8 @@ import { createRoot } from "react-dom/client";
 const params = new URLSearchParams(window.location.search);
 
 async function previewIpc(): Promise<PhoneAppIpc> {
-  const { createMockIpc, createMockPhoneRecorder, createMockPhoneVault, sampleDetail, sampleMeetings } = await import(
-    "@earshot/ui/preview"
-  );
+  const { createMockIpc, createMockPhoneAbout, createMockPhoneRecorder, createMockPhoneVault, sampleDetail, sampleMeetings } =
+    await import("@earshot/ui/preview");
   const now = Date.now();
   const samples = sampleMeetings(now);
   const older =
@@ -53,6 +52,7 @@ async function previewIpc(): Promise<PhoneAppIpc> {
           }
         : {},
     ),
+    createMockPhoneAbout(),
   );
 }
 

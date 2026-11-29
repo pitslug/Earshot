@@ -28,6 +28,11 @@
 //! read then attaches for its own call. No panic crosses into the JVM (each body runs under
 //! `catch_unwind`), and no Java exception is left pending, on the panic path too
 //! ([`ClearOnDrop`]).
+//!
+//! `asset` (T10.6d) reads one of the APK's assets through the same kept context
+//! (`context.getAssets().open(name)`, then `InputStream.read` into one Java byte array until the
+//! end), in a local frame of its own, under `catch_unwind` and [`ClearOnDrop`] like every call
+//! here.
 
 use std::ffi::{CStr, c_char, c_int};
 use std::ops::{Deref, DerefMut};
@@ -188,4 +193,87 @@ fn call(readings: &Readings, method: &str) -> Option<i32> {
         &[JValue::Object(readings.context.as_obj())],
     );
     answer.and_then(|v| v.i()).ok()
+}
+
+/// How many bytes one `InputStream.read` of an asset asks for.
+const ASSET_CHUNK: i32 = 64 * 1024;
+
+/// The bytes of the APK's asset `name`, at most `max` (`crate::app_asset`): `None` before
+/// `nativeInit` kept the context, or when any call fails. Attaches this thread for the call.
+pub(crate) fn asset(name: &str, max: usize) -> Option<Vec<u8>> {
+    let readings = READINGS.get()?;
+    // Detaches on drop only if this call attached the thread; the exception guard drops first.
+    let mut attached = readings.vm.attach_current_thread().ok()?;
+    let mut env = ClearOnDrop(&mut attached);
+    // The vault crate's `in_frame` rule: the panic is caught inside the local frame, so the
+    // frame is always popped; any exception left pending is cleared by the guard.
+    env.with_local_frame(8, |env| -> jni::errors::Result<Option<Vec<u8>>> {
+        catch_unwind(AssertUnwindSafe(|| read_asset(env, readings, name, max))).unwrap_or(Ok(None))
+    })
+    .ok()
+    .flatten()
+}
+
+/// `context.getAssets().open(name)`, read to its end in [`ASSET_CHUNK`] pieces and closed, inside
+/// the caller's local frame (every local reference is freed with it, the stream's included).
+fn read_asset(
+    env: &mut JNIEnv<'_>,
+    readings: &Readings,
+    name: &str,
+    max: usize,
+) -> jni::errors::Result<Option<Vec<u8>>> {
+    let assets = env
+        .call_method(
+            readings.context.as_obj(),
+            "getAssets",
+            "()Landroid/content/res/AssetManager;",
+            &[],
+        )?
+        .l()?;
+    let jname = env.new_string(name)?;
+    let stream = env
+        .call_method(
+            &assets,
+            "open",
+            "(Ljava/lang/String;)Ljava/io/InputStream;",
+            &[JValue::Object(&jname)],
+        )?
+        .l()?;
+    let buf = match env.new_byte_array(ASSET_CHUNK) {
+        Ok(buf) => buf,
+        Err(e) => {
+            // The stream is open: clear the failure's exception, close it, then report.
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+            let _ = env.call_method(&stream, "close", "()V", &[]);
+            return Err(e);
+        }
+    };
+    let mut piece = vec![0i8; ASSET_CHUNK as usize];
+    let bytes = crate::read_to_end(
+        || {
+            let n = env
+                .call_method(&stream, "read", "([B)I", &[JValue::Object(&buf)])
+                .and_then(|v| v.i())
+                .ok()?;
+            if n < 0 {
+                return Some(None);
+            }
+            let n = usize::try_from(n).ok()?.min(piece.len());
+            env.get_byte_array_region(&buf, 0, &mut piece[..n]).ok()?;
+            Some(Some(
+                piece[..n].iter().map(|b| b.to_ne_bytes()[0]).collect(),
+            ))
+        },
+        max,
+    );
+    // A failed read may leave its exception pending, and no Java method may be called while one
+    // is: clear it before closing the stream.
+    if bytes.is_none() && env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+    // A failed close changes nothing that was read.
+    let _ = env.call_method(&stream, "close", "()V", &[]);
+    Ok(bytes)
 }

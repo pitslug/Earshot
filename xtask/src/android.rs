@@ -26,6 +26,8 @@ use anyhow::{Context, Result, bail, ensure};
 
 use crate::proc::{run_in_job_with_timeout, run_with_timeout};
 
+pub mod notices;
+
 /// Deadline of one APK build: a cold one downloads Gradle and its plugins and compiles Tauri.
 const APK_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
@@ -208,7 +210,8 @@ pub const NOTICES: [(&str, &str); 2] = [
         "assets/licences/onnxruntime/ThirdPartyNotices.txt",
     ),
 ];
-/// The APK folder of carried notices: everything under it is ours, and exactly [`NOTICES`].
+/// The APK folder of carried notices: everything under it is ours, and exactly [`NOTICES`] and
+/// the APK's own third-party notices ([`notices::NOTICES_ENTRY`], T10.6d).
 pub const NOTICES_DIR: &str = "assets/licences/";
 /// The APK folder of the arm64-v8a libraries.
 pub const LIB_DIR: &str = "lib/arm64-v8a/";
@@ -276,12 +279,14 @@ pub fn carried_names() -> Vec<&'static str> {
 }
 
 /// Every APK entry under `lib/` and [`NOTICES_DIR`] an APK must hold, and nothing else there,
-/// sorted: the app's library, [`carried_names`] in arm64-v8a only, and [`NOTICES`].
+/// sorted: the app's library, [`carried_names`] in arm64-v8a only, [`NOTICES`] and the APK's
+/// third-party notices ([`notices::NOTICES_ENTRY`]).
 #[must_use]
 pub fn expected_entries() -> Vec<String> {
     let mut out = vec![LIBRARY_ENTRY.to_owned()];
     out.extend(carried_names().into_iter().map(apk_entry));
     out.extend(NOTICES.iter().map(|(_, e)| (*e).to_owned()));
+    out.push(notices::NOTICES_ENTRY.to_owned());
     out.sort();
     out
 }
@@ -867,6 +872,12 @@ fn build_once(root: &Path, dir: &Path, profile: &Path) -> Result<()> {
 /// app's library must export every JNI entry point ([`check_jni_exports`]), and no library may
 /// hold a second libc++ or a stray ggml export ([`check_symbols`]).
 ///
+/// The APK's own third-party notices (T10.6d, [`notices`]) are written into the target folder
+/// and carried like the other files, so the APK must hold exactly the bytes this checkout
+/// assembles; after the first Gradle run its resolved classpath must be the one the notices
+/// list ([`notices::check_gradle`]). On a first build Gradle's cache does not hold that
+/// classpath yet, so the notices are placed for the second.
+///
 /// # Errors
 /// A missing SDK, NDK or Java, a failed build or fetch, no APK where Gradle writes it, or any
 /// check failing.
@@ -891,8 +902,19 @@ pub fn build(root: &Path) -> Result<PathBuf> {
     let clean_args = crate::native_flags::clean_args(Some(crate::build::ANDROID_ARM64), custom_dir);
     // The previous build's llama.cpp set, read before its dep-info is deleted, when there is
     // one; the check after the build decides whether it holds.
-    let pinned = from_manifests(root)?;
+    let mut pinned = from_manifests(root)?;
+    let notices_dir = dir.join("android-notices");
     let mut first = pinned.clone();
+    // The third-party notices need Gradle's cache to hold the classpath; on a first build it does
+    // not yet, and the build after it places them.
+    match notices::write(root, &ndk, &notices_dir) {
+        Ok(c) => first.push(c),
+        Err(e) if notices::is_cold_gradle_cache(&e) => eprintln!(
+            "xtask android: the third-party notices cannot be written before Gradle has run \
+             ({e:#}); they are placed after it"
+        ),
+        Err(e) => return Err(e),
+    }
     first.push(as_is(libcxx_path(&ndk))?);
     if let Ok(libs) = crate::llama_dlls::android_libs(&profile, &clean_args) {
         for lib in libs {
@@ -901,6 +923,13 @@ pub fn build(root: &Path) -> Result<PathBuf> {
     }
     prepare(root, &first)?;
     build_once(root, &dir, &profile)?;
+    let classpath = notices::check_gradle(root)?;
+    eprintln!(
+        "xtask android: the APK's {classpath} Android libraries and projects are the ones its \
+         notices list, \
+         each under the licence its POM declares"
+    );
+    pinned.push(notices::write(root, &ndk, &notices_dir)?);
     let mut files = carried(&pinned, &ndk, &profile, &clean_args)?;
     let problems = apk_carried_problems(&apk, &files)?;
     if !problems.is_empty() {
@@ -930,7 +959,8 @@ pub fn build(root: &Path) -> Result<PathBuf> {
     );
     eprintln!(
         "xtask android: the APK holds exactly {} under lib/ and {NOTICES_DIR}, each carried file \
-         with the expected bytes, and extracts native libraries at install",
+         (the third-party notices this checkout assembles included) with the expected bytes, \
+         and extracts native libraries at install",
         expected_entries().join(", ")
     );
     let checked = check_jni_exports(root, &ndk, &apk)?;
@@ -1167,6 +1197,8 @@ Symbol table '.dynsym' contains 7 entries:
             [
                 "assets/licences/onnxruntime/LICENSE",
                 "assets/licences/onnxruntime/ThirdPartyNotices.txt",
+                // T10.6d: the APK's own third-party notices.
+                "assets/licences/third-party-notices.txt",
                 "lib/arm64-v8a/libc++_shared.so",
                 "lib/arm64-v8a/libearshot_android_lib.so",
                 "lib/arm64-v8a/libggml-base.so",

@@ -131,12 +131,49 @@ fn bundle_notices_every_allowed_licence_is_one_id_and_none_is_copyleft() {
             "{id}"
         );
     }
-    // Every standard text is allowed and whole.
+    // File-level copyleft accepted is exactly MPL-2.0 (the owner's rule; T10.6d's review).
+    assert_eq!(FILE_COPYLEFT_ACCEPTED, ["MPL-2.0"]);
+    // Every standard text is allowed (permissive, or file-level copyleft accepted) and whole;
+    // none is a GPL family text, and every copyleft one is on the file-level list.
+    let copyleft = [
+        "GPL", "LGPL", "AGPL", "MPL", "EPL", "CDDL", "EUPL", "OSL", "CPL",
+    ];
     for (id, text) in CANONICAL {
-        assert!(PERMISSIVE.contains(id), "{id}");
+        assert!(
+            PERMISSIVE.contains(id) || FILE_COPYLEFT_ACCEPTED.contains(id),
+            "{id}"
+        );
+        let upper = id.to_ascii_uppercase();
+        assert!(
+            !["GPL", "LGPL", "AGPL"].iter().any(|c| upper.starts_with(c)),
+            "{id}"
+        );
+        if copyleft.iter().any(|c| upper.starts_with(c)) {
+            assert!(FILE_COPYLEFT_ACCEPTED.contains(id), "{id}");
+        }
         assert!(text.len() > 500, "{id}");
         assert!(!text.contains('\r'), "{id}");
     }
+    // Copyleft outside the file-level list is refused, alone or beside an accepted licence.
+    for expr in [
+        "GPL-2.0-or-later",
+        "GPL-3.0-or-later",
+        "AGPL-3.0-or-later",
+        "LGPL-3.0-only",
+        "LGPL-3.0-or-later",
+        "GPL-3.0+",
+        "EPL-2.0",
+        "CDDL-1.0",
+        "MPL-1.1",
+        "MPL-2.0 AND GPL-3.0-only",
+    ] {
+        assert!(
+            checked_licence("invented 1.0.0", Some(expr)).is_err(),
+            "{expr}"
+        );
+    }
+    // The control: the accepted one alone passes.
+    assert!(checked_licence("invented 1.0.0", Some("MPL-2.0")).is_ok());
     // The MIT and BSD texts hold no holder of their own.
     for id in ["MIT", "BSD-3-Clause"] {
         assert!(
@@ -320,6 +357,33 @@ fn bundle_notices_say_where_file_level_copyleft_source_is() {
     assert!(
         e.notes.iter().any(|n| n.contains("MPL-2.0")
             && n.contains("https://crates.io/crates/invented-crate/1.2.3")),
+        "{:?}",
+        e.notes
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A file-level copyleft package that ships no licence file (`selectors` 0.38.0 in the APK's tree,
+/// T10.6d): the standard text, said so, and where its source is.
+#[test]
+fn bundle_notices_give_file_level_copyleft_with_no_file_its_standard_text() {
+    let dir = tmp("mpl-bare");
+    let e = package_entry(&package(&dir, Some("MPL-2.0"))).unwrap();
+    assert_eq!(e.copyleft, ["MPL-2.0"]);
+    assert_eq!(e.texts.len(), 1);
+    assert!(e.texts[0].starts_with("Mozilla Public License Version 2.0"));
+    assert!(identify("MPL-2.0.txt", &e.texts[0]).contains(&"MPL-2.0"));
+    assert!(
+        e.notes
+            .iter()
+            .any(|n| n.contains("standard text of MPL-2.0")),
+        "{:?}",
+        e.notes
+    );
+    assert!(
+        e.notes
+            .iter()
+            .any(|n| n.contains("https://crates.io/crates/invented-crate/1.2.3")),
         "{:?}",
         e.notes
     );

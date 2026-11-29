@@ -14,7 +14,8 @@ import { EVENT_METHODS, type Ipc, IpcFailure } from "./ipc";
 import { createMockIpc, sampleMeetings } from "./mock";
 import { createMockPhoneVault, mockNotePath } from "./mockPhoneVault";
 import { createMockPhoneRecorder } from "./mockPhoneRecorder";
-import { NOT_ON_PHONE, PHONE_COMMANDS, PHONE_ONLY_COMMANDS, PHONE_RECORDING_COMMANDS, phoneIpc } from "./phone";
+import { MOCK_NOTICES, createMockPhoneAbout } from "./mockPhoneAbout";
+import { NO_ABOUT, NOT_ON_PHONE, PHONE_COMMANDS, PHONE_ONLY_COMMANDS, PHONE_RECORDING_COMMANDS, phoneIpc } from "./phone";
 import { androidBackButton, createAndroidIpc } from "./tauri";
 import { recordingIpc } from "../test/recordingIpc";
 import androidLib from "../../../../apps/android/src-tauri/src/lib.rs?raw";
@@ -57,7 +58,8 @@ describe("phone ipc", () => {
     const { ipc: base, calls: seen } = recordingIpc(createMockIpc());
     const { ipc: vault, calls: vaultSeen } = recordingIpc(createMockPhoneVault());
     const { ipc: recorder, calls: recorderSeen } = recordingIpc(createMockPhoneRecorder());
-    const ipc = phoneIpc(base, vault, recorder);
+    const { ipc: about, calls: aboutSeen } = recordingIpc(createMockPhoneAbout());
+    const ipc = phoneIpc(base, vault, recorder, about);
     const list = await ipc.listMeetings();
     expect(list.meetings.map((m) => m.id)).toEqual(sampleMeetings().map((m) => m.id));
     await ipc.getMeeting(list.meetings[0].id);
@@ -86,6 +88,9 @@ describe("phone ipc", () => {
     await ipc.stopPhoneRecording();
     expect(recorderSeen).toEqual(["startPhoneRecording", "phoneRecording", "stopPhoneRecording"]);
     expect([...PHONE_RECORDING_COMMANDS].sort()).toEqual([...recorderSeen].sort());
+    // The third-party notices (T10.6d) reach the about part, not the base.
+    expect(await ipc.thirdPartyNotices()).toBe(MOCK_NOTICES);
+    expect(aboutSeen).toEqual(["thirdPartyNotices"]);
     expect(seen).toEqual([
       "listMeetings",
       "getMeeting",
@@ -114,6 +119,13 @@ describe("phone ipc", () => {
     expect(seen).toEqual([]);
     expect(vaultSeen).toEqual(["phoneVault", "choosePhoneVault", "clearPhoneVault", "exportPhoneMeeting"]);
     expect(recorderSeen).toEqual(["startPhoneRecording", "phoneRecording", "stopPhoneRecording"]);
+    expect(aboutSeen).toEqual(["thirdPartyNotices"]);
+  });
+
+  it("phone ipc: without an about part the notices are refused with the fixed copy", async () => {
+    const ipc = phoneIpc(createMockIpc(), createMockPhoneVault(), createMockPhoneRecorder());
+    await expect(ipc.thirdPartyNotices()).rejects.toMatchObject({ error: NOT_ON_PHONE });
+    await expect(NO_ABOUT.thirdPartyNotices()).rejects.toBeInstanceOf(IpcFailure);
   });
 
   it("phone ipc: the refusal is fixed copy in the app's error shape", () => {
@@ -143,6 +155,7 @@ describe("phone ipc", () => {
     await ipc.startPhoneRecording();
     await ipc.stopPhoneRecording();
     await ipc.phoneRecording();
+    await ipc.thirdPartyNotices();
     for (const name of others) await expect(call(ipc, name)).rejects.toMatchObject({ error: NOT_ON_PHONE });
     for (const name of EVENT_METHODS) (await (call(ipc, name) as Promise<() => void>))();
     expect(invoked.mock.calls.map((c) => c[0])).toEqual([
@@ -163,6 +176,7 @@ describe("phone ipc", () => {
       "start_phone_recording",
       "stop_phone_recording",
       "phone_recording",
+      "third_party_notices",
     ]);
     // The vault folder's commands take no arguments; export names its meeting.
     for (const c of invoked.mock.calls.slice(10, 13)) expect(c).toHaveLength(1);
