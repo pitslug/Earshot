@@ -3092,7 +3092,7 @@ Held from the review, with the reason (not done in this batch):
   - accept: host tests of the seam; `cargo test -p xtask android`; `cargo xtask android build`; checked on the phone at the owner's check. Reviewed.
 - [ ] T10.8d Pairing and the phone's Sync screen
   - deps: T10.8c
-  - do: join an existing vault with a code (setting up the first device stays on the desktop), remove this device, and the kinds switches (voiceprints, Dictionary) with the desktop's defaults through `SyncKinds` / `SyncSettings::kinds`; the relay is the phone's second network user, its allowlist exactly the paired relay address, `network_scan` pinning exactly the model downloader and the sync client; the desktop's `JoinWithCodeForm` and Sync parts reused; the shared Sync copy in `earshot-views::sync` says "this computer" today, so the phone's wording ("this phone" or a device-neutral form) is decided here with new copy listed for the owner; new commands join `PHONE_COMMANDS` and `generate_handler!` together.
+  - do: join an existing vault with a code (setting up the first device stays on the desktop), remove this device, and the kinds switches (voiceprints, Dictionary) with the desktop's defaults through `SyncKinds` / `SyncSettings::kinds`; the relay is the phone's second network user, its allowlist exactly the paired relay address, `network_scan` pinning exactly the model downloader and the sync client; the desktop's `JoinWithCodeForm` and Sync parts reused; the shared Sync copy in `earshot-views::sync` says "this computer" today, so the phone's wording ("this phone" or a device-neutral form) is decided here with new copy listed for the owner; new commands join `PHONE_COMMANDS` and `generate_handler!` together. Copy approved (the owner, 2026-11-30, "Yes, approve"), with one name for the voice switch throughout, matching the desktop label "Sync voiceprints".
   - accept: `cargo test -p earshot-android`; the phone UI tests; `network_scan`; `cargo xtask android build`. Reviewed (network and privacy).
 - [ ] T10.8e Run sync on the phone while the app is open
   - deps: T10.8d
@@ -3124,7 +3124,7 @@ Held from the review, with the reason (not done in this batch):
   - accept: each crate's scan tests; `cargo xtask ci`. Reviewed.
 - [ ] T10.8l The desktop joins through the checked join
   - deps: T10.8d
-  - do: found in T10.8d's review: the phone joins through `SyncHost::join_unless_set_up` (set-up check and join under the lifecycle lock, starting nothing), while the desktop's Sync page still calls `join_with_code` with no set-up check. Move the desktop's join onto `join_unless_set_up` followed by `start_if_on`, with its own already-paired refusal copy in the sync copy fixture (listed for the owner).
+  - do: found in T10.8d's review: the phone joins through `SyncHost::join_unless_set_up` (set-up check and join under the lifecycle lock, starting nothing), while the desktop's Sync page still calls `join_with_code` with no set-up check. Move the desktop's join onto `join_unless_set_up` followed by `start_if_on`, with its own already-paired refusal copy in the sync copy fixture (listed for the owner). Copy approved (the owner, 2026-11-30, "Yes, approve"), with one name for the voice switch throughout, matching the desktop label "Sync voiceprints".
   - accept: `cargo test -p earshot-desktop --bin earshot sync`; `cargo test -p earshot-runtime sync`; `cmd /c pnpm -r test`; `cargo xtask ci`. Reviewed.
 - [x] T10.8m Make the Stop-and-delete refusal test deterministic
   - deps: none
@@ -3140,7 +3140,7 @@ Held from the review, with the reason (not done in this batch):
   - accept: `cargo test -p earshot-desktop --bin earshot damage`; `cargo test -p earshot-android`; `cargo test -p earshot-views`; `cmd /c pnpm -r test`; `cargo xtask android build`; `cargo xtask ci`. Reviewed.
 - [ ] T10.8e2c The damaged-items banner and Details on the phone
   - deps: T10.8e2b
-  - do: split from T10.8e2b (over 800 lines): register the four damage commands and `damage-event` on the phone (`generate_handler!` and `PHONE_COMMANDS` together), make `useDamageBanner`/`DamagedDetails` take their IPC and copy as parameters, show the banner in PhoneShell with the touch rules and Details as a phone dialog closed first by Back, focus to the page when the banner goes, the tour reaching the commands, and a `?damaged=1` phone preview. Phone wording in `fixtures/ui/damaged_copy_cases.json` under `phone` waits for the owner before merge.
+  - do: split from T10.8e2b (over 800 lines): register the four damage commands and `damage-event` on the phone (`generate_handler!` and `PHONE_COMMANDS` together), make `useDamageBanner`/`DamagedDetails` take their IPC and copy as parameters, show the banner in PhoneShell with the touch rules and Details as a phone dialog closed first by Back, focus to the page when the banner goes, the tour reaching the commands, and a `?damaged=1` phone preview. Phone wording in `fixtures/ui/damaged_copy_cases.json` under `phone` waits for the owner before merge. Copy approved (the owner, 2026-11-30, "Yes, approve"), with one name for the voice switch throughout, matching the desktop label "Sync voiceprints".
   - accept: `cargo test -p earshot-android`; `cmd /c pnpm -r test`; `cargo xtask android build`; `cargo xtask ci`. Reviewed.
 - [x] T10.8n The meeting-detail test setup waits on what it renders
   - deps: T10.8m
