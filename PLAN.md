@@ -3038,7 +3038,7 @@ Held from the review, with the reason (not done in this batch):
   - deps: T10.4j
   - do: decided by the coordinator under the owner's delegation, 2026-11-29: `earshot_hardware::read()` on Android reports total and available memory (`/proc/meminfo`), the core count and whatever else the rules that read it need (no GPU or NPU facts unless a rule needs them), with an unreadable fact `None`, never a guess; pure parsing host-tested on captured-shape fixtures; the model check fingerprint and every memory rule read it. Before anything on the phone that depends on memory (summaries, T10.4a).
   - accept: `cargo test -p earshot-hardware`; `cargo xtask android build` produces an APK
-- [ ] T10.4l `cargo xtask android clippy`
+- [x] T10.4l `cargo xtask android clippy`
   - deps: T10.4f
   - do: decided by the coordinator under the owner's delegation, 2026-11-29: one supported route to lint the Android-only Rust: `cargo xtask android clippy` runs `cargo ndk -t arm64-v8a -P 26 clippy` over the Android crates with `build::apply_android_native_env`, in the Android target folder, with `-D warnings`; lanes use it in place of hand-set native variables.
   - accept: `cargo xtask android clippy` passes; `cargo test -p xtask android`
@@ -3078,7 +3078,7 @@ Held from the review, with the reason (not done in this batch):
   - deps: T10.4b, T10.6c
   - do: split from T10.6. `accept m10`'s runner (xtask/src/accept registers m10 with no runner): `asr.wer_ami_sdm` (PLAN 4.2, M10) measured through the in-person pipeline on the AMI SDM fixture with the model the metric names, and the SDM DER of that pipeline as an informational check (the only `dia.der_ami_sdm` row is M3's; an m10 threshold row is the owner's decision). Stop if the named model is not in `models/manifest.toml` (a new download source is the owner's). Model: Parakeet TDT 0.6B v2 on the CPU (`M10_MODEL`); scored by meeteval tcORC-WER as section 7 records (the owner, 2026-11-29, chosen after measuring). A miss of 40% is reported as measured, never met by changing scoring or threshold.
   - accept: `cargo xtask accept m10` (host part)
-- [ ] T10.6e tcORC-WER with AMI's real reference word times (informational)
+- [x] T10.6e tcORC-WER with AMI's real reference word times (informational)
   - deps: T10.6a
   - do: decided by the coordinator under the owner's delegation, 2026-11-29, after T10.6a's fifth review: beside the gated `asr.wer_ami_sdm` (unchanged), `accept m10` reports tcORC-WER with each reference word at its own time from the AMI words files (the same words and segments `refs` reads, word-level references in meeteval's sense), at collars 0, 1 and 5 s, informational only, never gated, checked against meeteval's output on invented word-timed cases from `cargo xtask meeteval-cases`, and added to `docs/m10-scoring.md` as informational readings. Rule fixed before measuring (committed with this line): the comparison is the word-timed reading against the gated character-estimated reading at each collar. Outcomes: (1) word-timed at 1 s within 3 points of word-timed at 5 s: the gated reading's collar swing came from the character estimate, and the pipeline's word times are good to about 1 s; (2) word-timed at 1 s at least 10 points above word-timed at 5 s: the pipeline's own word times are off by more than 1 s for many words, which is reported to the coordinator as a finding (and T10.6 waits for that report); (3) anything between: inconclusive, recorded as measured. No outcome changes the gated definition, collar or threshold; any change to them comes back to the owner.
   - accept: `cargo xtask accept m10` reports the three word-timed readings and still gates on the T10.6a definition; `cargo test -p earshot-runtime --example m2_prod`; `cargo test -p xtask --lib m10`
@@ -3092,7 +3092,7 @@ Held from the review, with the reason (not done in this batch):
   - accept: `cargo xtask accept m10` still passes; the watch app builds; an emulator pair test (watch + phone) starts, bookmarks and stops a replayed meeting, and the link-traffic check passes
 - [ ] GATE-06 Pixel field test
   - deps: T10.6
-- [ ] T10.6d Third-party notices in the APK
+- [x] T10.6d Third-party notices in the APK
   - deps: T10.4f
   - do: the owner, 2026-11-29: before an APK goes to anyone other than the owner, it carries a full third-party notice file built the way `bundle::notices` builds the installer's: the Rust packages of `earshot-android`'s Android graph (`cargo tree -e normal,no-proc-macro --offline` for `aarch64-linux-android`, licence files from registry sources), the npm production closure of the phone UI, and native code (ONNX Runtime with its pinned LICENSE and ThirdPartyNotices.txt from T10.4f, llama.cpp, whisper.cpp, the NDK's libc++, the Gradle and AndroidX libraries the APK holds) listed by hand with a scan test; the licence allow-list is shared with the desktop's, and a new licence id joins it only from a real tree. `cargo xtask android build` writes it into the APK's assets and checks it in the built APK (exact bytes of what this checkout assembles); the phone's Settings shows it. The APK's `assets/licences/` is owned by T10.4f's exact-entry check (`android::expected_entries`, `NOTICES`): the notice file joins that list, never a file placed beside it.
   - accept: `cargo test -p xtask android`; `cargo test -p xtask notices`; `cargo xtask android build` produces an APK whose notice file it checks
@@ -3100,6 +3100,10 @@ Held from the review, with the reason (not done in this batch):
   - deps: T10.6d
   - do: decided by the coordinator under the owner's delegation, 2026-11-29: `cargo xtask android build` scans every file the built APK holds (decompressed) for build-machine paths and user names the way `bundle-check` scans an install (`bundle::paths`, UTF-8 and UTF-16, case-insensitive; `OWN_COPYRIGHT` the one allowed line) and fails on a hit, so no APK leaves the owner's devices with them. Before GATE-07.
   - accept: `cargo test -p xtask android`; `cargo xtask android build` passes its path scan
+- [ ] T10.6g Lint the shared crates' non-Windows code
+  - deps: T10.4l
+  - do: found by T10.4l's review: `#[cfg(not(windows))]` code in earshot-proc, earshot-store, earshot-llm-local, earshot-llm and earshot-runtime compiles on Android and Linux and is linted by neither the Windows clippy nor `cargo xtask android clippy` (which lints only crates with Android-only code), and linux-check lints only some of it. Extend linux-check's clippy step (or `cargo xtask android clippy`) so every crate with non-Windows code is linted with `-D warnings` somewhere ci or linux-check runs, fixing what it finds.
+  - accept: the extended lint passes on main (linux-check run by hand on a `linux/**` branch, or `cargo xtask android clippy` locally)
 - [ ] GATE-07 v2 sign-off
   - deps: GATE-06, T10.6d, T10.6f
 
