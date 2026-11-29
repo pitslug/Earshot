@@ -3078,11 +3078,11 @@ Held from the review, with the reason (not done in this batch):
   - deps: T10.4, T6.21b, T10.4d, T10.4g, T10.4k
   - do: superseded by the owner, 2026-11-30: "no ML kit, and not on device (would kill the battery) - Online or backend server only". No ML Kit, Gemini Nano or on-device writer on the phone (not the 4B on the CPU either). Phone summaries come from T10.8 to T10.10. The host-side seam built for it (T10.4a1) was dropped unmerged: nothing in it served the online or backend paths.
   - accept: none (superseded).
-- [ ] T10.8a Measure the phone's sync foreground time
+- [x] T10.8a Measure the phone's sync foreground time
   - deps: T11.3
   - do: T10.8's caveat (the owner, 2026-11-30). An evaluation-only earshot-runtime example (`phone_sync_cost`) over `LocalRelay` and the production `SyncClient`: push a finished one-hour in-person phone meeting (meeting, track, live and final segments, speakers, people, voiceprints and voice samples with voiceprint sync on, the summary request) and pull a written summary back; counts, bytes, requests and desktop times only, the phone's time computed from a stated rule (CPU factor, round trips, link rates), never claimed as measured.
   - accept: `cargo run --release -p earshot-runtime --example phone_sync_cost` passes its checks and prints the figures. Reviewed.
-- [ ] T10.8b Share the sync host core
+- [x] T10.8b Share the sync host core
   - deps: T10.8a
   - do: move the desktop's `SyncHost` lifecycle (start-if-on, slot and lock order, `stop_saying_gone`, replaced threads; `apps/desktop/src-tauri/src/sync_settings.rs`) into an ungated `earshot_runtime::sync::host` behind the existing `SyncVault` seam, with the presence listener injected and gone-on-suspend left as host methods the platform calls (`say_gone_within`, `back`; no Tauri, no Credential Manager), and the Sync page's views and copy into `earshot-views::sync`; the desktop keeps `sync_vault.rs`, `power_win.rs` and thin command wrappers. A move, not a copy: behaviour unchanged.
   - accept: `cargo test -p earshot-desktop --bin earshot sync`, `cargo test -p earshot-runtime sync`, `cargo test -p earshot-views` pass; `bindings.ts` byte-identical; `cargo xtask ci`. Reviewed.
