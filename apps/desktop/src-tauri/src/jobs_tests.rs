@@ -405,6 +405,64 @@ fn jobs_a_meeting_with_a_job_running_is_deleted_only_after_the_user_agreed_to_st
     }
 }
 
+/// T10.8h: a meeting another device recorded that has no length here (not finished there) is
+/// never deleted here, with the owner's words, even when asked to stop work; neither job starts
+/// on it (refused `meeting_busy`, as for a recording here); a pulled tombstone
+/// (`Services::delete_meeting`) still deletes it. Control: once its length arrives both go.
+#[test]
+fn jobs_a_meeting_not_finished_on_another_device_is_kept_and_takes_no_job() {
+    use crate::deletion::{DeleteAsk, UNFINISHED_ELSEWHERE, ask, delete};
+    let dir = TempDir::new("jobs-unfinished-elsewhere");
+    let svc = services(&dir);
+    let driver = idle_driver();
+    let m = meeting(&svc, 21);
+    let elsewhere = |m: EntityId| {
+        let mut db = svc.store();
+        let (store, _) = db.parts();
+        let before = store.meeting(m).unwrap().unwrap();
+        let mut row = before.clone();
+        row.meta.origin_device_id = earshot_core::identity::DeviceId::from_bytes([0x5a; 16]);
+        row.duration_ms = None;
+        store.put_meeting(row).unwrap();
+        before
+    };
+    let before = elsewhere(m);
+    let (fake, _go) = Fake::new(false);
+    let (jobs, rx) = runner(Arc::clone(&fake));
+    assert_eq!(
+        ask(&svc, &driver, &jobs, m).unwrap(),
+        DeleteAsk::UnfinishedElsewhere
+    );
+    for stop in [false, true] {
+        let e = delete(&svc, &driver, &jobs, m, stop, GUARD).unwrap_err();
+        assert_eq!(
+            (e.kind.as_str(), e.message.as_str(), e.retryable),
+            ("meeting_unfinished_elsewhere", UNFINISHED_ELSEWHERE, false)
+        );
+    }
+    assert!(!svc.store().meeting(m).unwrap().unwrap().meta.deleted);
+    for job in [JobKind::Resummarise, JobKind::Retranscribe] {
+        let e = jobs.start(&svc, m, job).unwrap_err();
+        assert_eq!(e.kind, "meeting_busy", "{job:?}");
+        assert!(!jobs.running(m));
+    }
+    assert!(rx.try_recv().is_err(), "no job event");
+    assert!(fake.seen.lock().unwrap().is_empty(), "no work ran");
+    // Its length arrives through sync: deletable and editable as any other meeting.
+    {
+        let mut db = svc.store();
+        let (store, _) = db.parts();
+        store.put_meeting(before).unwrap();
+    }
+    assert_eq!(ask(&svc, &driver, &jobs, m).unwrap(), DeleteAsk::Free);
+    delete(&svc, &driver, &jobs, m, false, GUARD).unwrap();
+    // What sync runs for a pulled tombstone is not refused for it.
+    let pulled = meeting(&svc, 22);
+    elsewhere(pulled);
+    svc.delete_meeting(pulled).unwrap();
+    assert!(svc.store().meeting(pulled).unwrap().unwrap().meta.deleted);
+}
+
 #[test]
 fn jobs_a_job_that_does_not_answer_its_cancel_in_time_keeps_the_meeting() {
     // A model load cannot be interrupted: past the wait the deletion is refused as retryable,

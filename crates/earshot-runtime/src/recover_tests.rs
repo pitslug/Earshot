@@ -423,7 +423,7 @@ fn from_another_device(svc: &Services, meeting: EntityId) {
 
 /// T10.8h: a meeting another device is recording (its rows synced in, no duration yet) is
 /// that device's: recovery never touches it, not even a `.part` at its layout path (audio never
-/// syncs, so none should be there), and it reads as recording elsewhere, never Interrupted.
+/// syncs, so none should be there), and it reads as not finished elsewhere, never Interrupted.
 /// Positive control: the same meeting with its tracks created here is recovered.
 #[test]
 fn recover_never_touches_a_meeting_another_device_records() {
@@ -433,19 +433,19 @@ fn recover_never_touches_a_meeting_another_device_records() {
     let m = crashed(&svc, &[(TrackId::Mic, &mic)], 20);
     from_another_device(&svc, m);
     let before = std::fs::read(part(&svc, m, TrackId::Mic)).unwrap();
-    assert_eq!(activity(&svc, m), MeetingActivity::RecordingElsewhere);
+    assert_eq!(activity(&svc, m), MeetingActivity::UnfinishedElsewhere);
     assert_eq!(recover_interrupted(&svc), RecoveryReport::default());
     assert_eq!(std::fs::read(part(&svc, m, TrackId::Mic)).unwrap(), before);
     assert_eq!(svc.store().meeting(m).unwrap().unwrap().duration_ms, None);
     assert!(svc.store().audio_files(m).unwrap().is_empty());
     assert!(take_notices(&svc).unwrap().is_empty());
-    assert_eq!(activity(&svc, m), MeetingActivity::RecordingElsewhere);
+    assert_eq!(activity(&svc, m), MeetingActivity::UnfinishedElsewhere);
     // The usual case: nothing of it on disk here. Still untouched.
     let bare = crashed(&svc, &[(TrackId::Mic, &[])], 21);
     std::fs::remove_file(part(&svc, bare, TrackId::Mic)).unwrap();
     from_another_device(&svc, bare);
     assert_eq!(recover_interrupted(&svc), RecoveryReport::default());
-    assert_eq!(activity(&svc, bare), MeetingActivity::RecordingElsewhere);
+    assert_eq!(activity(&svc, bare), MeetingActivity::UnfinishedElsewhere);
     // Control: a meeting recorded here with the same leftovers is recovered.
     let here = crashed(&svc, &[(TrackId::Mic, &mic)], 22);
     assert_eq!(recover_interrupted(&svc).recovered.len(), 1);

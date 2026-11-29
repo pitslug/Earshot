@@ -892,7 +892,8 @@ pub fn split_line(
 
 /// Claims `meeting` for one line edit, refused with retryable [`RuntimeError::MeetingBusy`]
 /// while a live session records it or a final pass or summary works on it or waits to
-/// ([`Services::lease_meeting_alone`]). A summary is stored only over the transcript it
+/// ([`Services::lease_meeting_alone`]), or it has not finished on another device (T10.8h,
+/// [`Services::lease_meeting_alone_finished`]). A summary is stored only over the transcript it
 /// read (`crate::summary::store_summary` conflicts on a text edit), so an edit during the
 /// run would discard the whole run: the edit waits instead, as summary edits do. The claim
 /// is an [`MeetingJob::Other`] lease, held across the write only.
@@ -900,7 +901,7 @@ fn line_edit_claim(
     services: &Services,
     meeting: EntityId,
 ) -> Result<crate::MeetingLease, RuntimeError> {
-    services.lease_meeting_alone(meeting, MeetingJob::Other)
+    services.lease_meeting_alone_finished(meeting, MeetingJob::Other)
 }
 
 /// The live final-transcript row `segment` of the live meeting `meeting`, with every live
@@ -3253,7 +3254,7 @@ where
     S: SpeakerSegmenter + Send,
     E: SpeakerEmbedder + Send,
 {
-    let _lease = services.lease_meeting_alone(meeting, MeetingJob::Processing)?;
+    let _lease = services.lease_meeting_alone_finished(meeting, MeetingJob::Processing)?;
     let request = {
         let db = services.store();
         let m = live_meeting(&**db, meeting)?;

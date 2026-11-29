@@ -262,6 +262,11 @@ describe("MeetingDetailView", () => {
       "NeedsRestart",
       "Earshot could not stop earlier work on this meeting, and that work still holds it. Restart Earshot, then delete the meeting.",
     ],
+    // T10.8h: the owner's words, pinned verbatim.
+    [
+      "UnfinishedElsewhere",
+      "This meeting is still being recorded on another device. Delete it there, or after it finishes.",
+    ],
   ] as const)("says why a meeting cannot be deleted now (%s) and deletes nothing", async (ask, text) => {
     const { user, calls, ipc } = await setup();
     await screen.findByText(/TL;DR/);

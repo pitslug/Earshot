@@ -667,7 +667,7 @@ pub fn unfinished_outcome(
         A::Recording
         | A::Processing
         | A::Waiting
-        | A::RecordingElsewhere
+        | A::UnfinishedElsewhere
         | A::Interrupted
         | A::Ready => return Ok(FinishCheck::NotUnfinished),
     }

@@ -19,6 +19,11 @@ describe("delete question copy", () => {
   it("says why a meeting cannot be deleted now in the app's words", () => {
     expect(deleteQuestion("Recording")).toEqual({ text: table.recording, confirm: null });
     expect(deleteQuestion("NeedsRestart")).toEqual({ text: table.needs_restart, confirm: null });
+    // T10.8h: a meeting not finished on another device, in the owner's words.
+    expect(deleteQuestion("UnfinishedElsewhere")).toEqual({ text: table.unfinished_elsewhere, confirm: null });
+    expect(table.unfinished_elsewhere).toBe(
+      "This meeting is still being recorded on another device. Delete it there, or after it finishes.",
+    );
     expect(deleteQuestion("Free").confirm).toBe("Delete meeting");
     expect(deleteQuestion("StopsFinishing").confirm).toBe("Stop and delete");
   });
@@ -32,12 +37,12 @@ describe("delete question copy", () => {
       text: expect.stringMatching(/^Earshot is writing a new summary of this meeting\. Deleting the meeting stops that work first/),
       confirm: "Stop and delete",
     });
-    const all = ["Free", "StopsFinishing", "Recording", "Retranscribing", "Resummarising", "NeedsRestart"] as const;
+    const all = ["Free", "StopsFinishing", "Recording", "Retranscribing", "Resummarising", "NeedsRestart", "UnfinishedElsewhere"] as const;
     expect(all.filter(stopsWork)).toEqual(["StopsFinishing", "Retranscribing", "Resummarising"]);
   });
 
   it("uses no em dash and no run of spaces", () => {
-    const all = (["Free", "StopsFinishing", "Recording", "Retranscribing", "Resummarising", "NeedsRestart"] as const)
+    const all = (["Free", "StopsFinishing", "Recording", "Retranscribing", "Resummarising", "NeedsRestart", "UnfinishedElsewhere"] as const)
       .map((a) => deleteQuestion(a).text)
       .concat(Object.values(DELETE_COPY));
     for (const text of all) {

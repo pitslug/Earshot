@@ -1,0 +1,27 @@
+{
+  "_comment": "T10.8h: a meeting another device recorded that has no duration here: that device may still be recording it, or it may have stopped without saving. `MeetingState::UnfinishedElsewhere` (earshot-runtime `MeetingActivity::UnfinishedElsewhere`: no duration, and the Meeting row created by another device, `earshot_runtime::recorded_elsewhere`) says so until its duration arrives through sync; it is never Interrupted here. The words stay true either way (the owner, 2026-11-30): they never claim it is recording now. `copy` is the UI's one copy (shell/unfinishedElsewhereCopy.ts): `list` ends the list row's second line on the desktop and the phone, and is the meeting page's header word; `page` is the summary tab's text while the meeting has no summary, and the reason shown on the edits it locks. Each case is built by earshot-views' tests through the real list and detail builders (setup: elsewhere = a recorded meeting another device created (the testkit's `recorded_on_another_device`), its duration not yet synced; elsewhere_ended = the same with its duration; here = recorded on this device, no duration), which check `state` and `duration_ms` of the list row; the UI tests build the row from the same `state` and `duration_ms` and check `line` (its second line after the date).",
+  "copy": {
+    "list": "Not finished on another device",
+    "page": "Recorded on another device; it has not finished there yet"
+  },
+  "cases": [
+    {
+      "setup": "elsewhere",
+      "state": "UnfinishedElsewhere",
+      "duration_ms": null,
+      "line": "Not finished on another device"
+    },
+    {
+      "setup": "elsewhere_ended",
+      "state": "Ready",
+      "duration_ms": 60000,
+      "line": "1 min"
+    },
+    {
+      "setup": "here",
+      "state": "Interrupted",
+      "duration_ms": null,
+      "line": "Interrupted"
+    }
+  ]
+}

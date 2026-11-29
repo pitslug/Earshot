@@ -169,6 +169,9 @@ export interface SpeakersPanelProps {
   /** The meeting is still finishing (T12.28): the voices can be seen and heard, but every edit
    * waits, because the final pass may change who is who and would drop it. */
   locked?: boolean;
+  /** What the note says while `locked` (default [`SPEAKERS_LOCKED_NOTE`]): a meeting not finished
+   * on another device (T10.8h) says that instead. */
+  lockedNote?: string;
   /** The meeting is busy as line edits see it (recording, finishing, or a job on it): the runtime
    * refuses "Not <name>" then (it holds the line-edit claim), so it waits too. */
   linesLocked?: boolean;
@@ -295,7 +298,7 @@ export function SpeakersPanel(props: SpeakersPanelProps) {
       </div>
       {props.locked && (
         <MessageBar intent="info">
-          <MessageBarBody>{SPEAKERS_LOCKED_NOTE}</MessageBarBody>
+          <MessageBarBody>{props.lockedNote ?? SPEAKERS_LOCKED_NOTE}</MessageBarBody>
         </MessageBar>
       )}
       {props.mergeOffer && (

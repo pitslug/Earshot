@@ -53,6 +53,26 @@ describe("mock meeting deletion", () => {
     expect(jobEvents).toHaveLength(1);
   });
 
+  it("keeps a meeting not finished on another device: no deletion, no folder move, no job (T10.8h)", async () => {
+    const ipc = createMockIpc({ now: 10_000 });
+    const [first, ...rest] = (await ipc.listMeetings()).meetings;
+    const away = { ...first, state: "UnfinishedElsewhere" as const, duration_ms: null };
+    const mock = createMockIpc({ now: 10_000, meetings: [away, ...rest] });
+    expect(await mock.meetingDeletion(away.id)).toBe("UnfinishedElsewhere");
+    for (const stop of [false, true]) {
+      await expect(mock.deleteMeeting(away.id, stop)).rejects.toMatchObject({
+        error: { kind: "meeting_unfinished_elsewhere", message: MOCK_DELETE_COPY.unfinished_elsewhere },
+      });
+    }
+    const folder = await mock.createFolder("Invented folder");
+    await expect(mock.moveToFolder(away.id, folder)).rejects.toMatchObject({ error: { kind: "meeting_recording" } });
+    await expect(mock.retranscribe(away.id)).rejects.toMatchObject({ error: { kind: "meeting_busy" } });
+    await expect(mock.resummarise(away.id)).rejects.toMatchObject({ error: { kind: "meeting_busy" } });
+    expect((await mock.listMeetings()).meetings.map((m) => m.id)).toContain(away.id);
+    // Control: another meeting goes.
+    expect(await mock.meetingDeletion(rest[0].id)).toBe("Free");
+  });
+
   it("cancels a job with one Cancelled event, and a cancel without a job does nothing", async () => {
     const timer = createManualTimer(10_000);
     const ipc = createMockIpc({ timer });

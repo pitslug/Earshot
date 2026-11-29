@@ -187,7 +187,8 @@ export const commands = {
 	 *  Deletes `meeting` with its audio, transcript and summaries. With `stop_finishing`, a final
 	 *  pass, summary, re-transcription or re-summary that runs on it is stopped first
 	 *  (`meeting_finishing` or `meeting_job` without it). Refused while it records
-	 *  (`meeting_recording`) and while work given up on still holds it (`meeting_needs_restart`).
+	 *  (`meeting_recording`), while it has not finished on another device
+	 *  (`meeting_unfinished_elsewhere`) and while work given up on still holds it (`meeting_needs_restart`).
 	 */
 	deleteMeeting: (meeting: string, stopFinishing: boolean) => typedError<null, IpcError>(__TAURI_INVOKE("delete_meeting", { meeting, stopFinishing })),
 	/**
@@ -1095,7 +1096,12 @@ export type DeleteAsk =
 /**  A re-summary runs on it: deleting stops it first (T12.41). */
 "Resummarising" | 
 /**  Work Earshot gave up on (T9.22) still holds it: not deletable until Earshot restarts. */
-"NeedsRestart";
+"NeedsRestart" | 
+/**
+ *  It has not finished on another device (T10.8h): not deletable here until its length
+ *  arrives through sync; that device can delete it, and its deletion reaches here.
+ */
+"UnfinishedElsewhere";
 
 /**  The meeting's header line. */
 export type DetailHeader = {
@@ -1779,10 +1785,11 @@ export type MeetingState =
 /**  Recorded; the work after the meeting waits for an older meeting's to end. */
 "Waiting" | 
 /**
- *  Another device is recording it (T10.8h): its rows synced in, its length not yet. It
- *  reads as any other meeting once its length arrives through sync.
+ *  Recorded on another device and not finished there yet (T10.8h): that device may still
+ *  be recording it or may have stopped without saving. Its rows synced in, its length not
+ *  yet; it reads as any other meeting once its length arrives through sync.
  */
-"RecordingElsewhere" | 
+"UnfinishedElsewhere" | 
 /**
  *  The recording never finished (the app or the computer stopped during the meeting);
  *  the live transcript up to then is kept.

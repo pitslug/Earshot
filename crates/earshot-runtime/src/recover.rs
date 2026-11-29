@@ -17,7 +17,7 @@
 //! path, or a row and a `.part` beside its file. A meeting a job of this process holds (a live
 //! session of this process first of all) is never touched, nor a meeting another device
 //! recorded ([`crate::recorded_elsewhere`], T10.8h: it reads
-//! [`MeetingActivity::RecordingElsewhere`](crate::MeetingActivity::RecordingElsewhere) until its
+//! [`MeetingActivity::UnfinishedElsewhere`](crate::MeetingActivity::UnfinishedElsewhere) until its
 //! duration syncs, and its audio is that device's). So after a lost database whose audio folder
 //! was kept, followed by rejoining the vault (a new device id), the meetings pulled back read as
 //! recorded elsewhere, and recovery no longer adopts their audio files that have no row. For

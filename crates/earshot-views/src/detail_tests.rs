@@ -571,21 +571,21 @@ fn detail_recorded_elsewhere_is_false_for_an_unknown_or_deleted_meeting() {
     assert!(elsewhere(&svc, f.meeting));
 }
 
-/// The recording-elsewhere table (`fixtures/ui/recording_elsewhere_copy_cases.json`, T10.8h),
+/// The recording-elsewhere table (`fixtures/ui/unfinished_elsewhere_copy_cases.json`, T10.8h),
 /// read by the UI's tests too.
-fn recording_elsewhere_cases() -> serde_json::Value {
+fn unfinished_elsewhere_cases() -> serde_json::Value {
     serde_json::from_str(include_str!(
-        "../../../fixtures/ui/recording_elsewhere_copy_cases.json"
+        "../../../fixtures/ui/unfinished_elsewhere_copy_cases.json"
     ))
     .unwrap()
 }
 
 /// Each case of the table through the real list and detail builders: a meeting another device
-/// still records reads as recording elsewhere, never Interrupted; once its duration arrives it
+/// has not finished reads as not finished elsewhere, never Interrupted; once its duration arrives it
 /// reads as today; a meeting recorded here with no duration is still Interrupted.
 #[test]
-fn detail_and_list_say_a_meeting_another_device_still_records_is_recording_elsewhere() {
-    let table = recording_elsewhere_cases();
+fn detail_and_list_say_a_meeting_not_finished_on_another_device_is_unfinished_elsewhere() {
+    let table = unfinished_elsewhere_cases();
     let cases = table["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 3);
     for (i, case) in cases.iter().enumerate() {

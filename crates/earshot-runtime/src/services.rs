@@ -271,12 +271,15 @@ pub enum MeetingActivity {
     Processing,
     /// Recorded; its final pass and summary wait for an older meeting's ([`crate::meeting_queue`]).
     Waiting,
-    /// Another device is recording it (T10.8h): it has no duration yet and another device
-    /// created its Meeting row ([`recorded_elsewhere`]). Its rows synced in while that device
-    /// records; its duration arrives through sync when the recording ends, and from then it
-    /// reads as any other meeting. Never [`MeetingActivity::Interrupted`] here: the recording is
-    /// not this device's, so nothing here stopped during it.
-    RecordingElsewhere,
+    /// Not finished on another device (T10.8h): it has no duration yet and another device
+    /// created its Meeting row ([`recorded_elsewhere`]). That device may still be recording it,
+    /// or it may have stopped without saving; nothing here can tell which. Its duration arrives
+    /// through sync when the recording ends there, and from then it reads as any other meeting.
+    /// Never [`MeetingActivity::Interrupted`] here: the recording is not this device's, so
+    /// nothing here stopped during it. Until then it locks what a recording here locks and is
+    /// not deleted here (the app's deletion, a folder's delete-with-meetings); a pulled
+    /// tombstone still deletes it.
+    UnfinishedElsewhere,
     /// Nothing works on it and its recording never finished: the meeting has no duration,
     /// which a live session sets only at its end, so the process (or the machine) stopped
     /// during the meeting. The live transcript up to then is stored; the audio may be in
@@ -358,7 +361,7 @@ fn rows_activity(
         // No duration: this device stopped during its recording, unless the recording is
         // another device's and its duration has not synced yet (T10.8h).
         if meeting_recorded_elsewhere(m, store.device()) {
-            MeetingActivity::RecordingElsewhere
+            MeetingActivity::UnfinishedElsewhere
         } else {
             MeetingActivity::Interrupted
         }
@@ -679,6 +682,26 @@ impl Services {
         })
     }
 
+    /// [`Services::lease_meeting_alone`], refused the same way also while `meeting` has not
+    /// finished on another device ([`MeetingActivity::UnfinishedElsewhere`], T10.8h): what a
+    /// user's edit or job takes, so such a meeting locks what a recording here locks (line edits
+    /// and word actions, "Not <name>", re-transcription, re-summary). Background work keeps
+    /// [`Services::lease_meeting_alone`]. Reads the meeting's activity first (the activity lock,
+    /// then the store lock, each briefly and never nested), so the caller holds neither.
+    ///
+    /// # Errors
+    /// [`RuntimeError::MeetingBusy`] (retryable); store errors.
+    pub fn lease_meeting_alone_finished(
+        &self,
+        meeting: EntityId,
+        job: MeetingJob,
+    ) -> Result<MeetingLease, RuntimeError> {
+        if self.meeting_activity(meeting)? == Some(MeetingActivity::UnfinishedElsewhere) {
+            return Err(RuntimeError::MeetingBusy(meeting));
+        }
+        self.lease_meeting_alone(meeting, job)
+    }
+
     /// What is happening to `meeting` ([`MeetingActivity`]); `None` if it does not exist or
     /// is deleted. Safe after a crash: a job's claim lives only in this process, so a
     /// meeting whose recording or processing died with an earlier process reads as
@@ -953,10 +976,10 @@ mod tests {
     }
 
     /// T10.8h: a meeting another device is still recording (its rows synced in, its duration
-    /// not yet) is never Interrupted here: it reads as recording elsewhere, in the list and on its
+    /// not yet) is never Interrupted here: it reads as not finished elsewhere, in the list and on its
     /// own. Once its duration arrives it reads as any other meeting, Unprocessed then Ready.
     #[test]
-    fn runtime_activity_of_a_meeting_another_device_still_records_is_recording_elsewhere() {
+    fn runtime_activity_of_a_meeting_not_finished_on_another_device_is_unfinished_elsewhere() {
         use earshot_core::capture::TrackId;
         let svc = services_in_memory();
         let away = meeting_row(&svc, 1, None);
@@ -965,9 +988,9 @@ mod tests {
         track_row(&svc, away, TrackId::Reference, Some(OTHER_DEVICE), 12);
         assert_eq!(
             svc.meeting_activity(away).unwrap(),
-            Some(MeetingActivity::RecordingElsewhere)
+            Some(MeetingActivity::UnfinishedElsewhere)
         );
-        assert_eq!(listed(&svc)[&away], MeetingActivity::RecordingElsewhere);
+        assert_eq!(listed(&svc)[&away], MeetingActivity::UnfinishedElsewhere);
         // A job of this process still says what it does (none ever holds such a meeting, but
         // the order is the documented one).
         let lease = svc.lease_meeting_for(away, MeetingJob::Processing).unwrap();
@@ -1003,7 +1026,7 @@ mod tests {
 
     /// T10.8h: a meeting recorded here (its row created here) with no duration is still
     /// Interrupted, whatever device its track rows name. Positive control: a meeting whose row
-    /// another device created reads as recording elsewhere, even before its tracks sync in.
+    /// another device created reads as not finished elsewhere, even before its tracks sync in.
     #[test]
     fn runtime_activity_of_a_meeting_recorded_here_without_duration_is_still_interrupted() {
         use earshot_core::capture::TrackId;
@@ -1031,7 +1054,7 @@ mod tests {
         from_another_device(&svc, away);
         assert_eq!(
             svc.meeting_activity(away).unwrap(),
-            Some(MeetingActivity::RecordingElsewhere)
+            Some(MeetingActivity::UnfinishedElsewhere)
         );
     }
 

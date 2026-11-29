@@ -272,6 +272,14 @@ describe("folders", () => {
     expect(await screen.findByRole("menuitem", { name: "Move to folder" })).toHaveAttribute("aria-disabled", "true");
   });
 
+  it("a meeting not finished on another device cannot be moved either (T10.8h)", async () => {
+    setup({ meetings: [{ ...row("m9", "Away talk", at(2, 15), null), state: "UnfinishedElsewhere", duration_ms: null }] });
+    const user = userEvent.setup();
+    await folderList();
+    await openMenu(user, meetingRow("Away talk"));
+    expect(await screen.findByRole("menuitem", { name: "Move to folder" })).toHaveAttribute("aria-disabled", "true");
+  });
+
   it("the delete dialog says how many meetings the folder holds and keeps them by default", async () => {
     const { user, calls } = setup();
     await user.click(await screen.findByRole("button", { name: "Orchard" }));

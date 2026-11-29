@@ -47,6 +47,8 @@ export function deleteQuestion(ask: DeleteAsk): DeleteQuestion {
       return { text: DELETE_COPY.recording, confirm: null };
     case "NeedsRestart":
       return { text: DELETE_COPY.needs_restart, confirm: null };
+    case "UnfinishedElsewhere":
+      return { text: DELETE_COPY.unfinished_elsewhere, confirm: null };
   }
 }
 

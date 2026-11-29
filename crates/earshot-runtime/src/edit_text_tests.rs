@@ -262,6 +262,44 @@ fn edit_segment_waits_while_a_summary_or_final_pass_works_on_the_meeting() {
     drop(svc.lease_meeting_alone(m, MeetingJob::Processing).unwrap());
 }
 
+/// T10.8h: a meeting not finished on another device locks line edits and word actions as a
+/// recording here does (`MeetingBusy`, nothing written), and its background lease is still
+/// given. Control: once its length arrives the same edit goes through.
+#[test]
+fn edit_segment_waits_while_the_meeting_has_not_finished_on_another_device() {
+    let dir = TempDir::new("edit");
+    let (svc, _) = services(&dir);
+    let m = meeting(&svc, "Release", 411);
+    let id = view(&svc, m).segments[1].id;
+    set_words_for_lines(&svc, &["Zorbek"]);
+    let row = crate::testutil::unfinished_elsewhere(&svc, m);
+    assert_eq!(
+        svc.meeting_activity(m).unwrap(),
+        Some(crate::MeetingActivity::UnfinishedElsewhere)
+    );
+    let before = segment_row(&svc, m, id);
+    for r in [
+        edit_segment(&svc, m, id, "yes Friday works").map(|_| ()),
+        edit_segment_offering(&svc, m, id, "yes Friday works").map(|_| ()),
+        use_word(&svc, m, id, 0, "Zorbek").map(|_| ()),
+        put_back_word(&svc, m, id, 0).map(|_| ()),
+    ] {
+        assert!(
+            matches!(r, Err(RuntimeError::MeetingBusy(x)) if x == m),
+            "{r:?}"
+        );
+    }
+    assert_eq!(segment_row(&svc, m, id), before, "nothing written");
+    assert!(matches!(
+        svc.lease_meeting_alone_finished(m, MeetingJob::Processing),
+        Err(RuntimeError::MeetingBusy(x)) if x == m
+    ));
+    drop(svc.lease_meeting_alone(m, MeetingJob::Processing).unwrap());
+    // Its length arrives through sync: the edit goes through.
+    crate::testutil::put_meeting_back(&svc, row);
+    assert!(edit_segment(&svc, m, id, "yes Friday works").unwrap());
+}
+
 fn set_words_for_lines(svc: &Services, words: &[&str]) {
     crate::testutil::replace_words(svc, words).unwrap();
 }

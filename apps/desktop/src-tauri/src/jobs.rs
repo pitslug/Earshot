@@ -378,7 +378,8 @@ impl JobRunner {
         let pass = self.0.gate.enter_work()?;
         // Refused now rather than from the thread. A re-transcription takes its own lease on
         // the thread, so this one is only a check there.
-        let lease = services.lease_meeting_alone(meeting, MeetingJob::Processing)?;
+        // A meeting not finished on another device is refused as a recording here is (T10.8h).
+        let lease = services.lease_meeting_alone_finished(meeting, MeetingJob::Processing)?;
         let lease = match job {
             JobKind::Resummarise => Some(lease),
             JobKind::Retranscribe => {

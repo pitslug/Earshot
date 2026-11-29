@@ -770,6 +770,15 @@ fn edit_not_this_person_waits_while_the_meeting_records_or_finishes() {
         assert_eq!(row(&svc, m, s), before, "{job:?}: nothing written");
         drop(lease);
     }
+    // T10.8h: not finished on another device waits the same way.
+    let meeting_row = crate::testutil::unfinished_elsewhere(&svc, m);
+    let r = not_this_person(&svc, m, s);
+    assert!(
+        matches!(r, Err(RuntimeError::MeetingBusy(x)) if x == m),
+        "{r:?}"
+    );
+    assert_eq!(row(&svc, m, s), before, "elsewhere: nothing written");
+    crate::testutil::put_meeting_back(&svc, meeting_row);
     not_this_person(&svc, m, s).unwrap();
     // The edit's own claim is gone afterwards.
     drop(svc.lease_meeting_alone(m, MeetingJob::Processing).unwrap());

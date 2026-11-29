@@ -96,7 +96,7 @@ import {
 } from "./DictionaryWords";
 import { dictionaryWord, inDictionary, tokensOf } from "./dictionaryWord";
 import { useWindowWatched } from "../shell/windowWatched";
-import { RECORDING_ELSEWHERE_COPY } from "../shell/recordingElsewhereCopy";
+import { UNFINISHED_ELSEWHERE_COPY } from "../shell/unfinishedElsewhereCopy";
 import { LineText, WORD_ATTRIBUTE, type WordActions } from "./WordMarks";
 import {
   FindButton,
@@ -1175,8 +1175,10 @@ export function MeetingDetailView({
   const summaryInProgress = summaryWriting !== null;
   // The runtime refuses line and word edits while the meeting is busy (recording, finishing, a
   // job on it): they are off here too, and a refusal that still comes is shown as before.
+  // Not finished on another device (T10.8h): locked as a recording here is.
+  const elsewhere = item.state === "UnfinishedElsewhere" || detail?.state === "UnfinishedElsewhere";
   const linesLocked =
-    finishing || item.state === "Recording" || (job !== undefined && !isTerminal(job.last));
+    finishing || elsewhere || item.state === "Recording" || (job !== undefined && !isTerminal(job.last));
   const summariseLabel = detail !== null && detail.summary === null ? "Summarise" : "Re-summarise";
   const gone = detail !== null && recordingsGone(detail);
   const speakersName = voices > 0 ? `Speakers, ${voicesBadge(voices)}` : "Speakers";
@@ -1288,7 +1290,11 @@ export function MeetingDetailView({
                 }
               />
             )}
-            {gone ? (
+            {elsewhere ? (
+              <Tooltip content={UNFINISHED_ELSEWHERE_COPY.page} relationship="description">
+                <Button disabledFocusable aria-label="Re-transcribe" icon={<RetranscribeIcon />} />
+              </Tooltip>
+            ) : gone ? (
               // Focusable, so a keyboard reaches the reason.
               <Tooltip content={RECORDING_GONE_TIP} relationship="description">
                 <Button disabledFocusable aria-label="Re-transcribe" icon={<RetranscribeIcon />} />
@@ -1307,7 +1313,11 @@ export function MeetingDetailView({
                 />
               </IconTip>
             )}
-            {finishing ? (
+            {elsewhere ? (
+              <Tooltip content={UNFINISHED_ELSEWHERE_COPY.page} relationship="description">
+                <Button disabledFocusable aria-label={summariseLabel} icon={<ResummariseIcon />} />
+              </Tooltip>
+            ) : finishing ? (
               <Tooltip content={finishingTip(summariseLabel)} relationship="description">
                 <Button disabledFocusable aria-label={summariseLabel} icon={<ResummariseIcon />} />
               </Tooltip>
@@ -1544,7 +1554,8 @@ export function MeetingDetailView({
                     detail={detail}
                     persons={persons}
                     noAudio={noAudio}
-                    locked={finishing}
+                    locked={finishing || elsewhere}
+                    lockedNote={elsewhere && !finishing ? UNFINISHED_ELSEWHERE_COPY.page : undefined}
                     linesLocked={linesLocked}
                     onClose={() => {
                       setSpeakersOpen(false);
@@ -2113,8 +2124,8 @@ function SummaryTab({
             ? "The summary is being written."
             : detail.state === "Waiting"
               ? "The summary will be written when the previous meeting has finished."
-              : detail.state === "RecordingElsewhere"
-                ? RECORDING_ELSEWHERE_COPY.page
+              : detail.state === "UnfinishedElsewhere"
+                ? UNFINISHED_ELSEWHERE_COPY.page
                 : "This meeting has no summary yet."}
         </Body1>
       ) : (

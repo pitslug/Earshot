@@ -264,7 +264,7 @@ pub fn rename(services: &Services, folder: EntityId, name: &str) -> Result<bool,
 }
 
 /// Files `meeting` in `folder` (`None`: no folder). Refused while a live session in this
-/// process records the meeting; allowed while it finishes or a job runs on it. The meeting
+/// process records the meeting or it has not finished on another device (T10.8h); allowed while it finishes or a job runs on it. The meeting
 /// row is re-read in the transaction and only its folder changes. Returns whether the row
 /// changed.
 ///
@@ -280,14 +280,13 @@ pub fn move_meeting(
     // meeting holds its lease from before the user can see it.
     match services.meeting_activity(meeting)? {
         None => return Err(EditError::MeetingNotFound(meeting).into()),
-        Some(MeetingActivity::Recording) => {
+        // A meeting not finished on another device is locked as a recording here is (T10.8h).
+        Some(MeetingActivity::Recording | MeetingActivity::UnfinishedElsewhere) => {
             return Err(EditError::MeetingRecording(meeting).into());
         }
-        // A meeting another device records moves here as any other (folders sync).
         Some(
             MeetingActivity::Processing
             | MeetingActivity::Waiting
-            | MeetingActivity::RecordingElsewhere
             | MeetingActivity::Interrupted
             | MeetingActivity::Unprocessed
             | MeetingActivity::Ready,
@@ -369,7 +368,7 @@ pub fn delete_keeping_meetings(
 /// Deletes `folder` and its meetings: each meeting through [`Services::delete_meeting`]
 /// (people and voiceprints stay), with no store or activity lock held across the loop. A
 /// deletion that fails (the meeting is busy, [`RuntimeError::MeetingBusy`], or any other
-/// error) is counted and the rest go on; one whose checkpoint was blocked after its commit
+/// error, or it has not finished on another device, T10.8h) is counted and the rest go on; one whose checkpoint was blocked after its commit
 /// (`Busy`, the meeting reading deleted) counts as deleted, with
 /// [`FolderDeletion::checkpoint_pending`] (T14.26). Only when every one was deleted does the folder go,
 /// in the closing transaction of [`delete_keeping_meetings`] (a meeting moved in during the
@@ -394,7 +393,14 @@ pub(crate) fn delete_with_meetings_then(
     delete_with_meetings_using(
         services,
         folder,
-        &mut |m| services.delete_meeting(m).map(drop),
+        &mut |m| {
+            // Not deleted here while it has not finished on another device (T10.8h): it counts
+            // as left, and the folder stays with it. A pulled tombstone still deletes it.
+            if services.deletion_activity(m)? == Some(MeetingActivity::UnfinishedElsewhere) {
+                return Err(RuntimeError::MeetingBusy(m));
+            }
+            services.delete_meeting(m).map(drop)
+        },
         after_each,
     )
 }

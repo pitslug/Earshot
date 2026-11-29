@@ -2,7 +2,7 @@
 
 import type { MeetingListItem, PostStep } from "../ipc";
 import { ORDER_COPY } from "../ipc/summaryOrder";
-import { RECORDING_ELSEWHERE_COPY } from "./recordingElsewhereCopy";
+import { UNFINISHED_ELSEWHERE_COPY } from "./unfinishedElsewhereCopy";
 
 /** A group of the meeting list (T12.103). `key` stays the same whatever day it is ("today",
  * "yesterday", "this-week", "last-week", or "YYYY-MM" for a month), so a group the user closed
@@ -163,8 +163,8 @@ function workWord(m: MeetingListItem, work: MeetingWork | undefined): string {
 
 /** The list's second line: the date and start time it was recorded, its length and where the
  * meeting is in its life: "D Mon YYYY HH:MM · Recording...", "... · N min · Transcribing..."
- * (or "Finding speakers...", "Summarising...", "Waiting...", "Finishing..."), "... · Recording on
- * another device" (T10.8h: another device records it, its length not synced yet), "... · Interrupted",
+ * (or "Finding speakers...", "Summarising...", "Waiting...", "Finishing..."), "... · Not finished on
+ * another device" (T10.8h: recorded on another device, its length not synced yet), "... · Interrupted",
  * "... · N min · Draft transcript", "... · N min · New summary" or "D Mon YYYY HH:MM · N min".
  * `work`: what the window heard the meeting's work doing (`MeetingWork`). `timeOnly` leaves the
  * date out ("HH:MM · ..."), for a group that already says the day (the phone's Today and
@@ -177,7 +177,7 @@ export function secondaryLine(m: MeetingListItem, work?: MeetingWork, timeOnly =
     parts.push(`${Math.max(1, Math.round(m.duration_ms / 60_000))} min`);
   }
   if (working(m, work)) return [...parts, workWord(m, work)].join(" · ");
-  if (m.state === "RecordingElsewhere") parts.push(RECORDING_ELSEWHERE_COPY.list);
+  if (m.state === "UnfinishedElsewhere") parts.push(UNFINISHED_ELSEWHERE_COPY.list);
   if (m.state === "Interrupted") parts.push("Interrupted");
   if (m.state === "Unprocessed") parts.push("Draft transcript");
   if (m.new_summary) parts.push("New summary");

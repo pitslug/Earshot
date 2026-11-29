@@ -13,7 +13,7 @@ import {
 import { ORDER_COPY, fillCopy } from "../ipc/summaryOrder";
 import { clock } from "../meeting/liveMeeting";
 import { clockTime } from "../shell/meetings";
-import { RECORDING_ELSEWHERE_COPY } from "../shell/recordingElsewhereCopy";
+import { UNFINISHED_ELSEWHERE_COPY } from "../shell/unfinishedElsewhereCopy";
 import { RECORDED_ELSEWHERE_COPY } from "./recordedElsewhereCopy";
 
 /** How long "Copy summary" says "Copied". */
@@ -82,8 +82,8 @@ export function headerLine(d: MeetingDetail, writing: SummaryWriting | null = nu
   });
   const parts = [`${date} ${clockTime(h.started_at_ms)}`];
   if (h.duration_ms !== null) parts.push(`${Math.max(1, Math.round(h.duration_ms / 60_000))} min`);
-  // Another device records it (T10.8h): its length is not here yet.
-  if (d.state === "RecordingElsewhere") parts.push(RECORDING_ELSEWHERE_COPY.list);
+  // Not finished on another device (T10.8h): its length is not here yet.
+  if (d.state === "UnfinishedElsewhere") parts.push(UNFINISHED_ELSEWHERE_COPY.list);
   parts.push(h.mode === "Call" ? "Call" : "In the room");
   if (h.transcript === "Final") parts.push("Final transcript");
   if (h.transcript === "Draft") parts.push("Draft transcript");
@@ -188,8 +188,8 @@ export function savedText(name: string, outcome: RememberOutcome): string {
   }
 }
 
-/** No recording of the meeting is there to use: another device recorded it (T10.8f) or still
- * records it (T10.8h), it was recorded here and its recordings were deleted (audio retention, or
+/** No recording of the meeting is there to use: another device recorded it (T10.8f) or has not
+ * finished it there (T10.8h), it was recorded here and its recordings were deleted (audio retention, or
  * by hand), or Earshot closed during it and start-up recovery (T9.18) gave it no audio (none was
  * saved, or recovery could not read it this time). While it
  * records or is being finished, nothing is gone. */
@@ -199,7 +199,7 @@ export function recordingsGone(detail: MeetingDetail): boolean {
     (detail.state === "Ready" ||
       detail.state === "Unprocessed" ||
       detail.state === "Interrupted" ||
-      detail.state === "RecordingElsewhere")
+      detail.state === "UnfinishedElsewhere")
   );
 }
 

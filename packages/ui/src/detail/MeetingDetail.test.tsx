@@ -26,9 +26,10 @@ import { EarshotThemeProvider } from "../theme/EarshotThemeProvider";
 import { createManualTimer } from "../time";
 import { COPIED_MS, handoverLine, savedText, summaryMarkdown } from "./detail";
 import { type JobView, MeetingDetailView } from "./MeetingDetailView";
+import { SPEAKERS_LOCKED_NOTE } from "./SpeakersPanel";
 import { ITEM, OTHER, setup, panel, speakerRow, openNamed } from "../test/meetingDetail";
 import elsewhereTable from "../../../../fixtures/ui/recorded_elsewhere_copy_cases.json";
-import recordingElsewhere from "../../../../fixtures/ui/recording_elsewhere_copy_cases.json";
+import unfinishedElsewhere from "../../../../fixtures/ui/unfinished_elsewhere_copy_cases.json";
 
 describe("MeetingDetailView", () => {
   it("shows the header, summary and the Speakers panel open on the voices that need names", async () => {
@@ -701,9 +702,9 @@ describe("MeetingDetailView", () => {
     expect(calls.some((c) => c[0] === "retranscribe")).toBe(false);
   });
 
-  it("says a meeting another device still records is being recorded there, never interrupted", async () => {
-    const { calls } = await setup({
-      meetings: [{ ...ITEM, state: "RecordingElsewhere", duration_ms: null }, OTHER],
+  it("says a meeting not finished on another device has not finished there, never interrupted", async () => {
+    const { user, calls } = await setup({
+      meetings: [{ ...ITEM, state: "UnfinishedElsewhere", duration_ms: null }, OTHER],
       details: {
         [ITEM.id]: {
           ...sampleDetail(ITEM),
@@ -711,20 +712,37 @@ describe("MeetingDetailView", () => {
           summary: null,
           audio_kept: false,
           recorded_elsewhere: true,
-          state: "RecordingElsewhere",
+          state: "UnfinishedElsewhere",
         },
       },
     });
-    expect(await screen.findByText(recordingElsewhere.copy.page)).toBeInTheDocument();
+    // The owner's words (2026-11-30), true whether it records there or stopped without saving.
+    expect(unfinishedElsewhere.copy.page).toBe("Recorded on another device; it has not finished there yet");
+    expect(unfinishedElsewhere.copy.list).toBe("Not finished on another device");
+    // The summary tab says it (the buttons' reasons below say it too).
+    expect((await screen.findAllByText(unfinishedElsewhere.copy.page)).length).toBeGreaterThan(0);
     // The header names it, before the meeting's kind (no length yet).
-    expect(screen.getByText(new RegExp(` · ${recordingElsewhere.copy.list} · (Call|In the room) · `))).toBeInTheDocument();
+    expect(screen.getByText(new RegExp(` · ${unfinishedElsewhere.copy.list} · (Call|In the room) · `))).toBeInTheDocument();
     expect(screen.queryByText(/Interrupted/)).toBeNull();
     expect(screen.queryByText("This meeting has no summary yet.")).toBeNull();
-    // Its recording is not here: nothing to re-transcribe.
-    const item = screen.getByRole("button", { name: /Re-transcribe/ });
-    expect(item).toHaveAttribute("aria-disabled", "true");
-    expect(item).toHaveAccessibleDescription("Recording not available");
-    expect(calls.some((c) => c[0] === "retranscribe")).toBe(false);
+    expect(document.body.textContent).not.toMatch(/Recording on another device/);
+    // Locked as a recording here is (T10.8h): re-transcribe and re-summarise say why.
+    for (const label of [/Re-transcribe/, /Summarise/]) {
+      const item = screen.getByRole("button", { name: label });
+      expect(item).toHaveAttribute("aria-disabled", "true");
+      expect(item).toHaveAccessibleDescription(unfinishedElsewhere.copy.page);
+      await user.click(item);
+    }
+    expect(calls.some((c) => c[0] === "retranscribe" || c[0] === "resummarise")).toBe(false);
+    // Line edits and word actions wait.
+    await user.click(screen.getByRole("tab", { name: "Transcript" }));
+    expect(screen.getByRole("button", { name: "More actions for line 1" })).toHaveAttribute("aria-disabled", "true");
+    // Speaker edits wait, with the same words.
+    // (Open by itself when a voice needs a name; opened here otherwise.)
+    const speakers = screen.getByRole("button", { name: /^Speakers/ });
+    if (speakers.getAttribute("aria-expanded") !== "true") await user.click(speakers);
+    expect(within(panel()).getByText(unfinishedElsewhere.copy.page)).toBeInTheDocument();
+    expect(within(panel()).queryByText(SPEAKERS_LOCKED_NOTE)).toBeNull();
   });
 
   it("offers re-transcribe for a recovered meeting whose audio is kept", async () => {

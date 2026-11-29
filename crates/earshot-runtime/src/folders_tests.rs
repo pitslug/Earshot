@@ -525,6 +525,54 @@ fn folders_delete_with_a_busy_meeting_leaves_the_folder_holding_it() {
     assert!(list(&svc).unwrap().is_empty());
 }
 
+/// T10.8h: a meeting not finished on another device is neither moved nor deleted here: a move
+/// is refused as for a recording, and a folder's delete-with-meetings leaves it, and the folder
+/// with it. A tombstone pulled from its device still deletes it (`Services::delete_meeting`,
+/// what sync runs). Control: once its length arrives it moves and goes with the folder.
+#[test]
+fn folders_keep_a_meeting_not_finished_on_another_device() {
+    let dir = TempDir::new("folders-unfinished-elsewhere");
+    let (svc, _clock) = services(&dir);
+    let free = meeting(&svc, "Free", 1);
+    let away = meeting(&svc, "Away", 2);
+    let f = create(&svc, "Mixed").unwrap();
+    let g = create(&svc, "Other").unwrap();
+    move_meeting(&svc, free, Some(f)).unwrap();
+    move_meeting(&svc, away, Some(f)).unwrap();
+    let row = crate::testutil::unfinished_elsewhere(&svc, away);
+    assert_eq!(
+        refused(move_meeting(&svc, away, Some(g))),
+        EditError::MeetingRecording(away)
+    );
+    assert_eq!(stored_folder_id(&svc, away), Some(f));
+    let done = delete_with_meetings(&svc, f).unwrap();
+    assert_eq!(
+        done,
+        FolderDeletion {
+            folder_deleted: false,
+            meetings_deleted: 1,
+            meetings_left: 1,
+            meetings_unfiled: 0,
+            checkpoint_pending: false,
+        }
+    );
+    assert!(svc.store().meeting(free).unwrap().unwrap().meta.deleted);
+    assert!(!svc.store().meeting(away).unwrap().unwrap().meta.deleted);
+    assert_eq!(names(&svc), ["Mixed", "Other"]);
+    // Its length arrives: it moves, and goes with its folder.
+    crate::testutil::put_meeting_back(&svc, row);
+    assert!(move_meeting(&svc, away, Some(g)).unwrap());
+    assert!(move_meeting(&svc, away, Some(f)).unwrap());
+    let done = delete_with_meetings(&svc, f).unwrap();
+    assert!(done.folder_deleted);
+    assert!(svc.store().meeting(away).unwrap().unwrap().meta.deleted);
+    // What sync runs for a pulled tombstone is never refused for it.
+    let pulled = meeting(&svc, "Deleted there", 3);
+    crate::testutil::unfinished_elsewhere(&svc, pulled);
+    svc.delete_meeting(pulled).unwrap();
+    assert!(svc.store().meeting(pulled).unwrap().unwrap().meta.deleted);
+}
+
 /// T14.26: a meeting deletion whose checkpoint another connection blocked (`Busy` after the
 /// commit) is a deleted meeting, so the folder goes too, its erasure checkpoint pending.
 #[test]

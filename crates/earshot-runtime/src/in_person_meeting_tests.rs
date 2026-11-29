@@ -2043,7 +2043,7 @@ fn in_person_unfinished_outcome_refuses_a_meeting_another_device_recorded() {
     }
     assert_eq!(
         svc.meeting_activity(recorded.meeting).unwrap(),
-        Some(crate::MeetingActivity::RecordingElsewhere)
+        Some(crate::MeetingActivity::UnfinishedElsewhere)
     );
     assert_eq!(
         unfinished_outcome(&svc, recorded.meeting).unwrap(),

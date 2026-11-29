@@ -2033,7 +2033,7 @@ const MeetingRow = memo(function MeetingRow({
             {/* A meeting is filed once it has finished recording. */}
             <Menu>
               <MenuTrigger disableButtonEnhancement>
-                <MenuItem disabled={m.state === "Recording"}>Move to folder</MenuItem>
+                <MenuItem disabled={m.state === "Recording" || m.state === "UnfinishedElsewhere"}>Move to folder</MenuItem>
               </MenuTrigger>
               <MenuPopover>
                 <MenuList
