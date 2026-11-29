@@ -357,7 +357,25 @@ fn zone_offsets_are_whole_minutes_within_fourteen_hours() {
     assert_eq!(offset_minutes(t + minute / 2, t), None);
 }
 
-#[cfg(not(windows))]
+#[test]
+fn zone_offsets_from_android_gmtoff_follow_the_same_rule() {
+    // T10.4: bionic's seconds east of UTC through `offset_minutes`.
+    let t = filetime_ticks(1_768_435_200_000).unwrap();
+    assert_eq!(offset_from_gmtoff(t, 10 * 3600), Some(600));
+    assert_eq!(offset_from_gmtoff(t, 5 * 3600 + 1800), Some(330));
+    assert_eq!(offset_from_gmtoff(t, -4 * 3600), Some(-240));
+    assert_eq!(offset_from_gmtoff(t, 0), Some(0));
+    assert_eq!(offset_from_gmtoff(t, 30), None, "not whole minutes");
+    assert_eq!(
+        offset_from_gmtoff(t, 15 * 3600),
+        None,
+        "past fourteen hours"
+    );
+    assert_eq!(offset_from_gmtoff(0, -3600), None, "before the tick origin");
+    assert_eq!(offset_from_gmtoff(t, i64::MAX), None);
+}
+
+#[cfg(not(any(windows, all(target_os = "android", target_pointer_width = "64"))))]
 #[test]
 fn zone_is_never_read_off_windows() {
     assert_eq!(utc_offset_minutes_at(1_768_435_200_000), None);

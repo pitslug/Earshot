@@ -4,7 +4,8 @@
 // Save, Not <name>, ignore) through the desktop's Speakers panel; Export (T10.5c) writes the note
 // to the vault folder, or hands it to the share sheet when none is chosen. Record starts the
 // phone's recorder and shows the recording screen (T10.4h: elapsed time, the mic level and voice
-// activity, Stop; nothing is kept until T10.4). Everything goes through `usePhoneIpc`, which
+// activity, Stop); since T10.4 it records an in-person meeting kept on the phone, and Save voice
+// works on the meetings it recorded. Everything goes through `usePhoneIpc`, which
 // offers only the commands `earshot-android` registers.
 
 import {
@@ -60,14 +61,14 @@ import {
 } from "../ipc";
 import { ReadOnlySummary, ReadOnlyTranscript } from "../detail/MeetingDetailView";
 import { SpeakersPanel } from "../detail/SpeakersPanel";
-import { choiceName, exportedText, headerLine, personNameOf } from "../detail/detail";
+import { choiceName, exportedText, headerLine, personNameOf, voiceKept } from "../detail/detail";
 import { ReexportQuestion } from "../detail/ReexportQuestion";
 import { useSamplePlayer } from "../detail/samplePlayer";
-import { linkedText, notThisPersonText } from "../detail/voiceSampleCopy";
+import { linkedText, notThisPersonText, savedVoiceText } from "../detail/voiceSampleCopy";
 import { scrollLineIntoView } from "../detail/scrollLine";
 import { useLocalDay } from "../meeting/hooks";
 import { clock, meterValue } from "../meeting/liveMeeting";
-import { displayTitle, groupByDay, secondaryLine } from "../shell/meetings";
+import { clockTime, displayTitle, groupByDay, secondaryLine } from "../shell/meetings";
 import { CrashScreen } from "../shell/RootErrorBoundary";
 import { type Timer, realTimer } from "../time";
 import { EarshotThemeProvider, type ThemeChoice, useThemeChoice } from "../theme/EarshotThemeProvider";
@@ -83,9 +84,10 @@ import {
   modelStateLine,
 } from "./models";
 
-/** What the recording screen says of what it records (T10.4h: nothing is stored until T10.4). */
-export const RECORD_NOT_KEPT =
-  "Nothing is kept yet: recording meetings on this phone comes in a later version of Earshot.";
+/** What the recording screen says of what it records (T10.4: meetings are kept on the phone;
+ * replaces T10.4h's interim line). */
+export const RECORD_KEPT =
+  "Meetings you record are kept on this phone and listed under Meetings. Earshot finishes the transcript and finds the speakers after you stop.";
 /** The recording screen's words while the recorder starts. */
 export const RECORD_STARTING = "Starting";
 /** What the recording screen says once a recording has ended. */
@@ -97,6 +99,9 @@ export const RECORD_AGAIN = "Record again";
 /** How often the recording screen asks Rust what it shows while a recording is on (a
  * judgement: the level changes every 100 ms on the Rust side). */
 export const RECORD_POLL_MS = 200;
+/** How often it asks while a meeting's cleanup runs and nothing records, so the cleanup's note
+ * shows without reopening the screen (the owner, 2026-11-29). */
+export const FINISHING_POLL_MS = 5_000;
 
 /** The about line on Settings. */
 export const PHONE_ABOUT = "Earshot for Android, an early version.";
@@ -137,10 +142,6 @@ export function versionLine(version: string): string {
 
 /** What the list says when the phone holds no meeting. */
 export const NO_MEETINGS = "No meetings on this phone yet.";
-
-/** Why Save is off on a voice that needs a name (the owner, 2026-11-29: off until T10.4 runs a
- * final pass on the phone, which is what stores a voice). */
-export const SAVE_OFF_REASON = "Saving a voice comes to the phone when it records meetings.";
 
 /** A list row's second line: the date and start time, and the length. No work state at all
  * (T10.2b2, review of T10.2b1a): `MeetingState`, `new_summary` and `summary_elsewhere` come from
@@ -981,9 +982,15 @@ function PhoneSpeakers({
             return success(linkedText(was, choiceName(choice, persons), result));
           }, "The speaker was not linked")
         }
-        // Save voice stays off on the phone until T10.4 runs a final pass here, which is what
-        // stores a voice (the owner, 2026-11-29); T10.4 turns it on through `ipc.saveVoice`.
-        saveOffReason={SAVE_OFF_REASON}
+        // Save voice (T10.4): the phone runs the final pass of the meetings it records, which is
+        // what stores a voice; the desktop's words for the result.
+        onSave={(s, choice, name) =>
+          run(async () => {
+            const was = personNameOf(detail, s);
+            const saved = await ipc.saveVoice(detail.id, s, choice);
+            return { intent: voiceKept(saved.outcome) ? "success" : "info", text: savedVoiceText(was, name, saved) };
+          }, "The voice was not saved")
+        }
         onIgnore={(s) =>
           run(async () => {
             await ipc.ignoreSpeaker(detail.id, s);
@@ -1100,7 +1107,20 @@ function useMeterReading(meter: RecordingMeter): MeterReading {
 }
 
 /** The recording's state and why it ended, the part of an answer the shell renders. */
-type RecordingStatus = { state: PhoneRecordingState; problem: string | null };
+/** The view's state, fixed copy and whether a meeting's cleanup runs. */
+type RecordingStatus = {
+  state: PhoneRecordingState;
+  problem: string | null;
+  note: string | null;
+  noteId: number | null;
+  noteRecordedMs: number | null;
+  finishing: boolean;
+};
+
+/** The line beside a cleanup's note naming its meeting, so it never reads as another's (T10.4). */
+export function noteMeetingLine(recordedMs: number): string {
+  return `Meeting recorded at ${clockTime(recordedMs)}`;
+}
 
 type PhoneRecording = {
   /** What Rust last said, `null` until the first answer. */
@@ -1115,7 +1135,17 @@ type PhoneRecording = {
   stop(): void;
 };
 
-const STARTING: PhoneRecordingView = { state: "starting", elapsed_ms: 0, level_dbfs: null, speaking: false, problem: null };
+const STARTING: PhoneRecordingView = {
+  state: "starting",
+  elapsed_ms: 0,
+  level_dbfs: null,
+  speaking: false,
+  problem: null,
+  note: null,
+  note_id: null,
+  note_recorded_ms: null,
+  finishing: false,
+};
 
 /** The recording screen's state, held by the shell so a recording goes on while another tab is
  * open: asked once at the start (a recording that outlived a reload shows again), then every
@@ -1144,8 +1174,23 @@ function usePhoneRecording(timer: Timer): PhoneRecording {
       applied.current = n;
       meter.set({ elapsedMs: v.elapsed_ms, level: v.level_dbfs, speaking: v.speaking });
       const was = statusRef.current;
-      if (was === null || was.state !== v.state || was.problem !== v.problem) {
-        const next = { state: v.state, problem: v.problem };
+      if (
+        was === null ||
+        was.state !== v.state ||
+        was.problem !== v.problem ||
+        was.note !== v.note ||
+        was.noteId !== v.note_id ||
+        was.noteRecordedMs !== v.note_recorded_ms ||
+        was.finishing !== v.finishing
+      ) {
+        const next = {
+          state: v.state,
+          problem: v.problem,
+          note: v.note,
+          noteId: v.note_id,
+          noteRecordedMs: v.note_recorded_ms,
+          finishing: v.finishing,
+        };
         statusRef.current = next;
         setStatus(next);
       }
@@ -1175,10 +1220,12 @@ function usePhoneRecording(timer: Timer): PhoneRecording {
     };
   }, [poll]);
   const on = recordingOn(status?.state ?? null);
+  const finishing = status?.finishing ?? false;
   useEffect(() => {
-    if (!on) return;
-    return timer.setInterval(poll, RECORD_POLL_MS);
-  }, [on, timer, poll]);
+    if (on) return timer.setInterval(poll, RECORD_POLL_MS);
+    // A meeting's cleanup runs: ask now and then, so its note shows.
+    if (finishing) return timer.setInterval(poll, FINISHING_POLL_MS);
+  }, [on, finishing, timer, poll]);
   const refused = useCallback(
     (e: unknown) => {
       if (!live.current) return;
@@ -1241,6 +1288,29 @@ function RecordingLevel({ meter }: { meter: RecordingMeter }) {
   );
 }
 
+/** A note about a meeting, drawn on the Record screen: a cleanup's note names its meeting and is
+ * acknowledged once drawn (only this screen does, so a poll from another tab never hides it). */
+function RecordingNote({ text, id, recordedMs }: { text: string; id: number | null; recordedMs: number | null }) {
+  const styles = useStyles();
+  const ipc = usePhoneIpc();
+  useEffect(() => {
+    if (id !== null) ipc.phoneRecordingNoteSeen(id).catch(() => {});
+  }, [ipc, id]);
+  return (
+    <MessageBar intent="warning" layout="multiline" className={styles.note}>
+      <MessageBarBody>
+        {text}
+        {recordedMs !== null && (
+          <>
+            {" "}
+            <Caption1>{noteMeetingLine(recordedMs)}</Caption1>
+          </>
+        )}
+      </MessageBarBody>
+    </MessageBar>
+  );
+}
+
 /** The recording screen (T10.4h): while a recording is on, "Listening", the time heard, the mic's
  * level and voice dot (the desktop meeting screen's words), and Stop, also while it starts;
  * afterwards what happened and Record again. */
@@ -1291,6 +1361,9 @@ function RecordPage({ recording }: { recording: PhoneRecording }) {
           <MessageBarBody>{status.problem}</MessageBarBody>
         </MessageBar>
       )}
+      {status !== null && status.note !== null && (
+        <RecordingNote text={status.note} id={status.noteId} recordedMs={status.noteRecordedMs} />
+      )}
       {error !== null && (
         <MessageBar intent="error" className={styles.note}>
           <MessageBarBody>{error}</MessageBarBody>
@@ -1303,7 +1376,7 @@ function RecordPage({ recording }: { recording: PhoneRecording }) {
           </Button>
         </div>
       )}
-      <Caption1 className={styles.muted}>{RECORD_NOT_KEPT}</Caption1>
+      <Caption1 className={styles.muted}>{RECORD_KEPT}</Caption1>
     </>
   );
 }

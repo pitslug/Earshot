@@ -13,7 +13,15 @@ export type MockPhoneRecorderOptions = {
   refuse?: IpcError;
   /** The recording ends by itself this long after it started, with this fixed copy. */
   failAfter?: { ms: number; problem: string };
+  /** The view's note (fixed copy) from the start of a recording on. */
+  note?: string;
+  /** After a recording ends its cleanup runs this long (`finishing`), then leaves `note`, with
+   * the id 1 and the recording's start as its meeting's. */
+  cleanup?: { ms: number; note: string | null };
 };
+
+/** The cleanup notes the mock's Record screen acknowledged, in order (tests). */
+export type MockPhoneRecorder = PhoneRecordingIpc & { seenNotes: number[] };
 
 /** The mock's level while it "speaks", and between. */
 export const MOCK_SPEAKING_DBFS = -18;
@@ -24,22 +32,51 @@ export function mockSpeaking(ms: number): boolean {
   return ms % 3_000 < 2_000;
 }
 
-const IDLE: PhoneRecordingView = { state: "idle", elapsed_ms: 0, level_dbfs: null, speaking: false, problem: null };
+const IDLE: PhoneRecordingView = {
+  state: "idle",
+  elapsed_ms: 0,
+  level_dbfs: null,
+  speaking: false,
+  problem: null,
+  note: null,
+  note_id: null,
+  note_recorded_ms: null,
+  finishing: false,
+};
 
 /** A recorder that records nothing. */
-export function createMockPhoneRecorder(options: MockPhoneRecorderOptions = {}): PhoneRecordingIpc {
+export function createMockPhoneRecorder(options: MockPhoneRecorderOptions = {}): MockPhoneRecorder {
+  const seenNotes: number[] = [];
   const now = options.now ?? (() => Date.now());
   let view: PhoneRecordingView = { ...IDLE };
   let startedAt = 0;
   let stopping = false;
-  const ended = (elapsed: number, problem: string | null): PhoneRecordingView => ({
-    state: "ended",
-    elapsed_ms: elapsed,
-    level_dbfs: null,
-    speaking: false,
-    problem,
-  });
+  // When the last recording's cleanup ends (ms on `now`), while one runs.
+  let cleanupEndsAt: number | null = null;
+  const ended = (elapsed: number, problem: string | null): PhoneRecordingView => {
+    const cleanup = options.cleanup;
+    cleanupEndsAt = cleanup === undefined ? null : now() + cleanup.ms;
+    return {
+      state: "ended",
+      elapsed_ms: elapsed,
+      level_dbfs: null,
+      speaking: false,
+      problem,
+      note: options.note ?? null,
+      note_id: null,
+      note_recorded_ms: null,
+      finishing: cleanup !== undefined,
+    };
+  };
   const current = (): PhoneRecordingView => {
+    if (cleanupEndsAt !== null && now() >= cleanupEndsAt) {
+      cleanupEndsAt = null;
+      const note = options.cleanup?.note ?? null;
+      view =
+        note === null
+          ? { ...view, finishing: false }
+          : { ...view, finishing: false, note, note_id: 1, note_recorded_ms: startedAt };
+    }
     if (view.state !== "recording" && view.state !== "stopping") return { ...view };
     const elapsed = Math.max(0, now() - startedAt);
     if (stopping && view.state === "stopping") {
@@ -68,7 +105,17 @@ export function createMockPhoneRecorder(options: MockPhoneRecorderOptions = {}):
       if (options.refuse !== undefined) throw new IpcFailure(options.refuse);
       startedAt = now();
       stopping = false;
-      view = { state: "recording", elapsed_ms: 0, level_dbfs: null, speaking: false, problem: null };
+      view = {
+        state: "recording",
+        elapsed_ms: 0,
+        level_dbfs: null,
+        speaking: false,
+        problem: null,
+        note: options.note ?? null,
+        note_id: null,
+        note_recorded_ms: null,
+        finishing: false,
+      };
       return { ...view };
     },
     stopPhoneRecording: async () => {
@@ -82,5 +129,9 @@ export function createMockPhoneRecorder(options: MockPhoneRecorderOptions = {}):
       return { ...view };
     },
     phoneRecording: async () => current(),
+    phoneRecordingNoteSeen: async (id: number) => {
+      seenNotes.push(id);
+    },
+    seenNotes,
   };
 }

@@ -1801,11 +1801,12 @@ fn print_build_script_warnings(out: &CmdOutput) {
 /// under an Android `cfg` attribute ([`android_cfg_mentions`]), which no host clippy ever sees.
 /// Pinned by `android_clippy_packages_are_every_crate_with_android_only_code`, so a new
 /// Android adapter joins it. The command also lints [`NON_WINDOWS_PACKAGES`] ([`lint_packages`]).
-pub const CLIPPY_PACKAGES: [&str; 6] = [
+pub const CLIPPY_PACKAGES: [&str; 7] = [
     "earshot-android",
     "earshot-capture-android",
     "earshot-device-android",
     "earshot-hardware",
+    "earshot-proc",
     "earshot-store",
     "earshot-vault-android",
 ];
@@ -1854,8 +1855,14 @@ pub enum OffAndroid {
 
 /// Every package with non-Windows code Android does not compile, and where it is linted.
 /// Pinned by `android_clippy_lints_every_crate_with_non_windows_code`.
-pub const OFF_ANDROID_PACKAGES: [(&str, OffAndroid); 3] = [
+pub const OFF_ANDROID_PACKAGES: [(&str, OffAndroid); 4] = [
     ("earshot-hardware", OffAndroid::LinuxCheck),
+    (
+        "earshot-proc",
+        OffAndroid::Nowhere(
+            "the zone reader's None off Windows and Android: built and tested by linux-check",
+        ),
+    ),
     ("earshot-store", OffAndroid::LinuxCheck),
     (
         "earshot-worker",

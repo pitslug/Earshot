@@ -222,12 +222,7 @@ pub fn plan_for_meeting(
 /// missing or an incomplete copy): the host tells the user to download the models.
 #[must_use]
 pub fn is_models_refusal(error: &RuntimeError) -> bool {
-    matches!(
-        error,
-        RuntimeError::ModelMissing { .. }
-            | RuntimeError::ModelIncomplete { .. }
-            | RuntimeError::UnknownModel(_)
-    )
+    error.is_missing_models()
 }
 
 /// The live factory of `plan` (module docs, step 2): its live model with its threads on every
@@ -273,6 +268,8 @@ pub struct StartedMeeting {
 
 /// Starts the recording of an in-person meeting on the production paths (module docs, step 2):
 /// ONNX Runtime for the plan's model first, then [`start_in_person`] with [`live_factory_for`].
+/// The meeting stores this device's UTC offset at its start ([`crate::live::UtcOffset::ThisComputer`]),
+/// whatever `config` says: this is a recording funnel, as `backends::start_wasapi_session_on`.
 ///
 /// # Errors
 /// ONNX Runtime cannot be loaded (nothing records); as [`start_in_person`].
@@ -287,13 +284,44 @@ where
     S: AudioSource + Send + 'static,
     S::Error: std::fmt::Debug,
 {
-    let mut library_fallbacks = Vec::new();
-    host::init_onnx_for(models, &plan.live.model, &plan.order, &mut |accel, _| {
-        library_fallbacks.push(accel);
-    })?;
-    let session = start_in_person(source, services, plan, config, &|p| {
+    let mut init = |on_fallback: &mut dyn FnMut(Accelerator, &RuntimeError)| {
+        host::init_onnx_for(models, &plan.live.model, &plan.order, on_fallback)
+    };
+    // A recording on a real microphone: the meeting stores this device's UTC offset at its start
+    // (T14.67, docs/sync-spec.md 18.4; the phone's in-person start, the owner 2026-11-29). Tests
+    // start through `start_meeting_on`, which keeps the config's explicit offset.
+    let config = LiveConfig {
+        utc_offset: crate::live::UtcOffset::ThisComputer,
+        ..config
+    };
+    start_meeting_on(source, services, plan, config, &mut init, &|p| {
         Some(live_factory_for(services, models, p))
-    })?;
+    })
+}
+
+/// Loads ONNX Runtime, telling the caller of each library it replaced ([`start_meeting_on`]'s
+/// seam: production is [`host::init_onnx_for`]).
+pub(crate) type InitFn<'a> = &'a mut dyn FnMut(
+    &mut dyn FnMut(Accelerator, &RuntimeError),
+) -> Result<std::path::PathBuf, RuntimeError>;
+
+/// [`start_meeting`] with ONNX Runtime loaded by `init` and the live factory from `factory`
+/// (tests hear the fallbacks without a library).
+pub(crate) fn start_meeting_on<S>(
+    source: S,
+    services: &Services,
+    plan: &InPersonPlan,
+    config: LiveConfig,
+    init: InitFn<'_>,
+    factory: FactoryFn<'_>,
+) -> Result<StartedMeeting, RuntimeError>
+where
+    S: AudioSource + Send + 'static,
+    S::Error: std::fmt::Debug,
+{
+    let mut library_fallbacks = Vec::new();
+    init(&mut |accel, _| library_fallbacks.push(accel))?;
+    let session = start_in_person(source, services, plan, config, factory)?;
     Ok(StartedMeeting {
         session,
         library_fallbacks,
@@ -388,12 +416,14 @@ pub type RunWork = Box<
         + Send,
 >;
 
-/// The work of the cleanup's steps (production: [`production_work`]).
+/// The work of the cleanup's steps. Outside the runtime it is built only by [`production_work`],
+/// whose final pass runs no summary writer (T10.4: summaries on the phone are T10.4a), so a host
+/// that cleans up an in-person meeting cannot hand it one: its fields are the crate's.
 pub struct CleanupWork {
     /// The final pass.
-    pub speakers: AfterWork,
+    pub(crate) speakers: AfterWork,
     /// A re-transcription run, made for each run.
-    pub retranscribe: Box<dyn Fn() -> RunWork + Send>,
+    pub(crate) retranscribe: Box<dyn Fn() -> RunWork + Send>,
 }
 
 /// The production work of `plan`'s cleanup: the final pass with the live model and no summary,
@@ -482,6 +512,22 @@ pub struct CleanupClocks {
     pub deadline: DeadlineClock,
     /// How long the cleanup waits before asking the scheduler or the stop token again.
     pub poll: Duration,
+    /// Starts a step's thread ([`spawn_step_thread`]; tests make it fail).
+    pub spawn: StepSpawn,
+}
+
+/// Starts a cleanup step's thread.
+pub type StepSpawn = fn(Box<dyn FnOnce() + Send>) -> std::io::Result<()>;
+
+/// The production [`StepSpawn`]: a thread named `earshot-in-person-cleanup`.
+///
+/// # Errors
+/// The thread could not be started.
+pub fn spawn_step_thread(body: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name("earshot-in-person-cleanup".into())
+        .spawn(body)
+        .map(drop)
 }
 
 impl Default for CleanupClocks {
@@ -491,6 +537,7 @@ impl Default for CleanupClocks {
             awake: AwakeClock::system(),
             deadline: DeadlineClock::system(),
             poll: Duration::from_secs(1),
+            spawn: spawn_step_thread,
         }
     }
 }
@@ -511,6 +558,9 @@ pub struct CleanupReport {
     pub skipped: Option<NoRetranscription>,
     /// How many re-transcription runs started.
     pub runs: usize,
+    /// Why the last re-transcription run that was due gave no outcome (`None`: it answered, or
+    /// none was due). A left run keeps its lease until it ends, so the host asks for a restart.
+    pub retranscription_missing: Option<NoOutcome>,
     /// The last re-transcription run that answered: its pass or error, missing tracks and whether
     /// the summary is out of date (`None`: none answered).
     pub retranscription: Option<RunResult>,
@@ -529,9 +579,45 @@ impl CleanupReport {
             outcome: None,
             skipped,
             runs: 0,
+            retranscription_missing: None,
             retranscription: None,
             stopped: false,
             panicked: false,
+        }
+    }
+}
+
+/// How a cleanup ended, as a host tells its user ([`CleanupReport::verdict`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CleanupVerdict {
+    /// It ran to its end (a dropped re-transcription included: the live words stand).
+    Done,
+    /// The stop token ended it: nothing to tell.
+    Stopped,
+    /// A step was left by the watch, or the meeting's live work had stalled: its work holds the
+    /// meeting until the app starts again (T9.22's restart copy).
+    Left,
+    /// The final pass could not start, panicked or failed, or the driver panicked.
+    Failed,
+}
+
+impl CleanupReport {
+    /// How this cleanup ended for its user: a left step first (whatever else happened, its
+    /// thread still holds the meeting), then a stop, then a failure.
+    #[must_use]
+    pub fn verdict(&self) -> CleanupVerdict {
+        let left = Some(NoOutcome::Left);
+        if self.left_before.is_some()
+            || self.speakers_missing == left
+            || self.retranscription_missing == left
+        {
+            CleanupVerdict::Left
+        } else if self.stopped {
+            CleanupVerdict::Stopped
+        } else if self.panicked || self.outcome == Some(CleanupOutcome::SpeakersFailed) {
+            CleanupVerdict::Failed
+        } else {
+            CleanupVerdict::Done
         }
     }
 }
@@ -619,21 +705,19 @@ fn spawn_step(
     let (tx, done) = mpsc::channel();
     let (svc, out, mc) = (services.clone(), outcome.clone(), cancel.clone());
     let (bounds, awake) = (clocks.bounds, clocks.awake.clone());
-    std::thread::Builder::new()
-        .name("earshot-in-person-cleanup".into())
-        .spawn(move || {
-            let host = run_after_watched(
-                after,
-                &svc,
-                &out,
-                &mc,
-                |_: &HostStep<'_>| None::<()>,
-                (bounds, &awake),
-                &|()| {},
-            );
-            let _ = tx.send(host);
-        })
-        .ok()?;
+    (clocks.spawn)(Box::new(move || {
+        let host = run_after_watched(
+            after,
+            &svc,
+            &out,
+            &mc,
+            |_: &HostStep<'_>| None::<()>,
+            (bounds, &awake),
+            &|()| {},
+        );
+        let _ = tx.send(host);
+    }))
+    .ok()?;
     Some(Step {
         running,
         cancel,
@@ -740,7 +824,8 @@ fn drive(
                 match spawn_step(running, after, services, outcome, clocks) {
                     Some(s) => current.0 = Some(s),
                     None => {
-                        scheduler.finished(CleanupStep::Retranscription(run), RunReport::Failed)
+                        scheduler.finished(CleanupStep::Retranscription(run), RunReport::Failed);
+                        report.retranscription_missing = Some(NoOutcome::NotStarted);
                     }
                 }
             }
@@ -777,6 +862,7 @@ fn drive(
                     }
                     Running::Retranscription { run, stale, .. } => {
                         scheduler.finished(CleanupStep::Retranscription(*run), finished);
+                        report.retranscription_missing = missing;
                         if let Some(host) = host {
                             let summary_stale = stale
                                 .lock()

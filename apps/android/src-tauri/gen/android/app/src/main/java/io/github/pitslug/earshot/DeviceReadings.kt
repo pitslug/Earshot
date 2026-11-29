@@ -14,6 +14,8 @@ import android.util.Log
  * application context [start] handed it, and decides what the numbers mean itself (its pure,
  * host-tested `thermal_from_status` and `power_from_plugged`). Neither read needs a permission.
  *
+ * Rust also calls [nativeLibraryDir] before a meeting's first ONNX Runtime load (T10.4).
+ *
  * Rust calls them every few seconds on its poller thread and keeps the answers in memory. Both
  * return Android's own number, or [NO_READING] / [NO_BATTERY], and never throw to Rust.
  */
@@ -73,6 +75,12 @@ object DeviceReadings {
     } ?: return NO_READING
     if (!battery.getBooleanExtra(BatteryManager.EXTRA_PRESENT, true)) return NO_BATTERY
     return battery.getIntExtra(BatteryManager.EXTRA_PLUGGED, NO_READING)
+  }
+
+  /** `ApplicationInfo.nativeLibraryDir`, where the APK's ONNX Runtime is (T10.4); "" when unknown. */
+  @JvmStatic
+  fun nativeLibraryDir(context: Context): String {
+    return context.applicationInfo?.nativeLibraryDir ?: ""
   }
 
   @JvmStatic

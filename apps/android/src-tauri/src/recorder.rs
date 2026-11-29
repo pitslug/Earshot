@@ -69,12 +69,8 @@ pub fn plugin<R: Runtime>() -> TauriPlugin<R> {
                 earshot_capture_android::Registry::global().clone(),
                 Arc::new(earshot_capture_android::android::monotonic_now),
             );
-            let recorder = Arc::new(recorder);
-            // The recording screen (T10.4h) starts and stops this recorder.
-            app.manage(crate::RecordHost(Arc::new(
-                crate::record_screen::RecordScreen::new(Arc::clone(&recorder)),
-            )));
-            app.manage(AppRecorder(recorder));
+            // The recording screen (T10.4h, T10.4) is built over it in the app's setup.
+            app.manage(AppRecorder(Arc::new(recorder)));
             Ok(())
         })
         .build()

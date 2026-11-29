@@ -373,7 +373,8 @@ pub enum UtcOffset {
     Fixed(i32),
     /// This computer's offset at the meeting's start instant, DST included
     /// (`earshot_proc::utc_offset_minutes_at`); 0 when it cannot be read. Set only by the
-    /// recording funnel `backends::start_wasapi_session_on`.
+    /// recording funnels `backends::start_wasapi_session_on` and the phone's
+    /// `in_person_meeting::start_meeting` (T10.4).
     ThisComputer,
 }
 

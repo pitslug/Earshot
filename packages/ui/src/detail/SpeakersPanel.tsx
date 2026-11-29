@@ -145,12 +145,8 @@ export interface SpeakersPanelProps {
    * Resolves whether it was done; a refusal is shown by the host. */
   onLink(speaker: string, choice: LinkChoice): Promise<boolean>;
   /** "Save": names the voice, links it to that person and remembers the voice (`name`: the
-   * name it is saved as). Resolves whether it was done. Absent: Save is shown disabled with
-   * `saveOffReason` and Enter saves nothing (the phone until T10.4 runs a final pass there,
-   * the owner 2026-11-29). */
-  onSave?(speaker: string, choice: LinkChoice, name: string): Promise<boolean>;
-  /** Why Save is disabled when `onSave` is absent (its tooltip). */
-  saveOffReason?: string;
+   * name it is saved as). Resolves whether it was done. */
+  onSave(speaker: string, choice: LinkChoice, name: string): Promise<boolean>;
   /** "Ignore": the voice no longer needs a name. */
   onIgnore(speaker: string): Promise<unknown>;
   /** Undoes "Ignore". */
@@ -457,11 +453,10 @@ function UnnamedRow(props: RowProps & { nameRef?: (input: HTMLInputElement | nul
     const target = linkOf(pick);
     if (target === null) return;
     const other = onMerge ? mergeTarget(card, pick, props.detail) : null;
-    if (other === null && !onSave) return;
     setSaving(true);
     try {
       if (other !== null && onMerge) await onMerge(other.id, card.id);
-      else if (onSave) await onSave(card.id, target.choice, target.name);
+      else await onSave(card.id, target.choice, target.name);
     } finally {
       setSaving(false);
     }
@@ -483,23 +478,15 @@ function UnnamedRow(props: RowProps & { nameRef?: (input: HTMLInputElement | nul
       <div className={styles.nameLine}>
         <PlayButton {...props} />
         {field.element}
-        {onSave ? (
-          <Button
-            size="small"
-            appearance="primary"
-            aria-label={`Save ${card.name}`}
-            disabled={linkOf(field.pick) === null || saving || locked}
-            onClick={() => void save(field.pick)}
-          >
-            Save
-          </Button>
-        ) : (
-          <Tooltip content={props.saveOffReason ?? ""} relationship="description">
-            <Button size="small" appearance="primary" aria-label={`Save ${card.name}`} disabledFocusable>
-              Save
-            </Button>
-          </Tooltip>
-        )}
+        <Button
+          size="small"
+          appearance="primary"
+          aria-label={`Save ${card.name}`}
+          disabled={linkOf(field.pick) === null || saving || locked}
+          onClick={() => void save(field.pick)}
+        >
+          Save
+        </Button>
       </div>
       {field.hint}
       <RowFacts {...props} />

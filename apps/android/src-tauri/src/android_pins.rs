@@ -775,6 +775,18 @@ fn pins_device_readings_jni_names_and_bodies() {
             .unwrap_or_else(|| panic!("{declaration}"));
         assert_eq!(lines[at - 1], "@JvmStatic", "{method} is static");
     }
+    // The native library folder (T10.4): static, `(context: Context): String`, as Rust calls it.
+    use earshot_device_android::{LIBRARY_DIR_METHOD, LIBRARY_DIR_SIGNATURE};
+    assert_eq!(
+        LIBRARY_DIR_SIGNATURE,
+        "(Landroid/content/Context;)Ljava/lang/String;"
+    );
+    let declaration = format!("fun {LIBRARY_DIR_METHOD}(context: Context): String {{");
+    let at = lines
+        .iter()
+        .position(|l| *l == declaration)
+        .unwrap_or_else(|| panic!("{declaration}"));
+    assert_eq!(lines[at - 1], "@JvmStatic");
     // The numbers the Kotlin side returns for no reading, and the library it loads.
     let c = kotlin_consts(&readings);
     assert_eq!(int(&c, "NO_READING"), i64::from(NO_READING));
@@ -795,7 +807,11 @@ fn pins_device_readings_jni_names_and_bodies() {
     // Every body, line by line: the reads return Android's own number or a sentinel and decide
     // nothing (the meaning is earshot-device-android's, host-tested), and neither needs a
     // permission (the manifest pin above lists exactly the recording's five).
-    let bodies: [(&str, &[&str]); 3] = [
+    let bodies: [(&str, &[&str]); 4] = [
+        (
+            "fun nativeLibraryDir(context: Context): String {",
+            &["return context.applicationInfo?.nativeLibraryDir ?: \"\""],
+        ),
         (
             "fun start(context: Context) {",
             &[
@@ -861,7 +877,9 @@ fn pins_device_readings_jni_names_and_bodies() {
 
 #[test]
 fn pins_r8_keeps_the_device_readings_native_and_called_methods() {
-    use earshot_device_android::{PLUGGED_METHOD, READINGS_CLASS, THERMAL_METHOD};
+    use earshot_device_android::{
+        LIBRARY_DIR_METHOD, PLUGGED_METHOD, READINGS_CLASS, THERMAL_METHOD,
+    };
     let rules = read("gen/android/app/proguard-rules.pro");
     let lines: Vec<&str> = rules
         .lines()
@@ -871,11 +889,14 @@ fn pins_r8_keeps_the_device_readings_native_and_called_methods() {
     let keep = format!("-keep class {} {{", READINGS_CLASS.replace('/', "."));
     let at = lines.iter().position(|l| *l == keep).expect("keep rule");
     assert_eq!(
-        &lines[at + 1..at + 5],
+        &lines[at + 1..at + 6],
         [
             "native <methods>;".to_owned(),
             format!("public static int {THERMAL_METHOD}(android.content.Context);"),
             format!("public static int {PLUGGED_METHOD}(android.content.Context);"),
+            format!(
+                "public static java.lang.String {LIBRARY_DIR_METHOD}(android.content.Context);"
+            ),
             "}".to_owned(),
         ]
     );

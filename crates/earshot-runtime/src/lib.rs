@@ -315,6 +315,16 @@ pub enum RuntimeError {
 }
 
 impl RuntimeError {
+    /// Whether this is the refusal of work whose models are not all present (unknown, missing or
+    /// an incomplete copy): the host tells the user to download the models.
+    #[must_use]
+    pub fn is_missing_models(&self) -> bool {
+        matches!(
+            self,
+            Self::ModelMissing { .. } | Self::ModelIncomplete { .. } | Self::UnknownModel(_)
+        )
+    }
+
     /// Whether retrying the same operation can succeed without user action.
     #[must_use]
     pub fn is_retryable(&self) -> bool {
