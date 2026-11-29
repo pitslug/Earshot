@@ -127,6 +127,27 @@ describe("phone sync", () => {
     expect(calls).toEqual(expect.arrayContaining(["setSyncDictionary", "setSyncVoiceprints"]));
   });
 
+  it("phone sync: in one visit, joins, changes both switches, removes the phone and offers Join again", async () => {
+    const { user, calls } = renderSync();
+    const region = await openSync(user);
+    await joinWith(user, region, "https://sync.example.com", MOCK_SYNC_CODE);
+    await within(region).findByText(PHONE_SYNC.this_device);
+    const dictionary = within(region).getByRole("switch", { name: "Sync Dictionary words" });
+    await user.click(dictionary);
+    await waitFor(() => expect(dictionary).not.toBeChecked());
+    const voiceprints = within(region).getByRole("switch", { name: "Sync voiceprints" });
+    await user.click(voiceprints);
+    await waitFor(() => expect(voiceprints).toBeChecked());
+    await user.click(within(region).getByRole("button", { name: PHONE_SYNC.remove }));
+    await user.click(within(within(region).getByRole("group", { name: PHONE_SYNC.remove })).getByRole("button", { name: "Remove" }));
+    const form = await within(region).findByRole("form", { name: "Join with a pairing code" });
+    expect(within(form).getByRole("button", { name: "Join" })).toBeInTheDocument();
+    expect(within(region).queryByText(PHONE_SYNC.this_device)).toBeNull();
+    expect(calls).toEqual(
+      expect.arrayContaining(["joinSync", "syncDevices", "setSyncDictionary", "setSyncVoiceprints", "removeSyncDevice"]),
+    );
+  });
+
   it("phone sync: removing the phone is confirmed in place, and Cancel keeps it", async () => {
     const { user, calls } = renderSync({ setUp: true, running: false });
     const region = await openSync(user);

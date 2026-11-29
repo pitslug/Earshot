@@ -844,6 +844,16 @@ describe("phone shell", () => {
     return calls;
   });
 
+  it("phone speakers: a voice saved on an open meeting shows in its Named group without reopening it", async () => {
+    // State carried across one mounted detail (the tour's Speakers parts each start afresh).
+    const { calls, user } = await tourSpeakers();
+    expect(screen.queryByRole("button", { name: "Change name of Dana Kowal" })).toBeNull();
+    await user.type(await screen.findByRole("combobox", { name: "Name of Speaker 3" }), "Dana Kowal{Enter}");
+    await waitFor(() => expect(calls).toContain("saveVoice"));
+    await user.click(await screen.findByRole("button", { name: /^Named/ }));
+    expect(await screen.findByRole("button", { name: "Change name of Dana Kowal" })).toBeInTheDocument();
+  });
+
   tourPart(4, "a meeting's Speakers: change a name, Not <name>", async () => {
     const { calls, user } = await tourSpeakers();
     await user.click(await screen.findByRole("button", { name: /^Named/ }));

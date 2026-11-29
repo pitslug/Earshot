@@ -911,6 +911,10 @@ const VAULT_KEEPER_CALLERS: [&str; 2] = [
     "crates/earshot-worker/src/worker.rs",
 ];
 
+/// The one other shipped naming of [`VAULT_KEEPERS`]: the sync module's re-export
+/// (`pub use setup::{..}`), the path the worker imports them through. It calls nothing.
+const VAULT_KEEPER_REEXPORT: &str = "crates/earshot-runtime/src/sync/mod.rs";
+
 /// The uses of `name` in `code` (shipped code: comments and literals blanked, test items
 /// dropped): any naming of it as a whole identifier, a call, a path or a value, except its
 /// declaration (`fn name`).
@@ -947,6 +951,9 @@ fn sync_vault_keeper_scan_finds_a_use_after_test_items() {
     }
 }
 
+/// The scan reads only the files the shared walker reaches (`production_files`: module
+/// declarations followed from each crate's `lib.rs` and `main.rs`, none under `#[cfg(test)]`),
+/// so it asserts that both apps' page files, where a direct call would be, were among them.
 #[test]
 fn sync_vault_keepers_are_called_only_by_the_checked_calls_and_the_worker() {
     let root = workspace_root();
@@ -967,12 +974,15 @@ fn sync_vault_keepers_are_called_only_by_the_checked_calls_and_the_worker() {
         }
     }
     found.sort();
-    // The scan reads the allowed callers too: the host calls both, the worker joins.
+    // The scan reads the allowed callers too: the host calls both, the module re-exports both
+    // and the worker joins.
     assert_eq!(
         found,
         [
             format!("{}: join_with_code", VAULT_KEEPER_CALLERS[0]),
             format!("{}: set_up_first_device", VAULT_KEEPER_CALLERS[0]),
+            format!("{VAULT_KEEPER_REEXPORT}: join_with_code"),
+            format!("{VAULT_KEEPER_REEXPORT}: set_up_first_device"),
             format!("{}: join_with_code", VAULT_KEEPER_CALLERS[1]),
         ],
         "join and set up go through SyncHost::join_unless_set_up / set_up_unless_set_up"

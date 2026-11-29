@@ -263,12 +263,21 @@ fn network_requests_go_only_through_the_models_download_and_the_sync_relay() {
         assert!(!lib.contains(word.as_str()), "the phone never {word}");
     }
     // Controls: the code reader drops a doc comment naming a call and keeps the call itself, and
-    // it finds a call split across lines.
+    // it finds a call whose own text is split by white space (inside the pinned `.<name>(`).
     let call = HOST_THREAD_CALLS[0];
     let sample = format!("/// see host{call})\nhost{call});\n");
     assert_eq!(calls_in(&code_of(&sample)).matches(call).count(), 1);
-    let split = format!("fn f() {{\n    host\n        {call}\n            &services);\n}}\n");
-    assert_eq!(calls_in(&code_of(&split)).matches(call).count(), 1);
+    let name = call.trim_start_matches('.').trim_end_matches('(');
+    for split in [
+        format!("fn f() {{\n    host.{name}\n        (&services);\n}}\n"),
+        format!("fn f() {{\n    host\n        . {name} (&services);\n}}\n"),
+    ] {
+        assert_eq!(
+            calls_in(&code_of(&split)).matches(call).count(),
+            1,
+            "{split}"
+        );
+    }
     // The one network path: one downloader per download, over the manifest's hosts, in
     // `android_models.rs`, handed to `phone_models::download` and nowhere else.
     let entry = concat!("Downloader::", "for_manifest");
