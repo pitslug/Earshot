@@ -1086,11 +1086,13 @@ pub const CLIPPY_PACKAGES: [&str; 6] = [
     "earshot-vault-android",
 ];
 
-/// The packages with Rust under a non-Windows `cfg` ([`non_windows_cfg_mentions`]) that build
-/// for Android (T10.6g): Android is a non-Windows target, so `cargo xtask android clippy` lints
-/// that code, which the Windows host's clippy never compiles. Pinned with
-/// [`NON_WINDOWS_NOT_LINTED`] by `android_clippy_lints_every_crate_with_non_windows_code`, so a
-/// crate that gains such code joins one of the two.
+/// The packages with Rust under a non-Windows `cfg` that Android compiles
+/// ([`NonWindowsCfgs::android`], T10.6g): Android is a non-Windows target, so
+/// `cargo xtask android clippy` lints that code, which the Windows host's clippy never compiles.
+/// Pinned with [`NON_WINDOWS_NOT_LINTED`] by
+/// `android_clippy_lints_every_crate_with_non_windows_code`, so a crate that gains such code
+/// joins one of the two, and a crate whose only such code Android does not compile (Linux-only)
+/// cannot be in this list.
 pub const NON_WINDOWS_PACKAGES: [&str; 11] = [
     "earshot-capture-wasapi",
     "earshot-cli",
@@ -1105,15 +1107,37 @@ pub const NON_WINDOWS_PACKAGES: [&str; 11] = [
     "xtask",
 ];
 
-/// Packages with non-Windows code that no check lints, each with the reason: the gap is named
-/// here, never left to a quiet omission. The desktop app uses Tauri's desktop-only APIs (tray,
-/// menus, the global shortcut and single-instance plugins), so it does not build for Android,
-/// and a Linux build needs the WebKitGTK system libraries linux-check does not install; its
-/// non-Windows code is the refusing stubs of a Windows-only app.
+/// Packages with non-Windows code Android compiles that no check lints, each with the reason:
+/// the gap is named here, never left to a quiet omission. The desktop app uses Tauri's
+/// desktop-only APIs (tray, menus, the global shortcut and single-instance plugins), so it does
+/// not build for Android, and a Linux build needs the WebKitGTK system libraries linux-check does
+/// not install; its non-Windows code is mostly the refusals and no-ops of a Windows-only app.
 pub const NON_WINDOWS_NOT_LINTED: [(&str, &str); 1] = [(
     "earshot-desktop",
     "Tauri desktop-only APIs: no Android build; no WebKitGTK on linux-check",
 )];
+
+/// Where the non-Windows code Android does not compile ([`NonWindowsCfgs::off_android`]:
+/// `target_os = "linux"`, or a `not(..)` naming Windows together with Android or `unix`) is
+/// linted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OffAndroid {
+    /// linux-check's clippy step for the package (pinned to the workflow's text).
+    LinuxCheck,
+    /// Nowhere, for this reason.
+    Nowhere(&'static str),
+}
+
+/// Every package with non-Windows code Android does not compile, and where it is linted.
+/// Pinned by `android_clippy_lints_every_crate_with_non_windows_code`.
+pub const OFF_ANDROID_PACKAGES: [(&str, OffAndroid); 3] = [
+    ("earshot-hardware", OffAndroid::LinuxCheck),
+    ("earshot-store", OffAndroid::LinuxCheck),
+    (
+        "earshot-worker",
+        OffAndroid::Nowhere("code for targets neither unix nor Windows: Linux and Android skip it"),
+    ),
+];
 
 /// What `cargo xtask android clippy` lints: [`CLIPPY_PACKAGES`] in order, then each package of
 /// [`NON_WINDOWS_PACKAGES`] not already listed.
@@ -1128,36 +1152,112 @@ pub fn lint_packages() -> Vec<&'static str> {
     all
 }
 
-/// How many times `source` names a non-Windows `cfg` predicate (`not(windows)`,
-/// `not(target_os = "windows")`, `unix` as a predicate, `target_family = "unix"`,
-/// `target_os = "linux"`) outside a `cfg!( ... )` expression and outside a `//` comment line:
-/// code the Windows host never compiles. Loose in the same way as [`android_cfg_mentions`].
+/// How many non-Windows `cfg` predicates a source holds, by whether Android compiles the code
+/// ([`non_windows_cfgs`]).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NonWindowsCfgs {
+    /// Code Android compiles: a `not(..)` naming `windows` (also `target_os = "windows"` or
+    /// `target_family = "windows"`) and neither Android nor `unix`; `unix` or
+    /// `target_family = "unix"` outside any `not(..)`.
+    pub android: usize,
+    /// Code Android does not compile: a `not(..)` naming `windows` together with Android or
+    /// `unix`; `target_os = "linux"` outside any `not(..)`.
+    pub off_android: usize,
+}
+
+/// The non-Windows `cfg` predicates in `source` outside a `cfg!( ... )` expression and outside a
+/// `//` comment line: code the Windows host never compiles. Deliberately loose, as
+/// [`android_cfg_mentions`]: any `windows` word inside an unclosed `not(` counts (`not(windows)`,
+/// `not(any(windows, test))`, split over lines as rustfmt writes it), so a shape not foreseen
+/// fails the package pin loudly instead of passing quietly.
 #[must_use]
-pub fn non_windows_cfg_mentions(source: &str) -> usize {
-    const NEEDLES: [&str; 4] = [
-        "not(windows)",
-        "not(target_os = \"windows\")",
-        "target_family = \"unix\"",
-        "target_os = \"linux\"",
-    ];
+pub fn non_windows_cfgs(source: &str) -> NonWindowsCfgs {
     let counted = |at: usize| {
         let line_start = source[..at].rfind('\n').map_or(0, |i| i + 1);
         !source[line_start..].trim_start().starts_with("//") && !inside_cfg_macro(&source[..at])
     };
-    let named = NEEDLES
-        .iter()
-        .flat_map(|n| source.match_indices(n))
-        .filter(|&(at, _)| counted(at))
-        .count();
-    let unix = source
-        .match_indices("unix")
-        .filter(|&(at, _)| {
-            let before = source[..at].trim_end().chars().next_back();
-            let after = source[at + 4..].trim_start().chars().next();
-            matches!(before, Some('(' | ',')) && matches!(after, Some(')' | ',')) && counted(at)
-        })
-        .count();
-    named + unix
+    let mut found = NonWindowsCfgs::default();
+    let mut nots: Vec<(usize, usize)> = Vec::new();
+    for (at, _) in source.match_indices("not(") {
+        if source[..at].chars().next_back().is_some_and(is_ident_char) || !counted(at) {
+            continue;
+        }
+        let open = at + "not".len();
+        let Some(close) = matching_paren(source, open) else {
+            continue;
+        };
+        nots.push((at, close));
+        let inner = &source[open + 1..close];
+        if has_word(inner, "windows") {
+            if has_word(inner, "android") || has_word(inner, "unix") {
+                found.off_android += 1;
+            } else {
+                found.android += 1;
+            }
+        }
+    }
+    let outside_nots = |at: usize| !nots.iter().any(|&(a, b)| a < at && at < b);
+    for (needle, android) in [
+        ("target_family = \"unix\"", true),
+        ("target_os = \"linux\"", false),
+    ] {
+        for (at, _) in source.match_indices(needle) {
+            if counted(at) && outside_nots(at) {
+                if android {
+                    found.android += 1;
+                } else {
+                    found.off_android += 1;
+                }
+            }
+        }
+    }
+    for (at, _) in source.match_indices("unix") {
+        let before = source[..at].trim_end().chars().next_back();
+        let after = source[at + 4..].trim_start().chars().next();
+        if matches!(before, Some('(' | ','))
+            && matches!(after, Some(')' | ','))
+            && counted(at)
+            && outside_nots(at)
+        {
+            found.android += 1;
+        }
+    }
+    found
+}
+
+/// Whether `c` can be part of a Rust identifier.
+fn is_ident_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// Whether `text` holds `word` with no identifier character on either side (a quoted
+/// `"windows"` counts).
+fn has_word(text: &str, word: &str) -> bool {
+    text.match_indices(word).any(|(at, _)| {
+        !text[..at].chars().next_back().is_some_and(is_ident_char)
+            && !text[at + word.len()..]
+                .chars()
+                .next()
+                .is_some_and(is_ident_char)
+    })
+}
+
+/// The index of the `)` closing the `(` at `open`, if the source closes it.
+fn matching_paren(source: &str, open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, c) in source[open..].char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(open + i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// How many times `source` names `target_os = "android"` outside a `cfg!( ... )` expression and
@@ -1340,7 +1440,7 @@ mod tests {
 
     /// The workspace packages (`crates/*`, both apps, and xtask when `with_xtask`) with a `.rs`
     /// file in which `counts` finds something, sorted.
-    fn packages_where(with_xtask: bool, counts: fn(&str) -> usize) -> Vec<String> {
+    fn packages_where(with_xtask: bool, counts: impl Fn(&str) -> usize) -> Vec<String> {
         let root = crate::repo_root();
         let mut found = Vec::new();
         let mut dirs: Vec<PathBuf> = std::fs::read_dir(root.join("crates"))
@@ -1403,7 +1503,35 @@ mod tests {
             .map(|p| (*p).to_owned())
             .collect();
         listed.sort();
-        assert_eq!(packages_where(true, non_windows_cfg_mentions), listed);
+        // Only code Android compiles can be in the Android list: a crate whose only hits are
+        // Linux-only is missing from the found set and fails here.
+        let android = packages_where(true, |s| non_windows_cfgs(s).android);
+        assert_eq!(android, listed);
+        let mut off: Vec<String> = OFF_ANDROID_PACKAGES
+            .iter()
+            .map(|(p, _)| (*p).to_owned())
+            .collect();
+        off.sort();
+        assert_eq!(
+            packages_where(true, |s| non_windows_cfgs(s).off_android),
+            off
+        );
+        let workflow =
+            std::fs::read_to_string(crate::repo_root().join(r".github\workflows\linux-check.yml"))
+                .unwrap();
+        for (p, place) in OFF_ANDROID_PACKAGES {
+            match place {
+                OffAndroid::LinuxCheck => assert!(
+                    workflow.lines().any(|l| {
+                        let l = l.trim();
+                        l.strip_prefix("run: ").unwrap_or(l)
+                            == format!("cargo clippy --locked -p {p} --all-targets -- -D warnings")
+                    }),
+                    "{p} has no clippy step in linux-check"
+                ),
+                OffAndroid::Nowhere(why) => assert!(!why.is_empty(), "{p}"),
+            }
+        }
         // Each one linted, each gap named with its reason, nothing both, nothing twice.
         let lint = lint_packages();
         for p in NON_WINDOWS_PACKAGES {
@@ -1421,22 +1549,40 @@ mod tests {
 
     #[test]
     fn android_clippy_counts_every_non_windows_cfg_outside_cfg_macros_and_comments() {
+        let count = |android, off_android| NonWindowsCfgs {
+            android,
+            off_android,
+        };
         let source = "#[cfg(not(windows))]\nfn a() {}\n\
             #[cfg_attr(not(windows), allow(dead_code))]\n\
+            #[cfg(not(any(windows, test)))]\n\
+            #[cfg(not(all(windows, feature = \"x\")))]\n\
             #[cfg(unix)]\n\
             #[cfg(all(unix, test))]\n\
             #[cfg(not(target_os = \"windows\"))]\n\
+            #[cfg(not(target_family = \"windows\"))]\n\
             #[cfg(target_family = \"unix\")]\n\
-            #[cfg(target_os = \"linux\")]\n\
             let on = cfg!(not(windows));\n\
             let both = cfg!(any(unix, target_os = \"linux\"));\n\
             // #[cfg(not(windows))]\n\
             let unixy = \"unix time\";\n\
+            #[cfg(not(unix))]\n\
+            #[cfg(not(target_os = \"linux\"))]\n\
+            #[cfg(not(windows_sys))]\n\
             #[cfg(windows)]\n";
-        assert_eq!(non_windows_cfg_mentions(source), 7);
-        // rustfmt's shape of a long attribute.
-        let split = "#[cfg(all(\n    feature = \"x\",\n    unix\n))]\nmod a;\n";
-        assert_eq!(non_windows_cfg_mentions(split), 1);
+        assert_eq!(non_windows_cfgs(source), count(9, 0));
+        // rustfmt's shape of long attributes.
+        let split = "#[cfg(all(\n    feature = \"x\",\n    unix\n))]\nmod a;\n\
+            #[cfg(not(any(\n    windows,\n    test\n)))]\nmod b;\n";
+        assert_eq!(non_windows_cfgs(split), count(2, 0));
+        // Code Android does not compile, written with `WIN` for `windows` so that this file does
+        // not itself hold such code for the package pin.
+        let off = "#[cfg(target_os = \"linux\")]\n\
+            #[cfg(not(any(WIN, target_os = \"android\")))]\n\
+            #[cfg_attr(\n    not(any(WIN, target_os = \"android\")),\n    ignore = \"x\"\n)]\n\
+            #[cfg(not(any(unix, WIN)))]\n"
+            .replace("WIN", "windows");
+        assert_eq!(non_windows_cfgs(&off), count(0, 4));
     }
 
     #[test]

@@ -88,6 +88,14 @@ jobs:
         continue-on-error: true
         working-directory: src
         run: cargo test --locked -p earshot-store
+      # Code no Windows or Android build compiles (T10.6g, xtask android::OFF_ANDROID_PACKAGES).
+      - name: Clippy earshot-store
+        id: clippy_store
+        continue-on-error: true
+        working-directory: src
+        run: |
+          rustup component add clippy --toolchain "${RUSTUP_TOOLCHAIN}"
+          cargo clippy --locked -p earshot-store --all-targets -- -D warnings
 
       - name: Build earshot-sync
         id: build_sync
@@ -299,6 +307,7 @@ jobs:
           echo "test earshot-net: ${{ steps.test_net.outcome }}"
           echo "build earshot-store: ${{ steps.build_store.outcome }}"
           echo "test earshot-store: ${{ steps.test_store.outcome }}"
+          echo "clippy earshot-store: ${{ steps.clippy_store.outcome }}"
           echo "build earshot-sync: ${{ steps.build_sync.outcome }}"
           echo "test earshot-sync: ${{ steps.test_sync.outcome }}"
           echo "build earshot-llm: ${{ steps.build_llm.outcome }}"
@@ -338,6 +347,7 @@ jobs:
             "${{ steps.build_proc.outcome }}" "${{ steps.test_proc.outcome }}" \
             "${{ steps.build_net.outcome }}" "${{ steps.test_net.outcome }}" \
             "${{ steps.build_store.outcome }}" "${{ steps.test_store.outcome }}" \
+            "${{ steps.clippy_store.outcome }}" \
             "${{ steps.build_sync.outcome }}" "${{ steps.test_sync.outcome }}" \
             "${{ steps.build_llm.outcome }}" "${{ steps.test_llm.outcome }}" \
             "${{ steps.build_relay.outcome }}" "${{ steps.test_relay.outcome }}" \

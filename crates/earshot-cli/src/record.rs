@@ -11,9 +11,6 @@
 //!   finalises every recording before the post pass, summary and export. With `--in-room`
 //!   (T6.27) it records the mic alone: no loopback, no echo canceller, one track, speakers
 //!   found on the mic with the in-person policy ("Me" only from the user's voiceprint).
-// Off Windows `devices` and `run` only refuse, so the capture choice and stop rule they would
-// use are unused there (as in `record_raw`).
-#![cfg_attr(not(windows), allow(dead_code))]
 
 use std::io::Write;
 use std::time::{Duration, Instant};
@@ -59,6 +56,8 @@ pub struct RecordArgs {
     pub meeting: MeetingOptions,
 }
 
+// Off Windows `run` only refuses, so this and `StopRule` are unused there.
+#[cfg_attr(not(windows), allow(dead_code))]
 impl RecordArgs {
     /// What to capture: the mic alone with `--in-room`, else the mic and the loopback.
     #[must_use]
@@ -74,11 +73,13 @@ impl RecordArgs {
 /// When a recording stops: after `limit` measured from the first check (the session has
 /// started by then), or once `stop_requested` is true.
 #[derive(Debug)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub struct StopRule {
     limit: Option<Duration>,
     started: Option<Instant>,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 impl StopRule {
     /// A rule for `--seconds` (`None`: only on request).
     ///
