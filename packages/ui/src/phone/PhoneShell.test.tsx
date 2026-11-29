@@ -66,6 +66,7 @@ import {
   RECORD_KEPT,
   RECORD_POLL_MS,
   FINISHING_POLL_MS,
+  noteMeetingLine,
   RECORD_STARTING,
   RECORD_STOPPED,
   vaultFolderLine,
@@ -238,7 +239,17 @@ async function inPolls(timer: ManualTimer, ms: number) {
 
 /** A recording view in `state` (`elapsed` ms heard). */
 function recView(state: PhoneRecordingState, elapsed = 0): PhoneRecordingView {
-  return { state, elapsed_ms: elapsed, level_dbfs: null, speaking: false, problem: null, note: null, finishing: false };
+  return {
+    state,
+    elapsed_ms: elapsed,
+    level_dbfs: null,
+    speaking: false,
+    problem: null,
+    note: null,
+    note_id: null,
+    note_recorded_ms: null,
+    finishing: false,
+  };
 }
 
 type Waiting = { method: "start" | "stop" | "poll"; answer(v: PhoneRecordingView): void };
@@ -254,6 +265,7 @@ function deferredRecorder() {
     startPhoneRecording: call("start"),
     stopPhoneRecording: call("stop"),
     phoneRecording: call("poll"),
+    phoneRecordingNoteSeen: async () => {},
   };
   return {
     recorder,
@@ -432,16 +444,16 @@ describe("phone shell", () => {
   it("phone shell: while a meeting's cleanup runs the screen asks every few seconds, so its note shows", async () => {
     const note = "An invented note a cleanup left.";
     const timer = createManualTimer(SAMPLE_NOW);
-    const { user, calls } = renderPhone(undefined, timer, {
-      recorder: createMockPhoneRecorder({ now: timer.now, cleanup: { ms: 12_000, note } }),
-    });
+    const recorder = createMockPhoneRecorder({ now: timer.now, cleanup: { ms: 12_000, note } });
+    const { user, calls } = renderPhone(undefined, timer, { recorder });
     await listLoaded();
     await user.click(within(nav()).getByRole("button", { name: "Record" }));
     await within(main()).findByText("Listening");
+    const recordedAt = timer.now();
     await user.click(within(main()).getByRole("button", { name: "Stop" }));
     await act(async () => timer.advance(RECORD_POLL_MS));
     expect(await within(main()).findByText(RECORD_STOPPED)).toBeInTheDocument();
-    expect(within(main()).queryByText(note)).toBeNull();
+    expect(within(main()).queryByText(note, { exact: false })).toBeNull();
     // Not every RECORD_POLL_MS any more: once per FINISHING_POLL_MS.
     const asked = calls.filter((c) => c === "phoneRecording").length;
     await act(async () => timer.advance(FINISHING_POLL_MS - RECORD_POLL_MS));
@@ -450,12 +462,38 @@ describe("phone shell", () => {
     expect(calls.filter((c) => c === "phoneRecording").length).toBe(asked + 1);
     // The cleanup ends: its note shows without reopening the screen, and the asking stops.
     await act(async () => timer.advance(FINISHING_POLL_MS));
-    expect(within(main()).queryByText(note)).toBeNull();
+    expect(within(main()).queryByText(note, { exact: false })).toBeNull();
     await act(async () => timer.advance(FINISHING_POLL_MS));
-    expect(await within(main()).findByText(note)).toBeInTheDocument();
+    expect(await within(main()).findByText(note, { exact: false })).toBeInTheDocument();
+    // Its meeting is named beside the owner's words, and the Record screen, which drew it,
+    // acknowledges it.
+    expect(within(main()).getByText(noteMeetingLine(recordedAt))).toBeInTheDocument();
+    expect(noteMeetingLine(recordedAt)).toMatch(/^Meeting recorded at \d\d:\d\d$/);
+    await waitFor(() => expect(recorder.seenNotes).toEqual([1]));
     const after = calls.filter((c) => c === "phoneRecording").length;
     for (let i = 0; i < 3; i++) await act(async () => timer.advance(FINISHING_POLL_MS));
     expect(calls.filter((c) => c === "phoneRecording").length).toBe(after);
+  });
+
+  it("phone shell: a cleanup's note reaching another tab is never acknowledged", async () => {
+    const note = "An invented note a cleanup left.";
+    const timer = createManualTimer(SAMPLE_NOW);
+    const recorder = createMockPhoneRecorder({ now: timer.now, cleanup: { ms: 6_000, note } });
+    const { user, calls } = renderPhone(undefined, timer, { recorder });
+    await listLoaded();
+    await user.click(within(nav()).getByRole("button", { name: "Record" }));
+    await within(main()).findByText("Listening");
+    await user.click(within(main()).getByRole("button", { name: "Stop" }));
+    await act(async () => timer.advance(RECORD_POLL_MS));
+    await within(main()).findByText(RECORD_STOPPED);
+    // Another tab is open while the 5 s polls bring the note: it is not drawn, so not seen.
+    await user.click(within(nav()).getByRole("button", { name: "Settings" }));
+    const polls = calls.filter((c) => c === "phoneRecording").length;
+    for (let i = 0; i < 3; i++) await act(async () => timer.advance(FINISHING_POLL_MS));
+    expect(calls.filter((c) => c === "phoneRecording").length).toBeGreaterThan(polls);
+    expect((await recorder.phoneRecording()).note_id).toBe(1);
+    expect(recorder.seenNotes).toEqual([]);
+    expect(calls).not.toContain("phoneRecordingNoteSeen");
   });
 
   it("phone shell: while a start is unsettled an idle answer is not shown, and Stop is offered", async () => {
@@ -685,8 +723,10 @@ describe("phone shell", () => {
   it("phone shell: a tour of every screen calls only the commands the phone registers", async () => {
     // Its first meeting read is refused, so the tour walks a failed read and Try again too.
     const timer = createManualTimer(SAMPLE_NOW);
+    const tourNote = "An invented note the tour's cleanup leaves.";
     const { calls, user } = renderPhone(failingOnce(createMockIpc({ now: SAMPLE_NOW })), timer, {
       models: createMockPhoneModels({ now: timer.now, held: { "parakeet-tdt-110m": 1_000_000 } }),
+      recorder: createMockPhoneRecorder({ now: timer.now, cleanup: { ms: 0, note: tourNote } }),
     });
     await listLoaded();
     // The second sample meeting has a summary (the newest is still being processed).
@@ -699,13 +739,15 @@ describe("phone shell", () => {
     await user.click(screen.getByRole("tab", { name: "Summary" }));
     await user.click(screen.getByRole("tab", { name: "Transcript" }));
     await user.click(screen.getByRole("tab", { name: "Summary" }));
-    // The Speakers tab (T10.2c): play, ignore and back, change a name, Not <name> (Save voice is
-    // off until T10.4, so `saveVoice` is never reached).
+    // The Speakers tab (T10.2c): play, ignore and back, save a voice (T10.4), change a name, Not
+    // <name>.
     await user.click(screen.getByRole("tab", { name: "Speakers" }));
     await user.click(await screen.findByRole("button", { name: "Play a sample of Speaker 2" }));
     await user.click(screen.getAllByRole("button", { name: "Ignore" })[0]);
     await user.click(await screen.findByRole("button", { name: /^Ignored/ }));
     await user.click(await screen.findByRole("button", { name: "Stop ignoring" }));
+    await user.type(await screen.findByRole("combobox", { name: "Name of Speaker 3" }), "Dana Kowal{Enter}");
+    await waitFor(() => expect(calls).toContain("saveVoice"));
     await user.click(await screen.findByRole("button", { name: /^Named/ }));
     await user.click(await screen.findByRole("button", { name: "Change name of Priya Shah" }));
     const field = screen.getByRole("combobox", { name: "Name of Priya Shah" });
@@ -715,9 +757,14 @@ describe("phone shell", () => {
     await user.click(await screen.findByRole("button", { name: "Not Priya Shaw" }));
     await user.click(screen.getByRole("button", { name: "Back to meetings" }));
     await listLoaded();
-    // The recording screen (T10.4h): Record starts, Stop stops.
+    // The recording screen (T10.4h): Record starts, Stop stops; the cleanup's note is drawn and
+    // acknowledged (T10.4).
     await user.click(within(nav()).getByRole("button", { name: "Record" }));
     await user.click(await within(main()).findByRole("button", { name: "Stop" }));
+    await act(async () => timer.advance(RECORD_POLL_MS));
+    await act(async () => timer.advance(FINISHING_POLL_MS));
+    await within(main()).findByText(tourNote, { exact: false });
+    await waitFor(() => expect(calls).toContain("phoneRecordingNoteSeen"));
     await user.click(within(nav()).getByRole("button", { name: "Settings" }));
     await user.click(within(main()).getByRole("radio", { name: "Dark" }));
     // Export with no folder chosen: the share sheet (T10.5c).
@@ -742,8 +789,7 @@ describe("phone shell", () => {
     await user.click(screen.getByRole("button", { name: "Back to Settings" }));
     await user.click(within(nav()).getByRole("button", { name: "Meetings" }));
     await listLoaded();
-    // Registered for T10.4, which turns Save voice on: the only command no screen reaches yet.
-    expect(new Set(calls)).toEqual(new Set(PHONE_COMMANDS.filter((c) => c !== "saveVoice")));
+    expect(new Set(calls)).toEqual(new Set(PHONE_COMMANDS));
   });
 
   it("phone shell: Today and Yesterday rows show the time only, older groups keep the date", async () => {

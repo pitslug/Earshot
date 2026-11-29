@@ -29,7 +29,7 @@
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod job_win;
-#[cfg(target_os = "android")]
+#[cfg(all(target_os = "android", target_pointer_width = "64"))]
 #[allow(unsafe_code)]
 mod zone_android;
 #[cfg(windows)]
@@ -65,8 +65,9 @@ pub fn offset_minutes(local_ticks: u64, utc_ticks: u64) -> Option<i32> {
 
 /// This computer's UTC offset at `unix_ms`, in minutes, DST included: on Windows the active
 /// time zone's rule for that instant's own year (T14.67, docs/sync-spec.md 18.5), on Android the
-/// zone Android set for the process (bionic's `localtime_r`, T10.4). `None` when the instant is
-/// out of range or the system cannot say, and always on any other system.
+/// zone Android set for the process (bionic's `localtime_r`, T10.4; 64-bit Android only, the one
+/// ABI Earshot builds). `None` when the instant is out of range or the system cannot say, and
+/// always on any other system.
 #[must_use]
 pub fn utc_offset_minutes_at(unix_ms: u64) -> Option<i32> {
     let ticks = filetime_ticks(unix_ms)?;
@@ -74,12 +75,12 @@ pub fn utc_offset_minutes_at(unix_ms: u64) -> Option<i32> {
     {
         zone_win::offset_in(&zone_win::current_zone()?, ticks)
     }
-    #[cfg(target_os = "android")]
+    #[cfg(all(target_os = "android", target_pointer_width = "64"))]
     {
         let unix_s = i64::try_from(unix_ms / 1000).ok()?;
         offset_from_gmtoff(ticks, zone_android::gmtoff_at(unix_s)?)
     }
-    #[cfg(not(any(windows, target_os = "android")))]
+    #[cfg(not(any(windows, all(target_os = "android", target_pointer_width = "64"))))]
     {
         let _ = ticks;
         None
@@ -88,7 +89,10 @@ pub fn utc_offset_minutes_at(unix_ms: u64) -> Option<i32> {
 
 /// The UTC offset in minutes of a zone `gmtoff_s` seconds east of UTC at the instant `ticks`
 /// (FILETIME ticks): [`offset_minutes`]'s rule over the local reading it gives (Android, T10.4).
-#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(all(target_os = "android", target_pointer_width = "64"), test)),
+    allow(dead_code)
+)]
 fn offset_from_gmtoff(ticks: u64, gmtoff_s: i64) -> Option<i32> {
     let local = ticks.checked_add_signed(gmtoff_s.checked_mul(10_000_000)?)?;
     offset_minutes(local, ticks)

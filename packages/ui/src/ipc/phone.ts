@@ -45,6 +45,10 @@ export type PhoneRecordingView = {
   speaking: boolean;
   problem: string | null;
   note: string | null;
+  /** The cleanup note's id, acknowledged by the Record screen once drawn (`null` otherwise). */
+  note_id: number | null;
+  /** When the cleanup note's meeting started (Unix ms), shown beside it (`null` otherwise). */
+  note_recorded_ms: number | null;
   finishing: boolean;
 };
 
@@ -58,6 +62,8 @@ export interface PhoneRecordingIpc {
   stopPhoneRecording(): Promise<PhoneRecordingView>;
   /** What the recording screen shows now. */
   phoneRecording(): Promise<PhoneRecordingView>;
+  /** The Record screen has drawn the cleanup note `id` (T10.4); nothing else marks it seen. */
+  phoneRecordingNoteSeen(id: number): Promise<void>;
 }
 
 /** The third-party notices the APK carries (earshot-android's `third_party_notices`, T10.6d). */
@@ -72,7 +78,12 @@ export const NO_ABOUT: PhoneAboutIpc = {
 };
 
 /** The phone's recording commands, by their names in `PhoneRecordingIpc`. */
-export const PHONE_RECORDING_COMMANDS = ["startPhoneRecording", "stopPhoneRecording", "phoneRecording"] as const;
+export const PHONE_RECORDING_COMMANDS = [
+  "startPhoneRecording",
+  "stopPhoneRecording",
+  "phoneRecording",
+  "phoneRecordingNoteSeen",
+] as const;
 
 /** A model's files on the phone (earshot-android's `Installed`, T10.4g). */
 export type PhoneModelInstalled = "yes" | "partly" | "no";
@@ -215,6 +226,7 @@ export function phoneIpc(
   ipc.startPhoneRecording = () => recording.startPhoneRecording();
   ipc.stopPhoneRecording = () => recording.stopPhoneRecording();
   ipc.phoneRecording = () => recording.phoneRecording();
+  ipc.phoneRecordingNoteSeen = (id: number) => recording.phoneRecordingNoteSeen(id);
   ipc.thirdPartyNotices = () => about.thirdPartyNotices();
   ipc.phoneModels = () => models.phoneModels();
   ipc.downloadPhoneModel = (model: string) => models.downloadPhoneModel(model);

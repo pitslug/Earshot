@@ -110,7 +110,13 @@ describe("phone ipc", () => {
     await ipc.startPhoneRecording();
     await ipc.phoneRecording();
     await ipc.stopPhoneRecording();
-    expect(recorderSeen).toEqual(["startPhoneRecording", "phoneRecording", "stopPhoneRecording"]);
+    await ipc.phoneRecordingNoteSeen(1);
+    expect(recorderSeen).toEqual([
+      "startPhoneRecording",
+      "phoneRecording",
+      "stopPhoneRecording",
+      "phoneRecordingNoteSeen",
+    ]);
     expect([...PHONE_RECORDING_COMMANDS].sort()).toEqual([...recorderSeen].sort());
     // The third-party notices (T10.6d) reach the about part, not the base.
     expect(await ipc.thirdPartyNotices()).toBe(MOCK_NOTICES);
@@ -150,7 +156,12 @@ describe("phone ipc", () => {
     }
     expect(seen).toEqual([]);
     expect(vaultSeen).toEqual(["phoneVault", "choosePhoneVault", "clearPhoneVault", "exportPhoneMeeting"]);
-    expect(recorderSeen).toEqual(["startPhoneRecording", "phoneRecording", "stopPhoneRecording"]);
+    expect(recorderSeen).toEqual([
+      "startPhoneRecording",
+      "phoneRecording",
+      "stopPhoneRecording",
+      "phoneRecordingNoteSeen",
+    ]);
     expect(aboutSeen).toEqual(["thirdPartyNotices"]);
     expect(modelsSeen).toEqual(modelCalls);
   });
@@ -380,7 +391,7 @@ describe("phone ipc", () => {
   });
 
   it("phone ipc: the recording view has the shape earshot-android serialises", async () => {
-    // The table's cases are the type (checked by tsc) and exactly its seven keys.
+    // The table's cases are the type (checked by tsc) and exactly its nine keys.
     const cases: PhoneRecordingView[] = recordingViewTable.cases as PhoneRecordingView[];
     const states: PhoneRecordingState[] = recordingViewTable.states as PhoneRecordingState[];
     expect(states).toEqual(["idle", "starting", "recording", "stopping", "ended"]);
@@ -390,6 +401,8 @@ describe("phone ipc", () => {
         "finishing",
         "level_dbfs",
         "note",
+        "note_id",
+        "note_recorded_ms",
         "problem",
         "speaking",
         "state",
@@ -401,6 +414,8 @@ describe("phone ipc", () => {
       expect(c.problem === null || typeof c.problem === "string").toBe(true);
       expect(c.note === null || typeof c.note === "string").toBe(true);
       expect(typeof c.finishing).toBe("boolean");
+      expect(c.note_id === null || typeof c.note_id === "number").toBe(true);
+      expect(c.note_recorded_ms === null || typeof c.note_recorded_ms === "number").toBe(true);
     }
     // The mock answers in the same shape.
     let now = 0;

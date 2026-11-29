@@ -375,7 +375,7 @@ fn zone_offsets_from_android_gmtoff_follow_the_same_rule() {
     assert_eq!(offset_from_gmtoff(t, i64::MAX), None);
 }
 
-#[cfg(not(any(windows, target_os = "android")))]
+#[cfg(not(any(windows, all(target_os = "android", target_pointer_width = "64"))))]
 #[test]
 fn zone_is_never_read_off_windows() {
     assert_eq!(utc_offset_minutes_at(1_768_435_200_000), None);

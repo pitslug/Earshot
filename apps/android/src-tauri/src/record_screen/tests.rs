@@ -3,7 +3,7 @@
 //! copy of every refusal and note.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 
 use earshot_capture_android::{DEFAULT_RATE, Registry};
@@ -290,6 +290,10 @@ struct FakeMeetings<S> {
     start_gate: Mutex<Option<mpsc::Receiver<()>>>,
     /// When set, a plan waits for a message here before answering.
     prepare_gate: Mutex<Option<mpsc::Receiver<()>>>,
+    /// A plan panics (after its gate).
+    prepare_panics: AtomicBool,
+    /// A start panics (after its gate).
+    start_panics: AtomicBool,
     /// When set, a cleanup waits for a message here before ending.
     cleanup_gate: Arc<Mutex<Option<mpsc::Receiver<()>>>>,
     /// Starts asked of the meetings (counted before the gate).
@@ -309,6 +313,8 @@ impl<S> Default for FakeMeetings<S> {
             starts: Mutex::default(),
             start_gate: Mutex::default(),
             prepare_gate: Mutex::default(),
+            prepare_panics: AtomicBool::new(false),
+            start_panics: AtomicBool::new(false),
             cleanup_gate: Arc::default(),
             started: AtomicUsize::new(0),
             note: None,
@@ -330,6 +336,10 @@ impl<S: AudioSource<Error = CaptureError> + Send + 'static> Meetings for FakeMee
         if let Some(gate) = gate {
             gate.recv_timeout(GUARD).unwrap();
         }
+        assert!(
+            !self.prepare_panics.load(Ordering::SeqCst),
+            "a plan that panics (test)"
+        );
         self.prepares.lock().unwrap().pop_front().unwrap_or(Ok(()))
     }
 
@@ -339,6 +349,10 @@ impl<S: AudioSource<Error = CaptureError> + Send + 'static> Meetings for FakeMee
         if let Some(gate) = gate {
             gate.recv_timeout(GUARD).unwrap();
         }
+        assert!(
+            !self.start_panics.load(Ordering::SeqCst),
+            "a meeting start that panics (test)"
+        );
         self.starts.lock().unwrap().pop_front().unwrap_or(Ok(()))?;
         Ok(Box::new(FakeMeeting {
             source: ProblemTap::new(source),
@@ -396,6 +410,8 @@ fn record_screen_starts_shows_the_meetings_readings_and_ends_on_stop() {
             speaking: false,
             problem: None,
             note: None,
+            note_id: None,
+            note_recorded_ms: None,
             finishing: false,
         }
     );
@@ -594,7 +610,8 @@ fn record_screen_stop_while_starting_ends_at_once_and_drops_the_late_source() {
         let s = Arc::clone(&s);
         std::thread::spawn(move || s.start())
     };
-    assert!(s.wait_until(GUARD, |v| v.state == ScreenState::Starting));
+    // The recorder was asked: it waits for the person.
+    until(|| s.capture.starts.load(Ordering::SeqCst) == 1);
     // A second start while the first waits for the person starts nothing.
     assert_eq!(s.start().unwrap().state, ScreenState::Starting);
     // Stop ends the screen's recording now, whatever the prompt does.
@@ -716,7 +733,8 @@ fn record_screen_a_lost_start_leaves_the_screen_idle() {
         std::thread::yield_now();
     }
     // The caller's thread was lost (lib.rs hears a JoinError): the screen is idle at once.
-    s.start_lost();
+    let lost = s.shared.lock().generation;
+    s.start_lost(lost);
     assert_eq!(s.view().state, ScreenState::Idle);
     open.send(()).unwrap();
     starter.join().unwrap().unwrap();
@@ -746,7 +764,8 @@ fn record_screen_a_lost_start_whose_thread_runs_late_stops_the_recording_at_once
         hold_thread,
     );
     assert_eq!(s.start().unwrap().state, ScreenState::Recording);
-    s.start_lost();
+    let lost = s.shared.lock().generation;
+    s.start_lost(lost);
     assert_eq!(s.view().state, ScreenState::Idle);
     // The thread runs now: it stops the recording before anything else, under the idle screen.
     let body = HELD.lock().unwrap().take().unwrap();
@@ -1067,6 +1086,8 @@ fn record_screen_view_serialises_as_the_shared_table_says() {
             speaking: false,
             problem: None,
             note: None,
+            note_id: None,
+            note_recorded_ms: None,
             finishing: false,
         },
         PhoneRecordingView {
@@ -1076,6 +1097,8 @@ fn record_screen_view_serialises_as_the_shared_table_says() {
             speaking: true,
             problem: None,
             note: Some(LIBRARY_FALLBACK_COPY.into()),
+            note_id: None,
+            note_recorded_ms: None,
             finishing: false,
         },
         PhoneRecordingView {
@@ -1085,6 +1108,8 @@ fn record_screen_view_serialises_as_the_shared_table_says() {
             speaking: false,
             problem: Some(MIC_IN_USE_COPY.into()),
             note: Some(CLEANUP_LEFT_COPY.into()),
+            note_id: Some(3),
+            note_recorded_ms: Some(1_768_435_200_000),
             finishing: true,
         },
     ];
@@ -1208,7 +1233,8 @@ fn record_screen_a_lost_start_answering_late_never_claims_a_newer_starts_state()
         std::thread::spawn(move || s.start())
     };
     until(|| s.capture.starts.load(Ordering::SeqCst) == 1);
-    s.start_lost();
+    let lost = s.shared.lock().generation;
+    s.start_lost(lost);
     assert_eq!(s.view().state, ScreenState::Idle);
     // Record asks the recorder afresh (no takeover of the lost start).
     let restarter = {
@@ -1311,9 +1337,11 @@ fn record_screen_a_cleanups_note_waits_for_nothing_recording_and_is_kept_until_s
     let v = s.view();
     assert_eq!(v.state, ScreenState::Recording);
     assert_eq!(v.note, None, "never over another meeting's recording");
-    // Once nothing records it shows, and a fresh Record after that drops it.
+    // Once nothing records it shows; once the Record screen drew it, a fresh Record drops it.
     stop_and_end(&s);
-    assert_eq!(s.view().note.as_deref(), Some(CLEANUP_LEFT_COPY));
+    let shown = s.view();
+    assert_eq!(shown.note.as_deref(), Some(CLEANUP_LEFT_COPY));
+    s.note_seen(shown.note_id.unwrap());
     s.capture
         .answers
         .lock()
@@ -1414,4 +1442,166 @@ fn record_screen_copy_is_the_owners_words() {
     for (copy, words) in pinned {
         assert_eq!(copy, words);
     }
+}
+
+// ---- the second review of T10.4 ----
+
+#[test]
+fn record_screen_a_start_that_panics_after_stop_leaves_nothing_pending() {
+    // The reviewer's sequence: Record, the plan held, Stop, the plan panics, Record again: the
+    // second Record really starts (never a Starting with nothing running).
+    let meetings = FakeMeetings::default();
+    let (open, gate) = mpsc::channel();
+    *meetings.prepare_gate.lock().unwrap() = Some(gate);
+    meetings.prepare_panics.store(true, Ordering::SeqCst);
+    let log = Arc::new(SourceLog::default());
+    let s = Arc::new(screen_with(
+        FakeCapture::answering(vec![Ok(Arc::clone(&log))]),
+        meetings,
+    ));
+    let starter = {
+        let s = Arc::clone(&s);
+        std::thread::spawn(move || s.start())
+    };
+    until(|| s.meetings.prepared.load(Ordering::SeqCst) == 1);
+    assert_eq!(s.stop().state, ScreenState::Ended);
+    open.send(()).unwrap();
+    assert_eq!(
+        starter.join().unwrap().unwrap_err(),
+        start_error(StartError::Failed)
+    );
+    assert_eq!(s.view().state, ScreenState::Ended);
+    // Record again starts afresh: it plans and asks the recorder.
+    s.meetings.prepare_panics.store(false, Ordering::SeqCst);
+    assert_eq!(s.start().unwrap().state, ScreenState::Recording);
+    assert_eq!(s.meetings.prepared.load(Ordering::SeqCst), 2);
+    assert_eq!(s.capture.starts.load(Ordering::SeqCst), 1);
+    stop_and_end(&s);
+}
+
+#[test]
+fn record_screen_an_older_starts_panic_never_abandons_a_newer_start() {
+    // Record 1 held in its meeting's start, Stop, Record 2 starting (its recorder held), then 1
+    // panics: 2 goes on and records.
+    let (first, second) = (
+        Arc::new(SourceLog::default()),
+        Arc::new(SourceLog::default()),
+    );
+    let capture = FakeCapture::answering(vec![Ok(Arc::clone(&first)), Ok(Arc::clone(&second))]);
+    let (open_second, second_gate) = mpsc::channel();
+    capture.gate.lock().unwrap().push_back(None);
+    capture.gate.lock().unwrap().push_back(Some(second_gate));
+    let meetings = FakeMeetings::default();
+    let (open_meeting, meeting_gate) = mpsc::channel();
+    *meetings.start_gate.lock().unwrap() = Some(meeting_gate);
+    meetings.start_panics.store(true, Ordering::SeqCst);
+    let s = Arc::new(screen_with(capture, meetings));
+    let starter = {
+        let s = Arc::clone(&s);
+        std::thread::spawn(move || s.start())
+    };
+    until(|| s.meetings.started.load(Ordering::SeqCst) == 1);
+    s.stop();
+    let restarter = {
+        let s = Arc::clone(&s);
+        std::thread::spawn(move || s.start())
+    };
+    until(|| s.capture.starts.load(Ordering::SeqCst) == 2);
+    open_meeting.send(()).unwrap();
+    assert!(starter.join().unwrap().is_err());
+    assert!(
+        first.dropped.load(Ordering::SeqCst),
+        "1's source went with it"
+    );
+    assert_eq!(s.view().state, ScreenState::Starting, "2 is untouched");
+    s.meetings.start_panics.store(false, Ordering::SeqCst);
+    open_second.send(()).unwrap();
+    assert_eq!(
+        restarter.join().unwrap().unwrap().state,
+        ScreenState::Recording
+    );
+    second.push(200);
+    assert!(s.wait_until(GUARD, |v| v.elapsed_ms == 200));
+    stop_and_end(&s);
+}
+
+#[test]
+fn record_screen_a_lost_start_names_its_generation_and_touches_no_other() {
+    let s = screen(FakeCapture::answering(vec![Ok(Arc::default())]));
+    let claimed = AtomicU64::new(0);
+    s.start_claiming(&claimed).unwrap();
+    let mine = claimed.load(Ordering::SeqCst);
+    assert_ne!(mine, 0, "the generation claimed is told");
+    // A start that claimed nothing, or an older one, changes nothing.
+    s.start_lost(0);
+    s.start_lost(mine - 1);
+    assert_eq!(s.view().state, ScreenState::Recording);
+    stop_and_end(&s);
+    // A second start while one records claims nothing.
+    let again = AtomicU64::new(0);
+    s.capture
+        .answers
+        .lock()
+        .unwrap()
+        .push_back(Ok(Arc::default()));
+    s.start_claiming(&again).unwrap();
+    let busy = AtomicU64::new(0);
+    s.start_claiming(&busy).unwrap();
+    assert_eq!(busy.load(Ordering::SeqCst), 0);
+    stop_and_end(&s);
+}
+
+/// The fixed time a test screen stamps its recordings with.
+const RECORDED_MS: u64 = 1_768_435_200_000;
+
+fn fixed_clock() -> Option<u64> {
+    Some(RECORDED_MS)
+}
+
+#[test]
+fn record_screen_a_cleanup_note_is_seen_only_when_the_record_screen_says_so_and_names_its_meeting()
+{
+    let meetings = FakeMeetings::default();
+    *meetings.cleanup.lock().unwrap() = Some(CleanupEnd::Left);
+    let s = RecordScreen::with_seams(
+        Arc::new(FakeCapture::answering(vec![
+            Ok(Arc::default()),
+            Ok(Arc::default()),
+            Ok(Arc::default()),
+        ])),
+        Arc::new(meetings),
+        crate::spawn_named,
+        fixed_clock,
+    );
+    s.start().unwrap();
+    s.stop();
+    until(|| !s.shared.lock().cleanup_notes.is_empty());
+    let v = s.view();
+    assert_eq!(
+        v.note.as_deref(),
+        Some(CLEANUP_LEFT_COPY),
+        "the owner's words"
+    );
+    assert_eq!(
+        v.note_recorded_ms,
+        Some(RECORDED_MS),
+        "its own meeting's start"
+    );
+    let id = v.note_id.unwrap();
+    // Polls from any tab draw nothing: many views later, a fresh Record keeps the note.
+    for _ in 0..5 {
+        let _ = s.view();
+    }
+    // The later meetings' cleanups leave nothing.
+    *s.meetings.cleanup.lock().unwrap() = None;
+    s.start().unwrap();
+    assert_eq!(s.view().note, None, "not over a recording");
+    stop_and_end(&s);
+    assert_eq!(s.view().note_id, Some(id), "still there, unseen");
+    // The Record screen drew it: the next Record drops it.
+    s.note_seen(id);
+    s.start().unwrap();
+    stop_and_end(&s);
+    let v = s.view();
+    assert_eq!((v.note, v.note_id, v.note_recorded_ms), (None, None, None));
 }

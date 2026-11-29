@@ -68,7 +68,7 @@ import { linkedText, notThisPersonText, savedVoiceText } from "../detail/voiceSa
 import { scrollLineIntoView } from "../detail/scrollLine";
 import { useLocalDay } from "../meeting/hooks";
 import { clock, meterValue } from "../meeting/liveMeeting";
-import { displayTitle, groupByDay, secondaryLine } from "../shell/meetings";
+import { clockTime, displayTitle, groupByDay, secondaryLine } from "../shell/meetings";
 import { CrashScreen } from "../shell/RootErrorBoundary";
 import { type Timer, realTimer } from "../time";
 import { EarshotThemeProvider, type ThemeChoice, useThemeChoice } from "../theme/EarshotThemeProvider";
@@ -1112,8 +1112,15 @@ type RecordingStatus = {
   state: PhoneRecordingState;
   problem: string | null;
   note: string | null;
+  noteId: number | null;
+  noteRecordedMs: number | null;
   finishing: boolean;
 };
+
+/** The line beside a cleanup's note naming its meeting, so it never reads as another's (T10.4). */
+export function noteMeetingLine(recordedMs: number): string {
+  return `Meeting recorded at ${clockTime(recordedMs)}`;
+}
 
 type PhoneRecording = {
   /** What Rust last said, `null` until the first answer. */
@@ -1135,6 +1142,8 @@ const STARTING: PhoneRecordingView = {
   speaking: false,
   problem: null,
   note: null,
+  note_id: null,
+  note_recorded_ms: null,
   finishing: false,
 };
 
@@ -1170,9 +1179,18 @@ function usePhoneRecording(timer: Timer): PhoneRecording {
         was.state !== v.state ||
         was.problem !== v.problem ||
         was.note !== v.note ||
+        was.noteId !== v.note_id ||
+        was.noteRecordedMs !== v.note_recorded_ms ||
         was.finishing !== v.finishing
       ) {
-        const next = { state: v.state, problem: v.problem, note: v.note, finishing: v.finishing };
+        const next = {
+          state: v.state,
+          problem: v.problem,
+          note: v.note,
+          noteId: v.note_id,
+          noteRecordedMs: v.note_recorded_ms,
+          finishing: v.finishing,
+        };
         statusRef.current = next;
         setStatus(next);
       }
@@ -1270,6 +1288,29 @@ function RecordingLevel({ meter }: { meter: RecordingMeter }) {
   );
 }
 
+/** A note about a meeting, drawn on the Record screen: a cleanup's note names its meeting and is
+ * acknowledged once drawn (only this screen does, so a poll from another tab never hides it). */
+function RecordingNote({ text, id, recordedMs }: { text: string; id: number | null; recordedMs: number | null }) {
+  const styles = useStyles();
+  const ipc = usePhoneIpc();
+  useEffect(() => {
+    if (id !== null) ipc.phoneRecordingNoteSeen(id).catch(() => {});
+  }, [ipc, id]);
+  return (
+    <MessageBar intent="warning" layout="multiline" className={styles.note}>
+      <MessageBarBody>
+        {text}
+        {recordedMs !== null && (
+          <>
+            {" "}
+            <Caption1>{noteMeetingLine(recordedMs)}</Caption1>
+          </>
+        )}
+      </MessageBarBody>
+    </MessageBar>
+  );
+}
+
 /** The recording screen (T10.4h): while a recording is on, "Listening", the time heard, the mic's
  * level and voice dot (the desktop meeting screen's words), and Stop, also while it starts;
  * afterwards what happened and Record again. */
@@ -1321,9 +1362,7 @@ function RecordPage({ recording }: { recording: PhoneRecording }) {
         </MessageBar>
       )}
       {status !== null && status.note !== null && (
-        <MessageBar intent="warning" layout="multiline" className={styles.note}>
-          <MessageBarBody>{status.note}</MessageBarBody>
-        </MessageBar>
+        <RecordingNote text={status.note} id={status.noteId} recordedMs={status.noteRecordedMs} />
       )}
       {error !== null && (
         <MessageBar intent="error" className={styles.note}>

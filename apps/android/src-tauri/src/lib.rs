@@ -748,16 +748,19 @@ fn record_host(app: &tauri::AppHandle) -> Option<Arc<dyn record_screen::RecordCo
 
 /// Starts a start on `control` off the main thread (it waits for the person's answer to the
 /// microphone prompt); a thread that panicked or was cancelled is a failed start, and the screen
-/// is told so ([`record_screen::RecordControl::start_lost`]), never left starting.
+/// is told which start was lost ([`record_screen::RecordControl::start_lost`] with the
+/// generation the start claimed), never left starting, and a newer start never touched.
 async fn start_recording_on(
     control: Option<Arc<dyn record_screen::RecordControl>>,
 ) -> Result<record_screen::PhoneRecordingView, PhoneError> {
     let control = control.ok_or_else(|| record_unavailable(cfg!(target_os = "android")))?;
     let worker = Arc::clone(&control);
-    match tauri::async_runtime::spawn_blocking(move || worker.start()).await {
+    let claimed = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let claim = Arc::clone(&claimed);
+    match tauri::async_runtime::spawn_blocking(move || worker.start(&claim)).await {
         Ok(answer) => answer,
         Err(_) => {
-            control.start_lost();
+            control.start_lost(claimed.load(std::sync::atomic::Ordering::Acquire));
             Err(record_screen::start_error(recording::StartError::Failed))
         }
     }
@@ -779,6 +782,14 @@ fn stop_phone_recording(
 ) -> Result<record_screen::PhoneRecordingView, PhoneError> {
     record_host(&app)
         .map(|c| c.stop())
+        .ok_or_else(|| record_unavailable(cfg!(target_os = "android")))
+}
+
+/// The Record screen has drawn the cleanup note `id` (T10.4): only then does it count as seen.
+#[tauri::command]
+fn phone_recording_note_seen(app: tauri::AppHandle, id: u64) -> Result<(), PhoneError> {
+    record_host(&app)
+        .map(|c| c.note_seen(id))
         .ok_or_else(|| record_unavailable(cfg!(target_os = "android")))
 }
 
@@ -978,6 +989,7 @@ pub fn run() {
             start_phone_recording,
             stop_phone_recording,
             phone_recording,
+            phone_recording_note_seen,
             phone_models,
             download_phone_model,
             stop_phone_model_download,

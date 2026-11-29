@@ -3,9 +3,10 @@
 //! for the process, read from its `tm_gmtoff`. Android only; every other line of the rule is the
 //! crate's host-tested `offset_minutes`.
 //!
-//! The declarations are by hand (std only, no `libc` crate): `time_t` is 64 bits on every
-//! 64-bit Android ABI (the only one Earshot builds, arm64-v8a), and `struct tm` is bionic's
-//! (`<time.h>`): nine `int`s, then `long tm_gmtoff` and `const char* tm_zone`.
+//! The declarations are by hand (std only, no `libc` crate), compiled only for 64-bit Android
+//! (arm64-v8a is the one ABI Earshot builds; any other Android target answers `None`): `time_t`
+//! is 64 bits there, and `struct tm` is bionic's (`<time.h>`): nine `int`s, then `long tm_gmtoff`
+//! and `const char* tm_zone`, its layout pinned below.
 
 use std::ffi::{c_char, c_int, c_long};
 
@@ -24,6 +25,12 @@ struct Tm {
     tm_gmtoff: c_long,
     tm_zone: *const c_char,
 }
+
+// bionic's LP64 layout: nine 4-byte `int`s (36 bytes), padding to 40, the 8-byte `long` at 40,
+// the 8-byte pointer at 48, 56 in all.
+const _: () = assert!(std::mem::size_of::<Tm>() == 56);
+const _: () = assert!(std::mem::offset_of!(Tm, tm_gmtoff) == 40);
+const _: () = assert!(std::mem::offset_of!(Tm, tm_zone) == 48);
 
 unsafe extern "C" {
     /// `tzset` (`<time.h>`): reads the zone Android set (`persist.sys.timezone`).

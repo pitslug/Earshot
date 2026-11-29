@@ -40,6 +40,7 @@
 //!   few seconds.
 //! - Each meeting keeps its own live transcript lag ([`Backlogs`]); a cleanup reads the largest.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -360,6 +361,12 @@ pub struct PhoneRecordingView {
     /// starts or records, its own (a speech library replaced); otherwise the newest note a
     /// meeting's cleanup left (left or failed), else the last recording's own. `None` otherwise.
     pub note: Option<String>,
+    /// The cleanup note's id, which the Record screen acknowledges once it has drawn it
+    /// ([`RecordScreen::note_seen`]); `None` for no note or the recording's own.
+    pub note_id: Option<u64>,
+    /// When the cleanup note's meeting started (Unix ms), shown beside the note so it never reads
+    /// as another meeting's; `None` for no note, the recording's own, or an unreadable clock.
+    pub note_recorded_ms: Option<u64>,
     /// A meeting's work runs now: from its thread's start through its live transcript's end and
     /// its cleanup, so it already holds when the recording ends (the screen asks again every few
     /// seconds while nothing records, so a cleanup's note shows).
@@ -377,10 +384,13 @@ pub struct Reading {
     pub speaking: bool,
 }
 
-/// A note a meeting's cleanup left, and whether a view has shown it.
+/// A note a meeting's cleanup left, its meeting's start, and whether the Record screen has drawn
+/// it.
 #[derive(Debug)]
 struct CleanupNote {
+    id: u64,
     text: &'static str,
+    recorded_ms: Option<u64>,
     seen: bool,
 }
 
@@ -391,8 +401,13 @@ struct Inner {
     problem: Option<String>,
     /// The current recording's own note (fixed copy).
     live_note: Option<&'static str>,
-    /// Notes meetings' cleanups left, oldest first; a fresh Record drops only the ones shown.
+    /// Notes meetings' cleanups left, oldest first; a fresh Record drops only the ones the Record
+    /// screen acknowledged.
     cleanup_notes: Vec<CleanupNote>,
+    /// The next cleanup note's id.
+    next_note: u64,
+    /// When the current recording's start was claimed (Unix ms).
+    started_ms: Option<u64>,
     /// How many meetings' work runs now (their thread, then their cleanup).
     finishing: usize,
     /// Stop was pressed for the current recording.
@@ -410,21 +425,19 @@ struct Inner {
 }
 
 impl Inner {
-    fn view(&mut self) -> PhoneRecordingView {
+    fn view(&self) -> PhoneRecordingView {
         let recording = matches!(
             self.state,
             ScreenState::Starting | ScreenState::Recording | ScreenState::Stopping
         );
-        let note = if recording {
-            self.live_note
-        } else if let Some(last) = self.cleanup_notes.last() {
-            let text = last.text;
-            for n in &mut self.cleanup_notes {
-                n.seen = true;
-            }
-            Some(text)
+        let cleanup = if recording {
+            None
         } else {
-            self.live_note
+            self.cleanup_notes.last()
+        };
+        let (note, note_id, note_recorded_ms) = match cleanup {
+            Some(n) => (Some(n.text), Some(n.id), n.recorded_ms),
+            None => (self.live_note, None, None),
         };
         PhoneRecordingView {
             state: self.state,
@@ -433,6 +446,8 @@ impl Inner {
             speaking: self.reading.speaking,
             problem: self.problem.clone(),
             note: note.map(str::to_owned),
+            note_id,
+            note_recorded_ms,
             finishing: self.finishing > 0,
         }
     }
@@ -495,12 +510,25 @@ impl Shared {
 /// How the screen's threads are started (a seam: tests make it fail), as `lib.rs`'s `Spawn`.
 pub type Spawn = fn(&'static str, Box<dyn FnOnce() + Send>) -> std::io::Result<()>;
 
+/// Reads the wall clock (Unix ms; a seam: tests pass a fixed time).
+pub type WallClock = fn() -> Option<u64>;
+
+/// The production [`WallClock`].
+#[must_use]
+pub fn system_ms() -> Option<u64> {
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    u64::try_from(since.as_millis()).ok()
+}
+
 /// The recording screen over a [`Capture`] and [`Meetings`] (module docs).
 pub struct RecordScreen<C: Capture, M: Meetings<Source = C::Source>> {
     capture: Arc<C>,
     meetings: Arc<M>,
     shared: Arc<Shared>,
     spawn: Spawn,
+    clock: WallClock,
 }
 
 impl<C: Capture, M: Meetings<Source = C::Source>> RecordScreen<C, M> {
@@ -511,6 +539,11 @@ impl<C: Capture, M: Meetings<Source = C::Source>> RecordScreen<C, M> {
 
     /// A screen whose threads are started by `spawn`.
     pub fn with_spawn(capture: Arc<C>, meetings: Arc<M>, spawn: Spawn) -> Self {
+        Self::with_seams(capture, meetings, spawn, system_ms)
+    }
+
+    /// A screen whose threads are started by `spawn` and whose recordings are stamped by `clock`.
+    pub fn with_seams(capture: Arc<C>, meetings: Arc<M>, spawn: Spawn, clock: WallClock) -> Self {
         Self {
             capture,
             meetings,
@@ -521,6 +554,8 @@ impl<C: Capture, M: Meetings<Source = C::Source>> RecordScreen<C, M> {
                     problem: None,
                     live_note: None,
                     cleanup_notes: Vec::new(),
+                    next_note: 0,
+                    started_ms: None,
                     finishing: 0,
                     stop: false,
                     start_pending: false,
@@ -531,6 +566,7 @@ impl<C: Capture, M: Meetings<Source = C::Source>> RecordScreen<C, M> {
                 changed: Condvar::new(),
             }),
             spawn,
+            clock,
         }
     }
 
@@ -546,6 +582,16 @@ impl<C: Capture, M: Meetings<Source = C::Source>> RecordScreen<C, M> {
     /// # Errors
     /// The refusal in fixed copy; the screen is idle again.
     pub fn start(&self) -> Result<PhoneRecordingView, PhoneError> {
+        self.start_claiming(&AtomicU64::new(0))
+    }
+
+    /// [`Self::start`], telling `claimed` the generation it claimed (or took over) as soon as it
+    /// has one, so a caller whose thread is lost can say which start was lost
+    /// ([`Self::start_lost`]). `claimed` stays 0 for a start that claimed nothing.
+    ///
+    /// # Errors
+    /// As [`Self::start`].
+    pub fn start_claiming(&self, claimed: &AtomicU64) -> Result<PhoneRecordingView, PhoneError> {
         let generation = {
             let mut inner = self.shared.lock();
             match inner.state {
@@ -558,12 +604,14 @@ impl<C: Capture, M: Meetings<Source = C::Source>> RecordScreen<C, M> {
                     inner.problem = None;
                     inner.live_note = None;
                     inner.cleanup_notes.retain(|n| !n.seen);
+                    inner.started_ms = (self.clock)();
                     inner.stop = false;
                     inner.running = false;
                     if inner.start_pending {
                         // An abandoned start of this generation still waits: it is this one now,
                         // its generation kept, and its caller has already answered.
                         inner.taken_over = true;
+                        claimed.store(inner.generation, Ordering::Release);
                         let view = inner.view();
                         drop(inner);
                         self.shared.changed.notify_all();
@@ -572,6 +620,7 @@ impl<C: Capture, M: Meetings<Source = C::Source>> RecordScreen<C, M> {
                     inner.taken_over = false;
                     inner.start_pending = true;
                     inner.generation += 1;
+                    claimed.store(inner.generation, Ordering::Release);
                     inner.generation
                 }
             }
@@ -581,7 +630,7 @@ impl<C: Capture, M: Meetings<Source = C::Source>> RecordScreen<C, M> {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.begin(generation)));
         started.unwrap_or_else(|_| {
             // Anything that panicked was dropped while unwinding, the source included.
-            self.start_lost();
+            self.start_lost(generation);
             Err(start_error(StartError::Failed))
         })
     }
@@ -664,6 +713,7 @@ impl<C: Capture, M: Meetings<Source = C::Source>> RecordScreen<C, M> {
         self.shared.changed.notify_all();
         let shared = Arc::clone(&self.shared);
         let spawn = self.spawn;
+        let recorded_ms = self.shared.lock().started_ms;
         let body = Box::new(move || {
             shared.update(|i| {
                 i.finishing += 1;
@@ -692,7 +742,7 @@ impl<C: Capture, M: Meetings<Source = C::Source>> RecordScreen<C, M> {
             });
             match finished.cleanup {
                 // The meeting's count passes to its cleanup.
-                Some(cleanup) => run_cleanup(&shared, spawn, cleanup),
+                Some(cleanup) => run_cleanup(&shared, spawn, cleanup, recorded_ms),
                 None => shared.update(|i| i.finishing -= 1),
             }
         });
@@ -708,18 +758,42 @@ impl<C: Capture, M: Meetings<Source = C::Source>> RecordScreen<C, M> {
         Ok(view)
     }
 
-    /// A start whose caller never heard how it ended (it panicked, or the thread running it was
-    /// lost): a screen still starting, or recording with no thread run (its source went with the
-    /// panic), is idle again under a new generation, so the next Record starts afresh and any
-    /// start or thread of the lost one, answering late, owns nothing and stops what it began.
-    pub fn start_lost(&self) {
+    /// The start of `generation` was lost (it panicked, or the thread running it was lost): it is
+    /// no longer pending whatever the screen shows (after a Stop too, so the next Record starts
+    /// afresh), and a screen still that start's (starting, or recording with no thread run: its
+    /// source went with the panic) is idle again under a new generation, so anything of the lost
+    /// start answering late owns nothing and stops what it began. Another generation's start is
+    /// left alone; 0 (a start that claimed nothing) changes nothing.
+    pub fn start_lost(&self, generation: u64) {
         self.shared.update(|i| {
+            if generation == 0 || i.generation != generation {
+                return;
+            }
+            i.answered(generation);
             let orphan = i.state == ScreenState::Recording && !i.running;
             if i.state == ScreenState::Starting || orphan {
-                i.state = ScreenState::Idle;
-                i.start_pending = false;
+                if i.taken_over && i.state == ScreenState::Starting {
+                    // The caller waiting is the takeover's, which already answered: it hears
+                    // the failure from the screen.
+                    end(i, Some(START_FAILED_COPY.to_owned()));
+                } else {
+                    i.state = ScreenState::Idle;
+                }
                 i.stop = true;
                 i.generation += 1;
+            }
+        });
+    }
+
+    /// The Record screen has drawn the cleanup note `id`: it and every older one count as seen,
+    /// so the next Record drops them. Nothing else marks a note seen (a poll from another tab
+    /// draws nothing).
+    pub fn note_seen(&self, id: u64) {
+        self.shared.update(|i| {
+            for n in &mut i.cleanup_notes {
+                if n.id <= id {
+                    n.seen = true;
+                }
             }
         });
     }
@@ -769,10 +843,17 @@ impl<C: Capture, M: Meetings<Source = C::Source>> RecordScreen<C, M> {
 
 /// Runs a meeting's cleanup on a thread of its own, its end left as a note; a cleanup whose thread
 /// cannot start is a failed one. The meeting's count in the view's `finishing` ends with it.
-fn run_cleanup(shared: &Arc<Shared>, spawn: Spawn, cleanup: CleanupFn) {
-    let note = |i: &mut Inner, end: CleanupEnd| {
+fn run_cleanup(shared: &Arc<Shared>, spawn: Spawn, cleanup: CleanupFn, recorded_ms: Option<u64>) {
+    let note = move |i: &mut Inner, end: CleanupEnd| {
         if let Some(text) = cleanup_note(end) {
-            i.cleanup_notes.push(CleanupNote { text, seen: false });
+            let id = i.next_note;
+            i.next_note += 1;
+            i.cleanup_notes.push(CleanupNote {
+                id,
+                text,
+                recorded_ms,
+                seen: false,
+            });
         }
     };
     let worker = Arc::clone(shared);
@@ -794,22 +875,24 @@ fn run_cleanup(shared: &Arc<Shared>, spawn: Spawn, cleanup: CleanupFn) {
 
 /// The recording screen as the app's commands reach it, whatever its capture.
 pub trait RecordControl: Send + Sync + 'static {
-    /// [`RecordScreen::start`].
+    /// [`RecordScreen::start_claiming`].
     ///
     /// # Errors
     /// The refusal in fixed copy.
-    fn start(&self) -> Result<PhoneRecordingView, PhoneError>;
+    fn start(&self, claimed: &AtomicU64) -> Result<PhoneRecordingView, PhoneError>;
     /// [`RecordScreen::stop`].
     fn stop(&self) -> PhoneRecordingView;
     /// [`RecordScreen::view`].
     fn view(&self) -> PhoneRecordingView;
     /// [`RecordScreen::start_lost`].
-    fn start_lost(&self);
+    fn start_lost(&self, generation: u64);
+    /// [`RecordScreen::note_seen`].
+    fn note_seen(&self, id: u64);
 }
 
 impl<C: Capture, M: Meetings<Source = C::Source>> RecordControl for RecordScreen<C, M> {
-    fn start(&self) -> Result<PhoneRecordingView, PhoneError> {
-        RecordScreen::start(self)
+    fn start(&self, claimed: &AtomicU64) -> Result<PhoneRecordingView, PhoneError> {
+        RecordScreen::start_claiming(self, claimed)
     }
 
     fn stop(&self) -> PhoneRecordingView {
@@ -820,8 +903,12 @@ impl<C: Capture, M: Meetings<Source = C::Source>> RecordControl for RecordScreen
         RecordScreen::view(self)
     }
 
-    fn start_lost(&self) {
-        RecordScreen::start_lost(self);
+    fn start_lost(&self, generation: u64) {
+        RecordScreen::start_lost(self, generation);
+    }
+
+    fn note_seen(&self, id: u64) {
+        RecordScreen::note_seen(self, id);
     }
 }
 
@@ -840,13 +927,13 @@ fn end(inner: &mut Inner, problem: Option<String>) {
 #[derive(Debug, Default)]
 pub struct Backlogs {
     lags: Mutex<std::collections::BTreeMap<u64, Duration>>,
-    next: std::sync::atomic::AtomicU64,
+    next: AtomicU64,
 }
 
 impl Backlogs {
     /// A meeting's own entry, zero until it says otherwise; dropping it removes it.
     pub fn track(self: &Arc<Self>) -> BacklogSlot {
-        let id = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
         self.lags
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

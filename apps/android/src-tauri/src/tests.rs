@@ -629,13 +629,17 @@ fn phone_commands_name_whether_they_read_or_change() {
     }
 }
 
-/// A recording screen whose start panics outside any catch (the thread the command runs it on
-/// is lost) and that counts `start_lost`.
+/// A recording screen whose start claims generation 7, then panics outside any catch (the
+/// thread the command runs it on is lost), and that records which generation `start_lost` names.
 #[derive(Default)]
-struct LostStart(std::sync::atomic::AtomicUsize);
+struct LostStart(std::sync::atomic::AtomicU64);
 
 impl record_screen::RecordControl for LostStart {
-    fn start(&self) -> Result<record_screen::PhoneRecordingView, PhoneError> {
+    fn start(
+        &self,
+        claimed: &std::sync::atomic::AtomicU64,
+    ) -> Result<record_screen::PhoneRecordingView, PhoneError> {
+        claimed.store(7, std::sync::atomic::Ordering::Release);
         panic!("a start whose thread is lost (test)")
     }
     fn stop(&self) -> record_screen::PhoneRecordingView {
@@ -644,8 +648,12 @@ impl record_screen::RecordControl for LostStart {
     fn view(&self) -> record_screen::PhoneRecordingView {
         unreachable!()
     }
-    fn start_lost(&self) {
-        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    fn start_lost(&self, generation: u64) {
+        self.0
+            .store(generation, std::sync::atomic::Ordering::SeqCst);
+    }
+    fn note_seen(&self, _: u64) {
+        unreachable!()
     }
 }
 
@@ -659,7 +667,8 @@ fn phone_recording_start_whose_thread_is_lost_tells_the_screen_and_fails() {
         answer.unwrap_err(),
         record_screen::start_error(recording::StartError::Failed)
     );
-    assert_eq!(control.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // The lost start's own generation, so a newer start is never touched.
+    assert_eq!(control.0.load(std::sync::atomic::Ordering::SeqCst), 7);
     // Without the plugin the commands say so.
     let none = tauri::async_runtime::block_on(start_recording_on(None));
     assert_eq!(none.unwrap_err().kind, "not_on_phone");

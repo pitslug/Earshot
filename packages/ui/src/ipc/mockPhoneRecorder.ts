@@ -15,9 +15,13 @@ export type MockPhoneRecorderOptions = {
   failAfter?: { ms: number; problem: string };
   /** The view's note (fixed copy) from the start of a recording on. */
   note?: string;
-  /** After a recording ends its cleanup runs this long (`finishing`), then leaves `note`. */
+  /** After a recording ends its cleanup runs this long (`finishing`), then leaves `note`, with
+   * the id 1 and the recording's start as its meeting's. */
   cleanup?: { ms: number; note: string | null };
 };
+
+/** The cleanup notes the mock's Record screen acknowledged, in order (tests). */
+export type MockPhoneRecorder = PhoneRecordingIpc & { seenNotes: number[] };
 
 /** The mock's level while it "speaks", and between. */
 export const MOCK_SPEAKING_DBFS = -18;
@@ -35,11 +39,14 @@ const IDLE: PhoneRecordingView = {
   speaking: false,
   problem: null,
   note: null,
+  note_id: null,
+  note_recorded_ms: null,
   finishing: false,
 };
 
 /** A recorder that records nothing. */
-export function createMockPhoneRecorder(options: MockPhoneRecorderOptions = {}): PhoneRecordingIpc {
+export function createMockPhoneRecorder(options: MockPhoneRecorderOptions = {}): MockPhoneRecorder {
+  const seenNotes: number[] = [];
   const now = options.now ?? (() => Date.now());
   let view: PhoneRecordingView = { ...IDLE };
   let startedAt = 0;
@@ -56,13 +63,19 @@ export function createMockPhoneRecorder(options: MockPhoneRecorderOptions = {}):
       speaking: false,
       problem,
       note: options.note ?? null,
+      note_id: null,
+      note_recorded_ms: null,
       finishing: cleanup !== undefined,
     };
   };
   const current = (): PhoneRecordingView => {
     if (cleanupEndsAt !== null && now() >= cleanupEndsAt) {
       cleanupEndsAt = null;
-      view = { ...view, finishing: false, note: options.cleanup?.note ?? view.note };
+      const note = options.cleanup?.note ?? null;
+      view =
+        note === null
+          ? { ...view, finishing: false }
+          : { ...view, finishing: false, note, note_id: 1, note_recorded_ms: startedAt };
     }
     if (view.state !== "recording" && view.state !== "stopping") return { ...view };
     const elapsed = Math.max(0, now() - startedAt);
@@ -99,6 +112,8 @@ export function createMockPhoneRecorder(options: MockPhoneRecorderOptions = {}):
         speaking: false,
         problem: null,
         note: options.note ?? null,
+        note_id: null,
+        note_recorded_ms: null,
         finishing: false,
       };
       return { ...view };
@@ -114,5 +129,9 @@ export function createMockPhoneRecorder(options: MockPhoneRecorderOptions = {}):
       return { ...view };
     },
     phoneRecording: async () => current(),
+    phoneRecordingNoteSeen: async (id: number) => {
+      seenNotes.push(id);
+    },
+    seenNotes,
   };
 }
