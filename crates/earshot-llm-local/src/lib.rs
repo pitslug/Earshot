@@ -31,6 +31,12 @@ pub mod grammar;
 pub mod log;
 pub mod summarize;
 
+// The runtime's source-scan reader, the same file compiled here (T10.8k): this crate cannot
+// depend on the runtime.
+#[cfg(test)]
+#[path = "../../earshot-runtime/src/source_scan.rs"]
+mod source_scan;
+
 pub use dll_folder::{FolderRefused, load_from_folder, loaded_folder};
 pub use gate::{LlamaHold, callers_slept_at_the_gate, hold_llama, llama_held, wait_for_llama};
 
@@ -874,9 +880,15 @@ mod tests {
     /// Every way into `ffi.rs` that does not need an `Engine` starts at `init`, and `init` starts
     /// at the gate; an `Engine` exists only after that. `greedy_with_grammar` calls nothing itself:
     /// it works on what it is given.
-    #[test]
-    fn ffi_calls_pass_the_gate() {
-        let src = include_str!("ffi.rs");
+    /// What the scans of this crate's sources read: the text with every `#[cfg(test)]` item
+    /// blanked, everything else as it was (T10.8k).
+    fn shipped(source: &str) -> String {
+        crate::source_scan::without_test_items(source)
+    }
+
+    /// Every `pub(crate) fn` of `src` that needs no `Engine` (no `self`, not
+    /// `greedy_with_grammar`), with the first line of its body.
+    fn gate_doors(src: &str) -> Vec<(String, String)> {
         let lines: Vec<&str> = src.lines().collect();
         let mut doors = Vec::new();
         for (i, line) in lines.iter().enumerate() {
@@ -892,14 +904,25 @@ mod tests {
             if signature.contains("self") || name == "greedy_with_grammar" {
                 continue;
             }
-            let first = lines[open + 1].trim();
+            doors.push((name.to_owned(), lines[open + 1].trim().to_owned()));
+        }
+        doors
+    }
+
+    /// Every way into `ffi.rs` that does not need an `Engine` starts at `init`, and `init` starts
+    /// at the gate; an `Engine` exists only after that. `greedy_with_grammar` calls nothing itself:
+    /// it works on what it is given.
+    #[test]
+    fn ffi_calls_pass_the_gate() {
+        let mut doors = Vec::new();
+        for (name, first) in gate_doors(&shipped(include_str!("ffi.rs"))) {
             let wanted = if name == "init" {
                 "crate::gate::wait_for_llama();"
             } else {
                 "init();"
             };
             assert_eq!(first, wanted, "{name} must start at the gate");
-            doors.push(name.to_owned());
+            doors.push(name);
         }
         doors.sort();
         assert_eq!(
@@ -915,7 +938,12 @@ mod tests {
         // A llama call anywhere else does not compile: every one is `unsafe`, and the crate denies
         // that outside these two modules.
         let lib = include_str!("lib.rs");
-        assert!(lib.starts_with("//!") && lib.contains(concat!("\n#![deny(unsafe", "_code)]\n")));
+        assert!(
+            lib.starts_with("//!")
+                && shipped(lib).contains(concat!("\n#![deny(unsafe", "_code)]\n"))
+        );
+        // Read whole on purpose: an allow on a test-only module would let unsafe code into this
+        // crate's tests too, so the list counts every one.
         let allows: Vec<&str> = lib
             .lines()
             .zip(lib.lines().skip(1))
@@ -923,6 +951,22 @@ mod tests {
             .map(|(_, next)| next.trim())
             .collect();
         assert_eq!(allows, ["mod dll_folder;", "mod ffi;"]);
+    }
+
+    /// The gate scan, through its own matcher on what it reads, sees a door placed after each
+    /// kind of test-only item, once (T10.8k).
+    #[test]
+    fn ffi_gate_scan_finds_shipped_code_after_test_items() {
+        for planted in
+            crate::source_scan::after_test_items("pub(crate) fn planted() {\n    init();\n}")
+        {
+            let doors = gate_doors(&shipped(&planted));
+            assert_eq!(
+                doors,
+                [("planted".to_owned(), "init();".to_owned())],
+                "{planted}"
+            );
+        }
     }
 
     #[test]

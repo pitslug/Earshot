@@ -206,8 +206,15 @@ mod tests {
         );
     }
 
+    /// What the scan of `android.rs` reads: its text with every `#[cfg(test)]` item blanked,
+    /// everything else as it was (T10.8k).
+    fn shipped(source: &str) -> String {
+        crate::source_scan::without_test_items(source)
+    }
+
     /// The `bridge::X` each `Calls` method of `android.rs` calls, with the argument labels it
-    /// passes in order (`("label", Arg::...)`).
+    /// passes in order (`("label", Arg::...)`). A method with no bridge call is not listed, so
+    /// the count of one per bridge method catches it.
     fn android_calls(text: &str) -> Vec<(String, Vec<String>)> {
         let body = text
             .split_once("impl Calls for JniCalls {")
@@ -215,8 +222,8 @@ mod tests {
             .1;
         body.split("\n    fn ")
             .skip(1)
-            .map(|f| {
-                let (_, after) = f.split_once("bridge::").expect("a bridge call");
+            .filter_map(|f| {
+                let (_, after) = f.split_once("bridge::")?;
                 let name: String = after
                     .chars()
                     .take_while(|c| c.is_ascii_uppercase() || *c == '_')
@@ -226,9 +233,27 @@ mod tests {
                     .skip(1)
                     .filter_map(|p| p.split_once("\", Arg::").map(|(l, _)| l.to_owned()))
                     .collect();
-                (name, labels)
+                Some((name, labels))
             })
             .collect()
+    }
+
+    /// The call scan, through its own matcher on what it reads, sees a bridge call placed in a
+    /// method after each kind of test-only item, once (T10.8k).
+    #[test]
+    fn bridge_android_call_scan_finds_shipped_code_after_test_items() {
+        let line =
+            "self.call(bridge::READ, &[(\"doc\", Arg::Str(d)), (\"max\", Arg::Long(m))], f);";
+        for planted in crate::source_scan::after_test_items(line) {
+            // As `android.rs` holds them: methods indented inside the impl.
+            let indented: String = planted.lines().map(|l| format!("    {l}\n")).collect();
+            let text = format!("impl Calls for JniCalls {{\n{indented}}}\n");
+            assert_eq!(
+                android_calls(&shipped(&text)),
+                [("READ".to_owned(), vec!["doc".to_owned(), "max".to_owned()])],
+                "{text}"
+            );
+        }
     }
 
     #[test]
@@ -244,7 +269,7 @@ mod tests {
             ("WRITE", WRITE),
         ];
         assert!(named.iter().all(|(_, m)| METHODS.contains(m)));
-        let calls = android_calls(include_str!("android.rs"));
+        let calls = android_calls(&shipped(include_str!("android.rs")));
         assert_eq!(
             calls.len(),
             METHODS.len(),
