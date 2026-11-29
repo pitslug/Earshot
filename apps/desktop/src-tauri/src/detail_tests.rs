@@ -1299,6 +1299,45 @@ fn detail_says_whether_the_recordings_are_still_kept() {
     assert!(!d.audio_kept);
     // The rest of the meeting still reads.
     assert_eq!(d.header.title, "Review");
+    // Recorded here: never "recorded on another device", whatever is left of its audio.
+    assert!(!d.recorded_elsewhere);
+}
+
+/// A meeting synced from another device (T10.8f) through the desktop's own detail and Save:
+/// no audio here, recorded elsewhere, no sample, and Save says the voice is saved there.
+#[test]
+fn detail_a_meeting_recorded_on_another_device_says_so_in_the_ipc_answers() {
+    let dir = TempDir::new("detail-elsewhere");
+    let svc = services(&dir);
+    let f = call_meeting(&svc, 47);
+    let here = meeting_detail(&svc, f.meeting).unwrap();
+    assert!(!here.audio_kept && !here.recorded_elsewhere);
+    earshot_views_testkit::recorded_on_another_device(&svc, f.meeting);
+    let d = meeting_detail(&svc, f.meeting).unwrap();
+    assert!(!d.audio_kept);
+    assert!(d.recorded_elsewhere);
+    let json = serde_json::to_value(&d).unwrap();
+    assert_eq!(json["recorded_elsewhere"], serde_json::Value::Bool(true));
+    assert_eq!(speaker_sample(&svc, f.meeting, f.unnamed).unwrap(), None);
+    let saved = save_voice(
+        &svc,
+        f.meeting,
+        f.unnamed,
+        &LinkChoice::New {
+            name: "Jordan Ellis".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(saved.outcome, RememberOutcome::RecordedElsewhere);
+    assert_eq!(
+        serde_json::to_value(&saved).unwrap()["outcome"],
+        serde_json::Value::String("RecordedElsewhere".into())
+    );
+    // Named and linked all the same.
+    assert_eq!(
+        card(&meeting_detail(&svc, f.meeting).unwrap(), f.unnamed).name,
+        "Jordan Ellis"
+    );
 }
 
 #[test]

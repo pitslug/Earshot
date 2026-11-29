@@ -123,6 +123,36 @@ fn sync_host_starts_only_when_on_and_set_up() {
     a.host.stop_thread_and_wait();
 }
 
+/// T10.8d review: a removal that fails carries on syncing only if it was syncing. A host whose
+/// thread ran starts it again; a host that never started one (the phone before T10.8e) starts
+/// none, though sync is on and the device is set up.
+#[test]
+fn sync_host_a_failed_removal_restarts_only_a_thread_that_was_running() {
+    let env = relay();
+    let url = env.relay.url();
+    let syncing = computer("sync-host-remove-fails-running");
+    set_up(&syncing.svc, &syncing.host, &url, SECRET).unwrap();
+    assert!(syncing.host.running());
+    // Its own relay: a relay holds one vault, and each sets one up as its first device.
+    let other = relay();
+    let idle = computer("sync-host-remove-fails-idle");
+    crate::sync::set_up_first_device(&idle.svc, &*idle.vault, &other.relay.url(), SECRET).unwrap();
+    assert!(crate::sync::sync_settings(&idle.svc.store()).unwrap().on);
+    assert!(!idle.host.running());
+    // The relay goes away: neither removal can tell it, so neither removes anything.
+    drop(env);
+    drop(other);
+    assert_eq!(
+        remove(&syncing.svc, &syncing.host),
+        Err(SyncProblem::Unreachable)
+    );
+    assert!(syncing.host.running(), "it was syncing: it carries on");
+    assert_eq!(remove(&idle.svc, &idle.host), Err(SyncProblem::Unreachable));
+    assert!(!idle.host.running(), "it was not syncing: nothing starts");
+    assert!(idle.vault.has().unwrap(), "still set up");
+    syncing.host.stop_thread_and_wait();
+}
+
 /// T14.45 review: a thread that was turned off may still be finishing; it is told it has been
 /// replaced only when a new thread really starts, which then owns what it had left to do.
 #[test]
@@ -736,4 +766,245 @@ fn sync_host_scan_pins_find_what_they_look_for() {
         0
     );
     assert_eq!(free_removal_uses(&format!("pub fn {REMOVE}(")), 0);
+}
+
+/// How many presence sends `client` made (its audit log).
+fn presence_sends(client: &SyncClient) -> usize {
+    client
+        .audit_log()
+        .entries()
+        .iter()
+        .filter(|e| e.method == "POST" && e.path.ends_with("v1/presence"))
+        .count()
+}
+
+/// A host that tells each hand-back it is asked for down a channel and refuses it.
+struct TellsHandBacks(std::sync::Mutex<std::sync::mpsc::Sender<()>>);
+
+impl crate::offload::OffloadHost for TellsHandBacks {
+    fn writing(&self) -> Vec<earshot_core::identity::EntityId> {
+        Vec::new()
+    }
+    fn cancel_writing(&self, _request: earshot_core::identity::EntityId) {}
+    fn continue_run(&self, _: crate::offload::WriteHere) -> crate::offload::ContinueAnswer {
+        let _ = self.0.lock().unwrap().send(());
+        crate::offload::ContinueAnswer::Refused
+    }
+    fn write_for(&self, _: earshot_core::model::SummaryRequest) {}
+}
+
+/// T10.8e review: the phone's screen leaving is a pause, not sync turned off. Its gone is said
+/// once (by the host, before the pause) and a summary this device asked another for stays asked:
+/// the paused thread sends no second gone and hands nothing back, though an offload host is
+/// present. Turning sync off (the control) does both.
+#[test]
+fn sync_host_pause_says_gone_once_and_hands_nothing_back() {
+    let env = relay();
+    let a = computer("sync-host-pause");
+    let helper = computer("sync-host-pause-helper");
+    crate::sync::set_up_first_device(&a.svc, &*a.vault, &env.relay.url(), SECRET).unwrap();
+    let m = crate::testutil::meeting(&a.svc, "Asked of another computer", 60);
+    crate::offload::ask(&a.svc, m, helper.svc.store().device())
+        .unwrap()
+        .expect("the request was written");
+    let (tx, handed) = std::sync::mpsc::channel();
+    a.host
+        .set_offload_host(Arc::new(TellsHandBacks(std::sync::Mutex::new(tx))));
+    let wait_for = |what: &str, done: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    // Starts, announces itself, says gone (the phone's hide step), then pauses or turns off.
+    let round = |pause: bool| -> (usize, Arc<SyncClient>) {
+        a.host.start_if_on(&a.svc);
+        let client = a.host.thread_client_for_test().expect("a thread runs");
+        wait_for("never announced", &|| presence_sends(&client) > 0);
+        a.host.say_gone_within(Duration::from_secs(10));
+        let before = presence_sends(&client);
+        if pause {
+            a.host.pause();
+        } else {
+            a.host.stop_soon();
+        }
+        assert!(!a.host.running());
+        (before, client)
+    };
+    let (before, client) = round(true);
+    assert!(
+        handed.recv_timeout(Duration::from_secs(2)).is_err(),
+        "a pause hands nothing back"
+    );
+    assert_eq!(
+        presence_sends(&client),
+        before,
+        "a pause says gone no second time"
+    );
+    // Remembered, as a thread turned off is: the next start supersedes it.
+    let paused = a.host.retired_for_test();
+    assert_eq!(paused.len(), 1);
+    assert!(!paused[0].is_superseded());
+    // The control: turning sync off says gone again and hands the request back. Its start
+    // supersedes the paused thread.
+    let (before, client) = round(false);
+    assert!(paused[0].is_superseded());
+    handed
+        .recv_timeout(Duration::from_secs(30))
+        .expect("turned off, the request is handed back");
+    wait_for("turned off, gone is said again", &|| {
+        presence_sends(&client) > before
+    });
+    // The turned-off thread is still handing back (refused); a start takes that over.
+    a.host.start_if_on(&a.svc);
+    a.host.stop_thread_and_wait();
+}
+
+/// T10.8e re-review: a pause or a stop tells the thread to stop on the calling thread, before it
+/// returns, though the join runs later on a thread of its own (held here): from then on the
+/// thread starts no tick, so a meeting made after the pause is never sent by it.
+#[test]
+fn sync_host_pause_and_stop_tell_the_thread_to_stop_before_they_return() {
+    let env = relay();
+    let a = computer("sync-host-stop-at-once");
+    crate::sync::set_up_first_device(&a.svc, &*a.vault, &env.relay.url(), SECRET).unwrap();
+    for (seed, pause) in [(71, true), (72, false)] {
+        a.host.start_if_on(&a.svc);
+        let running = a.host.running_superseder_for_test().expect("a thread runs");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while a.svc.store().outbox_len().unwrap() != 0 {
+            assert!(Instant::now() < deadline, "the thread never synced");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        a.host.hold_stops_for_test();
+        if pause {
+            a.host.pause();
+        } else {
+            a.host.stop_soon();
+        }
+        assert!(
+            running.is_stopping(),
+            "told to stop on the calling thread, before its join runs"
+        );
+        crate::testutil::meeting(&a.svc, "Made after the screen left", seed);
+        let queued = a.svc.store().outbox_len().unwrap();
+        assert!(queued > 0);
+        // Ten of its polls and five of its ticks: it sends nothing.
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(
+            a.svc.store().outbox_len().unwrap(),
+            queued,
+            "nothing went out"
+        );
+        a.host.release_stop_for_test();
+    }
+}
+
+/// The calls that keep a vault, by name: only the checked join and set up, which hold the
+/// lifecycle lock, and the worker (a headless device with no host) may call them.
+const VAULT_KEEPERS: [&str; 2] = ["set_up_first_device", "join_with_code"];
+
+/// Where [`VAULT_KEEPERS`] may be called in shipped code (T10.8l review).
+const VAULT_KEEPER_CALLERS: [&str; 2] = [
+    "crates/earshot-runtime/src/sync/host.rs",
+    "crates/earshot-worker/src/worker.rs",
+];
+
+/// The one other shipped naming of [`VAULT_KEEPERS`]: the sync module's re-export
+/// (`pub use setup::{..}`), the path the worker imports them through. It calls nothing.
+const VAULT_KEEPER_REEXPORT: &str = "crates/earshot-runtime/src/sync/mod.rs";
+
+/// The uses of `name` in `code` (shipped code: comments and literals blanked, test items
+/// dropped): any naming of it as a whole identifier, a call, a path or a value, except its
+/// declaration (`fn name`).
+fn vault_keeper_uses(code: &str, name: &str) -> usize {
+    uses_of(code, name, &["fn "])
+}
+
+/// The control: the matcher, on what the scan reads, sees a call placed after each kind of
+/// test-only item exactly once; it counts a function value and an argument, and not a
+/// declaration, a doc link or a longer name.
+#[test]
+fn sync_vault_keeper_scan_finds_a_use_after_test_items() {
+    for name in VAULT_KEEPERS {
+        let line = format!("let x = super::{name}(a, b);");
+        for planted in crate::local::tests::after_test_items(&line) {
+            assert_eq!(
+                vault_keeper_uses(&shipped_code(&planted), name),
+                1,
+                "{planted}"
+            );
+        }
+        for value in [
+            format!("let f = sync::{name};\n"),
+            format!("let r = codes.map({name});\n"),
+        ] {
+            assert_eq!(vault_keeper_uses(&shipped_code(&value), name), 1, "{value}");
+        }
+        let not_uses = format!("pub fn {name}(\n/// [`{name}`] or {name}(..)\nmy_{name}(x)\n");
+        assert_eq!(
+            vault_keeper_uses(&shipped_code(&not_uses), name),
+            0,
+            "{name}"
+        );
+    }
+}
+
+/// The scan reads only the files the shared walker reaches (`production_files`: module
+/// declarations followed from each crate's `lib.rs` and `main.rs`, none under `#[cfg(test)]`),
+/// so it asserts that both apps' page files, where a direct call would be, were among them.
+#[test]
+fn sync_vault_keepers_are_called_only_by_the_checked_calls_and_the_worker() {
+    let root = workspace_root();
+    let files = shipped_files(false);
+    let rel = |f: &std::path::Path| {
+        f.strip_prefix(&root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/")
+    };
+    let mut found = Vec::new();
+    for file in &files {
+        let code = shipped_code(&std::fs::read_to_string(file).unwrap());
+        for name in VAULT_KEEPERS {
+            if vault_keeper_uses(&code, name) > 0 {
+                found.push(format!("{}: {name}", rel(file)));
+            }
+        }
+    }
+    found.sort();
+    // The scan reads the allowed callers too: the host calls both, the module re-exports both
+    // and the worker joins.
+    assert_eq!(
+        found,
+        [
+            format!("{}: join_with_code", VAULT_KEEPER_CALLERS[0]),
+            format!("{}: set_up_first_device", VAULT_KEEPER_CALLERS[0]),
+            format!("{VAULT_KEEPER_REEXPORT}: join_with_code"),
+            format!("{VAULT_KEEPER_REEXPORT}: set_up_first_device"),
+            format!("{}: join_with_code", VAULT_KEEPER_CALLERS[1]),
+        ],
+        "join and set up go through SyncHost::join_unless_set_up / set_up_unless_set_up"
+    );
+    // The re-export file names each exactly once (its `pub use`), so a call added there fails.
+    let reexport = files
+        .iter()
+        .find(|f| rel(f) == VAULT_KEEPER_REEXPORT)
+        .expect("the sync module is scanned");
+    let code = shipped_code(&std::fs::read_to_string(reexport).unwrap());
+    for name in VAULT_KEEPERS {
+        assert_eq!(
+            vault_keeper_uses(&code, name),
+            1,
+            "{VAULT_KEEPER_REEXPORT} names {name} once"
+        );
+    }
+    // And it read the desktop's and the phone's page code, where a direct call would be.
+    for page in [
+        "apps/desktop/src-tauri/src/sync_settings.rs",
+        "apps/android/src-tauri/src/phone_sync.rs",
+    ] {
+        assert!(files.iter().any(|f| rel(f) == page), "{page} not scanned");
+    }
 }

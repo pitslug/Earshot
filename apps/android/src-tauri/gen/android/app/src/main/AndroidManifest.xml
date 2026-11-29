@@ -1,7 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <!-- INTERNET only to download models (T10.4g, PLAN D26): every request goes through
-         earshot-net to the hosts of models/manifest.toml, and nothing about a meeting is sent.
+    <!-- INTERNET for the phone's network users alone (PLAN D26): model downloads (T10.4g) to
+         the hosts of models/manifest.toml, and the sync relay the phone paired with (T10.8d,
+         T10.8e), where meetings go only sealed. The summary endpoint the person chooses joins them
+         in T10.10. Every request goes through earshot-net and its allowlist.
          Plain http stays off in release builds (usesCleartextTraffic, app/build.gradle.kts). -->
     <uses-permission android:name="android.permission.INTERNET" />
 

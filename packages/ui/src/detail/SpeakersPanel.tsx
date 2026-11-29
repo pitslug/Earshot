@@ -37,7 +37,7 @@ import {
 import { type KeyboardEvent, type ReactElement, type Ref, useEffect, useRef, useState } from "react";
 
 import { RECOGNISED_ME_COPY, type LinkChoice, type MeetingDetail, type PersonItem, type SpeakerCard } from "../ipc";
-import { recognised, recordingsGone, sourceLabel, speakerGroups } from "./detail";
+import { noAudioNote, recognised, recordingsGone, sourceLabel, speakerGroups } from "./detail";
 import { meetingsText, personNameKey, personsMatching, personsNamed } from "./personFilter";
 import { notThisPersonSavedHint } from "./voiceSampleCopy";
 
@@ -385,7 +385,7 @@ interface RowProps extends SpeakersPanelProps {
   card: SpeakerCard;
 }
 
-/** Play, where it came from, talk share, sample line and "Audio no longer kept". */
+/** Play, where it came from, talk share, sample line and why there is no audio (`noAudioNote`). */
 function RowFacts({ card, detail, noAudio }: RowProps) {
   const styles = useStyles();
   return (
@@ -397,10 +397,10 @@ function RowFacts({ card, detail, noAudio }: RowProps) {
         <Caption1 className={styles.muted}>&quot;{card.sample_line}&quot;</Caption1>
       )}
       {/* `audio_kept` false (and a `null` sample) means no recording on this device. Audio never
-          syncs, so on a computer or phone showing a meeting recorded elsewhere "no longer kept"
-          is wrong: revisit the wording before the phone shows such meetings (T10.2c review). */}
+          syncs, so a meeting another device recorded says so rather than "no longer kept"
+          (T10.8f). */}
       {(noAudio.has(card.id) || recordingsGone(detail)) && (
-        <Caption1 className={styles.muted}>Audio no longer kept</Caption1>
+        <Caption1 className={styles.muted}>{noAudioNote(detail)}</Caption1>
       )}
     </>
   );

@@ -83,6 +83,9 @@ pub enum RememberOutcome {
     NotEnoughSpeech,
     /// No stored voice for this speaker.
     NoStoredVoice,
+    /// No stored voice for this speaker here because another device recorded the meeting
+    /// (T10.8f, `MeetingDetail::recorded_elsewhere`): its final pass stored the voices there.
+    RecordedElsewhere,
     /// Already remembered.
     AlreadyRemembered,
     /// This meeting's earlier sample of the voice was replaced by the new one.
@@ -208,7 +211,8 @@ pub fn not_this_person(
 
 /// "Save" on a voice (T12.19, `edit::save_voice`): names it, links it and remembers it from the
 /// voice the meeting's final pass stored on this device (its `speaker-identities` entry); with
-/// none the link stands and the outcome says [`RememberOutcome::NoStoredVoice`].
+/// none the link stands and the outcome says [`RememberOutcome::NoStoredVoice`], or
+/// [`RememberOutcome::RecordedElsewhere`] for a meeting another device recorded (T10.8f).
 ///
 /// # Errors
 /// [`ViewError::InvalidId`]; edit refusals ([`edit_refusal`]); store and voiceprint errors.
@@ -219,12 +223,32 @@ pub fn save_voice(
     choice: &LinkChoice,
 ) -> Result<SavedVoiceResult, ViewError> {
     let saved = edit::save_voice(services, meeting, speaker, &person_choice(choice)?)?;
+    let outcome = saved_outcome(&saved.remembered, || {
+        let db = services.store();
+        crate::detail::recorded_elsewhere(&**db, db.device(), meeting)
+    });
     Ok(SavedVoiceResult {
         person: saved.person.to_string(),
-        outcome: RememberOutcome::of(&saved.remembered),
+        outcome,
         taken_back: count(saved.took_back.taken_back),
         moved: saved.moved_from.is_some(),
     })
+}
+
+/// What Save answers for `remembered`, once the save is committed: `NoStoredVoice` becomes
+/// `RecordedElsewhere` when `elsewhere` (read only then) says another device recorded the
+/// meeting. A failed read answers `NoStoredVoice`, never an error: the save already happened
+/// (the T11.6c rule).
+fn saved_outcome(
+    remembered: &Remembered,
+    elsewhere: impl FnOnce() -> Result<bool, RuntimeError>,
+) -> RememberOutcome {
+    match RememberOutcome::of(remembered) {
+        RememberOutcome::NoStoredVoice if elsewhere().unwrap_or(false) => {
+            RememberOutcome::RecordedElsewhere
+        }
+        outcome => outcome,
+    }
 }
 
 /// The bytes of a 16-bit mono WAV file of `samples` at `rate_hz` (the core WAV writer).

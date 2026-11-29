@@ -10,7 +10,9 @@
 //! in-person meeting (`phone_meeting`), kept in the phone's store and listed with its meetings.
 //! Since T10.4m the store's opening recovers the recordings the app stopped during, before any
 //! command can use it, and a meeting whose cleanup did not complete can be finished from its page
-//! (`finish_meeting`).
+//! (`finish_meeting`). Since T10.8d the phone joins a computer's sync vault with a pairing code,
+//! lists the vault's devices, switches voiceprint and Dictionary sync and removes itself
+//! (`phone_sync`); since T10.8e sync runs while the app's screen is in front.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -24,7 +26,7 @@ use earshot_views::detail::MeetingDetail;
 use earshot_views::speakers::{
     LinkChoice, LinkResult, NotThisPersonResult, PersonListView, SavedVoiceResult,
 };
-use earshot_views::{DamageReport, DamageScope, MeetingListView, ViewError};
+use earshot_views::{DamageReport, MeetingListView, ViewError};
 use serde::Serialize;
 use tauri::{Manager, State};
 
@@ -43,11 +45,16 @@ pub mod finish_meeting;
 pub mod models;
 /// The web view stays on the app's own pages (T10.4g).
 pub mod navigation;
+/// Damaged items: the scans, the banner, Details and Repair from sync (T10.8e2b).
+pub mod phone_damage;
 /// Exporting one meeting to the vault folder or the share sheet (T10.5c).
 pub mod phone_export;
 /// The phone's in-person meetings over the runtime's driver (T10.4).
 #[cfg(target_os = "android")]
 pub mod phone_meeting;
+/// Pairing and the Sync screen (T10.8d), and sync while the screen is in front (T10.8e): the
+/// phone's second network user, the paired relay.
+pub mod phone_sync;
 /// The recording screen: Record starts an in-person meeting, the mic level and voice activity,
 /// Stop (T10.4h, T10.4).
 pub mod record_screen;
@@ -178,20 +185,16 @@ pub fn open_services(root: &Path) -> Result<Services, PhoneError> {
     Services::new(store, data, Arc::new(SystemClock)).map_err(|e| data_folder_error(Some(&e)))
 }
 
-/// The phone has no damage scans or banner yet: a damaged row is left out of a view and the
-/// report goes nowhere.
-struct NoScans;
-
-impl DamageReport for NoScans {
-    fn report(&self, _scope: DamageScope, _count: usize) {}
-}
-
-/// The meeting list ([`earshot_views::meeting_list`]).
+/// The meeting list ([`earshot_views::meeting_list`]), the damaged rows it read past reported
+/// to `damage` (the phone's scans, T10.8e2b).
 ///
 /// # Errors
 /// Fixed copy of a store failure.
-pub fn meeting_list(services: &Services) -> Result<MeetingListView, PhoneError> {
-    Ok(earshot_views::meeting_list(services, &NoScans)?)
+pub fn meeting_list(
+    services: &Services,
+    damage: &dyn DamageReport,
+) -> Result<MeetingListView, PhoneError> {
+    Ok(earshot_views::meeting_list(services, damage)?)
 }
 
 /// How long a command waits for the store to finish opening before it says so (a judgement: a
@@ -213,6 +216,8 @@ fn opening_error() -> PhoneError {
 struct StoreSlot {
     state: Mutex<SlotState>,
     changed: Condvar,
+    /// The damage scans of this store (T10.8e2b), made from it when first needed.
+    damage: phone_damage::PhoneDamage,
 }
 
 #[derive(Default)]
@@ -339,7 +344,8 @@ fn start_opening_with(slot: &Arc<StoreSlot>, open: Opener, spawn: Spawn) {
 
 /// The meeting list once the store has opened, waiting at most `wait` for it.
 fn list_from(slot: &StoreSlot, wait: Duration) -> Result<MeetingListView, PhoneError> {
-    meeting_list(&slot.services(wait)?)
+    let services = slot.services(wait)?;
+    meeting_list(&services, &slot.damage.reports(&services))
 }
 
 // ---- the recovery notice (T10.4n) ----
@@ -389,12 +395,16 @@ fn recovered_seen_from(slot: &StoreSlot, meeting: &str, wait: Duration) -> Resul
 /// # Errors
 /// [`earshot_views::MEETING_NOT_FOUND_KIND`] for an unknown or deleted meeting; fixed copy of a
 /// store failure.
-pub fn meeting_detail(services: &Services, meeting: EntityId) -> Result<MeetingDetail, PhoneError> {
+pub fn meeting_detail(
+    services: &Services,
+    meeting: EntityId,
+    damage: &dyn DamageReport,
+) -> Result<MeetingDetail, PhoneError> {
     Ok(earshot_views::detail::meeting_detail(
         services,
         meeting,
         BTreeMap::new(),
-        &NoScans,
+        damage,
     )?)
 }
 
@@ -411,7 +421,8 @@ fn detail_from(
     wait: Duration,
 ) -> Result<MeetingDetail, PhoneError> {
     let meeting = parse_id(meeting)?;
-    meeting_detail(&slot.services(wait)?, meeting)
+    let services = slot.services(wait)?;
+    meeting_detail(&services, meeting, &slot.damage.reports(&services))
 }
 
 // ---- the Speakers panel (T10.2c) ----
@@ -432,7 +443,10 @@ fn with_store<T>(
 /// Every live person, for the name fields (the desktop's `list_persons`).
 fn persons_from(slot: &StoreSlot, wait: Duration) -> Result<PersonListView, PhoneError> {
     with_store(slot, wait, |s| {
-        Ok(earshot_views::speakers::persons(s, &NoScans)?)
+        Ok(earshot_views::speakers::persons(
+            s,
+            &slot.damage.reports(s),
+        )?)
     })
 }
 
@@ -800,6 +814,244 @@ async fn export_phone_meeting(
     .await
 }
 
+// ---- sync (T10.8d) ----
+//
+// ---- damaged items (T10.8e2b) ----
+//
+// The desktop's damage commands under their names and result types (`phone_damage`).
+
+/// What each sync tick says of damaged rows here, and the end of a Repair, goes to the store's
+/// scans (nothing before the store has opened). Set on the host before its first start.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn damage_listener(slot: Arc<StoreSlot>) -> earshot_runtime::sync::DamageListener {
+    Arc::new(move |tick: &earshot_runtime::sync::TickDamage| {
+        if let Ok(services) = slot.services(Duration::ZERO) {
+            slot.damage.scans(&services).heard_tick(tick);
+        }
+    })
+}
+
+/// The start-up scan (docs/sync-spec.md 17.2), once the store has opened and recovery has run,
+/// on a thread started by `spawn`; nothing when the store cannot be opened.
+fn start_damage_scan(slot: &Arc<StoreSlot>, spawn: Spawn) {
+    let slot = Arc::clone(slot);
+    let _ = spawn(
+        "earshot-damage-start",
+        Box::new(move || {
+            loop {
+                match store_ready(&slot) {
+                    phone_sync::StoreReady::Open(services) => {
+                        slot.damage.scans(&services).scan_soon();
+                        return;
+                    }
+                    phone_sync::StoreReady::StillOpening => {}
+                    phone_sync::StoreReady::Failed => return,
+                }
+            }
+        }),
+    );
+}
+
+/// Runs `step` with the store's damage scans and the store once it has opened (waiting at most
+/// `wait`), and the phone's sync host when this build has one.
+fn damage_step<T>(
+    slot: &StoreSlot,
+    sync: Option<&phone_sync::PhoneSync>,
+    wait: Duration,
+    step: impl FnOnce(
+        &phone_damage::PhoneDamage,
+        &Services,
+        Option<&phone_sync::PhoneSync>,
+    ) -> Result<T, PhoneError>,
+) -> Result<T, PhoneError> {
+    step(&slot.damage, &slot.services(wait)?, sync)
+}
+
+/// The phone's sync a damage step needs (Details, Repair); fixed copy without one.
+fn sync_of(sync: Option<&phone_sync::PhoneSync>) -> Result<&phone_sync::PhoneSync, PhoneError> {
+    sync.ok_or_else(|| PhoneError::new("not_on_phone", phone_sync::SYNC_NOT_HERE_COPY, false))
+}
+
+/// [`damage_step`] off the main thread (a scan or the store).
+async fn with_damage<T: Send + 'static>(
+    app: &tauri::AppHandle,
+    state: &PhoneState,
+    kind: Job,
+    step: impl FnOnce(
+        &phone_damage::PhoneDamage,
+        &Services,
+        Option<&phone_sync::PhoneSync>,
+    ) -> Result<T, PhoneError>
+    + Send
+    + 'static,
+) -> Result<T, PhoneError> {
+    let sync = app
+        .try_state::<Arc<phone_sync::PhoneSync>>()
+        .map(|s| Arc::clone(&s));
+    off_main(state, kind, move |slot| {
+        damage_step(slot, sync.as_deref(), OPEN_WAIT, step)
+    })
+    .await
+}
+
+/// Details: a scan, counts by kind, the switches and where a Repair is (the desktop's
+/// `damaged_items`).
+#[tauri::command]
+async fn damaged_items(
+    app: tauri::AppHandle,
+    state: State<'_, PhoneState>,
+) -> Result<earshot_views::damage::DamagedView, PhoneError> {
+    with_damage(&app, &state, Job::Read, |damage, services, sync| {
+        phone_damage::details(damage, services, sync_of(sync)?)
+    })
+    .await
+}
+
+/// Repair from sync: reads everything from the relay again; removes nothing (the desktop's
+/// `repair_from_sync`).
+#[tauri::command]
+async fn repair_from_sync(
+    app: tauri::AppHandle,
+    state: State<'_, PhoneState>,
+) -> Result<(), PhoneError> {
+    with_damage(&app, &state, Job::Change, |damage, services, sync| {
+        phone_damage::repair(damage, services, sync_of(sync)?)
+    })
+    .await
+}
+
+/// Whether the banner shows (the stored record; no scan) (the desktop's `damage_banner`).
+#[tauri::command]
+async fn damage_banner(
+    app: tauri::AppHandle,
+    state: State<'_, PhoneState>,
+) -> Result<bool, PhoneError> {
+    with_damage(&app, &state, Job::Read, |damage, services, _| {
+        phone_damage::banner(damage, services)
+    })
+    .await
+}
+
+/// Dismisses the banner until a scan finds more damaged items in any kind (the desktop's
+/// `dismiss_damage_banner`).
+#[tauri::command]
+async fn dismiss_damage_banner(
+    app: tauri::AppHandle,
+    state: State<'_, PhoneState>,
+) -> Result<(), PhoneError> {
+    with_damage(&app, &state, Job::Change, |damage, services, _| {
+        phone_damage::dismiss(damage, services)
+    })
+    .await
+}
+
+// The desktop's Sync page commands the phone has, under their names and result types
+// (`phone_sync`).
+
+/// Runs `step` with the store once it has opened (waiting at most `wait`) and the phone's sync
+/// host; fixed copy without the host (a build without the vault). Whatever `step` owns (a typed
+/// pairing code) is dropped unused when it does not run.
+fn sync_step<T>(
+    slot: &StoreSlot,
+    sync: Option<&phone_sync::PhoneSync>,
+    wait: Duration,
+    step: impl FnOnce(&Services, &phone_sync::PhoneSync) -> Result<T, PhoneError>,
+) -> Result<T, PhoneError> {
+    let Some(sync) = sync else {
+        return Err(PhoneError::new(
+            "not_on_phone",
+            phone_sync::SYNC_NOT_HERE_COPY,
+            false,
+        ));
+    };
+    step(&slot.services(wait)?, sync)
+}
+
+/// [`sync_step`] off the main thread (every step reads the vault or the relay).
+async fn with_sync<T: Send + 'static>(
+    app: &tauri::AppHandle,
+    state: &PhoneState,
+    kind: Job,
+    step: impl FnOnce(&Services, &phone_sync::PhoneSync) -> Result<T, PhoneError> + Send + 'static,
+) -> Result<T, PhoneError> {
+    let sync = app
+        .try_state::<Arc<phone_sync::PhoneSync>>()
+        .map(|s| Arc::clone(&s));
+    off_main(state, kind, move |slot| {
+        sync_step(slot, sync.as_deref(), OPEN_WAIT, step)
+    })
+    .await
+}
+
+/// The Sync screen (the desktop's `sync_view`).
+#[tauri::command]
+async fn sync_view(
+    app: tauri::AppHandle,
+    state: State<'_, PhoneState>,
+) -> Result<earshot_views::sync::SyncView, PhoneError> {
+    with_sync(&app, &state, Job::Read, phone_sync::view).await
+}
+
+/// The vault's devices, asked of the relay (the desktop's `sync_devices`).
+#[tauri::command]
+async fn sync_devices(
+    app: tauri::AppHandle,
+    state: State<'_, PhoneState>,
+) -> Result<Vec<earshot_views::sync::SyncDeviceView>, PhoneError> {
+    with_sync(&app, &state, Job::Read, phone_sync::devices).await
+}
+
+/// Joins the vault with a pairing code shown on a computer (the desktop's `join_sync`).
+#[tauri::command]
+async fn join_sync(
+    app: tauri::AppHandle,
+    state: State<'_, PhoneState>,
+    address: String,
+    code: String,
+) -> Result<earshot_views::sync::SyncView, PhoneError> {
+    // Held from here, so every way out (no host, the store not open, a lost thread) wipes it.
+    let code = phone_sync::TypedCode::new(code);
+    with_sync(&app, &state, Job::Change, move |s, sync| {
+        phone_sync::join(s, sync, &address, code)
+    })
+    .await
+}
+
+/// Turns voiceprint sync on or off (the desktop's `set_sync_voiceprints`).
+#[tauri::command]
+async fn set_sync_voiceprints(
+    app: tauri::AppHandle,
+    state: State<'_, PhoneState>,
+    on: bool,
+) -> Result<earshot_views::sync::SyncView, PhoneError> {
+    with_sync(&app, &state, Job::Change, move |s, sync| {
+        phone_sync::set_voiceprints(s, sync, on)
+    })
+    .await
+}
+
+/// Turns Dictionary sync on or off (the desktop's `set_sync_dictionary`).
+#[tauri::command]
+async fn set_sync_dictionary(
+    app: tauri::AppHandle,
+    state: State<'_, PhoneState>,
+    on: bool,
+) -> Result<earshot_views::sync::SyncView, PhoneError> {
+    with_sync(&app, &state, Job::Change, move |s, sync| {
+        phone_sync::set_dictionary(s, sync, on)
+    })
+    .await
+}
+
+/// Removes this phone from sync (the desktop's `remove_sync_device`).
+#[tauri::command]
+async fn remove_sync_device(
+    app: tauri::AppHandle,
+    state: State<'_, PhoneState>,
+) -> Result<earshot_views::sync::SyncView, PhoneError> {
+    with_sync(&app, &state, Job::Change, phone_sync::remove).await
+}
+
 // ---- the recording screen (T10.4h) ----
 
 /// The recording screen over the recorder and the phone's meetings, registered at start on
@@ -1078,6 +1330,35 @@ fn exiting(app: &tauri::AppHandle) {
     if let Some(host) = app.try_state::<MeetingsHost>() {
         host.0.stop_cleanups();
     }
+    // Sync says gone, waited for on this thread at most `CLOSE_WAIT` (T10.8e).
+    if let Some(sync) = app.try_state::<Arc<phone_sync::PhoneSync>>() {
+        sync.close(phone_sync::CLOSE_WAIT);
+    }
+}
+
+/// The store for the sync lifecycle's start (T10.8e): waits at most `phone_sync::STORE_LOOK`, so
+/// a hide heard meanwhile is acted on soon; still opening is asked again, a failed open is not.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn store_ready(slot: &StoreSlot) -> phone_sync::StoreReady {
+    store_ready_within(slot, phone_sync::STORE_LOOK)
+}
+
+/// [`store_ready`], waiting at most `wait`.
+fn store_ready_within(slot: &StoreSlot, wait: Duration) -> phone_sync::StoreReady {
+    match slot.services(wait) {
+        Ok(services) => phone_sync::StoreReady::Open(services),
+        Err(e) if e.kind == opening_error().kind => phone_sync::StoreReady::StillOpening,
+        Err(_) => phone_sync::StoreReady::Failed,
+    }
+}
+
+/// The screen came to the front or left (T10.8e): recorded for the sync lifecycle, which acts on
+/// its own thread, so Android's main thread never waits here.
+#[cfg_attr(not(mobile), allow(dead_code))]
+fn screen(app: &tauri::AppHandle, screen: phone_sync::Screen) {
+    if let Some(sync) = app.try_state::<Arc<phone_sync::PhoneSync>>() {
+        sync.screen(screen);
+    }
 }
 
 /// Starts the app: the entry point Android calls, and `main` on a desktop build.
@@ -1092,6 +1373,16 @@ pub fn run() {
     let built = builder
         .setup(|app| {
             let slot = Arc::new(StoreSlot::default());
+            // Damaged items (T10.8e2b): what the banner and Repair show goes to this app's own
+            // web view, counts and flags only.
+            {
+                use tauri::Emitter;
+                let handle = app.handle().clone();
+                slot.damage
+                    .hear(Arc::new(move |e: phone_damage::PhoneDamageEvent| {
+                        let _ = handle.emit(phone_damage::DAMAGE_EVENT, e);
+                    }));
+            }
             app.manage(PhoneState {
                 slot: Arc::clone(&slot),
             });
@@ -1133,7 +1424,37 @@ pub fn run() {
                 );
                 app.manage(ModelsHost(jobs));
             }
+            // The phone's sync host over its Android Keystore vault (T10.8d), run while the screen
+            // is in front (T10.8e): what a tick brought goes to this app's own web view as ids
+            // only, a pulled meeting deletion sweeps the shared notes, and the lifecycle's own
+            // thread starts sync once the store has opened.
+            #[cfg(target_os = "android")]
+            {
+                let sync = Arc::new(phone_sync::PhoneSync::on_phone());
+                let handle = app.handle().clone();
+                let shared_notes = app
+                    .path()
+                    .app_cache_dir()
+                    .ok()
+                    .map(|cache| cache.join(vault_folder::SHARED_NOTES_DIR));
+                let open = Arc::clone(&slot);
+                sync.hear_changes(
+                    Arc::new(move |e: &phone_sync::SyncEvent| {
+                        use tauri::Emitter;
+                        let _ = handle.emit(phone_sync::SYNC_EVENT, e);
+                    }),
+                    shared_notes,
+                    Arc::new(move || open.services(Duration::ZERO).ok()),
+                );
+                // What a tick says of damaged rows, and the end of a Repair (T10.8e2b), heard
+                // before the first start, as on the desktop.
+                sync.hear_damage(damage_listener(Arc::clone(&slot)));
+                let open = Arc::clone(&slot);
+                sync.run_with_screen(Box::new(move || store_ready(&open)), spawn_named);
+                app.manage(sync);
+            }
             start_opening(&slot, root);
+            start_damage_scan(&slot, spawn_named);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -1163,14 +1484,36 @@ pub fn run() {
             download_phone_model,
             stop_phone_model_download,
             remove_phone_model,
-            third_party_notices
+            third_party_notices,
+            sync_view,
+            sync_devices,
+            join_sync,
+            set_sync_voiceprints,
+            set_sync_dictionary,
+            remove_sync_device,
+            damaged_items,
+            repair_from_sync,
+            damage_banner,
+            dismiss_damage_banner
         ])
         .build(tauri::generate_context!());
     match built {
-        Ok(app) => app.run(|app, event| {
-            if let tauri::RunEvent::Exit = event {
-                exiting(app);
-            }
+        Ok(app) => app.run(|app, event| match event {
+            tauri::RunEvent::Exit => exiting(app),
+            // Sync runs while the screen is in front (T10.8e): `onResume` shows it, `onPause`
+            // hides it (never window focus: phone_sync's module docs). The lifecycle only records
+            // these here and acts on its own thread. Pinned by `phone_sync`'s wiring test.
+            #[cfg(mobile)]
+            tauri::RunEvent::WindowEvent {
+                event: tauri::WindowEvent::Resumed,
+                ..
+            } => screen(app, phone_sync::Screen::Shown),
+            #[cfg(mobile)]
+            tauri::RunEvent::WindowEvent {
+                event: tauri::WindowEvent::Suspended,
+                ..
+            } => screen(app, phone_sync::Screen::Hidden),
+            _ => {}
         }),
         Err(e) => {
             // Nothing else can report it: the window never opened.

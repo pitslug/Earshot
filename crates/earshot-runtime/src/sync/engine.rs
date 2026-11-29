@@ -22,8 +22,8 @@ use earshot_sync::{
 
 use super::client::Relay;
 use super::{
-    SyncProblem, SyncVault, VaultSeen, advance_cursor, check_address, cursor_of, observe_vault,
-    set_sync_status_in, sync_settings, sync_settings_of, sync_status_of,
+    SyncProblem, SyncVault, VaultSeen, advance_cursor, check_address, cursor_of, cursor_unchanged,
+    observe_vault, set_sync_status_in, sync_settings, sync_settings_of, sync_status_of,
 };
 use crate::services::Services;
 
@@ -433,6 +433,9 @@ pub struct SyncClient {
     /// Test only: called after a pull page is applied, just before the cursor moves.
     #[cfg(test)]
     before_cursor_move: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Test only: called after each pull page has come back and before it is applied.
+    #[cfg(test)]
+    after_pull: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 /// How often a tick waiting for another tick on its store looks again (and whether it was
@@ -721,6 +724,8 @@ impl SyncClient {
             after_send: None,
             #[cfg(test)]
             before_cursor_move: None,
+            #[cfg(test)]
+            after_pull: None,
         })
     }
 
@@ -759,6 +764,14 @@ impl SyncClient {
     #[cfg(test)]
     pub(crate) fn own_ranges_for_test(&self) -> OwnRanges {
         self.own_ranges().clone()
+    }
+
+    /// Test only: `hook` runs after each pull page has come back, before it is applied and the
+    /// cursor moves (to change a switch or the cursor while the page is on the way).
+    #[cfg(test)]
+    pub(crate) fn with_after_pull(mut self, hook: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.after_pull = Some(hook);
+        self
     }
 
     /// Test only: pull at most `pages` pages of `limit` rows per tick.
@@ -1630,6 +1643,10 @@ impl SyncClient {
             } = self
                 .relay
                 .pull(token, after, self.pull_limit, &cursor, Some(&own))?;
+            #[cfg(test)]
+            if let Some(hook) = &self.after_pull {
+                hook();
+            }
             if vault_format > ENVELOPE_FORMAT {
                 return Err(SyncProblem::UpdateNeeded);
             }
@@ -1662,20 +1679,26 @@ impl SyncClient {
                 }
             }
             *parents += self.apply(&page, kinds, report)?;
+            // The cursor moves (to the page's last row, or on the last page of a pull that named
+            // this tick's own rows to `max_seq`, T10.8p), or a page that moves nothing finds it
+            // still where the page was pulled from; otherwise it was rewound meanwhile (a switch
+            // turned on, a Repair): read from there next tick, and the pull is not complete
+            // (T10.8s).
             #[cfg(test)]
             if let Some(hook) = &self.before_cursor_move {
                 hook();
             }
-            // Every move, the last page's move past this device's own rows included, goes
-            // through the compare with the record the page was pulled under: a cursor rewound
-            // meanwhile refuses it, and the pull is then not complete.
-            if let Some(to) = cursor_target(last, more, named, max_seq)
-                && to > after
-                && !self
+            let current = match cursor_target(last, more, named, max_seq) {
+                Some(to) if to > after => self
                     .services
-                    .guarded_write(|w| advance_cursor(w, after, to))?
-            {
-                // The cursor was reset meanwhile (a switch turned on): read from there next tick.
+                    .guarded_write(|w| advance_cursor(w, &cursor, to))?,
+                _ => {
+                    let r = self.services.guarded_read();
+                    let g = r.read();
+                    cursor_unchanged(&|k| g.local_value(k), &cursor)?
+                }
+            };
+            if !current {
                 return Ok(());
             }
             if !more {

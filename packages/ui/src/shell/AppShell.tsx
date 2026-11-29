@@ -409,7 +409,7 @@ export function AppShell({
   // The wizard ended with no transcription model: said once it is gone, until dismissed.
   const [noModelNote, setNoModelNote] = useState(false);
   // The damaged-items banner (T14.65) and whether its Details dialog is open.
-  const [damageShown, setDamageShown] = useDamageBanner();
+  const [damageShown, setDamageShown] = useDamageBanner(ipc);
   const [damageDetails, setDamageDetails] = useState(false);
   // Details hands focus back to the banner's Details button; when the banner went while it was
   // open (a Repair healed everything), that target is gone, so focus goes where it goes after
@@ -1382,7 +1382,7 @@ export function AppShell({
       onGoneWithFocus={focusAfterBar}
     />
   );
-  const damageDialog = <DamagedDetails open={damageDetails} onClose={closeDamageDetails} />;
+  const damageDialog = <DamagedDetails ipc={ipc} open={damageDetails} onClose={closeDamageDetails} />;
 
   if (view === "first-run") {
     return (

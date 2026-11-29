@@ -8,6 +8,7 @@ import {
   type JobKind,
   MISSING_SEGMENT,
   type MockIpcData,
+  type RememberOutcome,
   POST_STEP_MS,
   SAMPLE_SPEAKERS,
   SPEAKER_NOT_ON_TRACK_COPY,
@@ -26,6 +27,7 @@ import { createManualTimer } from "../time";
 import { COPIED_MS, handoverLine, savedText, summaryMarkdown } from "./detail";
 import { type JobView, MeetingDetailView } from "./MeetingDetailView";
 import { ITEM, OTHER, setup, panel, speakerRow, openNamed } from "../test/meetingDetail";
+import elsewhereTable from "../../../../fixtures/ui/recorded_elsewhere_copy_cases.json";
 
 describe("MeetingDetailView", () => {
   it("shows the header, summary and the Speakers panel open on the voices that need names", async () => {
@@ -705,6 +707,51 @@ describe("MeetingDetailView", () => {
     });
     await screen.findByText(/TL;DR/);
     expect(screen.getByRole("button", { name: /Re-transcribe/ })).not.toHaveAttribute("aria-disabled", "true");
+  });
+
+  // T10.8f: the recorded-elsewhere table (`fixtures/ui/recorded_elsewhere_copy_cases.json`),
+  // whose flags and save outcomes earshot-views' tests build through the real detail and Save.
+  for (const c of elsewhereTable.cases) {
+    it(`words a meeting with no audio here by why: ${c.setup}`, async () => {
+      const { user, calls } = await setup({
+        details: {
+          [ITEM.id]: { ...sampleDetail(ITEM), audio_kept: c.audio_kept, recorded_elsewhere: c.recorded_elsewhere },
+        },
+      });
+      await screen.findByText(/TL;DR/);
+      await openNamed(user);
+      const play = within(speakerRow("Priya Shah")).getByRole("button", { name: "Play a sample of Priya Shah" });
+      if (c.note === null) {
+        expect(within(panel()).queryByText(elsewhereTable.copy.no_audio_here)).toBeNull();
+        expect(within(panel()).queryByText(elsewhereTable.copy.recorded_elsewhere)).toBeNull();
+        expect(play).toBeEnabled();
+      } else {
+        expect(within(panel()).getAllByText(c.note).length).toBe(sampleDetail(ITEM).speakers.length);
+        const other =
+          c.note === elsewhereTable.copy.recorded_elsewhere
+            ? elsewhereTable.copy.no_audio_here
+            : elsewhereTable.copy.recorded_elsewhere;
+        expect(within(panel()).queryByText(other)).toBeNull();
+        expect(play).toBeDisabled();
+        // Re-transcribe needs the recording, wherever it is.
+        const item = screen.getByRole("button", { name: /Re-transcribe/ });
+        expect(item).toHaveAttribute("aria-disabled", "true");
+        await user.click(item);
+        expect(calls.some((x) => x[0] === "retranscribe")).toBe(false);
+      }
+      expect(savedText("Jo Park", c.save_outcome as RememberOutcome)).toBe(c.saved.replace("{name}", "Jo Park"));
+    });
+  }
+
+  it("says where a voice is saved when Save meets a meeting another device recorded (T10.8f)", async () => {
+    const { user } = await setup({
+      details: { [ITEM.id]: { ...sampleDetail(ITEM), audio_kept: false, recorded_elsewhere: true } },
+      rememberOutcomes: { [SAMPLE_SPEAKERS.second]: "RecordedElsewhere" },
+    });
+    await user.type(await screen.findByRole("combobox", { name: "Name of Speaker 2" }), "Jo $& Park{Enter}");
+    expect(
+      await screen.findByText(elsewhereTable.copy.saved_recorded_elsewhere.replace("{name}", () => "Jo $& Park")),
+    ).toBeInTheDocument();
   });
 
   it("offers re-transcribe and samples while the recordings are kept", async () => {

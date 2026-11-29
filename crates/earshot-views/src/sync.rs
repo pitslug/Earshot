@@ -6,9 +6,13 @@
 //! is used: the page gets counts, times, fixed copy and the device names the user gave. Errors
 //! reach a window only as fixed copy chosen by the problem's word ([`problem_copy`],
 //! [`command_copy`]), pinned to `fixtures/ui/sync_copy_cases.json`, which the UI mock reads.
+//!
+//! The copy says "this computer". The phone (T10.8d) chooses [`Wording::Phone`]: the same copy
+//! wherever it names no device, and the table's `phone` entries where it does
+//! ([`problem_copy_in`], [`command_copy_in`], [`refused_note_in`], [`address_copy_in`]).
 
 use earshot_runtime::Services;
-use earshot_runtime::sync::{SyncDevice, SyncHost, SyncOverview, SyncProblem};
+use earshot_runtime::sync::{AddressRefused, SyncDevice, SyncHost, SyncOverview, SyncProblem};
 use serde::Serialize;
 use specta::Type;
 
@@ -22,14 +26,97 @@ pub const REFUSED_NOTE_ONE: &str = "1 item on this computer cannot be synced bec
 /// [`REFUSED_NOTE_ONE`] for more than one item; `{count}` is the number (`refused_note.many`).
 pub const REFUSED_NOTE_MANY: &str = "{count} items on this computer cannot be synced because they are too large or look like audio, so they were not sent. Your other computers do not get them. Everything else syncs as usual.";
 
+/// Which device the copy speaks of: the desktop's "this computer" or the phone's "this phone"
+/// (T10.8d). The app chooses; nothing else differs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wording {
+    /// The desktop app.
+    Computer,
+    /// The phone app.
+    Phone,
+}
+
+/// [`REFUSED_NOTE_ONE`] on the phone (`phone.refused_note.one`).
+pub const PHONE_REFUSED_NOTE_ONE: &str = "1 item on this phone cannot be synced because it is too large or looks like audio, so it was not sent. Your other devices do not get it. Everything else syncs as usual.";
+
+/// [`REFUSED_NOTE_MANY`] on the phone (`phone.refused_note.many`).
+pub const PHONE_REFUSED_NOTE_MANY: &str = "{count} items on this phone cannot be synced because they are too large or look like audio, so they were not sent. Your other devices do not get them. Everything else syncs as usual.";
+
 /// The note for `count` queued items the last sync could not seal ([`REFUSED_NOTE_ONE`],
 /// [`REFUSED_NOTE_MANY`]); `None` for none. Fixed copy and a count, never what an item holds.
 #[must_use]
 pub fn refused_note(count: u64) -> Option<String> {
+    refused_note_in(count, Wording::Computer)
+}
+
+/// [`refused_note`] in `wording`.
+#[must_use]
+pub fn refused_note_in(count: u64, wording: Wording) -> Option<String> {
+    let (one, many) = match wording {
+        Wording::Computer => (REFUSED_NOTE_ONE, REFUSED_NOTE_MANY),
+        Wording::Phone => (PHONE_REFUSED_NOTE_ONE, PHONE_REFUSED_NOTE_MANY),
+    };
     match count {
         0 => None,
-        1 => Some(REFUSED_NOTE_ONE.to_owned()),
-        n => Some(REFUSED_NOTE_MANY.replace("{count}", &n.to_string())),
+        1 => Some(one.to_owned()),
+        n => Some(many.replace("{count}", &n.to_string())),
+    }
+}
+
+/// The phone's words for the problems whose copy names the device (`phone.problems`); `None`
+/// where the shared copy names none.
+fn phone_problem(problem: SyncProblem) -> Option<&'static str> {
+    Some(match problem {
+        SyncProblem::UnknownDevice => {
+            "This phone was removed from sync. Remove it here, then join again with a pairing code."
+        }
+        SyncProblem::UpdateNeeded => {
+            "Another device uses a newer Earshot. Update Earshot on this phone to keep syncing."
+        }
+        SyncProblem::ClockAhead => {
+            "Some changes on this phone are dated more than a day in the future, so they were not sent. Check the date and time on this phone and on the sync server. Earshot will try again."
+        }
+        SyncProblem::DeviceExists => {
+            "This phone is already registered with the server. Remove it from sync on one of your computers, then join again with a new pairing code."
+        }
+        SyncProblem::Address => {
+            "The sync server's address is not usable. Remove this phone from sync, then join again with a pairing code."
+        }
+        SyncProblem::Vault => {
+            "This phone's sync key is missing. Remove this phone from sync, then join again with a pairing code."
+        }
+        _ => return None,
+    })
+}
+
+/// [`problem_copy`] in `wording`.
+#[must_use]
+pub fn problem_copy_in(problem: SyncProblem, wording: Wording) -> &'static str {
+    match wording {
+        Wording::Phone => phone_problem(problem).unwrap_or_else(|| problem_copy(problem)),
+        Wording::Computer => problem_copy(problem),
+    }
+}
+
+/// [`command_copy`] in `wording` (`phone.command_problems`).
+#[must_use]
+pub fn command_copy_in(problem: SyncProblem, wording: Wording) -> &'static str {
+    match (wording, problem) {
+        (Wording::Phone, SyncProblem::ClockAhead) => {
+            "Some changes on this phone are dated more than a day in the future, so they were not sent. Check the date and time on this phone and on the sync server, then try again."
+        }
+        (Wording::Phone, p) => phone_problem(p).unwrap_or_else(|| command_copy(p)),
+        (Wording::Computer, p) => command_copy(p),
+    }
+}
+
+/// An address refusal's copy in `wording` (`phone.address_not_https`): the runtime's
+/// [`AddressRefused::copy`], except the http rule, which on the phone names no device.
+#[must_use]
+pub fn address_copy_in(refused: AddressRefused, wording: Wording) -> &'static str {
+    match (wording, refused) {
+        (Wording::Phone, AddressRefused::NotHttps) => "The address must start with https://.",
+        (_, r) => r.copy(),
     }
 }
 
@@ -141,9 +228,15 @@ pub struct SyncView {
 /// The page's view of `o`, with whether the sync thread runs now.
 #[must_use]
 pub fn view_of(o: SyncOverview, running: bool) -> SyncView {
+    view_of_in(o, running, Wording::Computer)
+}
+
+/// [`view_of`] in `wording`.
+#[must_use]
+pub fn view_of_in(o: SyncOverview, running: bool, wording: Wording) -> SyncView {
     let (address, address_problem) = match o.settings.address {
         Some(Ok(url)) => (Some(url.as_str().trim_end_matches('/').to_owned()), None),
-        Some(Err(why)) => (None, Some(why.copy().to_owned())),
+        Some(Err(why)) => (None, Some(address_copy_in(why, wording).to_owned())),
         None => (None, None),
     };
     SyncView {
@@ -155,11 +248,14 @@ pub fn view_of(o: SyncOverview, running: bool) -> SyncView {
         address,
         address_problem,
         last_success_unix_ms: o.status.last_success_unix_ms,
-        problem: o.status.problem.map(|p| problem_copy(p).to_owned()),
+        problem: o
+            .status
+            .problem
+            .map(|p| problem_copy_in(p, wording).to_owned()),
         stopped: o.status.problem.is_some_and(SyncProblem::stops),
         unreadable: o.status.unreadable,
         waiting: o.waiting,
-        refused_note: refused_note(o.status.refused),
+        refused_note: refused_note_in(o.status.refused, wording),
         held: o.held,
         offers_summaries: o.settings.offers_summaries,
         device_name: o.settings.device_name,
@@ -171,8 +267,20 @@ pub fn view_of(o: SyncOverview, running: bool) -> SyncView {
 /// # Errors
 /// The problem of a store or credential failure; each app gives it its own error.
 pub fn view(services: &Services, host: &SyncHost) -> Result<SyncView, SyncProblem> {
+    view_in(services, host, Wording::Computer)
+}
+
+/// [`view`] in `wording`.
+///
+/// # Errors
+/// As [`view`].
+pub fn view_in(
+    services: &Services,
+    host: &SyncHost,
+    wording: Wording,
+) -> Result<SyncView, SyncProblem> {
     let overview = earshot_runtime::sync::sync_overview(services, &*host.vault())?;
-    Ok(view_of(overview, host.running()))
+    Ok(view_of_in(overview, host.running(), wording))
 }
 
 /// One device of the vault.

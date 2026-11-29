@@ -306,7 +306,7 @@ fn pins_manifest_permissions_and_the_microphone_service() {
             "android.permission.RECORD_AUDIO",
             "android.permission.WAKE_LOCK",
         ],
-        "exactly these: INTERNET only for model downloads (T10.4g)"
+        "exactly these: INTERNET only for model downloads (T10.4g) and the paired sync relay (T10.8d)"
     );
     let services = elements(&manifest, "service");
     assert_eq!(services.len(), 1);
