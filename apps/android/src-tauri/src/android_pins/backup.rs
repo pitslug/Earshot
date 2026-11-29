@@ -149,7 +149,17 @@ fn exclude_everything() -> Vec<Tag> {
         .collect()
 }
 
-/// What `backup_rules.xml` must hold, tag for tag.
+/// The app's rule file for Android 8 to 11 (`android:fullBackupContent`). Its name is one no
+/// library uses, so no library's qualified copy (`res/xml-v..`) can replace it.
+pub(super) const BACKUP_RULES: &str = "earshot_no_backup_rules";
+/// The app's rule file from Android 12 (`android:dataExtractionRules`), named the same way.
+pub(super) const EXTRACTION_RULES: &str = "earshot_no_backup_extraction";
+
+fn rules_file(name: &str) -> String {
+    read(&format!("gen/android/app/src/main/res/xml/{name}.xml"))
+}
+
+/// What [`BACKUP_RULES`] must hold, tag for tag.
 pub(super) fn expected_backup_rules() -> Vec<Tag> {
     let mut t = vec![open("full-backup-content")];
     t.extend(exclude_everything());
@@ -157,7 +167,9 @@ pub(super) fn expected_backup_rules() -> Vec<Tag> {
     t
 }
 
-/// What `data_extraction_rules.xml` must hold, tag for tag.
+/// What [`EXTRACTION_RULES`] must hold, tag for tag: every domain excluded from cloud backup,
+/// device transfer and the transfer to iOS (Android 16 QPR2), since a mode with no rules is
+/// fully enabled.
 pub(super) fn expected_extraction_rules() -> Vec<Tag> {
     let mut t = vec![open("data-extraction-rules")];
     for section in ["cloud-backup", "device-transfer"] {
@@ -165,6 +177,12 @@ pub(super) fn expected_extraction_rules() -> Vec<Tag> {
         t.extend(exclude_everything());
         t.push(close(section));
     }
+    t.push(Tag {
+        attrs: BTreeMap::from([("platform".to_owned(), "ios".to_owned())]),
+        ..open("cross-platform-transfer")
+    });
+    t.extend(exclude_everything());
+    t.push(close("cross-platform-transfer"));
     t.push(close("data-extraction-rules"));
     t
 }
@@ -185,10 +203,13 @@ fn pins_the_app_never_allows_backup() {
     let app = manifest_application();
     assert_eq!(app["android:allowBackup"], "false");
     // Android 8 to 11 read fullBackupContent, 12 and later dataExtractionRules.
-    assert_eq!(app["android:fullBackupContent"], "@xml/backup_rules");
+    assert_eq!(
+        app["android:fullBackupContent"],
+        format!("@xml/{BACKUP_RULES}")
+    );
     assert_eq!(
         app["android:dataExtractionRules"],
-        "@xml/data_extraction_rules"
+        format!("@xml/{EXTRACTION_RULES}")
     );
     // No agent of its own, nothing that turns full backup back on, and no merger instruction
     // (`tools:replace` and the like) on the application.
@@ -206,14 +227,18 @@ fn pins_the_app_never_allows_backup() {
 
 #[test]
 fn pins_the_backup_rules_exclude_every_domain() {
-    let backup = read("gen/android/app/src/main/res/xml/backup_rules.xml");
-    assert_eq!(tags(&backup).unwrap(), expected_backup_rules());
+    assert_eq!(
+        tags(&rules_file(BACKUP_RULES)).unwrap(),
+        expected_backup_rules()
+    );
 }
 
 #[test]
-fn pins_the_data_extraction_rules_exclude_every_domain_from_both_sections() {
-    let extraction = read("gen/android/app/src/main/res/xml/data_extraction_rules.xml");
-    assert_eq!(tags(&extraction).unwrap(), expected_extraction_rules());
+fn pins_the_data_extraction_rules_exclude_every_domain_from_every_section() {
+    assert_eq!(
+        tags(&rules_file(EXTRACTION_RULES)).unwrap(),
+        expected_extraction_rules()
+    );
 }
 
 #[test]
@@ -226,22 +251,20 @@ fn pins_the_rule_parser_refuses_what_these_files_never_hold() {
     assert!(tags("<a x=\"1>").is_err());
     assert!(tags("<a><!-- c </a>").is_err());
     assert!(tags("<a></a x=\"1\">").is_err());
-    // An include in the rules is a different file: the comparison fails.
-    let mut with_include = expected_backup_rules();
-    with_include.insert(
+    // The real files with a rule added or a section left out no longer compare equal.
+    let backup = rules_file(BACKUP_RULES).replacen(
+        "<full-backup-content>",
+        "<full-backup-content><include domain=\"file\" path=\".\"/>",
         1,
-        Tag {
-            name: "include".to_owned(),
-            closing: false,
-            empty: true,
-            attrs: BTreeMap::from([
-                ("domain".to_owned(), "file".to_owned()),
-                ("path".to_owned(), ".".to_owned()),
-            ]),
-        },
     );
-    let text = "<full-backup-content><include domain=\"file\" path=\".\"/>\
-                <exclude domain=\"root\" path=\".\"/></full-backup-content>";
-    assert_ne!(tags(text).unwrap(), expected_backup_rules());
-    assert_ne!(with_include, expected_backup_rules());
+    assert_ne!(tags(&backup).unwrap(), expected_backup_rules());
+    let extraction = rules_file(EXTRACTION_RULES);
+    let ios = extraction.find("    <cross-platform-transfer").unwrap();
+    let end = extraction.find("</cross-platform-transfer>").unwrap();
+    let without_ios = format!(
+        "{}{}",
+        &extraction[..ios],
+        &extraction[end + "</cross-platform-transfer>".len()..]
+    );
+    assert_ne!(tags(&without_ios).unwrap(), expected_extraction_rules());
 }

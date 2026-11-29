@@ -1514,7 +1514,19 @@ fn build_once(root: &Path, dir: &Path, profile: &Path) -> Result<()> {
             Err(e) => return Err(e).with_context(|| format!("remove {}", path.display())),
         }
     }
+    // And the merged resources, which the backup check reads.
+    let resources = merged_release_resources(root);
+    match std::fs::remove_dir_all(&resources) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("remove {}", resources.display())),
+    }
     run_apk_build(root, dir)?;
+    ensure!(
+        resources.is_dir(),
+        "the APK build wrote no {} (it was deleted before the build)",
+        resources.display()
+    );
     ensure!(
         dep_info.is_file(),
         "the APK build wrote no {}, so nothing names the llama.cpp build the app was linked \
@@ -1537,61 +1549,132 @@ fn build_once(root: &Path, dir: &Path, profile: &Path) -> Result<()> {
     Ok(())
 }
 
-/// What the merged release manifest's application element must say about backup (T10.8j,
-/// PLAN 3.9): backup off, and both rule files the app ships (`fullBackupContent` up to Android
-/// 11, `dataExtractionRules` from 12, which exclude every domain; pinned in earshot-android's
-/// `android_pins::backup`).
+/// The app's two backup rule files (T10.8j, PLAN 3.9), as resource names: `fullBackupContent`
+/// up to Android 11 and `dataExtractionRules` from 12. Their names are ones no library uses, so
+/// no library's qualified copy (`res/xml-v31/..`) can replace them without
+/// [`backup_resource_problems`] seeing it. Pinned in earshot-android's `android_pins::backup`.
+pub const BACKUP_RULES: &str = "earshot_no_backup_rules";
+/// See [`BACKUP_RULES`].
+pub const EXTRACTION_RULES: &str = "earshot_no_backup_extraction";
+
+/// What the merged release manifest's application element must say about backup: backup off,
+/// and the app's two rule files.
 pub const BACKUP_ATTRIBUTES: [(&str, &str); 3] = [
     ("android:allowBackup", "false"),
-    ("android:fullBackupContent", "@xml/backup_rules"),
-    ("android:dataExtractionRules", "@xml/data_extraction_rules"),
+    ("android:fullBackupContent", "@xml/earshot_no_backup_rules"),
+    (
+        "android:dataExtractionRules",
+        "@xml/earshot_no_backup_extraction",
+    ),
 ];
 
 /// Application attributes that would bring backup back whatever [`BACKUP_ATTRIBUTES`] say.
 pub const BACKUP_REFUSED: [&str; 2] = ["android:backupAgent", "android:fullBackupOnly"];
 
-/// `xml` with every `<!-- -->` comment removed (an unterminated one removes the rest).
-fn without_comments(xml: &str) -> String {
-    let mut out = String::with_capacity(xml.len());
-    let mut rest = xml;
-    while let Some(at) = rest.find("<!--") {
-        out.push_str(&rest[..at]);
-        rest = match rest[at + 4..].find("-->") {
-            Some(end) => &rest[at + 4 + end + 3..],
-            None => "",
-        };
-    }
-    out.push_str(rest);
-    out
+/// Attributes that would hand the app's data to something other than the app, as (element,
+/// attribute): on the application `android:debuggable` (anything but absent or `"false"`:
+/// `run-as` reads the data folder), and on the manifest `android:sharedUserId` (another app with
+/// the same signature shares the data).
+pub const DATA_REFUSED: [(&str, &str); 2] = [
+    ("application", "android:debuggable"),
+    ("manifest", "android:sharedUserId"),
+];
+
+/// Every storage domain of Android's backup rules
+/// (developer.android.com/identity/data/autobackup).
+pub const BACKUP_DOMAINS: [&str; 9] = [
+    "root",
+    "file",
+    "database",
+    "sharedpref",
+    "external",
+    "device_root",
+    "device_file",
+    "device_database",
+    "device_sharedpref",
+];
+
+/// The sections of [`EXTRACTION_RULES`]: cloud backup, device transfer and the transfer to iOS
+/// (Android 16 QPR2), since a mode with no rules is fully enabled.
+pub const EXTRACTION_SECTIONS: [(&str, &[(&str, &str)]); 3] = [
+    ("cloud-backup", &[]),
+    ("device-transfer", &[]),
+    ("cross-platform-transfer", &[("platform", "ios")]),
+];
+
+/// One tag of an XML text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XmlTag {
+    /// The element's name.
+    pub name: String,
+    /// `</name>`.
+    pub closing: bool,
+    /// `<name ... />`.
+    pub empty: bool,
+    /// The attributes as (name, value), in order.
+    pub attrs: Vec<(String, String)>,
 }
 
-/// The attributes of every `<application` start tag of `manifest`, comments left out, each as
-/// (name, value) in order. An attribute without a quoted value or an unterminated tag is an
-/// error.
-fn application_tags(manifest: &str) -> Result<Vec<Vec<(String, String)>>, String> {
-    let text = without_comments(manifest);
+/// Every tag of `xml` in order, comments and declarations left out. Attribute values are
+/// single- or double-quoted, with any spacing around `=`, and may hold `>`.
+///
+/// # Errors
+/// Text between tags, an unterminated tag, comment or value, or an attribute without a quoted
+/// value, in words.
+pub fn xml_tags(xml: &str) -> Result<Vec<XmlTag>, String> {
     let mut out = Vec::new();
-    let mut rest = text.as_str();
-    while let Some(at) = rest.find("<application") {
-        let after = &rest[at + "<application".len()..];
-        rest = after;
-        if !after.starts_with(|c: char| c.is_whitespace() || c == '>' || c == '/') {
+    let mut rest = xml;
+    loop {
+        let Some(open) = rest.find('<') else {
+            if rest.trim().is_empty() {
+                return Ok(out);
+            }
+            return Err("text outside a tag".into());
+        };
+        if !rest[..open].trim().is_empty() {
+            return Err("text outside a tag".into());
+        }
+        rest = &rest[open..];
+        if let Some(c) = rest.strip_prefix("<!--") {
+            let end = c.find("-->").ok_or("an unterminated comment")?;
+            rest = &c[end + 3..];
             continue;
         }
+        if let Some(d) = rest.strip_prefix("<?") {
+            let end = d.find("?>").ok_or("an unterminated declaration")?;
+            rest = &d[end + 2..];
+            continue;
+        }
+        let closing = rest.starts_with("</");
+        let body = &rest[if closing { 2 } else { 1 }..];
+        let name_end = body
+            .find(|c: char| c.is_whitespace() || c == '>' || c == '/')
+            .ok_or("an unterminated tag")?;
+        let name = body[..name_end].to_owned();
+        if name.is_empty() {
+            return Err("a tag without a name".into());
+        }
         let mut attrs = Vec::new();
-        let mut a = after;
+        let mut a = &body[name_end..];
+        let empty;
         loop {
             a = a.trim_start();
-            if let Some(r) = a.strip_prefix("/>").or_else(|| a.strip_prefix('>')) {
+            if let Some(r) = a.strip_prefix("/>") {
+                empty = true;
+                rest = r;
+                break;
+            }
+            if let Some(r) = a.strip_prefix('>') {
+                empty = false;
                 rest = r;
                 break;
             }
             let eq = a
                 .find('=')
-                .ok_or("an <application> attribute without a value")?;
+                .ok_or_else(|| format!("<{name}> has an attribute without a value"))?;
             let key = a[..eq].trim();
-            if key.is_empty() || key.contains(|c: char| c.is_whitespace() || c == '>') {
-                return Err("a malformed <application> attribute".into());
+            if key.is_empty() || key.contains(|c: char| c.is_whitespace() || "<>/\"'".contains(c)) {
+                return Err(format!("<{name}> has a malformed attribute"));
             }
             let value = a[eq + 1..].trim_start();
             let quote = value
@@ -1605,30 +1688,48 @@ fn application_tags(manifest: &str) -> Result<Vec<Vec<(String, String)>>, String
             attrs.push((key.to_owned(), value[1..=close].to_owned()));
             a = &value[close + 2..];
         }
-        out.push(attrs);
+        if closing && (empty || !attrs.is_empty()) {
+            return Err(format!("a malformed closing tag </{name}>"));
+        }
+        out.push(XmlTag {
+            name,
+            closing,
+            empty,
+            attrs,
+        });
     }
-    Ok(out)
 }
 
-/// What is wrong with a merged manifest's backup settings, empty when nothing (T10.8j): exactly
-/// one application element, each of [`BACKUP_ATTRIBUTES`] given once with its value, none of
-/// [`BACKUP_REFUSED`], and no `tools:` attribute left by a merger instruction such as
+/// The start tags named `name` in `tags`.
+fn starts<'a>(tags: &'a [XmlTag], name: &str) -> Vec<&'a XmlTag> {
+    tags.iter()
+        .filter(|t| t.name == name && !t.closing)
+        .collect()
+}
+
+/// What is wrong with a merged manifest's backup settings, empty when nothing (T10.8j):
+/// exactly one manifest and one application element, each of [`BACKUP_ATTRIBUTES`] given once
+/// with its value, none of [`BACKUP_REFUSED`], none of [`DATA_REFUSED`] (a debuggable of
+/// `"false"` aside), and no `tools:` attribute left by a merger instruction such as
 /// `tools:replace`.
 #[must_use]
 pub fn backup_problems(manifest: &str) -> Vec<String> {
-    let apps = match application_tags(manifest) {
-        Ok(apps) => apps,
-        Err(e) => return vec![format!("the application element does not read: {e}")],
+    let tags = match xml_tags(manifest) {
+        Ok(t) => t,
+        Err(e) => return vec![format!("the manifest does not read: {e}")],
     };
-    let [app] = apps.as_slice() else {
+    let (manifests, apps) = (starts(&tags, "manifest"), starts(&tags, "application"));
+    let ([top], [app]) = (manifests.as_slice(), apps.as_slice()) else {
         return vec![format!(
-            "{} application elements, expected exactly one",
+            "{} manifest and {} application elements, expected exactly one of each",
+            manifests.len(),
             apps.len()
         )];
     };
     let mut problems = Vec::new();
     for (name, want) in BACKUP_ATTRIBUTES {
         let given: Vec<&str> = app
+            .attrs
             .iter()
             .filter(|(k, _)| k == name)
             .map(|(_, v)| v.as_str())
@@ -1640,11 +1741,19 @@ pub fn backup_problems(manifest: &str) -> Vec<String> {
         }
     }
     for name in BACKUP_REFUSED {
-        if app.iter().any(|(k, _)| k == name) {
+        if app.attrs.iter().any(|(k, _)| k == name) {
             problems.push(format!("{name} is set: the app has no backup agent"));
         }
     }
-    for (k, _) in app {
+    for (element, name) in DATA_REFUSED {
+        let tag = if element == "manifest" { top } else { app };
+        for (k, v) in &tag.attrs {
+            if k == name && !(name == "android:debuggable" && v == "false") {
+                problems.push(format!("{name}=\"{v}\" is set on the {element}"));
+            }
+        }
+    }
+    for (k, _) in &app.attrs {
         if k.starts_with("tools:") {
             problems.push(format!("{k} is left on the application by the merger"));
         }
@@ -1652,21 +1761,148 @@ pub fn backup_problems(manifest: &str) -> Vec<String> {
     problems
 }
 
-/// Reads the merged release manifest at `path` and fails unless [`backup_problems`] finds
-/// nothing.
+/// The tags a backup rule file must hold, given its root element and its sections (each a name
+/// and its attributes; none for `full-backup-content`, whose excludes sit in the root): every
+/// domain of [`BACKUP_DOMAINS`] excluded whole, and nothing else.
+fn expected_rule_tags(root: &str, sections: &[(&str, &[(&str, &str)])]) -> Vec<XmlTag> {
+    let tag = |name: &str, closing, attrs: &[(&str, &str)]| XmlTag {
+        name: name.to_owned(),
+        closing,
+        empty: false,
+        attrs: attrs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect(),
+    };
+    let excludes = || {
+        BACKUP_DOMAINS.iter().map(|d| XmlTag {
+            empty: true,
+            ..tag("exclude", false, &[("domain", d), ("path", ".")])
+        })
+    };
+    let mut out = vec![tag(root, false, &[])];
+    if sections.is_empty() {
+        out.extend(excludes());
+    }
+    for (name, attrs) in sections {
+        out.push(tag(name, false, attrs));
+        out.extend(excludes());
+        out.push(tag(name, true, &[]));
+    }
+    out.push(tag(root, true, &[]));
+    out
+}
+
+/// What is wrong with the text of rule file `name` ([`BACKUP_RULES`] or [`EXTRACTION_RULES`]),
+/// empty when it excludes every domain from every section and holds nothing else.
+#[must_use]
+pub fn rule_file_problems(name: &str, text: &str) -> Vec<String> {
+    let want = if name == BACKUP_RULES {
+        expected_rule_tags("full-backup-content", &[])
+    } else if name == EXTRACTION_RULES {
+        expected_rule_tags("data-extraction-rules", &EXTRACTION_SECTIONS)
+    } else {
+        return vec![format!("{name} is not a backup rule file")];
+    };
+    match xml_tags(text) {
+        Ok(tags) if tags == want => Vec::new(),
+        Ok(_) => vec![format!(
+            "{name} does not hold exactly the excludes of every domain from every section"
+        )],
+        Err(e) => vec![format!("{name} does not read: {e}")],
+    }
+}
+
+/// Gradle's merged (not yet compiled) resources of the release APK: the app's and every
+/// library's, by configuration folder. The APK's own resource names are shortened by R8, so
+/// this is where a library's copy of a rule file would show.
+#[must_use]
+pub fn merged_release_resources(root: &Path) -> PathBuf {
+    root.join(
+        r"apps\android\src-tauri\gen\android\app\build\intermediates\merged-not-compiled-resources\universal\release",
+    )
+}
+
+/// The app's own resource folder.
+fn app_resources(root: &Path) -> PathBuf {
+    root.join(r"apps\android\src-tauri\gen\android\app\src\main\res")
+}
+
+/// What is wrong with the merged resources at `merged` (T10.8j), empty when nothing, and how
+/// many `xml` configuration folders were looked at: each rule file is in `xml/` only, in no
+/// qualified `xml-*` folder, with the bytes of the app's own file below `app_res`, and that text
+/// passes [`rule_file_problems`].
 ///
 /// # Errors
-/// An unreadable manifest, or any problem.
-pub fn check_backup_off(path: &Path) -> Result<()> {
-    let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-    let problems = backup_problems(&text);
+/// A folder or file that cannot be read.
+pub fn backup_resource_problems(merged: &Path, app_res: &Path) -> Result<(Vec<String>, usize)> {
+    let mut problems = Vec::new();
+    let mut folders = 0;
+    let mut dirs: Vec<std::fs::DirEntry> = std::fs::read_dir(merged)
+        .with_context(|| format!("read {}", merged.display()))?
+        .collect::<std::io::Result<_>>()
+        .with_context(|| format!("read {}", merged.display()))?;
+    dirs.sort_by_key(std::fs::DirEntry::file_name);
+    for dir in dirs {
+        let folder = dir.file_name().to_string_lossy().into_owned();
+        if folder != "xml" && !folder.starts_with("xml-") {
+            continue;
+        }
+        folders += 1;
+        for name in [BACKUP_RULES, EXTRACTION_RULES] {
+            let path = dir.path().join(format!("{name}.xml"));
+            let present = path.exists();
+            if folder != "xml" {
+                if present {
+                    problems.push(format!("{folder}/{name}.xml replaces the app's rule file"));
+                }
+                continue;
+            }
+            if !present {
+                problems.push(format!("xml/{name}.xml is missing"));
+                continue;
+            }
+            let merged_bytes =
+                std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+            let own = app_res.join("xml").join(format!("{name}.xml"));
+            let own_bytes =
+                std::fs::read(&own).with_context(|| format!("read {}", own.display()))?;
+            if merged_bytes != own_bytes {
+                problems.push(format!("xml/{name}.xml is not the app's own file"));
+            }
+            problems.extend(rule_file_problems(
+                name,
+                &String::from_utf8_lossy(&merged_bytes),
+            ));
+        }
+    }
+    if folders == 0 {
+        problems.push("no xml folder in the merged resources".into());
+    }
+    Ok((problems, folders))
+}
+
+/// Fails unless the merged release manifest has nothing [`backup_problems`] finds and the
+/// merged resources nothing [`backup_resource_problems`] finds; returns how many `xml`
+/// configuration folders were looked at.
+///
+/// # Errors
+/// An unreadable manifest or resource, or any problem.
+pub fn check_backup_off(root: &Path) -> Result<usize> {
+    let path = merged_release_manifest(root);
+    let text =
+        std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    let mut problems = backup_problems(&text);
+    let (more, folders) =
+        backup_resource_problems(&merged_release_resources(root), &app_resources(root))?;
+    problems.extend(more);
     ensure!(
         problems.is_empty(),
-        "{} would let Android back up or transfer the app's data (PLAN 3.9, T10.8j):\n{}",
-        path.display(),
+        "the release build would let Android back up or transfer the app's data (PLAN 3.9, \
+         T10.8j):\n{}",
         problems.join("\n")
     );
-    Ok(())
+    Ok(folders)
 }
 
 /// Builds the release APK and returns its path.
@@ -1680,7 +1916,8 @@ pub fn check_backup_off(path: &Path) -> Result<()> {
 /// to date). The APK must end up holding under `lib/` and [`NOTICES_DIR`] exactly
 /// [`expected_entries`], each carried file with exactly its bytes ([`apk_carried_problems`]),
 /// the merged manifest must extract native libraries at install ([`extracts_native_libs`]) and
-/// turn backup off ([`check_backup_off`], T10.8j), the
+/// turn backup off, with the merged resources holding only the app's rule files
+/// ([`check_backup_off`], T10.8j), the
 /// app's library must export every JNI entry point ([`check_jni_exports`]), and no library may
 /// hold a second libc++ or a stray ggml export ([`check_symbols`]), and nothing in it may name
 /// the build machine ([`check_apk_paths`], T10.6f). An APK that fails any check after Gradle
@@ -1824,10 +2061,13 @@ fn build_checked(root: &Path, ndk: &Path, apk: &Path) -> Result<()> {
          and extracts native libraries at install",
         expected_entries().join(", ")
     );
-    check_backup_off(&merged_release_manifest(root))?;
+    let folders = check_backup_off(root)?;
     eprintln!(
-        "xtask android: the merged manifest turns backup off (allowBackup=\"false\", both rule \
-         files that exclude every domain, no backup agent, no merger override)"
+        "xtask android: the merged manifest turns backup off (allowBackup=\"false\", \
+         fullBackupContent and dataExtractionRules on the app's rule files; no backupAgent, \
+         fullBackupOnly, debuggable, sharedUserId or tools: attribute), and of the {folders} xml \
+         folders of the merged resources only xml/ holds the rule files, the app's own bytes, \
+         excluding every domain from cloud backup, device transfer and the transfer to iOS"
     );
     let checked = check_jni_exports(root, ndk, apk)?;
     eprintln!("xtask android: the library exports all {checked} JNI entry points");
@@ -3130,8 +3370,8 @@ Symbol table '.dynsym' contains 7 entries:
         );
     }
 
-    /// The application element of a merged release manifest as Gradle writes it (T10.8j: the
-    /// build's own merged manifest, its activity, service and provider left out).
+    /// A merged release manifest as Gradle writes it (T10.8j: the build's own merged manifest,
+    /// its activity, service and provider left out).
     const MERGED_MANIFEST: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="io.github.pitslug.earshot"
@@ -3140,16 +3380,16 @@ Symbol table '.dynsym' contains 7 entries:
 
     <uses-sdk
         android:minSdkVersion="26"
-        android:targetSdkVersion="36" />
+        android:targetSdkVersion="37" />
 
     <uses-permission android:name="android.permission.INTERNET" />
 
     <application
         android:allowBackup="false"
         android:appComponentFactory="androidx.core.app.CoreComponentFactory"
-        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:dataExtractionRules="@xml/earshot_no_backup_extraction"
         android:extractNativeLibs="true"
-        android:fullBackupContent="@xml/backup_rules"
+        android:fullBackupContent="@xml/earshot_no_backup_rules"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:theme="@style/Theme.earshot_android"
@@ -3172,17 +3412,17 @@ Symbol table '.dynsym' contains 7 entries:
                 "allowBackup",
             ),
             (
-                "android:dataExtractionRules=\"@xml/data_extraction_rules\"",
+                "android:dataExtractionRules=\"@xml/earshot_no_backup_extraction\"",
                 "",
                 "dataExtractionRules",
             ),
             (
-                "android:fullBackupContent=\"@xml/backup_rules\"",
+                "android:fullBackupContent=\"@xml/earshot_no_backup_rules\"",
                 "",
                 "fullBackupContent",
             ),
             (
-                "android:fullBackupContent=\"@xml/backup_rules\"",
+                "android:fullBackupContent=\"@xml/earshot_no_backup_rules\"",
                 "android:fullBackupContent=\"@xml/library_rules\"",
                 "fullBackupContent",
             ),
@@ -3202,6 +3442,21 @@ Symbol table '.dynsym' contains 7 entries:
                 "tools:replace=\"android:allowBackup\"\n        android:icon=",
                 "tools:replace",
             ),
+            (
+                "android:icon=",
+                "android:debuggable=\"true\"\n        android:icon=",
+                "debuggable",
+            ),
+            (
+                "android:icon=",
+                "android:debuggable=\"\"\n        android:icon=",
+                "debuggable",
+            ),
+            (
+                "package=",
+                "android:sharedUserId=\"io.github.pitslug.shared\"\n    package=",
+                "sharedUserId",
+            ),
         ];
         for (from, to, named) in planted {
             assert!(MERGED_MANIFEST.contains(from));
@@ -3212,8 +3467,8 @@ Symbol table '.dynsym' contains 7 entries:
                 "{from} -> {to}: {problems:?}"
             );
         }
-        // A second application element (a library's, left by a broken merge) or a value in a
-        // comment that hides the real one.
+        // A second application element (a library's, left by a broken merge), a value in a
+        // comment that hides the real one, and a value given twice.
         let two = MERGED_MANIFEST.replacen(
             "</manifest>",
             "<application android:allowBackup=\"true\" /></manifest>",
@@ -3232,21 +3487,160 @@ Symbol table '.dynsym' contains 7 entries:
             1,
         );
         assert!(!backup_problems(&twice).is_empty());
-        // A comment that only mentions the attributes changes nothing.
-        let mentioned = MERGED_MANIFEST.replacen(
-            "<uses-permission",
-            "<!-- android:backupAgent android:allowBackup=\"true\" --><uses-permission",
-            1,
+        // What changes nothing: a comment that only mentions the attributes, debuggable false,
+        // single quotes, spacing around `=`, another order and a `>` inside an earlier value.
+        let unchanged = [
+            MERGED_MANIFEST.replacen(
+                "<uses-permission",
+                "<!-- android:backupAgent android:allowBackup=\"true\" --><uses-permission",
+                1,
+            ),
+            MERGED_MANIFEST.replacen(
+                "android:icon=",
+                "android:debuggable=\"false\"\n        android:icon=",
+                1,
+            ),
+            MERGED_MANIFEST.replacen(
+                "android:allowBackup=\"false\"",
+                "android:allowBackup='false'",
+                1,
+            ),
+            MERGED_MANIFEST.replacen(
+                "android:allowBackup=\"false\"",
+                "android:allowBackup = \"false\"",
+                1,
+            ),
+            MERGED_MANIFEST
+                .replacen("        android:allowBackup=\"false\"\n", "", 1)
+                .replacen(
+                    "android:usesCleartextTraffic=\"false\" >",
+                    "android:usesCleartextTraffic=\"false\"\n        android:allowBackup=\"false\" >",
+                    1,
+                ),
+            MERGED_MANIFEST.replacen(
+                "android:appComponentFactory=\"androidx.core.app.CoreComponentFactory\"",
+                "android:appComponentFactory=\"a>b\"",
+                1,
+            ),
+        ];
+        for manifest in unchanged {
+            assert_eq!(
+                backup_problems(&manifest),
+                Vec::<String>::new(),
+                "{manifest}"
+            );
+        }
+    }
+
+    #[test]
+    fn android_backup_rule_files_must_exclude_every_domain_from_every_section() {
+        let res = crate::repo_root().join(r"apps\android\src-tauri\gen\android\app\src\main\res");
+        let read = |name: &str| std::fs::read_to_string(res.join(format!("xml\\{name}.xml")));
+        let backup = read(BACKUP_RULES).unwrap();
+        let extraction = read(EXTRACTION_RULES).unwrap();
+        assert_eq!(
+            rule_file_problems(BACKUP_RULES, &backup),
+            Vec::<String>::new()
         );
-        assert_eq!(backup_problems(&mentioned), Vec::<String>::new());
+        assert_eq!(
+            rule_file_problems(EXTRACTION_RULES, &extraction),
+            Vec::<String>::new()
+        );
+        // A rule taken out, a rule let back in, a section left out, a file for the wrong slot.
+        let broken = [
+            (
+                BACKUP_RULES,
+                backup.replacen("<exclude domain=\"database\" path=\".\" />", "", 1),
+            ),
+            (
+                BACKUP_RULES,
+                backup.replacen(
+                    "<full-backup-content>",
+                    "<full-backup-content><include domain=\"file\" path=\".\" />",
+                    1,
+                ),
+            ),
+            (
+                EXTRACTION_RULES,
+                extraction.replacen("platform=\"ios\"", "platform=\"other\"", 1),
+            ),
+            (
+                EXTRACTION_RULES,
+                extraction.replacen("<exclude domain=\"root\" path=\".\" />", "", 1),
+            ),
+            (BACKUP_RULES, extraction.clone()),
+        ];
+        for (name, text) in broken {
+            assert!(!rule_file_problems(name, &text).is_empty(), "{text}");
+        }
+        let at = extraction.find("    <cross-platform-transfer").unwrap();
+        let end = extraction.find("</cross-platform-transfer>").unwrap();
+        let without_ios = format!(
+            "{}{}",
+            &extraction[..at],
+            &extraction[end + "</cross-platform-transfer>".len()..]
+        );
+        assert!(!rule_file_problems(EXTRACTION_RULES, &without_ios).is_empty());
+    }
+
+    #[test]
+    fn android_merged_resources_must_hold_only_the_apps_rule_files() {
+        let own = crate::repo_root().join(r"apps\android\src-tauri\gen\android\app\src\main\res");
+        let dir = std::env::temp_dir().join(format!(
+            "earshot-backup-res-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let put = |folder: &str, name: &str, bytes: &[u8]| {
+            std::fs::create_dir_all(dir.join(folder)).unwrap();
+            std::fs::write(dir.join(folder).join(format!("{name}.xml")), bytes).unwrap();
+        };
+        let bytes =
+            |name: &str| std::fs::read(own.join("xml").join(format!("{name}.xml"))).unwrap();
+        put("xml", BACKUP_RULES, &bytes(BACKUP_RULES));
+        put("xml", EXTRACTION_RULES, &bytes(EXTRACTION_RULES));
+        put("xml", "file_paths", b"<paths />");
+        put("values", "values", b"<resources />");
+        let (problems, folders) = backup_resource_problems(&dir, &own).unwrap();
+        assert_eq!((problems, folders), (Vec::<String>::new(), 1));
+        // A library's qualified copy wins on its API levels: refused.
+        put("xml-v31", EXTRACTION_RULES, &bytes(EXTRACTION_RULES));
+        let (problems, folders) = backup_resource_problems(&dir, &own).unwrap();
+        assert_eq!(folders, 2);
+        assert!(
+            problems.iter().any(|p| p.contains("xml-v31")),
+            "{problems:?}"
+        );
+        std::fs::remove_dir_all(dir.join("xml-v31")).unwrap();
+        // Other bytes than the app's own, and a missing file.
+        put("xml", BACKUP_RULES, b"<full-backup-content />");
+        let (problems, _) = backup_resource_problems(&dir, &own).unwrap();
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("not the app's own file")),
+            "{problems:?}"
+        );
+        std::fs::remove_file(dir.join("xml").join(format!("{BACKUP_RULES}.xml"))).unwrap();
+        let (problems, _) = backup_resource_problems(&dir, &own).unwrap();
+        assert!(
+            problems.iter().any(|p| p.contains("missing")),
+            "{problems:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn android_apk_build_checks_the_merged_manifest_turns_backup_off() {
         let checked = function_body("fn build_checked(");
+        assert!(checked.contains("check_backup_off(root)?"), "{checked}");
+        let once = function_body("fn build_once(");
         assert!(
-            checked.contains("check_backup_off(&merged_release_manifest(root))?"),
-            "{checked}"
+            once.contains("std::fs::remove_dir_all(&resources)"),
+            "{once}"
         );
     }
 

@@ -4,10 +4,10 @@
 //! An AES-256 key generated inside Android Keystore (`AndroidKeyStore` provider, alias
 //! [`bridge::ALIAS`], never exportable, created on first use) wraps each secret with AES-GCM;
 //! the wrapped secret is written to the app's private files ([`bridge::DIR`] below `filesDir`),
-//! one file per [`Item`]. That folder is excluded from cloud backup and from device transfer
-//! (`res/xml/backup_rules.xml` for Android 8 to 11, `res/xml/data_extraction_rules.xml` for 12
-//! and later; pinned by earshot-android's `android_pins`), and a restored file would not open
-//! anyway: the Keystore key never leaves the phone it was made on.
+//! one file per [`Item`]. Android backs up none of the app's data (T10.8j: backup off, and
+//! `res/xml/earshot_no_backup_rules.xml` for Android 8 to 11 and
+//! `res/xml/earshot_no_backup_extraction.xml` for 12 and later exclude every domain; pinned by
+//! earshot-android's `android_pins`), and a restored file would not open anyway: the Keystore key never leaves the phone it was made on.
 //!
 //! The Kotlin object `KeystoreSecrets` (`gen/android/app/src/main/java/io/github/pitslug/
 //! earshot/KeystoreSecrets.kt`) is glue: one Keystore, cipher or file call per function. Every

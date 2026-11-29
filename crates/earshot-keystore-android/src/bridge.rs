@@ -22,8 +22,8 @@ pub const NATIVE_INIT_SIGNATURE: &str = "(Landroid/content/Context;)Z";
 pub const LIBRARY: &str = "earshot_android_lib";
 
 /// The folder below the app's `filesDir` that holds the wrapped secrets (Kotlin `DIR`; excluded
-/// from cloud backup and device transfer by `backup_rules.xml` and
-/// `data_extraction_rules.xml`).
+/// from backup and device transfer with the rest of the app's data by
+/// `earshot_no_backup_rules.xml` and `earshot_no_backup_extraction.xml`, T10.8j).
 pub const DIR: &str = "secrets";
 
 /// The Android Keystore alias of the AES key that wraps every secret (Kotlin `ALIAS`).

@@ -4,7 +4,7 @@
 
 use earshot_keystore_android::{TAG_LEN, bridge};
 
-use super::backup::tags;
+use super::backup::{BACKUP_RULES, EXTRACTION_RULES, tags};
 use super::saf::{Declared, jvm_static_funs};
 use super::{KOTLIN_DIR, external_funs, kotlin_body, kotlin_consts, lib_name, read};
 
@@ -259,12 +259,15 @@ fn pins_r8_keeps_keystore_secrets_static_functions() {
 #[test]
 fn pins_the_secrets_never_go_to_backup_or_device_transfer() {
     // T10.8j excludes every domain (`backup`); the secrets folder (filesDir/secrets) lies under
-    // the whole `file` domain, which each rule set excludes with path ".", and no rule includes
-    // anything back.
+    // the whole `file` domain, which the backup rules and each of the extraction rules' three
+    // sections exclude with path ".", and no rule includes anything back.
     let dir = bridge::DIR;
     assert!(!dir.is_empty() && !dir.contains('/') && !dir.contains(".."));
-    for (file, sections) in [("backup_rules.xml", 1), ("data_extraction_rules.xml", 2)] {
-        let tags = tags(&read(&format!("gen/android/app/src/main/res/xml/{file}"))).unwrap();
+    for (file, sections) in [(BACKUP_RULES, 1), (EXTRACTION_RULES, 3)] {
+        let tags = tags(&read(&format!(
+            "gen/android/app/src/main/res/xml/{file}.xml"
+        )))
+        .unwrap();
         let whole_file_domain = tags
             .iter()
             .filter(|t| {
