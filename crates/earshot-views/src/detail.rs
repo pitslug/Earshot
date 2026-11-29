@@ -11,7 +11,7 @@ use earshot_core::asr::Segment;
 use earshot_core::capture::TrackId;
 use earshot_core::diar::SpeakerRole;
 use earshot_core::identity::{DeviceId, EntityId};
-use earshot_core::model::{AudioFileRepo, Speaker, TranscriptPass};
+use earshot_core::model::{AudioFileRepo, MeetingRepo, Speaker, TranscriptPass};
 use earshot_core::summary::SummaryV1;
 use earshot_runtime::edit::{self, EditError, PersonInfo};
 use earshot_runtime::identities::SpeakerIdentity;
@@ -330,6 +330,11 @@ pub struct MeetingDetail {
     /// At least one track's recording is still kept: re-transcription and speaker samples
     /// need it (T7.4k: audio retention deletes recordings, everything else stays).
     pub audio_kept: bool,
+    /// Another device recorded the meeting ([`recorded_elsewhere`], T10.8f): every live track
+    /// was created there, so its recording and the voices its final pass stored stay there
+    /// (audio and `speaker-identities` never sync). Tells such a meeting apart from one whose
+    /// recording this device no longer keeps.
+    pub recorded_elsewhere: bool,
     /// This computer exported the meeting to Obsidian before (its export record,
     /// `earshot_runtime::export::was_exported`): exporting again replaces the whole note, so
     /// the page asks first (T14.63).
@@ -460,6 +465,23 @@ fn named_by_voiceprint(row: &Speaker, identities: &[SpeakerIdentity], legacy: bo
             && i.given_person == row.person_id
             && !i.edited(row, legacy)
     })
+}
+
+/// Whether another device recorded `meeting` (T10.8f): it has a live track and every live track
+/// was created by a device other than `here` (`SyncMeta::origin_device_id`; the device that
+/// records a meeting creates its Track rows, and sync keeps the origin). A meeting with any
+/// track created here was recorded here, whatever is left of its audio.
+///
+/// # Errors
+/// Store errors.
+pub fn recorded_elsewhere(
+    repo: &dyn MeetingRepo,
+    here: DeviceId,
+    meeting: EntityId,
+) -> Result<bool, RuntimeError> {
+    let tracks = repo.tracks(meeting).map_err(RuntimeError::from)?;
+    let mut live = tracks.iter().filter(|t| !t.meta.deleted).peekable();
+    Ok(live.peek().is_some() && live.all(|t| t.meta.origin_device_id != here))
 }
 
 /// What the Speakers panel reads beside the meeting's rows, from one snapshot.
@@ -599,7 +621,7 @@ fn meeting_detail_read(
         identities,
         backend,
         handovers,
-        audio_kept,
+        (audio_kept, recorded_elsewhere),
         kept_local,
         words,
         dictionary,
@@ -661,6 +683,7 @@ fn meeting_detail_read(
             .map_err(RuntimeError::from)?
             .iter()
             .any(|f| services.data.resolve(&f.path).is_ok_and(|p| p.exists()));
+        let recorded_elsewhere = recorded_elsewhere(&**db, db.device(), meeting)?;
         let kept_local = crate::keep_local::kept_local_view(&db, meeting);
         let words = word_choices::word_marks(&db, &view)?;
         let dictionary = if view.pass == Some(TranscriptPass::Final) {
@@ -692,7 +715,7 @@ fn meeting_detail_read(
             identities,
             backend,
             handovers,
-            audio_kept,
+            (audio_kept, recorded_elsewhere),
             kept_local,
             words,
             dictionary,
@@ -828,6 +851,7 @@ fn meeting_detail_read(
         summary_stale,
         summary_stale_names,
         audio_kept,
+        recorded_elsewhere,
         exported,
         handovers: handovers
             .entries

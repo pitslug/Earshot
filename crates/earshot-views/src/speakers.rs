@@ -83,6 +83,9 @@ pub enum RememberOutcome {
     NotEnoughSpeech,
     /// No stored voice for this speaker.
     NoStoredVoice,
+    /// No stored voice for this speaker here because another device recorded the meeting
+    /// (T10.8f, `MeetingDetail::recorded_elsewhere`): its final pass stored the voices there.
+    RecordedElsewhere,
     /// Already remembered.
     AlreadyRemembered,
     /// This meeting's earlier sample of the voice was replaced by the new one.
@@ -208,7 +211,8 @@ pub fn not_this_person(
 
 /// "Save" on a voice (T12.19, `edit::save_voice`): names it, links it and remembers it from the
 /// voice the meeting's final pass stored on this device (its `speaker-identities` entry); with
-/// none the link stands and the outcome says [`RememberOutcome::NoStoredVoice`].
+/// none the link stands and the outcome says [`RememberOutcome::NoStoredVoice`], or
+/// [`RememberOutcome::RecordedElsewhere`] for a meeting another device recorded (T10.8f).
 ///
 /// # Errors
 /// [`ViewError::InvalidId`]; edit refusals ([`edit_refusal`]); store and voiceprint errors.
@@ -219,9 +223,16 @@ pub fn save_voice(
     choice: &LinkChoice,
 ) -> Result<SavedVoiceResult, ViewError> {
     let saved = edit::save_voice(services, meeting, speaker, &person_choice(choice)?)?;
+    let mut outcome = RememberOutcome::of(&saved.remembered);
+    if outcome == RememberOutcome::NoStoredVoice {
+        let db = services.store();
+        if crate::detail::recorded_elsewhere(&**db, db.device(), meeting)? {
+            outcome = RememberOutcome::RecordedElsewhere;
+        }
+    }
     Ok(SavedVoiceResult {
         person: saved.person.to_string(),
-        outcome: RememberOutcome::of(&saved.remembered),
+        outcome,
         taken_back: count(saved.took_back.taken_back),
         moved: saved.moved_from.is_some(),
     })

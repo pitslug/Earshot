@@ -1540,6 +1540,13 @@ export type MeetingDetail = {
 	 */
 	audio_kept: boolean,
 	/**
+	 *  Another device recorded the meeting ([`recorded_elsewhere`], T10.8f): every live track
+	 *  was created there, so its recording and the voices its final pass stored stay there
+	 *  (audio and `speaker-identities` never sync). Tells such a meeting apart from one whose
+	 *  recording this device no longer keeps.
+	 */
+	recorded_elsewhere: boolean,
+	/**
 	 *  This computer exported the meeting to Obsidian before (its export record,
 	 *  `earshot_runtime::export::was_exported`): exporting again replaces the whole note, so
 	 *  the page asks first (T14.63).
@@ -2204,6 +2211,11 @@ export type RememberOutcome =
 "NotEnoughSpeech" | 
 /**  No stored voice for this speaker. */
 "NoStoredVoice" | 
+/**
+ *  No stored voice for this speaker here because another device recorded the meeting
+ *  (T10.8f, `MeetingDetail::recorded_elsewhere`): its final pass stored the voices there.
+ */
+"RecordedElsewhere" | 
 /**  Already remembered. */
 "AlreadyRemembered" | 
 /**  This meeting's earlier sample of the voice was replaced by the new one. */

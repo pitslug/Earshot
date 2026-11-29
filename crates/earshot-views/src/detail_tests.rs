@@ -9,7 +9,9 @@ use earshot_core::diar::SpeakerRole;
 use earshot_core::identity::{Clock, EntityId};
 use earshot_core::model::{MeetingRepo, Speaker, Stamp};
 use earshot_runtime::Services;
-use earshot_views_testkit::{call_meeting, put_summary};
+use earshot_views_testkit::{
+    call_meeting, put_summary, recorded_on_another_device, store_recordings,
+};
 use rand_chacha::ChaCha8Rng;
 use rand_core::SeedableRng;
 
@@ -428,4 +430,102 @@ fn detail_a_waiting_meeting_names_the_computer_from_the_given_names() {
             .as_deref()
             .is_some_and(|w| w.starts_with("Waiting for your other computer to write"))
     );
+}
+
+/// The recorded-elsewhere table (`fixtures/ui/recorded_elsewhere_copy_cases.json`, T10.8f), read
+/// by the UI's tests too.
+fn recorded_elsewhere_cases() -> serde_json::Value {
+    serde_json::from_str(include_str!(
+        "../../../fixtures/ui/recorded_elsewhere_copy_cases.json"
+    ))
+    .unwrap()
+}
+
+/// A meeting set up as the table's `setup` names it, through what production stores.
+fn recorded_elsewhere_setup(
+    svc: &Services,
+    setup: &str,
+    seed: u64,
+) -> earshot_views_testkit::Fixture {
+    let f = call_meeting(svc, seed);
+    match setup {
+        "kept" => {
+            store_recordings(svc, f.meeting, seed + 1);
+        }
+        "removed" => {
+            store_recordings(svc, f.meeting, seed + 1);
+            // As audio retention removes it (T7.4k): files and rows, everything else stays.
+            let mut db = svc.store();
+            let files = db.audio_files(f.meeting).unwrap();
+            assert_eq!(files.len(), 2);
+            earshot_store::remove_audio(&mut db, &svc.data, &files).unwrap();
+        }
+        "elsewhere" => recorded_on_another_device(svc, f.meeting),
+        other => panic!("unknown setup {other}"),
+    }
+    f
+}
+
+/// Each case of the table through the real detail builder and Save: kept here, recorded here
+/// and removed (retention), recorded on another device (T10.8f).
+#[test]
+fn detail_tells_recorded_elsewhere_apart_from_audio_kept_or_removed_here() {
+    let table = recorded_elsewhere_cases();
+    let cases = table["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 3);
+    for (i, case) in cases.iter().enumerate() {
+        let setup = case["setup"].as_str().unwrap();
+        let dir = TempDir::new("detail-elsewhere");
+        let svc = services(&dir);
+        let f = recorded_elsewhere_setup(&svc, setup, 700 + 10 * i as u64);
+        let d = meeting_detail(&svc, f.meeting).unwrap();
+        assert_eq!(
+            d.audio_kept,
+            case["audio_kept"].as_bool().unwrap(),
+            "{setup}"
+        );
+        assert_eq!(
+            d.recorded_elsewhere,
+            case["recorded_elsewhere"].as_bool().unwrap(),
+            "{setup}"
+        );
+        // The rest of the meeting reads the same whichever device recorded it.
+        assert_eq!(d.header.title, "Vendor review", "{setup}");
+        assert_eq!(d.speakers.len(), 3, "{setup}");
+        // Save on the voice with no stored voice here.
+        let saved = crate::speakers::save_voice(
+            &svc,
+            f.meeting,
+            f.unnamed,
+            &crate::speakers::LinkChoice::New {
+                name: "Dana Kowal".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(saved.outcome).unwrap(),
+            case["save_outcome"],
+            "{setup}"
+        );
+    }
+}
+
+/// A meeting with one track created on this device was (partly) recorded here, so it never reads
+/// as recorded elsewhere. Positive control: once every track was created elsewhere it does.
+#[test]
+fn detail_a_meeting_with_a_track_recorded_here_is_never_recorded_elsewhere() {
+    let dir = TempDir::new("detail-elsewhere-mixed");
+    let svc = services(&dir);
+    let f = call_meeting(&svc, 760);
+    {
+        let mut db = svc.store();
+        let (store, _) = db.parts();
+        let mut tracks = store.tracks(f.meeting).unwrap();
+        tracks[0].meta.origin_device_id = earshot_views_testkit::OTHER_DEVICE;
+        store.put_track(tracks.remove(0)).unwrap();
+    }
+    // One track from here: this device recorded (part of) it.
+    assert!(!meeting_detail(&svc, f.meeting).unwrap().recorded_elsewhere);
+    recorded_on_another_device(&svc, f.meeting);
+    assert!(meeting_detail(&svc, f.meeting).unwrap().recorded_elsewhere);
 }

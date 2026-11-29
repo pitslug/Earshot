@@ -8,7 +8,7 @@ use std::sync::Arc;
 use earshot_core::asr::{MeetingTime, Segment, Word};
 use earshot_core::capture::TrackId;
 use earshot_core::diar::{EmbeddingModelId, SpeakerRole};
-use earshot_core::identity::{Clock, EntityId};
+use earshot_core::identity::{Clock, DeviceId, EntityId};
 use earshot_core::model::{
     ClockDomain, Meeting, MeetingRepo, SegmentRow, Speaker, Stamp, Summary, Track, TranscriptPass,
 };
@@ -212,6 +212,21 @@ pub fn put_summary(
     let id = s.id;
     store.put_summary(s).unwrap();
     id
+}
+
+/// The device [`recorded_on_another_device`] gives a meeting's tracks.
+pub const OTHER_DEVICE: DeviceId = DeviceId::from_bytes([0x5a; 16]);
+
+/// Makes `meeting` read as recorded on another device (T10.8f), as sync leaves it: every
+/// Track row's `origin_device_id` becomes [`OTHER_DEVICE`], and nothing else changes (a
+/// synced meeting's audio rows and files never reach this device).
+pub fn recorded_on_another_device(svc: &Services, meeting: EntityId) {
+    let mut db = svc.store();
+    let (store, _) = db.parts();
+    for mut track in store.tracks(meeting).unwrap() {
+        track.meta.origin_device_id = OTHER_DEVICE;
+        store.put_track(track).unwrap();
+    }
 }
 
 /// Stores a FLAC for each of `meeting`'s tracks: on the far end a pattern that differs from
