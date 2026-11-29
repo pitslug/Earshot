@@ -21,7 +21,15 @@ import { createRoot } from "react-dom/client";
 const params = new URLSearchParams(window.location.search);
 
 async function previewIpc(): Promise<PhoneAppIpc> {
-  const { createMockIpc, createMockPhoneModels, createMockPhoneRecorder, createMockPhoneVault, sampleDetail, sampleMeetings } =
+  const {
+    createMockIpc,
+    createMockPhoneAbout,
+    createMockPhoneModels,
+    createMockPhoneRecorder,
+    createMockPhoneVault,
+    sampleDetail,
+    sampleMeetings,
+  } =
     await import("@earshot/ui/preview");
   const now = Date.now();
   const samples = sampleMeetings(now);
@@ -55,16 +63,19 @@ async function previewIpc(): Promise<PhoneAppIpc> {
           }
         : {},
     ),
-    createMockPhoneModels({
-      held: params.get("modelsHeld") === "1" ? { "speech-helpers": 38_882_946, "parakeet-tdt-110m": 120_000_000 } : {},
-      fail:
-        params.get("modelFails") === "1"
-          ? {
-              "base.en":
-                "The download stopped because of a network problem. Try again: it carries on from where it stopped.",
-            }
-          : {},
-    }),
+    {
+      about: createMockPhoneAbout(),
+      models: createMockPhoneModels({
+        held: params.get("modelsHeld") === "1" ? { "speech-helpers": 38_882_946, "parakeet-tdt-110m": 120_000_000 } : {},
+        fail:
+          params.get("modelFails") === "1"
+            ? {
+                "base.en":
+                  "The download stopped because of a network problem. Try again: it carries on from where it stopped.",
+              }
+            : {},
+      }),
+    },
   );
 }
 

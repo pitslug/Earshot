@@ -346,7 +346,9 @@ impl Fixture {
         hold_marker(&self.file).is_file()
     }
 
-    /// Whether the fake child holds its file now.
+    /// Whether the fake child holds its file now. Only once the child is gone or has reported
+    /// its hold: the probe opens the file with no sharing, so while the child may still be
+    /// opening it, the probe can make the child's own open fail.
     fn held(&self) -> bool {
         use std::os::windows::fs::OpenOptionsExt;
         std::fs::OpenOptions::new()
@@ -674,7 +676,9 @@ fn summary_child_cancel_kills_the_child_at_once() {
     let (ff, token) = (Arc::clone(&f), cancel.clone());
     let canceller = std::thread::spawn(move || {
         let started = Instant::now();
-        while !ff.held() && started.elapsed() < Duration::from_secs(60) {
+        // The child's own word, never `held()`: that probe opens the file with no sharing,
+        // and one that lands on the child's own exclusive open makes the child fail it.
+        while !ff.reported_hold() && started.elapsed() < Duration::from_secs(60) {
             std::thread::sleep(Duration::from_millis(5));
         }
         token.cancel();
@@ -689,6 +693,10 @@ fn summary_child_cancel_kills_the_child_at_once() {
     );
     // Well within the stall limit of 60 s and the 30 s grace of the in-process path.
     assert!(cancelled_at.elapsed() < Duration::from_secs(15));
+    assert!(
+        f.reported_hold(),
+        "the child held its file before the cancel"
+    );
     assert!(!f.held(), "the child is gone");
     assert_eq!(f.cpu_loads.load(Ordering::SeqCst), 0);
     assert!(f.stored().is_empty());
@@ -782,7 +790,9 @@ fn summary_child_live_window_cancel_kills_the_child() {
     let (ff, token) = (Arc::clone(&f), cancel.clone());
     let canceller = std::thread::spawn(move || {
         let started = Instant::now();
-        while !ff.held() && started.elapsed() < Duration::from_secs(60) {
+        // The child's own word, never `held()`: that probe opens the file with no sharing,
+        // and one that lands on the child's own exclusive open makes the child fail it.
+        while !ff.reported_hold() && started.elapsed() < Duration::from_secs(60) {
             std::thread::sleep(Duration::from_millis(5));
         }
         token.cancel();
@@ -790,6 +800,10 @@ fn summary_child_live_window_cancel_kills_the_child() {
     let answer = mapper.map(&input, &[0..input.segments.len()], &cancel);
     canceller.join().unwrap();
     assert!(answer.is_err());
+    assert!(
+        f.reported_hold(),
+        "the child held its file before the cancel"
+    );
     assert!(!f.held());
     assert_eq!(f.cpu_loads.load(Ordering::SeqCst), 0);
 }

@@ -75,17 +75,23 @@ export function createAndroidIpc(): PhoneAppIpc {
     phoneVault: () => phoneCommand("phone_vault"),
     choosePhoneVault: () => phoneCommand("choose_phone_vault"),
     clearPhoneVault: () => phoneCommand("clear_phone_vault"),
+    // Export (T10.5c).
+    exportPhoneMeeting: (meeting) => phoneCommand("export_phone_meeting", { meeting }),
   }, {
     // The recording screen (T10.4h).
     startPhoneRecording: () => phoneCommand("start_phone_recording"),
     stopPhoneRecording: () => phoneCommand("stop_phone_recording"),
     phoneRecording: () => phoneCommand("phone_recording"),
   }, {
+    // The third-party notices the APK carries (T10.6d).
+    about: { thirdPartyNotices: () => phoneCommand("third_party_notices") },
     // The models page (T10.4g).
-    phoneModels: () => phoneCommand("phone_models"),
-    downloadPhoneModel: (model) => phoneCommand("download_phone_model", { model }),
-    stopPhoneModelDownload: (model) => phoneCommand("stop_phone_model_download", { model }),
-    removePhoneModel: (model) => phoneCommand("remove_phone_model", { model }),
+    models: {
+      phoneModels: () => phoneCommand("phone_models"),
+      downloadPhoneModel: (model) => phoneCommand("download_phone_model", { model }),
+      stopPhoneModelDownload: (model) => phoneCommand("stop_phone_model_download", { model }),
+      removePhoneModel: (model) => phoneCommand("remove_phone_model", { model }),
+    },
   });
 }
 

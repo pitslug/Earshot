@@ -213,3 +213,9 @@ export function choiceName(choice: LinkChoice, persons: PersonItem[]): string {
 export function voiceKept(outcome: RememberOutcome): boolean {
   return outcome === "Remembered" || outcome === "Replaced" || outcome === "AlreadyRemembered";
 }
+
+/** What an export says once the note is written: its path inside the vault (the desktop's
+ * and the phone's one wording, T10.5c). */
+export function exportedText(notePath: string): string {
+  return `Exported to ${notePath}`;
+}

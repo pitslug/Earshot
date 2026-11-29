@@ -27,7 +27,9 @@ afterEach(cleanup);
 
 function renderModels(models: PhoneModelsIpc, timer: ManualTimer = createManualTimer(SAMPLE_NOW)) {
   const { ipc, calls } = recordingIpc(
-    phoneIpc(createMockIpc({ now: SAMPLE_NOW }), createMockPhoneVault(), createMockPhoneRecorder({ now: timer.now }), models),
+    phoneIpc(createMockIpc({ now: SAMPLE_NOW }), createMockPhoneVault(), createMockPhoneRecorder({ now: timer.now }), {
+      models,
+    }),
   );
   const user = userEvent.setup();
   render(<PhoneRoot ipc={ipc} timer={timer} />);

@@ -231,6 +231,7 @@ export { CUDA_STEP_MS, createCudaMock } from "./mockCuda";
 export type { CudaMockData } from "./mockCuda";
 export { androidBackButton, createAndroidIpc, createTauriIpc, isTauri } from "./tauri";
 export {
+  NO_ABOUT,
   NOT_ON_PHONE,
   NO_PHONE_MODELS,
   PHONE_COMMANDS,
@@ -240,7 +241,9 @@ export {
   phoneIpc,
 } from "./phone";
 export type {
+  PhoneAboutIpc,
   PhoneAppIpc,
+  PhoneExportDone,
   PhoneIpc,
   PhoneModelInstalled,
   PhoneModelItem,

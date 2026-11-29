@@ -303,3 +303,40 @@ fn device_cache_keeps_every_i32_exactly() {
         assert_eq!(cache.plugged(secs(2)), Some(value));
     }
 }
+
+#[test]
+fn device_asset_reads_a_stream_to_its_end_within_the_limit() {
+    let chunks = |parts: Vec<Option<Option<Vec<u8>>>>| {
+        let mut parts = parts.into_iter();
+        move || parts.next().unwrap_or(None)
+    };
+    let whole = read_to_end(
+        chunks(vec![
+            Some(Some(b"ab".to_vec())),
+            Some(Some(b"c".to_vec())),
+            Some(None),
+        ]),
+        3,
+    );
+    assert_eq!(whole.as_deref(), Some(&b"abc"[..]));
+    assert_eq!(read_to_end(chunks(vec![Some(None)]), 3), Some(Vec::new()));
+    // One byte past the limit, a failed read, or a read that gives nothing: no answer.
+    assert_eq!(
+        read_to_end(
+            chunks(vec![Some(Some(b"ab".to_vec())), Some(Some(b"cd".to_vec()))]),
+            3
+        ),
+        None
+    );
+    assert_eq!(
+        read_to_end(chunks(vec![Some(Some(b"a".to_vec())), None]), 3),
+        None
+    );
+    assert_eq!(read_to_end(chunks(vec![Some(Some(Vec::new()))]), 3), None);
+}
+
+#[test]
+fn device_asset_is_nothing_off_android() {
+    assert_eq!(app_asset(NOTICES_ASSET), None);
+    assert!(NOTICES_ASSET.starts_with("licences/"));
+}

@@ -103,6 +103,22 @@ It runs `tauri android build --apk --target aarch64` in `apps/android` (the `@ea
 - **reqwest:** Tauri depends on it on Android and calls it only under `cfg(all(dev, mobile))`, its dev-server proxy. The net guard allows it in `earshot-android`'s Android graph only as a direct dependency of `tauri` (`net_guard::ALLOWED_BENEATH`, D26). Tauri's `dev` cfg means "no `custom-protocol` feature", not the debug profile. So `earshot-android` turns `custom-protocol` on by default, and no build of it compiles the proxy unless default features are turned off for a dev build against the Vite server.
 - **Unsigned:** installing on the phone needs a signing key. That and the app's version (the APK says `1.0` until `tauri.conf.json` gets one) are open.
 
+## Linting the Android-only Rust (T10.4l)
+
+```powershell
+cargo xtask android clippy
+```
+
+The one supported way to lint the packages whose code a Windows host build never compiles. It runs `cargo ndk -t arm64-v8a -P 26 clippy` over `earshot-android`, `earshot-capture-android`, `earshot-device-android` and `earshot-vault-android` (`android::CLIPPY_PACKAGES`) with `--all-targets` and `-D warnings`. `android_clippy_packages_are_every_crate_with_android_only_code` pins that list to every workspace package whose sources name `target_os = "android"` anywhere outside a `cfg!(...)` expression or a `//` comment line, so an attribute on one line, split over several (rustfmt's shape) or sharing a line counts, and a mention that is not an attribute fails the pin rather than passing quietly.
+
+Their dependencies are only checked here, not linted. Code under `#[cfg(not(windows))]` in earshot-proc, earshot-store, earshot-llm-local, earshot-llm and earshot-runtime compiles on Android and is linted neither by the Windows host's clippy nor by this command.
+
+- **No hand-set variables:** it gives cargo the native environment `cargo xtask build --target aarch64-linux-android` and `cargo xtask android build` use (`build::apply_android_native_env`: the NDK, Ninja, the CMake and bindgen settings above) and the non-MSVC C/C++ release flags, so whisper.cpp's and llama.cpp's build scripts run as they do there. `CLIPPY_CONF_DIR` is the repo root, as in ci's workspace clippy step.
+- **Target folder:** the Android build's (`build::build_target_dir`: `CARGO_TARGET_DIR` when set, else the short folder), in the dev profile (`<target-dir>\aarch64-linux-android\debug` and `<target-dir>\debug` for build scripts). It never touches the release profile the APK is built in, so the next `cargo xtask android build` finds its build as it left it. The first run builds whisper.cpp and llama.cpp once for the dev profile.
+- **Front end first:** `earshot-android` compiles `apps/android/dist` in, so a fresh checkout needs `cmd /c pnpm install --frozen-lockfile` and `cmd /c pnpm -r build` (the command says so when the folder is missing).
+- **Verdict:** a failed exit fails with clippy's output; a clean exit counts only with its output read to the end and cargo's closing `Finished` line. Cargo runs with `CARGO_TERM_COLOR=never` and `CARGO_TERM_QUIET=false`, so a cargo config cannot colour or hide that line, and colour codes are stripped before it is read anyway.
+- **Progress:** the output is captured and judged at the end, so the command (like `cargo xtask android build`) prints a "still running" line every 3 minutes, and on success prints any build-script warnings (`warning: <package>@<version>: ...`).
+
 ## Recording (T10.3)
 
 - **Path of the audio:** `CaptureService` (a microphone foreground service in the app module, `gen/android/app/src/main/java/io/github/pitslug/earshot/`) reads 20 ms PCM16 mono chunks at 48 kHz from `AudioRecord` on its own thread and calls `nativeChunk`, a JNI method on the service class. The library is already loaded in the process, so the call lands in `earshot-capture-android`'s `android.rs`, which copies the chunk and queues it for `AndroidSource` (the core `AudioSource`). PCM never crosses Tauri's plugin bridge.
@@ -145,6 +161,17 @@ None has run yet; they need T10.5bc's folder setting and T10.5's export.
 1. **Hidden names.** Confirm the provider lists dot-prefixed documents in a child query: the export's temps and aside copies are named `.<note>.<pid>-<n>.earshot-tmp` / `.earshot-old`, and a name check that cannot see them would miss them. Export one meeting twice (the second is a replace); both must succeed, and a file manager showing hidden files must find no `.earshot-tmp` or `.earshot-old` file left in the folder.
 2. **No time.** Confirm the chosen folder's provider gives `COLUMN_LAST_MODIFIED` for a new file; a provider that gives none is refused as a vault (no folder clock).
 3. **What a missing document raises.** In a throwaway debug build, on a document of the chosen tree: delete it, delete the same id again, then query the deleted id, catching each exception and logging only `e.javaClass.name` (never the message, which can hold the name). Record the classes here. Whatever they are, the export must still work, because absence comes from the folder's listing.
+
+## Third-party notices (T10.6d)
+
+- **What:** `assets/licences/third-party-notices.txt`, assembled by `cargo xtask android build` (`xtask::android::notices`, with the installer's rules from `bundle::notices`): the crates of `earshot-android`'s Android tree, the Rust standard library, native code (whisper.cpp, llama.cpp, SQLite, ONNX Runtime, the NDK's libc++), the phone UI's npm packages and the Gradle runtime classpath. The APK must hold exactly the bytes this checkout assembles; after the first Gradle run the classpath must be the hand list `GRADLE_LIBRARIES`, each library under the licence its POM declares.
+- **On the phone:** Settings, About, "Third-party notices" reads the file through Android's asset manager (`earshot_device_android::app_asset`, command `third_party_notices`).
+
+### Phone checks for the notices
+
+None has run yet.
+
+1. **The text shows.** Open Settings, About, "Third-party notices". The page must show the notices (its first line starts "# Third-party notices: Earshot"), scroll to the licence texts at the end, and the Android Back must return to Settings. No error banner.
 
 ## Not covered
 

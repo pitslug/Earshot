@@ -681,3 +681,113 @@ fn export_a_stored_zero_offset_renders_in_this_computers_zone() {
         0
     );
 }
+
+/// A [`earshot_store::VaultFs`] that counts its note writes and hands every call to
+/// [`StdVaultFs`] (T10.5c: the phone passes its own backend).
+#[derive(Default)]
+struct CountingFs {
+    writes: std::sync::atomic::AtomicUsize,
+}
+
+impl earshot_store::VaultFs for CountingFs {
+    fn stat(&self, p: &Path) -> std::io::Result<earshot_store::VaultStat> {
+        StdVaultFs.stat(p)
+    }
+    fn read(&self, p: &Path) -> std::io::Result<Vec<u8>> {
+        StdVaultFs.read(p)
+    }
+    fn read_head(&self, p: &Path, max: u64) -> std::io::Result<Vec<u8>> {
+        StdVaultFs.read_head(p, max)
+    }
+    fn list(
+        &self,
+        dir: &Path,
+        keep: &dyn Fn(&std::ffi::OsStr) -> bool,
+    ) -> std::io::Result<Vec<earshot_store::VaultEntry>> {
+        StdVaultFs.list(dir, keep)
+    }
+    fn create_dir_all(&self, dir: &Path) -> std::io::Result<()> {
+        StdVaultFs.create_dir_all(dir)
+    }
+    fn write_new(&self, p: &Path, content: &[u8]) -> std::io::Result<()> {
+        self.writes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        StdVaultFs.write_new(p, content)
+    }
+    fn probe(&self, p: &Path) -> std::io::Result<std::time::SystemTime> {
+        StdVaultFs.probe(p)
+    }
+    fn rename_noreplace(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        StdVaultFs.rename_noreplace(from, to)
+    }
+    fn replace(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        StdVaultFs.replace(from, to)
+    }
+    fn remove(&self, p: &Path) -> std::io::Result<()> {
+        StdVaultFs.remove(p)
+    }
+    fn sync_dir(&self, dir: &Path) -> std::io::Result<()> {
+        StdVaultFs.sync_dir(dir)
+    }
+    fn recover_note(&self, p: &Path, ours: &dyn Fn(&Path) -> bool) -> std::io::Result<()> {
+        StdVaultFs.recover_note(p, ours)
+    }
+}
+
+#[test]
+fn export_meeting_in_writes_through_the_vault_it_is_given_and_records_it() {
+    let dir = TempDir::new("export");
+    let (svc, _) = services(&dir);
+    let vault = vault(&dir);
+    let id = meeting(&svc, "Friday release", 1);
+    let fs = CountingFs::default();
+    let report = export_meeting_in(
+        &svc,
+        &fs,
+        &vault,
+        id,
+        &ExportOptions::default(),
+        &mut ChaCha8Rng::seed_from_u64(2),
+    )
+    .unwrap();
+    assert_eq!(report.action, ExportAction::Created);
+    assert!(
+        fs.writes.load(std::sync::atomic::Ordering::Relaxed) > 0,
+        "the note went through the given backend"
+    );
+    assert_eq!(notes_in(&vault).len(), 1);
+    assert!(was_exported(&svc.store(), id).unwrap());
+}
+
+#[test]
+fn export_render_note_is_the_note_an_export_writes_and_records_nothing() {
+    let dir = TempDir::new("export");
+    let (svc, _) = services(&dir);
+    let vault = vault(&dir);
+    let id = meeting(&svc, "Friday release", 1);
+    let note = render_note(&svc, id, &ExportOptions::default()).unwrap();
+    // Rendering alone writes no record, so no re-export question follows a share.
+    assert!(!was_exported(&svc.store(), id).unwrap());
+    assert!(note.to_file().contains("yes friday works for the release"));
+    let report = export_meeting(
+        &svc,
+        &vault,
+        id,
+        &ExportOptions::default(),
+        &mut ChaCha8Rng::seed_from_u64(2),
+    )
+    .unwrap();
+    assert_eq!(report.path, note.path);
+    let written =
+        std::fs::read_to_string(vault.join("Meetings").join(&notes_in(&vault)[0])).unwrap();
+    assert_eq!(written, note.to_file());
+    // An unknown meeting is an error, not an empty note.
+    assert!(matches!(
+        render_note(
+            &svc,
+            earshot_core::identity::EntityId::from_bytes([9; 16]),
+            &ExportOptions::default(),
+        ),
+        Err(RuntimeError::Internal(_))
+    ));
+}

@@ -17,14 +17,22 @@
 //! unlinked native method, or readings that silently stay unknown). The library is read out of
 //! the APK just built ([`LIBRARY_ENTRY`]), the NDK's `llvm-readelf` lists its dynamic symbols
 //! and [`missing_symbols`] compares.
+//!
+//! `cargo xtask android clippy` (T10.4l, [`clippy`]) lints the Android-only Rust
+//! ([`CLIPPY_PACKAGES`]) through cargo-ndk with the same native environment and target folder,
+//! in the dev profile, so it leaves the APK's release build as it was.
 
 use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 
-use crate::proc::{run_in_job_with_timeout, run_with_timeout};
+use crate::proc::{CmdOutput, run_in_job_with_timeout, run_with_timeout};
+
+pub mod notices;
 
 /// Deadline of one APK build: a cold one downloads Gradle and its plugins and compiles Tauri.
 const APK_TIMEOUT: Duration = Duration::from_secs(60 * 60);
@@ -208,7 +216,8 @@ pub const NOTICES: [(&str, &str); 2] = [
         "assets/licences/onnxruntime/ThirdPartyNotices.txt",
     ),
 ];
-/// The APK folder of carried notices: everything under it is ours, and exactly [`NOTICES`].
+/// The APK folder of carried notices: everything under it is ours, and exactly [`NOTICES`] and
+/// the APK's own third-party notices ([`notices::NOTICES_ENTRY`], T10.6d).
 pub const NOTICES_DIR: &str = "assets/licences/";
 /// The APK folder of the arm64-v8a libraries.
 pub const LIB_DIR: &str = "lib/arm64-v8a/";
@@ -276,12 +285,14 @@ pub fn carried_names() -> Vec<&'static str> {
 }
 
 /// Every APK entry under `lib/` and [`NOTICES_DIR`] an APK must hold, and nothing else there,
-/// sorted: the app's library, [`carried_names`] in arm64-v8a only, and [`NOTICES`].
+/// sorted: the app's library, [`carried_names`] in arm64-v8a only, [`NOTICES`] and the APK's
+/// third-party notices ([`notices::NOTICES_ENTRY`]).
 #[must_use]
 pub fn expected_entries() -> Vec<String> {
     let mut out = vec![LIBRARY_ENTRY.to_owned()];
     out.extend(carried_names().into_iter().map(apk_entry));
     out.extend(NOTICES.iter().map(|(_, e)| (*e).to_owned()));
+    out.push(notices::NOTICES_ENTRY.to_owned());
     out.sort();
     out
 }
@@ -679,7 +690,7 @@ fn run_apk_build(root: &Path, dir: &Path) -> Result<()> {
     }
     cmd.env("CARGO_TARGET_DIR", dir);
     eprintln!("xtask android: pnpm {}", args.join(" "));
-    let out = run_in_job_with_timeout(&mut cmd, APK_TIMEOUT)
+    let out = run_in_job_with_progress(&mut cmd, APK_TIMEOUT, "the APK build")
         .context("the APK build could not start or did not finish within the deadline")?;
     if !out.success {
         let hint = if out.stderr.contains("symbolic link") || out.stdout.contains("symbolic link") {
@@ -690,6 +701,7 @@ fn run_apk_build(root: &Path, dir: &Path) -> Result<()> {
         };
         bail!("the APK build failed: {hint}{}", out.describe());
     }
+    print_build_script_warnings(&out);
     let apk = apk_path(root);
     if !apk.is_file() {
         bail!("the build passed but left no APK at {}", apk.display());
@@ -867,6 +879,12 @@ fn build_once(root: &Path, dir: &Path, profile: &Path) -> Result<()> {
 /// app's library must export every JNI entry point ([`check_jni_exports`]), and no library may
 /// hold a second libc++ or a stray ggml export ([`check_symbols`]).
 ///
+/// The APK's own third-party notices (T10.6d, [`notices`]) are written into the target folder
+/// and carried like the other files, so the APK must hold exactly the bytes this checkout
+/// assembles; after the first Gradle run its resolved classpath must be the one the notices
+/// list ([`notices::check_gradle`]). On a first build Gradle's cache does not hold that
+/// classpath yet, so the notices are placed for the second.
+///
 /// # Errors
 /// A missing SDK, NDK or Java, a failed build or fetch, no APK where Gradle writes it, or any
 /// check failing.
@@ -891,8 +909,19 @@ pub fn build(root: &Path) -> Result<PathBuf> {
     let clean_args = crate::native_flags::clean_args(Some(crate::build::ANDROID_ARM64), custom_dir);
     // The previous build's llama.cpp set, read before its dep-info is deleted, when there is
     // one; the check after the build decides whether it holds.
-    let pinned = from_manifests(root)?;
+    let mut pinned = from_manifests(root)?;
+    let notices_dir = dir.join("android-notices");
     let mut first = pinned.clone();
+    // The third-party notices need Gradle's cache to hold the classpath; on a first build it does
+    // not yet, and the build after it places them.
+    match notices::write(root, &ndk, &notices_dir) {
+        Ok(c) => first.push(c),
+        Err(e) if notices::is_cold_gradle_cache(&e) => eprintln!(
+            "xtask android: the third-party notices cannot be written before Gradle has run \
+             ({e:#}); they are placed after it"
+        ),
+        Err(e) => return Err(e),
+    }
     first.push(as_is(libcxx_path(&ndk))?);
     if let Ok(libs) = crate::llama_dlls::android_libs(&profile, &clean_args) {
         for lib in libs {
@@ -901,6 +930,13 @@ pub fn build(root: &Path) -> Result<PathBuf> {
     }
     prepare(root, &first)?;
     build_once(root, &dir, &profile)?;
+    let classpath = notices::check_gradle(root)?;
+    eprintln!(
+        "xtask android: the APK's {classpath} Android libraries and projects are the ones its \
+         notices list, \
+         each under the licence its POM declares"
+    );
+    pinned.push(notices::write(root, &ndk, &notices_dir)?);
     let mut files = carried(&pinned, &ndk, &profile, &clean_args)?;
     let problems = apk_carried_problems(&apk, &files)?;
     if !problems.is_empty() {
@@ -930,7 +966,8 @@ pub fn build(root: &Path) -> Result<PathBuf> {
     );
     eprintln!(
         "xtask android: the APK holds exactly {} under lib/ and {NOTICES_DIR}, each carried file \
-         with the expected bytes, and extracts native libraries at install",
+         (the third-party notices this checkout assembles included) with the expected bytes, \
+         and extracts native libraries at install",
         expected_entries().join(", ")
     );
     let checked = check_jni_exports(root, &ndk, &apk)?;
@@ -943,9 +980,471 @@ pub fn build(root: &Path) -> Result<PathBuf> {
     Ok(apk)
 }
 
+/// Deadline of one `cargo xtask android clippy`: a cold one builds whisper.cpp and llama.cpp
+/// for its profile through their build scripts.
+const CLIPPY_TIMEOUT: Duration = Duration::from_secs(90 * 60);
+
+/// How often a long Android command (clippy, the APK build) says it is still running, since its
+/// output is captured and shown only at the end.
+const PROGRESS_EVERY: Duration = Duration::from_secs(3 * 60);
+
+/// Calls `progress` with the time so far every `every` while `run` runs on this thread, and
+/// returns what `run` returns.
+pub fn with_progress<T>(
+    every: Duration,
+    progress: impl Fn(Duration) + Send,
+    run: impl FnOnce() -> T,
+) -> T {
+    let (done, wait) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            let start = std::time::Instant::now();
+            while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = wait.recv_timeout(every) {
+                progress(start.elapsed());
+            }
+        });
+        let out = run();
+        drop(done);
+        out
+    })
+}
+
+/// Runs `cmd` in a job object ([`run_in_job_with_timeout`]: cargo-ndk and the Tauri CLI start
+/// cargo, rustc and CMake below them, which a plain deadline would not stop), printing a line
+/// naming `what` every [`PROGRESS_EVERY`].
+fn run_in_job_with_progress(cmd: &mut Command, timeout: Duration, what: &str) -> Option<CmdOutput> {
+    with_progress(
+        PROGRESS_EVERY,
+        |t| {
+            eprintln!(
+                "xtask android: {what} still running ({} min)",
+                t.as_secs() / 60
+            )
+        },
+        || run_in_job_with_timeout(cmd, timeout),
+    )
+}
+
+/// `text` without ANSI escape sequences (`ESC [ ... <final byte>`), so a coloured cargo line
+/// reads as a plain one.
+#[must_use]
+pub fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' && chars.peek() == Some(&'[') {
+            chars.next();
+            for f in chars.by_ref() {
+                if ('\u{40}'..='\u{7e}').contains(&f) {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The build-script warnings (`cargo:warning=`, which cargo prints as
+/// `warning: <package>@<version>: <text>`) in captured output, colour removed.
+#[must_use]
+pub fn build_script_warnings(output: &str) -> Vec<String> {
+    strip_ansi(output)
+        .lines()
+        .map(str::trim)
+        .filter(|l| {
+            l.strip_prefix("warning: ")
+                .and_then(|rest| rest.split_once(": "))
+                .is_some_and(|(pkg, _)| pkg.contains('@') && !pkg.contains(' '))
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Prints the build-script warnings of a finished command.
+fn print_build_script_warnings(out: &CmdOutput) {
+    for line in build_script_warnings(&out.stdout)
+        .into_iter()
+        .chain(build_script_warnings(&out.stderr))
+    {
+        eprintln!("xtask android: {line}");
+    }
+}
+
+/// The packages `cargo xtask android clippy` lints (T10.4l): every workspace package with Rust
+/// under an Android `cfg` attribute ([`android_cfg_mentions`]), which no host clippy ever sees.
+/// Pinned by `android_clippy_packages_are_every_crate_with_android_only_code`, so a new
+/// Android adapter joins it. Their dependencies are only checked here, not linted: code under
+/// `#[cfg(not(windows))]` in them (earshot-proc, earshot-store, earshot-llm-local, earshot-llm,
+/// earshot-runtime) compiles on Android and is linted neither by the Windows host's clippy nor
+/// by this command.
+pub const CLIPPY_PACKAGES: [&str; 4] = [
+    "earshot-android",
+    "earshot-capture-android",
+    "earshot-device-android",
+    "earshot-vault-android",
+];
+
+/// How many times `source` names `target_os = "android"` outside a `cfg!( ... )` expression and
+/// outside a `//` comment line: each one is taken as a `cfg` attribute (or `cfg_attr`, on one
+/// line or split over several as rustfmt writes it), code a host build never compiles or lints.
+/// Deliberately loose: a mention that is not an attribute fails the package pin loudly instead
+/// of an attribute in an unexpected shape passing quietly.
+#[must_use]
+pub fn android_cfg_mentions(source: &str) -> usize {
+    const NEEDLE: &str = "target_os = \"android\"";
+    source
+        .match_indices(NEEDLE)
+        .filter(|&(at, _)| {
+            let line_start = source[..at].rfind('\n').map_or(0, |i| i + 1);
+            !source[line_start..].trim_start().starts_with("//") && !inside_cfg_macro(&source[..at])
+        })
+        .count()
+}
+
+/// Whether the text ending at `before` is inside an open `cfg!(` (any depth of parentheses).
+fn inside_cfg_macro(before: &str) -> bool {
+    let mut depth = 0usize;
+    for (i, c) in before.char_indices().rev() {
+        match c {
+            ')' => depth += 1,
+            '(' if depth > 0 => depth -= 1,
+            '(' if before[..i].trim_end().ends_with("cfg!") => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The cargo arguments of `cargo xtask android clippy` with the target folder `dir`: cargo-ndk
+/// (the linker, the NDK's compilers, `--target aarch64-linux-android` itself) running clippy over
+/// [`CLIPPY_PACKAGES`] with every target and warnings denied. The dev profile, so the APK's
+/// release profile in the same folder is never touched.
+#[must_use]
+pub fn clippy_args(dir: &Path) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "ndk",
+        "-t",
+        crate::build::ANDROID_ABI,
+        "-P",
+        &crate::build::ANDROID_API.to_string(),
+        "clippy",
+    ]
+    .map(String::from)
+    .to_vec();
+    for p in CLIPPY_PACKAGES {
+        args.extend(["-p".into(), p.into()]);
+    }
+    args.extend(["--all-targets".into(), "--target-dir".into()]);
+    args.push(dir.display().to_string());
+    args.extend(["--", "-D", "warnings"].map(String::from));
+    args
+}
+
+/// The environment `cargo xtask android clippy` sets beside the NDK's ([`clippy`]): the repo
+/// root's neutral `clippy.toml` (as ci's workspace clippy step), plain and unquiet cargo output
+/// for the verdict, and the C/C++ release flags of
+/// a non-MSVC toolchain, which replace `.cargo/config.toml`'s MSVC ones for the NDK's clang as
+/// `cargo xtask build` and `android build` do.
+#[must_use]
+pub fn clippy_env(root: &Path) -> Vec<(String, OsString)> {
+    let mut env = vec![
+        ("CLIPPY_CONF_DIR".to_owned(), root.as_os_str().to_owned()),
+        // The verdict reads cargo's closing line: no colour codes, and never quiet (a user's
+        // `term.quiet` or `term.color` in a cargo config would otherwise hide or change it).
+        ("CARGO_TERM_COLOR".to_owned(), OsString::from("never")),
+        ("CARGO_TERM_QUIET".to_owned(), OsString::from("false")),
+    ];
+    for (k, v) in crate::native_flags::release_flags_env(false, false) {
+        env.push((k.to_owned(), OsString::from(v)));
+    }
+    env
+}
+
+/// The `cargo xtask android clippy` command before the NDK's environment is added: a child
+/// cargo from [`crate::ci::cargo_command`], [`clippy_args`] and [`clippy_env`], run from `root`.
+#[must_use]
+pub fn clippy_command(root: &Path, dir: &Path) -> Command {
+    let mut cmd = crate::ci::cargo_command();
+    cmd.args(clippy_args(dir)).current_dir(root);
+    for (k, v) in clippy_env(root) {
+        cmd.env(k, v);
+    }
+    cmd
+}
+
+/// Judges a finished clippy run: a failed exit fails with its output; a clean exit counts only
+/// with both streams read to their end and cargo's closing line on stderr (``Finished `<profile>` ``).
+///
+/// # Errors
+/// A failed exit, incomplete output or no `Finished` line.
+pub fn clippy_verdict(out: &CmdOutput) -> Result<()> {
+    if !out.success {
+        bail!("Android clippy failed: {}", out.describe());
+    }
+    out.require_complete("Android clippy")?;
+    ensure!(
+        strip_ansi(&out.stderr)
+            .lines()
+            .any(|l| l.trim_start().starts_with("Finished `")),
+        "Android clippy exited cleanly but cargo printed no `Finished` line: {}",
+        out.describe()
+    );
+    Ok(())
+}
+
+/// `cargo xtask android clippy` (T10.4l): lints the Android-only Rust ([`CLIPPY_PACKAGES`]) for
+/// `aarch64-linux-android` through cargo-ndk, with the native environment of `cargo xtask build`
+/// and `android build` ([`crate::build::apply_android_native_env`]), in their target folder
+/// ([`crate::build::build_target_dir`]: `CARGO_TARGET_DIR` when set, else the short folder) and
+/// its dev profile, so the APK's release build there stays as it was.
+///
+/// # Errors
+/// No NDK or ninja, no built front end (`tauri::generate_context!` reads it), a clippy run that
+/// fails, times out or whose output is incomplete.
+pub fn clippy(root: &Path) -> Result<()> {
+    let dist = root.join(r"apps\android\dist");
+    ensure!(
+        dist.is_dir(),
+        "{} is missing: earshot-android compiles the built front end in; run \
+         `cmd /c pnpm install --frozen-lockfile` and `cmd /c pnpm -r build` first",
+        dist.display()
+    );
+    let dir = target_dir(root);
+    let mut cmd = clippy_command(root, &dir);
+    let ndk = crate::build::apply_android_native_env(&mut cmd)?;
+    eprintln!("xtask android: Android NDK {}", ndk.display());
+    eprintln!("xtask android: cargo {}", clippy_args(&dir).join(" "));
+    let out = run_in_job_with_progress(&mut cmd, CLIPPY_TIMEOUT, "clippy")
+        .context("Android clippy could not start or did not finish within the deadline")?;
+    clippy_verdict(&out)?;
+    print_build_script_warnings(&out);
+    eprintln!(
+        "xtask android: clippy ok for {} ({})",
+        CLIPPY_PACKAGES.join(", "),
+        crate::build::ANDROID_ARM64
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn android_clippy_lints_the_android_crates_through_cargo_ndk() {
+        let dir = Path::new(r"C:\eb\lane");
+        let mut want: Vec<String> = ["ndk", "-t", "arm64-v8a", "-P", "26", "clippy"]
+            .map(String::from)
+            .to_vec();
+        for p in CLIPPY_PACKAGES {
+            want.extend(["-p".to_owned(), p.to_owned()]);
+        }
+        want.extend(
+            [
+                "--all-targets",
+                "--target-dir",
+                r"C:\eb\lane",
+                "--",
+                "-D",
+                "warnings",
+            ]
+            .map(String::from),
+        );
+        assert_eq!(clippy_args(dir), want);
+        // The app and every Android adapter; never `--workspace` (Windows-only crates) and no
+        // `--release`, so the APK's release profile is never touched.
+        assert_eq!(CLIPPY_PACKAGES[0], "earshot-android");
+        assert!(
+            !clippy_args(dir)
+                .iter()
+                .any(|a| a == "--workspace" || a == "--release")
+        );
+    }
+
+    #[test]
+    fn android_clippy_packages_are_every_crate_with_android_only_code() {
+        let root = crate::repo_root();
+        let mut found = Vec::new();
+        let mut dirs: Vec<PathBuf> = std::fs::read_dir(root.join("crates"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        dirs.push(root.join(r"apps\android\src-tauri"));
+        dirs.push(root.join(r"apps\desktop\src-tauri"));
+        for dir in dirs {
+            let Ok(manifest) = std::fs::read_to_string(dir.join("Cargo.toml")) else {
+                continue;
+            };
+            let name = manifest
+                .lines()
+                .find_map(|l| l.strip_prefix("name = \""))
+                .and_then(|l| l.strip_suffix('"'))
+                .unwrap()
+                .to_owned();
+            let mut stack = vec![dir.clone()];
+            let mut android = false;
+            while let Some(d) = stack.pop() {
+                for entry in std::fs::read_dir(&d).unwrap() {
+                    let path = entry.unwrap().path();
+                    let file = path.file_name().unwrap().to_string_lossy().into_owned();
+                    if path.is_dir() {
+                        if !["target", "gen", "node_modules"].contains(&file.as_str())
+                            && !path.join("CACHEDIR.TAG").exists()
+                        {
+                            stack.push(path);
+                        }
+                    } else if file.ends_with(".rs") {
+                        let text = std::fs::read_to_string(&path).unwrap();
+                        android |= android_cfg_mentions(&text) > 0;
+                    }
+                }
+            }
+            if android {
+                found.push(name);
+            }
+        }
+        found.sort();
+        let mut listed = CLIPPY_PACKAGES.map(str::to_owned).to_vec();
+        listed.sort();
+        assert_eq!(found, listed);
+    }
+
+    #[test]
+    fn android_clippy_counts_every_android_cfg_outside_cfg_macros_and_comments() {
+        let source = "#[cfg(target_os = \"android\")]\nmod android;\n\
+            \x20   #![cfg(all(test, target_os = \"android\"))]\n\
+            #[cfg_attr(not(any(target_os = \"android\", test)), allow(dead_code))]\n\
+            let on = cfg!(target_os = \"android\");\n\
+            let both = cfg!(all(unix, any(test, target_os = \"android\")));\n\
+            // #[cfg(target_os = \"android\")]\n\
+            \x20   /// `#[cfg(target_os = \"android\")]` in a doc comment\n\
+            #[cfg(target_os = \"linux\")]\n";
+        assert_eq!(android_cfg_mentions(source), 3);
+        // rustfmt's shape of a long attribute, and an attribute sharing its line.
+        let split = "#[cfg(all(\n    feature = \"x\",\n    target_os = \"android\"\n))]\nmod a;\n";
+        assert_eq!(android_cfg_mentions(split), 1);
+        let shared = "#[inline] #[cfg(target_os = \"android\")] fn f() {}\n";
+        assert_eq!(android_cfg_mentions(shared), 1);
+        // A `cfg!` closed before the mention does not hide it.
+        let after = "let a = cfg!(test); #[cfg(target_os = \"android\")] fn g() {}\n";
+        assert_eq!(android_cfg_mentions(after), 1);
+    }
+
+    #[test]
+    fn android_progress_is_reported_while_the_command_runs() {
+        let (seen, heard) = std::sync::mpsc::channel::<Duration>();
+        let seen = std::sync::Mutex::new(seen);
+        let out = with_progress(
+            Duration::from_millis(5),
+            move |t| {
+                let _ = seen.lock().unwrap().send(t);
+            },
+            // The command ends only once a progress line has been given.
+            || heard.recv_timeout(Duration::from_secs(60)).is_ok(),
+        );
+        assert!(out, "no progress while the command ran");
+    }
+
+    #[test]
+    fn android_colour_is_stripped_and_build_script_warnings_are_found() {
+        let coloured = "\u{1b}[1m\u{1b}[32m    Finished\u{1b}[0m `dev` profile";
+        assert_eq!(strip_ansi(coloured), "    Finished `dev` profile");
+        let out = "   Compiling x v1\n\
+            warning: whisper-rs-sys@0.15.0: using bundled bindings\n\
+            \u{1b}[33mwarning\u{1b}[0m: llama-cpp-sys-2@0.1.160: note\n\
+            warning: unused variable: `x`\n\
+            warning: `earshot-x` (lib) generated 1 warning\n";
+        assert_eq!(
+            build_script_warnings(out),
+            [
+                "warning: whisper-rs-sys@0.15.0: using bundled bindings",
+                "warning: llama-cpp-sys-2@0.1.160: note"
+            ]
+        );
+    }
+
+    /// The text of the function whose signature starts with `signature` in this file.
+    fn function_body(signature: &str) -> String {
+        let source = include_str!("android.rs");
+        let start = source.find(signature).expect(signature);
+        let end = source[start..].find("\n}\n").expect("function end");
+        source[start..start + end].to_owned()
+    }
+
+    #[test]
+    fn android_clippy_and_apk_build_run_in_a_job_with_the_native_environment() {
+        for name in ["pub fn clippy(", "fn run_apk_build("] {
+            let body = function_body(name);
+            assert!(
+                body.contains("crate::build::apply_android_native_env(&mut cmd)?"),
+                "{name}"
+            );
+            assert!(body.contains("run_in_job_with_progress(&mut cmd"), "{name}");
+            assert!(!body.contains("run_with_timeout("), "{name}");
+        }
+        let runner = function_body("fn run_in_job_with_progress(");
+        assert!(runner.contains("run_in_job_with_timeout(cmd, timeout)"));
+    }
+
+    #[test]
+    fn android_clippy_reads_the_root_clippy_toml_and_the_ndk_release_flags() {
+        let root = Path::new(r"C:\repo");
+        let env = clippy_env(root);
+        let get = |k: &str| {
+            env.iter()
+                .find(|(n, _)| n == k)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_else(|| panic!("{k} is not set"))
+        };
+        assert_eq!(get("CLIPPY_CONF_DIR"), root.as_os_str());
+        assert_eq!(get("CARGO_TERM_COLOR"), "never");
+        assert_eq!(get("CARGO_TERM_QUIET"), "false");
+        // `.cargo/config.toml`'s MSVC release flags would reach the NDK's clang otherwise.
+        for (k, v) in crate::native_flags::release_flags_env(false, false) {
+            assert_eq!(get(k), std::ffi::OsString::from(v), "{k}");
+        }
+        let cmd = clippy_command(root, Path::new(r"C:\eb\lane"));
+        assert_eq!(cmd.get_current_dir(), Some(root));
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, clippy_args(Path::new(r"C:\eb\lane")));
+        let envs: Vec<(String, Option<std::ffi::OsString>)> = cmd
+            .get_envs()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(ToOwned::to_owned)))
+            .collect();
+        for (k, v) in &env {
+            assert!(envs.contains(&(k.clone(), Some(v.clone()))), "{k}");
+        }
+    }
+
+    fn clippy_output(success: bool, complete: bool, stderr: &str) -> crate::proc::CmdOutput {
+        crate::proc::CmdOutput {
+            success,
+            code: Some(i32::from(!success)),
+            stdout: String::new(),
+            stderr: stderr.to_owned(),
+            stdout_complete: true,
+            stderr_complete: complete,
+        }
+    }
+
+    #[test]
+    fn android_clippy_verdict_fails_closed() {
+        let finished = "    Checking earshot-android v0.5.0\n    Finished `dev` profile in 3.2s\n";
+        assert!(clippy_verdict(&clippy_output(true, true, finished)).is_ok());
+        let failed = clippy_verdict(&clippy_output(false, true, "error: unused variable\n"));
+        assert!(failed.unwrap_err().to_string().contains("unused variable"));
+        // A clean exit with its output cut off, or without cargo's closing line, proves nothing.
+        assert!(clippy_verdict(&clippy_output(true, false, finished)).is_err());
+        assert!(clippy_verdict(&clippy_output(true, true, "")).is_err());
+        assert!(clippy_verdict(&clippy_output(true, true, "Finished in a comment\n")).is_err());
+        let coloured = "\u{1b}[1m\u{1b}[32m    Finished\u{1b}[0m `dev` profile in 1s\n";
+        assert!(clippy_verdict(&clippy_output(true, true, coloured)).is_ok());
+    }
 
     #[test]
     fn android_build_is_a_release_apk_for_arm64_only() {
@@ -1207,6 +1706,8 @@ Symbol table '.dynsym' contains 7 entries:
             [
                 "assets/licences/onnxruntime/LICENSE",
                 "assets/licences/onnxruntime/ThirdPartyNotices.txt",
+                // T10.6d: the APK's own third-party notices.
+                "assets/licences/third-party-notices.txt",
                 "lib/arm64-v8a/libc++_shared.so",
                 "lib/arm64-v8a/libearshot_android_lib.so",
                 "lib/arm64-v8a/libggml-base.so",

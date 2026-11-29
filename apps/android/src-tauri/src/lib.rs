@@ -4,7 +4,9 @@
 //! names and result types, so the shared TypeScript bindings work unchanged on the phone. Since
 //! T10.2c it also answers the Speakers panel: play a voice, name or link it, save it, Not <name>,
 //! ignore and stop ignoring, through the same shared views of the runtime's edits. Since
-//! T10.5bc it keeps the Obsidian vault folder chosen with Android's folder picker.
+//! T10.5bc it keeps the Obsidian vault folder chosen with Android's folder picker, and since
+//! T10.5c it exports a meeting there, or to the share sheet when no folder is chosen. Since
+//! T10.6d it reads the APK's third-party notices for Settings.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -24,7 +26,8 @@ use tauri::{Manager, State};
 
 // The phone's thermal and power readings (T10.4e). Nothing calls them until T10.4, so the crate
 // is named here to link it: `DeviceReadings.nativeInit` must be in this library, or
-// `MainActivity` would find no native method (it logs and goes on without readings).
+// `MainActivity` would find no native method (it logs and goes on without readings). Its asset
+// read (`app_asset`, T10.6d) gives Settings the third-party notices.
 extern crate earshot_device_android;
 
 /// The phone's real model files (T10.4g): the one network path of the phone.
@@ -34,6 +37,8 @@ pub mod android_models;
 pub mod models;
 /// The web view stays on the app's own pages (T10.4g).
 pub mod navigation;
+/// Exporting one meeting to the vault folder or the share sheet (T10.5c).
+pub mod phone_export;
 /// The recording screen: Record, the mic level and voice activity, Stop (T10.4h).
 pub mod record_screen;
 /// The microphone foreground service's plugin (T10.3).
@@ -453,6 +458,8 @@ enum Job {
     Read,
     /// Changes something ([`CHANGE_FAILED_COPY`]).
     Change,
+    /// Exports a meeting ([`phone_export::EXPORT_FAILED_COPY`]).
+    Export,
 }
 
 impl Job {
@@ -460,6 +467,7 @@ impl Job {
         let copy = match self {
             Self::Read => READ_FAILED_COPY,
             Self::Change => CHANGE_FAILED_COPY,
+            Self::Export => phone_export::EXPORT_FAILED_COPY,
         };
         PhoneError::new("internal", copy, false)
     }
@@ -597,6 +605,8 @@ pub struct VaultHost {
     pub check: Arc<dyn vault_folder::TreeCheck>,
     /// One choose or clear at a time.
     pub steps: Arc<vault_folder::VaultSteps>,
+    /// The tree as the export's vault backend (T10.5c).
+    pub vault: Arc<dyn phone_export::TreeVault>,
 }
 
 /// A vault folder step on the store once it has opened, with the plugin; fixed copy on a build
@@ -630,6 +640,8 @@ async fn with_vault<T: Send + 'static>(
         let _step = match kind {
             Job::Change => Some(steps.begin()?),
             Job::Read => None,
+            // An export changes neither the record nor a grant (`phone_export` docs).
+            Job::Export => None,
         };
         step(&slot.services(OPEN_WAIT)?, &*bridge, &*check)
     })
@@ -661,6 +673,38 @@ async fn clear_phone_vault(
     state: State<'_, PhoneState>,
 ) -> Result<vault_folder::PhoneVaultView, PhoneError> {
     with_vault(&app, &state, Job::Change, vault_folder::clear).await
+}
+
+/// Exports `meeting` to the vault folder, or to the share sheet when none is chosen
+/// ([`phone_export::export`]); off the main thread, waiting for the store when it is still
+/// opening.
+#[tauri::command]
+async fn export_phone_meeting(
+    app: tauri::AppHandle,
+    state: State<'_, PhoneState>,
+    meeting: String,
+) -> Result<phone_export::PhoneExportDone, PhoneError> {
+    let Some(host) = app.try_state::<VaultHost>() else {
+        return Err(PhoneError::new(
+            "not_on_phone",
+            phone_export::EXPORT_NOT_HERE_COPY,
+            false,
+        ));
+    };
+    let (bridge, vault) = (Arc::clone(&host.bridge), Arc::clone(&host.vault));
+    off_main(&state, Job::Export, move |slot| {
+        let meeting = parse_id(&meeting)?;
+        let services = slot.services(OPEN_WAIT)?;
+        phone_export::export(
+            &services,
+            meeting,
+            &services,
+            &*bridge,
+            &*vault,
+            &mut earshot_runtime::os_seeded_rng(),
+        )
+    })
+    .await
 }
 
 // ---- the recording screen (T10.4h) ----
@@ -808,6 +852,30 @@ fn app_info(app: tauri::AppHandle) -> AppInfo {
     app_info_in(app.path().app_data_dir().ok())
 }
 
+/// What Settings says when the third-party notices cannot be read.
+pub const NOTICES_UNREADABLE_COPY: &str =
+    "Earshot could not read its third-party notices. Try again.";
+
+/// The APK's third-party notices as text, read by `read` (the APK's asset by its path below
+/// `assets/`, [`earshot_device_android::app_asset`] in the app) at
+/// [`earshot_device_android::NOTICES_ASSET`]: fixed copy when it cannot be read or is not UTF-8.
+///
+/// # Errors
+/// [`NOTICES_UNREADABLE_COPY`] (kind `notices_unreadable`, retryable).
+pub fn notices_from(read: impl FnOnce(&str) -> Option<Vec<u8>>) -> Result<String, PhoneError> {
+    let unreadable = || PhoneError::new("notices_unreadable", NOTICES_UNREADABLE_COPY, true);
+    let bytes = read(earshot_device_android::NOTICES_ASSET).ok_or_else(unreadable)?;
+    String::from_utf8(bytes).map_err(|_| unreadable())
+}
+
+/// The third-party notices the APK carries (T10.6d), for Settings; read off the main thread.
+#[tauri::command]
+async fn third_party_notices() -> Result<String, PhoneError> {
+    tauri::async_runtime::spawn_blocking(|| notices_from(earshot_device_android::app_asset))
+        .await
+        .map_err(|_| Job::Read.failed())?
+}
+
 /// Starts the app: the entry point Android calls, and `main` on a desktop build.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -857,13 +925,15 @@ pub fn run() {
             phone_vault,
             choose_phone_vault,
             clear_phone_vault,
+            export_phone_meeting,
             start_phone_recording,
             stop_phone_recording,
             phone_recording,
             phone_models,
             download_phone_model,
             stop_phone_model_download,
-            remove_phone_model
+            remove_phone_model,
+            third_party_notices
         ])
         .run(tauri::generate_context!());
     if let Err(e) = built {

@@ -103,6 +103,52 @@ pub const PLUGGED_METHOD: &str = "plugged";
 /// The JNI signature of both: `(context: Context): Int`.
 pub const READ_SIGNATURE: &str = "(Landroid/content/Context;)I";
 
+/// The APK's third-party notices, by their path below the APK's `assets` folder (T10.6d):
+/// `cargo xtask android build` writes them to `assets/<this>` (xtask's
+/// `android::notices::NOTICES_ENTRY`, pinned to this line by
+/// `android_notices_file_is_in_the_apks_licence_folder_where_the_app_reads_it`).
+pub const NOTICES_ASSET: &str = "licences/third-party-notices.txt";
+
+/// The most bytes [`app_asset`] reads from one asset (a judgement: the notices are under one
+/// megabyte today, so this leaves them room to grow).
+pub const ASSET_MAX_BYTES: usize = 16 << 20;
+
+/// The bytes of the APK's asset `name` (its path below `assets/`), read through Android's
+/// asset manager on the application context `nativeInit` kept (T10.6d). `None` off Android,
+/// before `DeviceReadings.start` ran, when the asset is missing or unreadable, or when it holds
+/// more than [`ASSET_MAX_BYTES`]. Blocks while it reads: call it off the main thread.
+#[must_use]
+pub fn app_asset(name: &str) -> Option<Vec<u8>> {
+    #[cfg(target_os = "android")]
+    {
+        android::asset(name, ASSET_MAX_BYTES)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = name;
+        None
+    }
+}
+
+/// Reads a stream to its end through `next` (one `InputStream.read` each: `None` a failure,
+/// `Some(None)` the end, `Some(Some(bytes))` what it gave), refusing more than `max` bytes. A
+/// read that gives nothing and is not the end counts as a failure, so a stream that never ends
+/// cannot hold the caller.
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+pub(crate) fn read_to_end(
+    mut next: impl FnMut() -> Option<Option<Vec<u8>>>,
+    max: usize,
+) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        match next()? {
+            None => return Some(out),
+            Some(chunk) if chunk.is_empty() || out.len() + chunk.len() > max => return None,
+            Some(chunk) => out.extend(chunk),
+        }
+    }
+}
+
 /// The thermal state a `getCurrentThermalStatus` answer stands for (`None`: nothing could be
 /// asked). A judgement on Android's descriptions: light throttling is warm (optional work
 /// waits), moderate throttling and above is hot (the model steps down, no re-transcription).

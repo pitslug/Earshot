@@ -62,7 +62,8 @@ enum Cmd {
         #[arg(long)]
         cuda_set: bool,
     },
-    /// The Android app (M10): `android build` makes its release APK for arm64-v8a.
+    /// The Android app (M10): `android build` makes its release APK for arm64-v8a, `android
+    /// clippy` lints its Android-only Rust.
     Android {
         #[command(subcommand)]
         what: AndroidCmd,
@@ -349,6 +350,12 @@ enum Cmd {
         #[arg(long)]
         out: Option<std::path::PathBuf>,
     },
+    /// Run meeteval's own tcORC-WER on the invented cases of fixtures/meeteval/tcorc_inputs.json
+    /// and write fixtures/meeteval/tcorc_expected.json (T10.6a), which the Rust port in
+    /// earshot-runtime's m2_prod example is tested against. Needs CPython 3.14 on PATH and the
+    /// host's MSVC (a hash-pinned venv in target/meeteval; meeteval built from its pinned
+    /// source archive).
+    MeetevalCases,
     /// Pack the NPU conversions of <models>/parakeet-qnn into one deterministic zip each with
     /// a CC-BY-4.0 NOTICE.md (T8.4g), check them by extracting them again, and print their size,
     /// SHA-256 and manifest entries. Uploads nothing.
@@ -428,6 +435,9 @@ enum Cmd {
 enum AndroidCmd {
     /// Build the release APK (apps/android, through the Tauri CLI; T10.2a).
     Build,
+    /// Lint the Android-only crates for aarch64-linux-android through cargo-ndk, warnings
+    /// denied (T10.4l).
+    Clippy,
 }
 
 /// `cargo xtask t613` subcommands.
@@ -542,6 +552,9 @@ fn main() -> ExitCode {
             println!("{}", apk.display());
             true
         }),
+        Cmd::Android {
+            what: AndroidCmd::Clippy,
+        } => xtask::android::clippy(&root).map(|()| true),
         Cmd::CleanBuild { name } => xtask::build::clean_build(&name),
         Cmd::Doctor { json } => xtask::doctor::run_doctor(json),
         Cmd::Accept { milestone, backend } => {
@@ -670,6 +683,7 @@ fn main() -> ExitCode {
         Cmd::QnnConvert { model, recipe, out } => {
             xtask::qnn_convert::run(&root, &model, &recipe, out.as_deref()).map(|()| true)
         }
+        Cmd::MeetevalCases => xtask::meeteval::run(&root).map(|()| true),
         Cmd::QnnPack { out, models, model } => {
             xtask::qnn_pack::run(&root, models.as_deref(), &out, &model).map(|()| true)
         }
@@ -1068,6 +1082,7 @@ mod tests {
                 "bench",
                 "sum-eval",
                 "qnn-convert",
+                "meeteval-cases",
                 "qnn-pack",
                 "qnn-etw",
                 "echo-nl",
@@ -1079,5 +1094,12 @@ mod tests {
                 "t613"
             ]
         );
+        let android: Vec<String> = Cli::command()
+            .find_subcommand("android")
+            .unwrap()
+            .get_subcommands()
+            .map(|c| c.get_name().to_string())
+            .collect();
+        assert_eq!(android, ["build", "clippy"]);
     }
 }
