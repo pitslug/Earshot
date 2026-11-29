@@ -265,7 +265,13 @@ pub fn hardware_facts() -> HardwareFacts {
         .collect();
     HardwareFacts {
         accelerators,
-        cores: std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get),
+        // The hardware facts' logical cores, as the advice reads them (`recommend::facts_for`),
+        // so the fingerprint follows the machine and not the app's cpuset (Android hands a
+        // backgrounded app fewer cores); where they are not read (Linux), what this process may
+        // use.
+        cores: crate::hardware().cpu.logical_cores.unwrap_or_else(|| {
+            std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+        }),
         // Unknown memory is not held against a model: the trial decides.
         memory: earshot_store::total_memory().unwrap_or(u64::MAX),
         drivers: gpu_drivers(),

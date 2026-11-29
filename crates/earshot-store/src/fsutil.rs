@@ -171,11 +171,23 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(not(windows), ignore = "total memory is read on Windows only")]
+    #[cfg_attr(
+        not(any(windows, target_os = "android")),
+        ignore = "total memory is read on Windows and Android only"
+    )]
     fn system_total_memory_is_read() {
         let m = total_memory().expect("total memory");
         // More than 1 GB and less than 64 TB on any machine this runs on.
         assert!(m > 1 << 30 && m < 1 << 46, "{m}");
+    }
+
+    #[test]
+    #[cfg_attr(
+        any(windows, target_os = "android"),
+        ignore = "off Windows and Android only: there the total memory is read (test above)"
+    )]
+    fn system_total_memory_off_windows_and_android_is_unknown() {
+        assert_eq!(total_memory(), None);
     }
 
     #[test]

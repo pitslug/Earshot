@@ -7,8 +7,8 @@
 //!   Every OS call and all `unsafe` code live in `windows.rs`; this file holds the
 //!   portable rules that turn raw answers into facts, tested on fixed inputs.
 //! - Android (T10.4k) reads only the total memory from `/proc/meminfo` ([`parse_meminfo`]) and
-//!   the logical cores from [`std::thread::available_parallelism`] ([`phone_hardware`]); the
-//!   file read lives in `android.rs`. Every other platform (Linux, and so the summary worker)
+//!   the logical cores from `/sys/devices/system/cpu/possible` ([`count_possible_cpus`], not the
+//!   app's cpuset: [`phone_hardware`]); the file reads live in `android.rs`. Every other platform (Linux, and so the summary worker)
 //!   reads nothing.
 //! - A fact that cannot be read is `None` (or an empty list), never a guess; a failing
 //!   call never panics.
@@ -224,13 +224,14 @@ pub struct MemInfo {
 /// a colon, the value and ` kB` (`fs/proc/meminfo.c`, `show_val_kb`: kibibytes despite the
 /// name). Whatever does not have exactly that shape is unknown rather than guessed: another or
 /// missing unit, anything but one whole number, zero, a size that does not fit in bytes, a name
-/// given twice, and an available figure above the total. A missing `MemAvailable` is unknown,
+/// given twice, and an available figure above the total or with no total to check it against.
+/// A missing `MemAvailable` is unknown,
 /// never estimated from `MemFree` and `Cached`. Other lines are ignored, so one line of garbage
 /// spoils only itself.
 #[must_use]
 pub fn parse_meminfo(text: &str) -> MemInfo {
     let total = meminfo_field(text, "MemTotal");
-    let available = meminfo_field(text, "MemAvailable").filter(|a| total.is_none_or(|t| *a <= t));
+    let available = total.and_then(|t| meminfo_field(text, "MemAvailable").filter(|a| *a <= t));
     MemInfo { total, available }
 }
 
@@ -255,20 +256,57 @@ fn meminfo_field(text: &str, name: &str) -> Option<u64> {
     kib.checked_mul(1024).filter(|bytes| *bytes > 0)
 }
 
-/// The facts of an Android phone from what it offers an app without special permissions: the
-/// text of `/proc/meminfo` and the logical core count (`None` where either could not be read).
-/// Only the total memory and the logical cores are facts there: no processor name (newer kernels
-/// leave the `Hardware` line out of `/proc/cpuinfo`, and nothing decides from it), no physical
-/// core count (not readable without guessing), and no display adapters or NPUs (no rule reads
-/// them on the phone; every card rule then reads "no graphics card", which is what a phone's
-/// shared-memory GPU is to them).
+/// The number of CPUs in the kernel's cpulist text (`/sys/devices/system/cpu/possible`, written
+/// by `cpumap_print_to_pagebuf` as `%*pbl`): comma-separated ids and inclusive ranges in rising
+/// order (`0-7`, `0-3,6-7`), optionally ended by one newline. Anything else is unknown: empty
+/// items, spaces, signs, other bases, a range that runs backwards, items out of order or
+/// overlapping, a number that does not fit.
 #[must_use]
-pub fn phone_hardware(meminfo: Option<&str>, logical_cores: Option<usize>) -> Hardware {
+pub fn count_possible_cpus(text: &str) -> Option<usize> {
+    let list = text.strip_suffix('\n').unwrap_or(text);
+    let number = |s: &str| -> Option<u64> {
+        (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| s.parse().ok())
+            .flatten()
+    };
+    let (mut count, mut next_free) = (0u64, 0u64);
+    for item in list.split(',') {
+        let (first, last) = match item.split_once('-') {
+            Some((a, b)) => (number(a)?, number(b)?),
+            None => {
+                let n = number(item)?;
+                (n, n)
+            }
+        };
+        if first < next_free || last < first {
+            return None;
+        }
+        count = count.checked_add((last - first).checked_add(1)?)?;
+        next_free = last.checked_add(1)?;
+    }
+    usize::try_from(count).ok().filter(|n| *n > 0)
+}
+
+/// The facts of an Android phone from what it offers an app without special permissions: the
+/// text of `/proc/meminfo` and of `/sys/devices/system/cpu/possible` (`None` where either could
+/// not be read). Only the total memory and the logical cores are facts there: no processor name
+/// (newer kernels leave the `Hardware` line out of `/proc/cpuinfo`, and nothing decides from it),
+/// no physical core count (not readable without guessing), and no display adapters or NPUs (no
+/// rule reads them on the phone; every card rule then reads "no graphics card", which is what a
+/// phone's shared-memory GPU is to them).
+///
+/// The logical cores are every CPU the kernel can bring up ([`count_possible_cpus`]), not
+/// [`std::thread::available_parallelism`]: on Android that follows the app's cpuset, which gives
+/// a backgrounded app fewer cores, and a machine fact (shown, and in the model check's
+/// fingerprint) must not change with the screen. A per-meeting thread budget (the in-person
+/// plan) keeps reading `available_parallelism`, which is what the meeting can use now.
+#[must_use]
+pub fn phone_hardware(meminfo: Option<&str>, cpu_possible: Option<&str>) -> Hardware {
     Hardware {
         cpu: Cpu {
             name: None,
             physical_cores: None,
-            logical_cores: logical_cores.filter(|n| *n > 0),
+            logical_cores: cpu_possible.and_then(count_possible_cpus),
         },
         gpus: Vec::new(),
         npus: Vec::new(),
@@ -817,9 +855,12 @@ Hugepagesize:       2048 kB
         let old = "MemTotal: 4096 kB\nMemFree: 1024 kB\nCached: 2048 kB\n";
         let m = parse_meminfo(old);
         assert_eq!((m.total, m.available), (Some(4096 * KIB), None));
-        // Only MemAvailable: total unknown, and available still read.
+        // Only MemAvailable: without a total it cannot be checked against one, so it is unknown
+        // too. The same for a total that does not read.
         let m = parse_meminfo("MemAvailable: 1024 kB\n");
-        assert_eq!((m.total, m.available), (None, Some(1024 * KIB)));
+        assert_eq!((m.total, m.available), (None, None));
+        let m = parse_meminfo("MemTotal: 4096 MB\nMemAvailable: 1024 kB\n");
+        assert_eq!((m.total, m.available), (None, None));
         // A name that only starts like one is another line.
         let m = parse_meminfo("MemTotalX: 4096 kB\nXMemTotal: 4096 kB\n");
         assert_eq!(m.total, None);
@@ -837,6 +878,8 @@ Hugepagesize:       2048 kB
             // Not a number, negative, fractional, empty, two numbers.
             "MemTotal: lots kB",
             "MemTotal: -4096 kB",
+            // `u64::from_str` takes a leading plus; the kernel never writes one.
+            "MemTotal: +4096 kB",
             "MemTotal: 40.96 kB",
             "MemTotal: kB",
             "MemTotal:",
@@ -857,7 +900,7 @@ Hugepagesize:       2048 kB
     fn hardware_meminfo_contradictions_are_unknown() {
         // The same line twice: which one is true is not known.
         let m = parse_meminfo("MemTotal: 4096 kB\nMemTotal: 8192 kB\nMemAvailable: 1024 kB");
-        assert_eq!((m.total, m.available), (None, Some(1024 * KIB)));
+        assert_eq!((m.total, m.available), (None, None));
         // Even when the copies agree, a file that repeats itself is not trusted for that line.
         let m = parse_meminfo("MemAvailable: 1 kB\nMemAvailable: 1 kB\nMemTotal: 4 kB");
         assert_eq!((m.total, m.available), (Some(4 * KIB), None));
@@ -871,7 +914,7 @@ Hugepagesize:       2048 kB
 
     #[test]
     fn hardware_of_a_phone_holds_memory_and_cores_and_nothing_else() {
-        let hw = phone_hardware(Some(PHONE_MEMINFO), Some(8));
+        let hw = phone_hardware(Some(PHONE_MEMINFO), Some("0-7\n"));
         assert_eq!(
             hw,
             Hardware {
@@ -887,9 +930,52 @@ Hugepagesize:       2048 kB
         );
         // Nothing readable: every fact unknown, never a guess.
         assert_eq!(phone_hardware(None, None), Hardware::default());
-        assert_eq!(phone_hardware(Some("garbage"), None), Hardware::default());
-        // A zero core count is no answer.
-        assert_eq!(phone_hardware(None, Some(0)).cpu.logical_cores, None);
+        assert_eq!(
+            phone_hardware(Some("garbage"), Some("garbage")),
+            Hardware::default()
+        );
+        assert_eq!(phone_hardware(None, Some("")).cpu.logical_cores, None);
+    }
+
+    #[test]
+    fn hardware_possible_cpus_count_the_kernels_ranges() {
+        // The kernel's cpulist format (`cpumap_print_to_pagebuf`, `%*pbl`), one line.
+        assert_eq!(count_possible_cpus("0-7\n"), Some(8));
+        assert_eq!(count_possible_cpus("0-7"), Some(8));
+        assert_eq!(count_possible_cpus("0\n"), Some(1));
+        assert_eq!(count_possible_cpus("0-3,6-7\n"), Some(6));
+        assert_eq!(count_possible_cpus("0,2,4-5"), Some(4));
+    }
+
+    #[test]
+    fn hardware_odd_possible_cpu_lists_are_unknown() {
+        for text in [
+            "",
+            "\n",
+            "abc",
+            "0-",
+            "-7",
+            "7-0",
+            "0--7",
+            "0-7,",
+            ",0-7",
+            "0-7,,9",
+            "+0-7",
+            "0-+7",
+            " 0-7",
+            "0-7 ",
+            "0 - 7",
+            "0-7\n\n",
+            "0-7\n8",
+            "0-3,2-5",
+            "4-7,0-3",
+            "3,3",
+            "0x0-7",
+            "0-18446744073709551615",
+            "0-99999999999999999999999",
+        ] {
+            assert_eq!(count_possible_cpus(text), None, "{text:?}");
+        }
     }
 
     #[test]
