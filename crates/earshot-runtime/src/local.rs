@@ -793,9 +793,7 @@ pub(crate) mod tests {
             if t.starts_with("#[") || t.starts_with("///") {
                 continue;
             }
-            let decl = t
-                .trim_start_matches("pub(crate) ")
-                .trim_start_matches("pub ")
+            let decl = without_visibility(t)
                 .strip_prefix("mod ")
                 .and_then(|r| r.strip_suffix(';'));
             if let Some(name) = decl {
@@ -814,27 +812,132 @@ pub(crate) mod tests {
         out
     }
 
+    /// `t` without a leading visibility (`pub`, `pub(crate)`, `pub(super)`, `pub(in path)`).
+    fn without_visibility(t: &str) -> &str {
+        if let Some(rest) = t.strip_prefix("pub(") {
+            return rest.split_once(')').map_or(t, |(_, r)| r.trim_start());
+        }
+        t.strip_prefix("pub ").map_or(t, str::trim_start)
+    }
+
+    /// The source files of a crate reached from `src/lib.rs` and `src/main.rs` through module
+    /// declarations: `(production, test-only)`, a file being test-only when its declaration,
+    /// or one above it, is under `#[cfg(test)]`.
+    fn declared_files(
+        krate: &std::path::Path,
+    ) -> (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>) {
+        let mut todo: Vec<(std::path::PathBuf, bool)> = ["lib.rs", "main.rs"]
+            .iter()
+            .map(|r| krate.join("src").join(r))
+            .filter(|p| p.exists())
+            .map(|p| (p, false))
+            .collect();
+        let (mut shipped, mut tests) = (Vec::new(), Vec::new());
+        while let Some((f, test_only)) = todo.pop() {
+            let Ok(src) = std::fs::read_to_string(&f) else {
+                assert!(test_only, "{}: declared but not readable", f.display());
+                continue;
+            };
+            for (child, test) in child_modules(&f, &src) {
+                todo.push((child, test_only || test));
+            }
+            if test_only {
+                tests.push(f);
+            } else {
+                shipped.push(f);
+            }
+        }
+        (shipped, tests)
+    }
+
     /// The production source files of a crate: from `src/lib.rs` and `src/main.rs` through
     /// every module declaration not under `#[cfg(test)]`, so a test-only file is left out by
     /// how it is declared, not by its name.
     pub(crate) fn production_files(krate: &std::path::Path) -> Vec<std::path::PathBuf> {
-        let mut todo: Vec<std::path::PathBuf> = ["lib.rs", "main.rs"]
+        declared_files(krate).0
+    }
+
+    /// Every `.rs` file under `krate`'s `src` that no module declaration reaches, shipped or
+    /// test-only: a file the scans would silently skip.
+    fn unreached_files(krate: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let (shipped, tests) = declared_files(krate);
+        let canon = |p: &std::path::Path| p.canonicalize().unwrap_or_else(|_| p.to_owned());
+        let reached: std::collections::HashSet<std::path::PathBuf> =
+            shipped.iter().chain(&tests).map(|p| canon(p)).collect();
+        let mut all = Vec::new();
+        all_rs_files(&krate.join("src"), &mut all);
+        all.into_iter()
+            .filter(|f| !reached.contains(&canon(f)))
+            .collect()
+    }
+
+    /// Every scanned crate (shipped workspace crates with a `src`, and both apps) has no source
+    /// file its module declarations do not reach, so `production_files` cannot skip a module
+    /// unseen (T10.8i review).
+    #[test]
+    fn local_scan_reaches_every_source_file() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let skip = test_support_packages(&root);
+        let mut crates: Vec<std::path::PathBuf> = workspace_members(&root)
             .iter()
-            .map(|r| krate.join("src").join(r))
-            .filter(|p| p.exists())
+            .filter(|m| m.as_str() != "xtask" && !skip.contains(m))
+            .map(|m| root.join("crates").join(m))
+            .filter(|d| d.join("src").exists())
             .collect();
-        let mut out = Vec::new();
-        while let Some(f) = todo.pop() {
-            let src =
-                std::fs::read_to_string(&f).unwrap_or_else(|e| panic!("{}: {e}", f.display()));
-            for (child, test) in child_modules(&f, &src) {
-                if !test {
-                    todo.push(child);
-                }
-            }
-            out.push(f);
+        crates.extend(["apps/desktop/src-tauri", "apps/android/src-tauri"].map(|a| root.join(a)));
+        let unreached: Vec<String> = crates
+            .iter()
+            .flat_map(|c| unreached_files(c))
+            .map(|f| f.display().to_string())
+            .collect();
+        assert!(
+            unreached.is_empty(),
+            "source files no module declaration reaches:\n{}",
+            unreached.join("\n")
+        );
+    }
+
+    /// The control: in an invented crate, a file no declaration reaches is listed; shipped and
+    /// test-only modules (and a test module's own child) are not.
+    #[test]
+    fn local_scan_lists_a_file_no_declaration_reaches() {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "earshot-scan-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let src = dir.join("src");
+        std::fs::create_dir_all(src.join("t")).unwrap();
+        let files = [
+            ("lib.rs", "pub(super) mod a;\n#[cfg(test)]\nmod t;\n"),
+            ("a.rs", ""),
+            ("t/mod.rs", "mod inner;\n"),
+            ("t/inner.rs", ""),
+            ("orphan.rs", ""),
+        ];
+        for (name, text) in files {
+            std::fs::write(src.join(name), text).unwrap();
         }
-        out
+        let unreached = unreached_files(&dir);
+        let shipped = production_files(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(unreached, [src.join("orphan.rs")]);
+        assert_eq!(shipped.len(), 2, "{shipped:?}");
+    }
+
+    #[test]
+    fn local_scan_strips_every_visibility_from_a_module_declaration() {
+        let lib = std::path::Path::new("/k/src/lib.rs");
+        let src = "pub(super) mod a;\npub(in crate::x) mod b;\npub mod c;\npub(crate) mod d;\n";
+        let got: Vec<std::path::PathBuf> = child_modules(lib, src)
+            .into_iter()
+            .map(|(f, _)| f)
+            .collect();
+        let want: Vec<std::path::PathBuf> = ["a", "b", "c", "d"]
+            .map(|m| std::path::PathBuf::from(format!("/k/src/{m}/mod.rs")))
+            .to_vec();
+        assert_eq!(got, want);
     }
 
     pub(crate) use crate::source_scan::{after_test_items, blank, without_test_items};

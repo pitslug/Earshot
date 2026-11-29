@@ -83,7 +83,7 @@ pub(crate) fn blank(src: &str) -> String {
             i += 1;
         }
     }
-    String::from_utf8(out).unwrap_or_default()
+    String::from_utf8(out).expect("only whole ASCII-bounded ranges are wiped")
 }
 
 /// The number of `#` of a raw string starting at `rest` (`r"`, `r#"`, `br#"`), if it is one.
@@ -98,15 +98,22 @@ fn raw_string_start(rest: &[u8]) -> Option<usize> {
 /// `text` with every item guarded by an outer `#[cfg(test)]` blanked (newlines kept, so offsets
 /// and line numbers stay), and everything else, literals and comments included, as it was.
 /// Items are found on the [`blank`]ed text, so an attribute or bracket inside a literal or
-/// comment never counts: after the attribute and any further attributes, the item ends at the
-/// matching `}` of its first `{`, or at a `;` or `,` outside brackets before any `{` (a
-/// `mod x;`, a const, a struct field or a field initialiser), or before a `}`, `)` or `]` that
-/// closes the block or list around it (the last element of a list with no trailing comma).
-/// `<` and `>` are not counted (`->` and comparisons make them unreliable): a generic argument
-/// list inside the item holds no `;` or `{`, so its commas only end the item early (more code
-/// read, never less), and the one case left, `#[cfg(test)]` on the last generic parameter of an
-/// item's own `<..>` list, is not written in this workspace. Other forms (`#[cfg(all(test,
-/// ..))]`) are read as shipped: more code, never less.
+/// comment never counts. After the attribute and any further attributes:
+/// - an item whose head is a block item ([`opens_a_block`]: `fn`, `impl`, `mod`, `struct`,
+///   `enum`, `trait`, `union`, `macro_rules!`, after any `pub`, `pub(..)`, `const`, `async`,
+///   `unsafe`, `extern` or `default`) ends at the matching `}` of its first `{`, or at a `;`
+///   outside brackets before any `{` (`mod x;`, `struct S;`, `struct T(u8);`, a trait's
+///   `fn f();`), never at a `,`, so a generic list or return type (`fn t<A, B>()`,
+///   `-> Result<(), E>`) or a `where` clause cannot end it early;
+/// - any other item ends at the matching `}` of its first `{`, or at a `;` or `,` outside
+///   brackets before any `{` (a const, a statement, a struct field or a field initialiser), or
+///   before a `}`, `)` or `]` that closes the block or list around it (the last element of a
+///   list with no trailing comma).
+///
+/// `<` and `>` are not counted (`->` and comparisons make them unreliable): in a non-block item
+/// (a field of type `HashMap<A, B>`) a comma inside `<..>` ends the item early, which reads more
+/// code, never less. Other forms (`#[cfg(all(test, ..))]`) are read as shipped: more code,
+/// never less.
 pub(crate) fn without_test_items(text: &str) -> String {
     const ATTR: &str = "#[cfg(test)]";
     let blanked = blank(text);
@@ -141,6 +148,7 @@ pub(crate) fn without_test_items(text: &str) -> String {
                 i += 1;
             }
         }
+        let block = opens_a_block(&code[i..]);
         let (mut brackets, mut braces, mut opened) = (0i64, 0i64, false);
         let mut end = b.len();
         while i < b.len() {
@@ -148,7 +156,7 @@ pub(crate) fn without_test_items(text: &str) -> String {
                 b'(' | b'[' => brackets += 1,
                 // The last element of a list with no trailing comma: its closing bracket ends
                 // the item, as `}` does below.
-                b')' | b']' if !opened && brackets == 0 => {
+                b')' | b']' if !block && !opened && brackets == 0 => {
                     end = i;
                     break;
                 }
@@ -168,7 +176,11 @@ pub(crate) fn without_test_items(text: &str) -> String {
                         break;
                     }
                 }
-                b';' | b',' if !opened && brackets == 0 => {
+                b';' if !opened && brackets == 0 => {
+                    end = i + 1;
+                    break;
+                }
+                b',' if !block && !opened && brackets == 0 => {
                     end = i + 1;
                     break;
                 }
@@ -185,15 +197,56 @@ pub(crate) fn without_test_items(text: &str) -> String {
         }
         from = end.max(start + ATTR.len());
     }
-    String::from_utf8(out).unwrap_or_default()
+    String::from_utf8(out).expect("only whole ASCII-bounded ranges are wiped")
+}
+
+/// Whether the item at the start of blanked `code` is one that opens a `{` block (or is a
+/// declaration ending in `;`): its first word, after any visibility and qualifiers, is a block
+/// item keyword.
+fn opens_a_block(code: &str) -> bool {
+    const BLOCK: [&str; 8] = [
+        "fn",
+        "impl",
+        "mod",
+        "struct",
+        "enum",
+        "trait",
+        "union",
+        "macro_rules!",
+    ];
+    const QUALIFIERS: [&str; 6] = ["const", "async", "unsafe", "extern", "default", "pub"];
+    let mut rest = code;
+    loop {
+        rest = rest.trim_start();
+        let len = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '!'))
+            .unwrap_or(rest.len());
+        let word = &rest[..len];
+        if BLOCK.contains(&word) {
+            return true;
+        }
+        if !QUALIFIERS.contains(&word) {
+            return false;
+        }
+        rest = &rest[len..];
+        // `pub(crate)`, `pub(super)`, `pub(in path)`.
+        if word == "pub" && rest.trim_start().starts_with('(') {
+            let after = rest.trim_start();
+            match after.find(')') {
+                Some(close) => rest = &after[close + 1..],
+                None => return false,
+            }
+        }
+    }
 }
 
 /// Planted sources for each scan's control: `line` (a statement) once in shipped code after a
 /// test-only item of each kind a reading has missed, and also inside the test items, so a scan
-/// reading correctly finds it exactly once in each. The three are: after an inline test module
-/// holding a brace in a string, after a test-only struct field, initialiser and function, and
-/// in the body of a function whose last parameter is test-only.
-pub(crate) fn after_test_items(line: &str) -> [String; 3] {
+/// reading correctly finds it exactly once in each. The four are: after an inline test module
+/// holding a brace in a string, after a test-only struct field, initialiser and function, in
+/// the body of a function whose last parameter is test-only, and after test-only functions
+/// with a generic return type and a generic parameter list (whose commas must not end them).
+pub(crate) fn after_test_items(line: &str) -> [String; 4] {
     [
         format!(
             "#[cfg(test)]\nmod tests {{\n    fn t() {{\n        let s = \"}}\";\n        {line}\n    }}\n}}\nfn shipped() {{\n    {line}\n}}\n"
@@ -202,5 +255,8 @@ pub(crate) fn after_test_items(line: &str) -> [String; 3] {
             "struct S {{\n    #[cfg(test)]\n    hook: u8,\n    y: u8,\n}}\nfn new() -> S {{\n    S {{\n        #[cfg(test)]\n        hook: 0,\n        y: 1,\n    }}\n}}\n#[cfg(test)]\nfn t() {{\n    {line}\n}}\nfn shipped() {{\n    {line}\n}}\n"
         ),
         format!("fn shipped(a: u8, #[cfg(test)] hook: Hook) -> u8 {{\n    {line}\n    a\n}}\n"),
+        format!(
+            "#[cfg(test)]\nfn t() -> Result<(), E> {{\n    {line}\n    Ok(())\n}}\n#[cfg(test)]\npub(super) fn u<A, B>(a: A, b: B)\nwhere\n    A: X,\n    B: Y,\n{{\n    {line}\n}}\nfn shipped() {{\n    {line}\n}}\n"
+        ),
     ]
 }
