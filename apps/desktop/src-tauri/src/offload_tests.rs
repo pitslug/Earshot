@@ -61,35 +61,8 @@ fn every_here() -> [HereReason; 4] {
 #[test]
 fn offload_copy_matches_the_shared_table() {
     let t = table();
-    let writers = t["writers"].as_object().unwrap();
-    assert_eq!(writers.len(), WriterKind::ALL.len());
-    for k in WriterKind::ALL {
-        assert_eq!(writers[k.word()].as_str(), Some(writer_label(k)), "{k:?}");
-    }
-    // T11.6a: a summary worker's own local model by where it runs, keyed by the presence word.
-    let places = t["local_model_places"].as_object().unwrap();
-    assert_eq!(places.len(), ModelPlace::ALL.len());
-    for p in ModelPlace::ALL {
-        assert_eq!(
-            places[&p.word().replace('-', "_")].as_str(),
-            Some(local_model_place_label(p)),
-            "{p:?}"
-        );
-        assert_eq!(
-            computer_writer_label(WriterKind::Local, Some(p)),
-            local_model_place_label(p)
-        );
-        // A place never labels another writer kind.
-        for k in WriterKind::ALL
-            .into_iter()
-            .filter(|k| *k != WriterKind::Local)
-        {
-            assert_eq!(computer_writer_label(k, Some(p)), writer_label(k), "{k:?}");
-        }
-    }
-    for k in WriterKind::ALL {
-        assert_eq!(computer_writer_label(k, None), writer_label(k), "{k:?}");
-    }
+    // The writer labels moved to earshot-views with their pin (T10.8b,
+    // `offload_writer_labels_are_the_shared_tables`).
     let unavailable = t["unavailable"].as_object().unwrap();
     assert_eq!(unavailable.len(), EVERY_UNAVAILABLE.len());
     for why in EVERY_UNAVAILABLE {
