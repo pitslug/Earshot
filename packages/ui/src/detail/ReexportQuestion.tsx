@@ -14,15 +14,19 @@ import {
 
 import { REEXPORT_COPY } from "./reexportCopy";
 
-/** Open while `open`; "Export again" calls `onExport`, "Cancel" (or Esc) only `onClose`. */
+/** Open while `open`; "Export again" calls `onExport`, "Cancel" (or Esc) only `onClose`.
+ * `surfaceClassName` goes on the dialog's surface: the phone sizes its buttons to its touch
+ * rules through it (the rules stay in `PhoneShell.tsx`). */
 export function ReexportQuestion({
   open,
   onExport,
   onClose,
+  surfaceClassName,
 }: {
   open: boolean;
   onExport(): void;
   onClose(): void;
+  surfaceClassName?: string;
 }) {
   const textId = useId("reexport-text");
   return (
@@ -33,7 +37,7 @@ export function ReexportQuestion({
         if (!d.open) onClose();
       }}
     >
-      <DialogSurface aria-labelledby={textId}>
+      <DialogSurface aria-labelledby={textId} className={surfaceClassName}>
         <DialogBody>
           <DialogContent id={textId}>{REEXPORT_COPY.single}</DialogContent>
           <DialogActions>

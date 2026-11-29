@@ -12,7 +12,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { commands } from "./bindings";
 import { EVENT_METHODS, type Ipc, IpcFailure } from "./ipc";
 import { createMockIpc, sampleMeetings } from "./mock";
-import { createMockPhoneVault } from "./mockPhoneVault";
+import { createMockPhoneVault, mockNotePath } from "./mockPhoneVault";
 import { createMockPhoneRecorder } from "./mockPhoneRecorder";
 import { MOCK_NOTICES, createMockPhoneAbout } from "./mockPhoneAbout";
 import { NO_ABOUT, NOT_ON_PHONE, PHONE_COMMANDS, PHONE_ONLY_COMMANDS, PHONE_RECORDING_COMMANDS, phoneIpc } from "./phone";
@@ -20,8 +20,9 @@ import { androidBackButton, createAndroidIpc } from "./tauri";
 import { recordingIpc } from "../test/recordingIpc";
 import androidLib from "../../../../apps/android/src-tauri/src/lib.rs?raw";
 import vaultViewTable from "../../../../fixtures/ui/phone_vault_view_cases.json";
+import exportDoneTable from "../../../../fixtures/ui/phone_export_done_cases.json";
 import recordingViewTable from "../../../../fixtures/ui/phone_recording_view_cases.json";
-import type { PhoneRecordingState, PhoneRecordingView, PhoneVaultView } from "./phone";
+import type { PhoneExportDone, PhoneRecordingState, PhoneRecordingView, PhoneVaultView } from "./phone";
 import { PHONE_COMMAND_FAILED, phoneRefusal } from "./tauri";
 
 /** Calls method `name` of `ipc` with no arguments. */
@@ -78,7 +79,9 @@ describe("phone ipc", () => {
     await ipc.phoneVault();
     await ipc.choosePhoneVault();
     await ipc.clearPhoneVault();
-    expect(vaultSeen).toEqual(["phoneVault", "choosePhoneVault", "clearPhoneVault"]);
+    // Export (T10.5c) reaches the vault too.
+    await ipc.exportPhoneMeeting(m);
+    expect(vaultSeen).toEqual(["phoneVault", "choosePhoneVault", "clearPhoneVault", "exportPhoneMeeting"]);
     // The recording screen (T10.4h) reaches the recorder, not the base.
     await ipc.startPhoneRecording();
     await ipc.phoneRecording();
@@ -114,7 +117,7 @@ describe("phone ipc", () => {
       stop();
     }
     expect(seen).toEqual([]);
-    expect(vaultSeen).toEqual(["phoneVault", "choosePhoneVault", "clearPhoneVault"]);
+    expect(vaultSeen).toEqual(["phoneVault", "choosePhoneVault", "clearPhoneVault", "exportPhoneMeeting"]);
     expect(recorderSeen).toEqual(["startPhoneRecording", "phoneRecording", "stopPhoneRecording"]);
     expect(aboutSeen).toEqual(["thirdPartyNotices"]);
   });
@@ -148,6 +151,7 @@ describe("phone ipc", () => {
     await ipc.phoneVault();
     await ipc.choosePhoneVault();
     await ipc.clearPhoneVault();
+    await ipc.exportPhoneMeeting(m);
     await ipc.startPhoneRecording();
     await ipc.stopPhoneRecording();
     await ipc.phoneRecording();
@@ -168,13 +172,17 @@ describe("phone ipc", () => {
       "phone_vault",
       "choose_phone_vault",
       "clear_phone_vault",
+      "export_phone_meeting",
       "start_phone_recording",
       "stop_phone_recording",
       "phone_recording",
       "third_party_notices",
     ]);
-    // The phone's own commands take no arguments.
-    for (const c of invoked.mock.calls.slice(10)) expect(c).toHaveLength(1);
+    // The vault folder's commands take no arguments; export names its meeting.
+    for (const c of invoked.mock.calls.slice(10, 13)) expect(c).toHaveLength(1);
+    expect(invoked.mock.calls[13][1]).toEqual({ meeting: m });
+    // The recording screen's commands take no arguments.
+    for (const c of invoked.mock.calls.slice(14)) expect(c).toHaveLength(1);
     expect(invoked.mock.calls[1][1]).toEqual({ meeting: "0190f1a2-0000-7000-8000-000000000004" });
     expect(invoked.mock.calls[4][1]).toEqual({ meeting: m, speaker: s, choice: { kind: "New", name: "Dana Kowal" } });
     expect(invoked.mock.calls[9][1]).toEqual({ meeting: m, speaker: s });
@@ -304,6 +312,21 @@ describe("phone ipc", () => {
     expect(await vault.phoneVault()).toEqual(cases[2]);
     expect(await vault.clearPhoneVault()).toEqual(cases[0]);
     expect(await vault.choosePhoneVault()).toEqual({ ...cases[1], name: "Obsidian" });
+  });
+
+  it("phone ipc: an export's answer has the shape earshot-android serialises", async () => {
+    // The table's cases are the type (checked by tsc) and exactly its one key.
+    const cases: PhoneExportDone[] = exportDoneTable.cases;
+    for (const c of cases) {
+      expect(Object.keys(c)).toEqual(["note_path"]);
+      expect(c.note_path === null || typeof c.note_path === "string").toBe(true);
+    }
+    // The mock answers in the same shape: shared with no folder, a path with one.
+    const vault = createMockPhoneVault();
+    expect(await vault.exportPhoneMeeting("m")).toEqual(cases[0]);
+    await vault.choosePhoneVault();
+    expect(Object.keys(await vault.exportPhoneMeeting("m"))).toEqual(["note_path"]);
+    expect(await vault.exportPhoneMeeting("m")).toEqual({ note_path: mockNotePath("m") });
   });
 
   it("phone ipc: the recording view has the shape earshot-android serialises", async () => {

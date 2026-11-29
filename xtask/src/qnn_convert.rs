@@ -134,23 +134,49 @@ pub fn venv_python(venv: &Path) -> PathBuf {
     venv.join("Scripts").join("python.exe")
 }
 
-/// `pip` arguments installing exactly the hash-pinned requirements.
+/// The one package index every xtask pip call may use (PyPI, no extra index).
+pub const PYPI_INDEX: &str = "https://pypi.org/simple";
+
+/// The start of every xtask `pip install` (after the venv's interpreter): Python in isolated
+/// mode (`-I`: no environment variables, user site or script folder on the path), pip isolated
+/// from its configuration files and environment (`--isolated`, which also ignores
+/// [`PIP_ENV`], so the same settings are passed as flags) and PyPI as the only index.
 #[must_use]
-pub fn pip_args(requirements: &Path) -> Vec<String> {
+pub fn pip_install_prefix() -> Vec<String> {
     [
+        "-I",
         "-m",
         "pip",
         "install",
-        "--require-hashes",
-        "--no-deps",
-        "--only-binary",
-        ":all:",
-        "-r",
+        "--isolated",
+        "--disable-pip-version-check",
+        "--no-input",
+        "--index-url",
+        PYPI_INDEX,
     ]
     .iter()
     .map(|s| (*s).to_owned())
-    .chain(std::iter::once(requirements.display().to_string()))
     .collect()
+}
+
+/// `pip` arguments installing exactly the hash-pinned requirements, wheels only.
+#[must_use]
+pub fn pip_args(requirements: &Path) -> Vec<String> {
+    pip_install_prefix()
+        .into_iter()
+        .chain(
+            [
+                "--require-hashes",
+                "--no-deps",
+                "--only-binary",
+                ":all:",
+                "-r",
+            ]
+            .iter()
+            .map(|s| (*s).to_owned()),
+        )
+        .chain(std::iter::once(requirements.display().to_string()))
+        .collect()
 }
 
 /// One conversion recipe (T8.3c): the calibration set and the quantisation settings. Every
@@ -603,7 +629,8 @@ pub fn ensure_venv(root: &Path) -> Result<PathBuf> {
         run_step(
             Command::new(&python)
                 .args(pip_args(&requirements))
-                .envs(PIP_ENV),
+                .envs(PIP_ENV)
+                .current_dir(&venv),
             "pip install (hash-pinned)",
             PIP_TIMEOUT,
         )?;
@@ -974,6 +1001,14 @@ mod tests {
         for a in ["--require-hashes", "--no-deps", "--only-binary", ":all:"] {
             assert!(args.iter().any(|x| x == a), "{a}");
         }
+        // Isolated Python and pip, PyPI as the only index.
+        assert_eq!(args[..4], ["-I", "-m", "pip", "install"]);
+        for a in ["--isolated", "--disable-pip-version-check", "--no-input"] {
+            assert!(args.iter().any(|x| x == a), "{a}");
+        }
+        let at = args.iter().position(|x| x == "--index-url").unwrap();
+        assert_eq!(args[at + 1], PYPI_INDEX);
+        assert!(!args.iter().any(|x| x == "--extra-index-url" || x == "-i"));
         assert_eq!(args.last().map(String::as_str), Some("req.txt"));
         let text = std::fs::read_to_string(
             crate::repo_root().join("xtask/python/requirements-qnn-convert.txt"),

@@ -234,6 +234,7 @@ export { NO_ABOUT, NOT_ON_PHONE, PHONE_COMMANDS, PHONE_ONLY_COMMANDS, PHONE_RECO
 export type {
   PhoneAboutIpc,
   PhoneAppIpc,
+  PhoneExportDone,
   PhoneIpc,
   PhoneRecordingIpc,
   PhoneRecordingState,

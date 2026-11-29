@@ -4,8 +4,9 @@
 //! names and result types, so the shared TypeScript bindings work unchanged on the phone. Since
 //! T10.2c it also answers the Speakers panel: play a voice, name or link it, save it, Not <name>,
 //! ignore and stop ignoring, through the same shared views of the runtime's edits. Since
-//! T10.5bc it keeps the Obsidian vault folder chosen with Android's folder picker. Since T10.6d
-//! it reads the APK's third-party notices for Settings.
+//! T10.5bc it keeps the Obsidian vault folder chosen with Android's folder picker, and since
+//! T10.5c it exports a meeting there, or to the share sheet when no folder is chosen. Since
+//! T10.6d it reads the APK's third-party notices for Settings.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -29,6 +30,8 @@ use tauri::{Manager, State};
 // read (`app_asset`, T10.6d) gives Settings the third-party notices.
 extern crate earshot_device_android;
 
+/// Exporting one meeting to the vault folder or the share sheet (T10.5c).
+pub mod phone_export;
 /// The recording screen: Record, the mic level and voice activity, Stop (T10.4h).
 pub mod record_screen;
 /// The microphone foreground service's plugin (T10.3).
@@ -448,6 +451,8 @@ enum Job {
     Read,
     /// Changes something ([`CHANGE_FAILED_COPY`]).
     Change,
+    /// Exports a meeting ([`phone_export::EXPORT_FAILED_COPY`]).
+    Export,
 }
 
 impl Job {
@@ -455,6 +460,7 @@ impl Job {
         let copy = match self {
             Self::Read => READ_FAILED_COPY,
             Self::Change => CHANGE_FAILED_COPY,
+            Self::Export => phone_export::EXPORT_FAILED_COPY,
         };
         PhoneError::new("internal", copy, false)
     }
@@ -592,6 +598,8 @@ pub struct VaultHost {
     pub check: Arc<dyn vault_folder::TreeCheck>,
     /// One choose or clear at a time.
     pub steps: Arc<vault_folder::VaultSteps>,
+    /// The tree as the export's vault backend (T10.5c).
+    pub vault: Arc<dyn phone_export::TreeVault>,
 }
 
 /// A vault folder step on the store once it has opened, with the plugin; fixed copy on a build
@@ -625,6 +633,8 @@ async fn with_vault<T: Send + 'static>(
         let _step = match kind {
             Job::Change => Some(steps.begin()?),
             Job::Read => None,
+            // An export changes neither the record nor a grant (`phone_export` docs).
+            Job::Export => None,
         };
         step(&slot.services(OPEN_WAIT)?, &*bridge, &*check)
     })
@@ -656,6 +666,38 @@ async fn clear_phone_vault(
     state: State<'_, PhoneState>,
 ) -> Result<vault_folder::PhoneVaultView, PhoneError> {
     with_vault(&app, &state, Job::Change, vault_folder::clear).await
+}
+
+/// Exports `meeting` to the vault folder, or to the share sheet when none is chosen
+/// ([`phone_export::export`]); off the main thread, waiting for the store when it is still
+/// opening.
+#[tauri::command]
+async fn export_phone_meeting(
+    app: tauri::AppHandle,
+    state: State<'_, PhoneState>,
+    meeting: String,
+) -> Result<phone_export::PhoneExportDone, PhoneError> {
+    let Some(host) = app.try_state::<VaultHost>() else {
+        return Err(PhoneError::new(
+            "not_on_phone",
+            phone_export::EXPORT_NOT_HERE_COPY,
+            false,
+        ));
+    };
+    let (bridge, vault) = (Arc::clone(&host.bridge), Arc::clone(&host.vault));
+    off_main(&state, Job::Export, move |slot| {
+        let meeting = parse_id(&meeting)?;
+        let services = slot.services(OPEN_WAIT)?;
+        phone_export::export(
+            &services,
+            meeting,
+            &services,
+            &*bridge,
+            &*vault,
+            &mut earshot_runtime::os_seeded_rng(),
+        )
+    })
+    .await
 }
 
 // ---- the recording screen (T10.4h) ----
@@ -805,6 +847,7 @@ pub fn run() {
             phone_vault,
             choose_phone_vault,
             clear_phone_vault,
+            export_phone_meeting,
             start_phone_recording,
             stop_phone_recording,
             phone_recording,
