@@ -2515,6 +2515,10 @@ mod tests {
             .collect()
     }
 
+    /// The path check's call, as [`CHECK_CALLS`] holds it (named, so a new check in the list
+    /// leaves it alone).
+    const APK_PATHS_CALL: &str = "check_apk_paths(apk, ";
+
     /// The body scan, through its own matcher on what it reads, sees a check call placed in a
     /// function after each kind of test-only item, once (T10.8k).
     #[test]
@@ -2524,7 +2528,7 @@ mod tests {
             let calls: usize = ["fn t(", "fn shipped("]
                 .iter()
                 .flat_map(|s| bodies_of(&code, s))
-                .map(|b| b.matches(CHECK_CALLS[3]).count())
+                .map(|b| b.matches(APK_PATHS_CALL).count())
                 .sum();
             assert_eq!(calls, 1, "{planted}");
         }
@@ -2539,6 +2543,11 @@ mod tests {
         "check_symbols(ndk, &extracted_library_path(root), &files)",
         "check_apk_paths(apk, ",
     ];
+
+    #[test]
+    fn m10_apk_paths_call_is_one_of_the_checks() {
+        assert!(CHECK_CALLS.contains(&APK_PATHS_CALL));
+    }
 
     #[test]
     fn m10_apk_markers_follow_their_own_checks_in_build_checked() {
