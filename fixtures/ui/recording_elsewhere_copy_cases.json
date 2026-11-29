@@ -1,5 +1,5 @@
 {
-  "_comment": "T10.8h: a meeting synced in while another device still records it has no duration here. `MeetingState::RecordingElsewhere` (earshot-runtime `MeetingActivity::RecordingElsewhere`: no duration, and the Meeting row created by another device, `earshot_runtime::recorded_elsewhere`) says so until its duration arrives through sync; it is never Interrupted here. `copy` is the UI's one copy (shell/recordingElsewhereCopy.ts): `list` ends the list row's second line on the desktop and the phone, and is the meeting page's header word; `page` is the summary tab's text while the meeting has no summary. Each case is built by earshot-views' tests through the real list and detail builders (setup: elsewhere = a recorded meeting another device created (the testkit's `recorded_on_another_device`), its duration not yet synced; elsewhere_ended = the same with its duration; here = recorded on this device, no duration), which check `state`; the UI tests check `line` (the list row's second line after the date) from the same state.",
+  "_comment": "T10.8h: a meeting synced in while another device still records it has no duration here. `MeetingState::RecordingElsewhere` (earshot-runtime `MeetingActivity::RecordingElsewhere`: no duration, and the Meeting row created by another device, `earshot_runtime::recorded_elsewhere`) says so until its duration arrives through sync; it is never Interrupted here. `copy` is the UI's one copy (shell/recordingElsewhereCopy.ts): `list` ends the list row's second line on the desktop and the phone, and is the meeting page's header word; `page` is the summary tab's text while the meeting has no summary. Each case is built by earshot-views' tests through the real list and detail builders (setup: elsewhere = a recorded meeting another device created (the testkit's `recorded_on_another_device`), its duration not yet synced; elsewhere_ended = the same with its duration; here = recorded on this device, no duration), which check `state` and `duration_ms` of the list row; the UI tests build the row from the same `state` and `duration_ms` and check `line` (its second line after the date).",
   "copy": {
     "list": "Recording on another device",
     "page": "This meeting is still being recorded on another device."
@@ -8,16 +8,19 @@
     {
       "setup": "elsewhere",
       "state": "RecordingElsewhere",
+      "duration_ms": null,
       "line": "Recording on another device"
     },
     {
       "setup": "elsewhere_ended",
       "state": "Ready",
+      "duration_ms": 60000,
       "line": "1 min"
     },
     {
       "setup": "here",
       "state": "Interrupted",
+      "duration_ms": null,
       "line": "Interrupted"
     }
   ]

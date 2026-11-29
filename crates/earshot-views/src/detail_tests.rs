@@ -619,5 +619,11 @@ fn detail_and_list_say_a_meeting_another_device_still_records_is_recording_elsew
             .find(|m| m.id == f.meeting.to_string())
             .unwrap();
         assert_eq!(serde_json::to_value(row.state).unwrap(), *want, "{setup}");
+        // The length the UI's tests build the row's line from.
+        assert_eq!(
+            serde_json::to_value(row.duration_ms).unwrap(),
+            case["duration_ms"],
+            "{setup}"
+        );
     }
 }

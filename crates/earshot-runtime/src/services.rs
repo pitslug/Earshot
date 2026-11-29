@@ -319,7 +319,6 @@ fn job_activity(jobs: Option<&BTreeSet<MeetingJob>>) -> Option<MeetingActivity> 
     }
 }
 
-/// What the rows of `store` say of the live meeting `m` when no job holds it.
 /// Whether another device recorded `meeting` (T10.8f): its live Meeting row was created by a
 /// device other than `here` (`SyncMeta::origin_device_id`). The one production creation path
 /// (`crate::live`'s session start) creates the Meeting row and its Track rows in one
@@ -339,9 +338,17 @@ pub fn recorded_elsewhere(
     meeting: EntityId,
 ) -> Result<bool, RuntimeError> {
     let row = repo.meeting(meeting).map_err(RuntimeError::from)?;
-    Ok(row.is_some_and(|m| !m.meta.deleted && m.meta.origin_device_id != here))
+    Ok(row.is_some_and(|m| meeting_recorded_elsewhere(&m, here)))
 }
 
+/// [`recorded_elsewhere`] for a Meeting row already read (T10.8h): the rule itself, so a caller
+/// holding the row reads it no second time.
+#[must_use]
+pub fn meeting_recorded_elsewhere(m: &earshot_core::model::Meeting, here: DeviceId) -> bool {
+    !m.meta.deleted && m.meta.origin_device_id != here
+}
+
+/// What the rows of `store` say of the live meeting `m` when no job holds it.
 fn rows_activity(
     store: &Db,
     m: &earshot_core::model::Meeting,
@@ -350,7 +357,7 @@ fn rows_activity(
     Ok(if m.duration_ms.is_none() {
         // No duration: this device stopped during its recording, unless the recording is
         // another device's and its duration has not synced yet (T10.8h).
-        if recorded_elsewhere(&**store, store.device(), m.id)? {
+        if meeting_recorded_elsewhere(m, store.device()) {
             MeetingActivity::RecordingElsewhere
         } else {
             MeetingActivity::Interrupted

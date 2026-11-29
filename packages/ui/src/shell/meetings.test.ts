@@ -130,13 +130,11 @@ describe("secondaryLine", () => {
   });
 
   // T10.8h: the recording-elsewhere table, whose states earshot-views' tests build through the
-  // real list and detail builders (a meeting with no length only while it records elsewhere or
-  // was interrupted here; the table's "ended" meeting is 1 min long).
+  // real list and detail builders, which check each case's `state` and `duration_ms` too.
   for (const c of recordingElsewhere.cases) {
     it(`words a meeting by the device that records it: ${c.setup}`, () => {
       const state = c.state as MeetingListItem["state"];
-      const duration = c.setup === "elsewhere_ended" ? 60_000 : null;
-      const m = { ...meeting("a", at(2, 7, 0), duration), state };
+      const m = { ...meeting("a", at(2, 7, 0), c.duration_ms), state };
       expect(secondaryLine(m)).toBe(`2 Nov 2026 07:00 · ${c.line}`);
       expect(rowDot(m)).toBeNull();
     });
