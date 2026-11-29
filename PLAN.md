@@ -3108,7 +3108,7 @@ Held from the review, with the reason (not done in this batch):
   - deps: T10.4l
   - do: found by T10.4l's review: `#[cfg(not(windows))]` code in earshot-proc, earshot-store, earshot-llm-local, earshot-llm and earshot-runtime compiles on Android and Linux and is linted by neither the Windows clippy nor `cargo xtask android clippy` (which lints only crates with Android-only code), and linux-check lints only some of it. Extend linux-check's clippy step (or `cargo xtask android clippy`) so every crate with non-Windows code is linted with `-D warnings` somewhere ci or linux-check runs, fixing what it finds.
   - accept: the extended lint passes on main (linux-check run by hand on a `linux/**` branch, or `cargo xtask android clippy` locally)
-- [ ] T10.6h Path scan of the signed APK
+- [x] T10.6h Path scan of the signed APK
   - deps: T10.6f
   - do: found by T10.6f's review: signing happens after `cargo xtask android build` and adds bytes its scan never sees (the APK signing block, and with v1 signing `META-INF/<ALIAS>.SF`/`.RSA`, which can carry the certificate's names). Wherever the owner signs, the signed file is scanned the same way (`android::check_apk_paths` through `cargo xtask android scan <apk>`, or the signing step itself) before it leaves the owner's devices; a certificate line that must be allowed is the owner's decision, by exact bytes. The owner, 2026-11-29: names-list hits are allowed only inside third-party notice files the APK carries byte for byte from a pinned upstream source, checked against their SHA-256 pins; the same hit in any other file, or in a notice file whose bytes do not match its pin, still fails, and the matched name is never printed.
   - accept: `cargo test -p xtask android`; the scan run on a signed APK
