@@ -839,41 +839,66 @@ mod tests {
         }
     }
 
-    /// Sets the app downloads as "Speech helpers" (desktop and phone).
-    const HELPERS_SETS: [&str; 3] = ["helpers-x64", "helpers-arm64", "helpers-android"];
+    /// The helper sets the app downloads as "Speech helpers": every manifest set named
+    /// `helpers-*`, so a new one is covered without editing this test.
+    fn helpers_sets(m: &Manifest) -> Vec<String> {
+        let sets: Vec<String> = m
+            .sets
+            .iter()
+            .filter(|s| s.starts_with("helpers-"))
+            .cloned()
+            .collect();
+        for known in ["helpers-x64", "helpers-arm64", "helpers-android"] {
+            assert!(sets.iter().any(|s| s == known), "{known} missing: {sets:?}");
+        }
+        sets
+    }
 
     /// Earshot's own release: assets are uploaded without `--clobber` (`qnn_pack::RELEASE_TAG`),
     /// so its URLs are not replaced in place.
     const OWN_RELEASE: &str = "https://github.com/pitslug/Earshot/releases/download/";
 
-    /// Version tags a raw.githubusercontent URL may name instead of a commit, as
-    /// `<owner>/<repo>/<tag>`: only tags already in use, each a published release.
-    const RAW_TAGS_IN_USE: [&str; 1] = ["snakers4/silero-vad/v6.2.3"];
-
-    /// Helper artefacts left on a mutable URL on purpose, with the reason.
-    const MUTABLE_URLS_ALLOWED: [(&str, &str); 3] = [
+    /// Helper artefacts left on a mutable URL on purpose: (id, the exact URL allowed, reason).
+    /// The URL is compared too, so moving an entry to another mutable URL fails.
+    const MUTABLE_URLS_ALLOWED: [(&str, &str, &str); 3] = [
         // ONNX Runtime 1.31.0's release URLs answer 404 today; the owner decided on
         // 2026-11-29 to leave these pins as they are for now.
         (
             "onnxruntime-win-x64",
+            "https://github.com/microsoft/onnxruntime/releases/download/v1.31.0/onnxruntime-win-x64-1.31.0.zip",
             "ONNX Runtime release, left as is (the owner, 2026-11-29)",
         ),
         (
             "onnxruntime-win-arm64",
+            "https://github.com/microsoft/onnxruntime/releases/download/v1.31.0/onnxruntime-win-arm64-1.31.0.zip",
             "ONNX Runtime release, left as is (the owner, 2026-11-29)",
         ),
         // T10.4q (2026-11-29): no commit-pinned host serves this archive's bytes; moving to
         // the commit-pinned members changes the artefact's shape and waits for a decision.
         (
             "pyannote-segmentation-3.0",
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2",
             "sherpa-onnx release asset, no fixed copy of the archive (T10.4q, 2026-11-29)",
         ),
     ];
 
-    /// Why `url` can be replaced in place upstream, or `None` when it names fixed bytes.
+    /// Why `url` can be replaced in place upstream, or `None` when it names fixed bytes. Only
+    /// a 40-hex commit or Earshot's own release counts as fixed: a tag can be moved.
     fn mutable_url_reason(url: &str) -> Option<&'static str> {
         fn is_commit(r: &str) -> bool {
             r.len() == 40 && r.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        }
+        // A query, a fragment or a dot segment can make a server fetch something the visible
+        // ref does not name.
+        if url.contains(['?', '#']) {
+            return Some("a query or fragment can change what is fetched");
+        }
+        let lower = url.to_ascii_lowercase();
+        if lower.split('/').any(|s| s == "." || s == "..")
+            || lower.contains("%2e")
+            || lower.contains("%2f")
+        {
+            return Some("a dot or encoded segment can change what is fetched");
         }
         if url.starts_with(OWN_RELEASE) {
             return None;
@@ -894,10 +919,8 @@ mod tests {
                 (!is_commit(r)).then_some("a Hugging Face ref that is not a commit can move")
             }
             // raw.githubusercontent.com/<owner>/<repo>/<ref>/<file...>
-            ["raw.githubusercontent.com", o, n, r, _, ..] => {
-                let tag = format!("{o}/{n}/{r}");
-                (!is_commit(r) && !RAW_TAGS_IN_USE.contains(&tag.as_str()))
-                    .then_some("a raw ref that is neither a commit nor a tag in use can move")
+            ["raw.githubusercontent.com", _, _, r, _, ..] => {
+                (!is_commit(r)).then_some("a raw ref that is not a commit can move")
             }
             // github.com/<owner>/<repo>/raw/<ref>/<file...>
             ["github.com", _, _, "raw", r, _, ..] => {
@@ -908,93 +931,121 @@ mod tests {
     }
 
     /// Helper artefacts whose URL is mutable, as (id, reason), allow-list not applied.
-    fn mutable_helper_urls(m: &Manifest) -> Vec<(String, &'static str)> {
+    fn mutable_helper_urls(m: &Manifest) -> Vec<(String, String, &'static str)> {
+        let helpers = helpers_sets(m);
         m.artefacts
             .iter()
-            .filter(|a| a.sets.iter().any(|s| HELPERS_SETS.contains(&s.as_str())))
-            .filter_map(|a| mutable_url_reason(&a.url).map(|r| (a.id.clone(), r)))
+            .filter(|a| a.sets.iter().any(|s| helpers.contains(s)))
+            .filter_map(|a| mutable_url_reason(&a.url).map(|r| (a.id.clone(), a.url.clone(), r)))
+            .collect()
+    }
+
+    /// The helper artefacts on a mutable URL that [`MUTABLE_URLS_ALLOWED`] does not allow (id
+    /// and URL both), as (id, reason).
+    fn disallowed_helper_urls(m: &Manifest) -> Vec<(String, &'static str)> {
+        mutable_helper_urls(m)
+            .into_iter()
+            .filter(|(id, url, _)| {
+                !MUTABLE_URLS_ALLOWED
+                    .iter()
+                    .any(|(a, u, _)| a == id && u == url)
+            })
+            .map(|(id, _, reason)| (id, reason))
             .collect()
     }
 
     #[test]
     fn models_helpers_come_from_fixed_urls() {
         let m = load();
+        let disallowed = disallowed_helper_urls(&m);
+        assert!(
+            disallowed.is_empty(),
+            "fetch these from a commit-pinned URL: {disallowed:?}"
+        );
+        // Every allowed entry is still a helper on exactly that mutable URL: a stale entry fails.
         let found = mutable_helper_urls(&m);
-        let allowed: Vec<&str> = MUTABLE_URLS_ALLOWED.iter().map(|(id, _)| *id).collect();
-        for (id, reason) in &found {
+        for (id, url, _) in MUTABLE_URLS_ALLOWED {
             assert!(
-                allowed.contains(&id.as_str()),
-                "{id}: {reason}; fetch it from a commit-pinned URL"
-            );
-        }
-        // Every allowed entry is still a helper on a mutable URL: a stale entry fails.
-        for id in &allowed {
-            assert!(
-                found.iter().any(|(f, _)| f == id),
-                "{id} is allowed a mutable URL but no longer has one: drop it from the list"
+                found.iter().any(|(f, u, _)| f == id && u == url),
+                "{id} is allowed {url} but no longer has it: drop or update the entry"
             );
         }
     }
 
     #[test]
     fn models_mutable_url_rule_refuses_release_and_branch_urls() {
+        const C: &str = "0743f301363dec56491a490f6d6cbc9d67f9a3bf";
         let mutable = [
-            "https://github.com/k2-fsa/sherpa-onnx/releases/download/tag/a.tar.bz2",
-            "https://github.com/pitslug/Other/releases/download/tag/a.zip",
-            "https://huggingface.co/o/r/resolve/main/model.onnx",
-            "https://huggingface.co/o/r/raw/main/tokens.txt",
-            "https://huggingface.co/o/r/resolve/v1.0/model.onnx",
-            "https://huggingface.co/o/r/resolve/0743f301/model.onnx",
-            "https://huggingface.co/o/r/resolve/refs%2Fheads%2Fmain/model.onnx",
-            "https://raw.githubusercontent.com/o/r/main/a.onnx",
-            "https://raw.githubusercontent.com/o/r/refs/heads/main/a.onnx",
-            "https://raw.githubusercontent.com/snakers4/silero-vad/v6.2.4/a.onnx",
-            "https://raw.githubusercontent.com/other/repo/v6.2.3/a.onnx",
-            "https://github.com/o/r/raw/main/a.onnx",
-            "https://github.com/o/r/blob/0743f301363dec56491a490f6d6cbc9d67f9a3bf/a.onnx",
-            "https://example.com/a.onnx",
-            "http://huggingface.co/o/r/resolve/0743f301363dec56491a490f6d6cbc9d67f9a3bf/a",
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/tag/a.tar.bz2".to_owned(),
+            "https://github.com/pitslug/Other/releases/download/tag/a.zip".to_owned(),
+            "https://huggingface.co/o/r/resolve/main/model.onnx".to_owned(),
+            "https://huggingface.co/o/r/raw/main/tokens.txt".to_owned(),
+            "https://huggingface.co/o/r/resolve/v1.0/model.onnx".to_owned(),
+            "https://huggingface.co/o/r/resolve/0743f301/model.onnx".to_owned(),
+            "https://huggingface.co/o/r/resolve/refs%2Fheads%2Fmain/model.onnx".to_owned(),
+            "https://huggingface.co/o/r/resolve/refs%2Fpr%2F1/model.onnx".to_owned(),
+            "https://raw.githubusercontent.com/o/r/main/a.onnx".to_owned(),
+            "https://raw.githubusercontent.com/o/r/refs/heads/main/a.onnx".to_owned(),
+            // A tag can be moved, so a raw tag URL is mutable too.
+            "https://raw.githubusercontent.com/snakers4/silero-vad/v6.2.3/a.onnx".to_owned(),
+            "https://github.com/o/r/raw/main/a.onnx".to_owned(),
+            format!("https://github.com/o/r/blob/{C}/a.onnx"),
+            "https://example.com/a.onnx".to_owned(),
+            format!("http://huggingface.co/o/r/resolve/{C}/a"),
+            // Dot segments, encoded dots and queries can reach another ref.
+            format!("https://huggingface.co/o/r/resolve/{C}/../main/a.onnx"),
+            format!("https://huggingface.co/o/r/resolve/{C}/%2e%2e/main/a.onnx"),
+            format!("https://huggingface.co/o/r/resolve/{C}/a.onnx?revision=main"),
+            format!("https://huggingface.co/o/r/resolve/{C}/a.onnx#main"),
+            "https://github.com/pitslug/Earshot/releases/download/../../../other/a.zip".to_owned(),
+            format!(
+                "https://huggingface.co/o/r/resolve/{}/a.onnx",
+                C.to_uppercase()
+            ),
         ];
-        for url in mutable {
+        for url in &mutable {
             assert!(mutable_url_reason(url).is_some(), "{url} must be refused");
         }
         let fixed = [
-            "https://github.com/pitslug/Earshot/releases/download/tag/a.zip",
-            "https://huggingface.co/o/r/resolve/0743f301363dec56491a490f6d6cbc9d67f9a3bf/a.onnx",
-            "https://huggingface.co/o/r/raw/0743f301363dec56491a490f6d6cbc9d67f9a3bf/a.txt",
-            "https://raw.githubusercontent.com/o/r/0743f301363dec56491a490f6d6cbc9d67f9a3bf/a",
-            "https://raw.githubusercontent.com/snakers4/silero-vad/v6.2.3/src/a.onnx",
-            "https://github.com/o/r/raw/0743f301363dec56491a490f6d6cbc9d67f9a3bf/a.onnx",
+            "https://github.com/pitslug/Earshot/releases/download/tag/a.zip".to_owned(),
+            format!("https://huggingface.co/o/r/resolve/{C}/a.onnx"),
+            format!("https://huggingface.co/o/r/raw/{C}/a.txt"),
+            format!("https://raw.githubusercontent.com/o/r/{C}/a"),
+            format!("https://github.com/o/r/raw/{C}/a.onnx"),
         ];
-        for url in fixed {
+        for url in &fixed {
             assert_eq!(mutable_url_reason(url), None, "{url} names fixed bytes");
         }
     }
 
     #[test]
     fn models_mutable_helper_url_planted_in_the_manifest_is_found() {
-        // Negative control: CAM++ moved to a branch URL and Silero to a release asset are
-        // both found by the same check the manifest test runs.
+        // Negative controls, through the same check the manifest test runs: CAM++ moved to a
+        // branch, Silero to its tag, and an allow-listed id (the segmentation archive) moved to
+        // another mutable URL are each refused; the real manifest refuses none of them.
         let text = std::fs::read_to_string(manifest_path(&crate::repo_root())).unwrap();
         let cam = "resolve/0743f301363dec56491a490f6d6cbc9d67f9a3bf/3dspeaker";
-        let silero = "https://raw.githubusercontent.com/snakers4/silero-vad/v6.2.3/";
-        assert!(text.contains(cam) && text.contains(silero));
-        let planted = text.replace(cam, "resolve/main/3dspeaker").replace(
-            silero,
-            "https://github.com/snakers4/silero-vad/releases/download/v6.2.3/",
-        );
-        let found = mutable_helper_urls(&Manifest::parse(&planted).unwrap());
-        for id in ["campplus-en-voxceleb", "silero-vad"] {
+        let silero = "silero-vad/5cd7945676eb32225748052e2e6a0580e4686a08/";
+        let seg = "releases/download/speaker-segmentation-models/sherpa-onnx-pyannote";
+        assert!(text.contains(cam) && text.contains(silero) && text.contains(seg));
+        let planted = text
+            .replace(cam, "resolve/main/3dspeaker")
+            .replace(silero, "silero-vad/v6.2.3/")
+            .replace(
+                seg,
+                "releases/download/speaker-segmentation-models-v2/sherpa-onnx-pyannote",
+            );
+        let refused = disallowed_helper_urls(&Manifest::parse(&planted).unwrap());
+        for id in [
+            "campplus-en-voxceleb",
+            "silero-vad",
+            "pyannote-segmentation-3.0",
+        ] {
             assert!(
-                found.iter().any(|(f, _)| f == id),
-                "{id} not found: {found:?}"
+                refused.iter().any(|(f, _)| f == id),
+                "{id} not refused: {refused:?}"
             );
         }
-        let clean = mutable_helper_urls(&load());
-        assert!(
-            !clean
-                .iter()
-                .any(|(f, _)| f == "campplus-en-voxceleb" || f == "silero-vad")
-        );
+        assert!(disallowed_helper_urls(&load()).is_empty());
     }
 }

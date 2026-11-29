@@ -46,7 +46,7 @@
 #
 # Checksum provenance (`publisher_checksum`):
 # - whisper.cpp: sha256 equals the Hugging Face LFS oid of the file at the pinned commit.
-# - Silero VAD: the git blob sha1 of the file at the pinned tag (GitHub contents API).
+# - Silero VAD: the git blob sha1 of the file at the pinned commit (GitHub contents API).
 # - sherpa-onnx release asset (the segmentation archive): GitHub publishes no digest for it; the
 #   sha256 of its ONNX member was checked against the Hugging Face LFS oid of the same file in the
 #   sherpa-onnx author's mirror (csukuangfj/...).
@@ -149,13 +149,14 @@ publisher_checksum = "hf-lfs-sha256:394221709cd5ad1f40c46e6031ca61bce88931e6e088
 licence = "MIT"
 attribution = "OpenAI Whisper large-v3-turbo, q5_0 quantised ggml by the whisper.cpp project (Georgi Gerganov)"
 
-# Silero VAD v6.2.3 (snakers4/silero-vad, tag v6.2.3). Licence: MIT.
+# Silero VAD v6.2.3 (snakers4/silero-vad, tag v6.2.3, fetched at the tag's commit 5cd7945676eb32225748052e2e6a0580e4686a08 so a
+# moved tag cannot change it; same bytes as the tag URL, 2026-11-29). Licence: MIT.
 
 [[artefact]]
 id = "silero-vad"
 sets = ["ci", "desktop", "helpers-x64", "helpers-arm64", "helpers-android"]
 location = "cache"
-url = "https://raw.githubusercontent.com/snakers4/silero-vad/v6.2.3/src/silero_vad/data/silero_vad.onnx"
+url = "https://raw.githubusercontent.com/snakers4/silero-vad/5cd7945676eb32225748052e2e6a0580e4686a08/src/silero_vad/data/silero_vad.onnx"
 path = "silero/silero_vad.onnx"
 sha256 = "1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d8788e3"
 size = 2327524
