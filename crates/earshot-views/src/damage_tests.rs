@@ -7,7 +7,7 @@
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use earshot_runtime::sync::{MemoryVault, SyncHost};
+use earshot_runtime::sync::{MemoryVault, SyncHost, SyncVault, TickDamage};
 
 use super::*;
 use crate::testutil::{TempDir, services};
@@ -102,7 +102,7 @@ fn damage_repair_with_sync_off_is_the_apps_to_word() {
     let svc = services(&dir);
     let (scans, jobs, _) = held_scans(&svc);
     let host = SyncHost::new(Arc::new(MemoryVault::default()));
-    assert_eq!(repair(&scans, &host), Err(DamageError::SyncOff));
+    assert_eq!(repair(&scans, &host, |_| {}), Err(DamageError::SyncOff));
     assert!(
         earshot_runtime::sync::repair_progress(&svc)
             .unwrap()
@@ -112,7 +112,7 @@ fn damage_repair_with_sync_off_is_the_apps_to_word() {
     // refuses it, though the runtime's own rule (sync on) would arm.
     earshot_runtime::sync::set_sync_on(&svc, true).unwrap();
     assert!(!crate::sync::view(&svc, &host).unwrap().set_up);
-    assert_eq!(repair(&scans, &host), Err(DamageError::SyncOff));
+    assert_eq!(repair(&scans, &host, |_| {}), Err(DamageError::SyncOff));
     assert!(
         earshot_runtime::sync::repair_progress(&svc)
             .unwrap()
@@ -266,4 +266,64 @@ fn damaged_a_stale_due_starts_nothing() {
     // Control: a due nothing took over starts its scan.
     assert_eq!(g.request(t(5)), Start::At(t(33)));
     assert_eq!(g.due(t(33), t(33)), Start::Now);
+}
+
+/// Sync set up (a key and token in the vault) and on, as a paired device has it.
+fn sync_set_up(svc: &Services) -> SyncHost {
+    let vault = Arc::new(MemoryVault::default());
+    vault
+        .save(
+            &earshot_runtime::sync::VaultKey::generate().unwrap(),
+            &earshot_runtime::sync::DeviceToken::new("an-invented-token".into()),
+        )
+        .unwrap();
+    earshot_runtime::sync::set_sync_on(svc, true).unwrap();
+    SyncHost::new(vault)
+}
+
+/// B2 (moved from the desktop's damage tests in T10.8e2b, over the runtime's host): a scan
+/// already running when the Repair ends is not the closing scan; the closing one is the next to
+/// start. Control: the closing scan, once it runs, closes it with what is left.
+#[test]
+fn damaged_a_scan_in_flight_when_a_repair_ends_does_not_close_it() {
+    let dir = TempDir::new("damaged-closing-in-flight");
+    let svc = services(&dir);
+    let m = earshot_views_testkit::call_meeting(&svc, 47).meeting;
+    let (scans, jobs, _) = held_scans(&svc);
+    let sync = sync_set_up(&svc);
+    repair(&scans, &sync, |_| {}).unwrap();
+    // A scan starts (held) while the meeting row is damaged.
+    let c = rusqlite::Connection::open(dir.0.join("data").join("earshot.db")).unwrap();
+    let changed = c
+        .execute(
+            "UPDATE meeting SET template = 'invented-word' WHERE id = ?1",
+            rusqlite::params![m.as_uuid().as_bytes().to_vec()],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    scans.scan_soon();
+    assert_eq!(jobs.lock().unwrap().len(), 1, "the scan is in flight");
+    // The Repair ends while that scan is still in flight.
+    svc.store()
+        .delete_local_value(earshot_runtime::sync::DAMAGE_REPAIR_KEY)
+        .unwrap();
+    scans.heard_tick(&TickDamage {
+        damaged: 0,
+        repair_ended: true,
+    });
+    // Run only the scan that started before the end: it does not close the Repair.
+    let first = jobs.lock().unwrap().remove(0);
+    first();
+    assert_eq!(scans.repair_view(&sync), RepairView::Idle);
+    // The closing scan, forced, starts at once after it and closes it with what is left.
+    run(&jobs);
+    assert_eq!(
+        scans.repair_view(&sync),
+        RepairView::Done {
+            left: DamageCountsView {
+                meetings: 1,
+                ..DamageCountsView::default()
+            }
+        }
+    );
 }

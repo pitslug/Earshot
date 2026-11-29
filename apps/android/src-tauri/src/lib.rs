@@ -26,7 +26,7 @@ use earshot_views::detail::MeetingDetail;
 use earshot_views::speakers::{
     LinkChoice, LinkResult, NotThisPersonResult, PersonListView, SavedVoiceResult,
 };
-use earshot_views::{DamageReport, DamageScope, MeetingListView, ViewError};
+use earshot_views::{DamageReport, MeetingListView, ViewError};
 use serde::Serialize;
 use tauri::{Manager, State};
 
@@ -45,6 +45,8 @@ pub mod finish_meeting;
 pub mod models;
 /// The web view stays on the app's own pages (T10.4g).
 pub mod navigation;
+/// Damaged items: the scans, the banner, Details and Repair from sync (T10.8e2b).
+pub mod phone_damage;
 /// Exporting one meeting to the vault folder or the share sheet (T10.5c).
 pub mod phone_export;
 /// The phone's in-person meetings over the runtime's driver (T10.4).
@@ -183,20 +185,16 @@ pub fn open_services(root: &Path) -> Result<Services, PhoneError> {
     Services::new(store, data, Arc::new(SystemClock)).map_err(|e| data_folder_error(Some(&e)))
 }
 
-/// The phone has no damage scans or banner yet: a damaged row is left out of a view and the
-/// report goes nowhere.
-struct NoScans;
-
-impl DamageReport for NoScans {
-    fn report(&self, _scope: DamageScope, _count: usize) {}
-}
-
-/// The meeting list ([`earshot_views::meeting_list`]).
+/// The meeting list ([`earshot_views::meeting_list`]), the damaged rows it read past reported
+/// to `damage` (the phone's scans, T10.8e2b).
 ///
 /// # Errors
 /// Fixed copy of a store failure.
-pub fn meeting_list(services: &Services) -> Result<MeetingListView, PhoneError> {
-    Ok(earshot_views::meeting_list(services, &NoScans)?)
+pub fn meeting_list(
+    services: &Services,
+    damage: &dyn DamageReport,
+) -> Result<MeetingListView, PhoneError> {
+    Ok(earshot_views::meeting_list(services, damage)?)
 }
 
 /// How long a command waits for the store to finish opening before it says so (a judgement: a
@@ -218,6 +216,8 @@ fn opening_error() -> PhoneError {
 struct StoreSlot {
     state: Mutex<SlotState>,
     changed: Condvar,
+    /// The damage scans of this store (T10.8e2b), made from it when first needed.
+    damage: phone_damage::PhoneDamage,
 }
 
 #[derive(Default)]
@@ -344,7 +344,8 @@ fn start_opening_with(slot: &Arc<StoreSlot>, open: Opener, spawn: Spawn) {
 
 /// The meeting list once the store has opened, waiting at most `wait` for it.
 fn list_from(slot: &StoreSlot, wait: Duration) -> Result<MeetingListView, PhoneError> {
-    meeting_list(&slot.services(wait)?)
+    let services = slot.services(wait)?;
+    meeting_list(&services, &slot.damage.reports(&services))
 }
 
 // ---- the recovery notice (T10.4n) ----
@@ -394,12 +395,16 @@ fn recovered_seen_from(slot: &StoreSlot, meeting: &str, wait: Duration) -> Resul
 /// # Errors
 /// [`earshot_views::MEETING_NOT_FOUND_KIND`] for an unknown or deleted meeting; fixed copy of a
 /// store failure.
-pub fn meeting_detail(services: &Services, meeting: EntityId) -> Result<MeetingDetail, PhoneError> {
+pub fn meeting_detail(
+    services: &Services,
+    meeting: EntityId,
+    damage: &dyn DamageReport,
+) -> Result<MeetingDetail, PhoneError> {
     Ok(earshot_views::detail::meeting_detail(
         services,
         meeting,
         BTreeMap::new(),
-        &NoScans,
+        damage,
     )?)
 }
 
@@ -416,7 +421,8 @@ fn detail_from(
     wait: Duration,
 ) -> Result<MeetingDetail, PhoneError> {
     let meeting = parse_id(meeting)?;
-    meeting_detail(&slot.services(wait)?, meeting)
+    let services = slot.services(wait)?;
+    meeting_detail(&services, meeting, &slot.damage.reports(&services))
 }
 
 // ---- the Speakers panel (T10.2c) ----
@@ -437,7 +443,10 @@ fn with_store<T>(
 /// Every live person, for the name fields (the desktop's `list_persons`).
 fn persons_from(slot: &StoreSlot, wait: Duration) -> Result<PersonListView, PhoneError> {
     with_store(slot, wait, |s| {
-        Ok(earshot_views::speakers::persons(s, &NoScans)?)
+        Ok(earshot_views::speakers::persons(
+            s,
+            &slot.damage.reports(s),
+        )?)
     })
 }
 
@@ -807,6 +816,40 @@ async fn export_phone_meeting(
 
 // ---- sync (T10.8d) ----
 //
+// ---- damaged items (T10.8e2b) ----
+
+/// What each sync tick says of damaged rows here, and the end of a Repair, goes to the store's
+/// scans (nothing before the store has opened). Set on the host before its first start.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn damage_listener(slot: Arc<StoreSlot>) -> earshot_runtime::sync::DamageListener {
+    Arc::new(move |tick: &earshot_runtime::sync::TickDamage| {
+        if let Ok(services) = slot.services(Duration::ZERO) {
+            slot.damage.scans(&services).heard_tick(tick);
+        }
+    })
+}
+
+/// The start-up scan (docs/sync-spec.md 17.2), once the store has opened and recovery has run,
+/// on a thread started by `spawn`; nothing when the store cannot be opened.
+fn start_damage_scan(slot: &Arc<StoreSlot>, spawn: Spawn) {
+    let slot = Arc::clone(slot);
+    let _ = spawn(
+        "earshot-damage-start",
+        Box::new(move || {
+            loop {
+                match store_ready(&slot) {
+                    phone_sync::StoreReady::Open(services) => {
+                        slot.damage.scans(&services).scan_soon();
+                        return;
+                    }
+                    phone_sync::StoreReady::StillOpening => {}
+                    phone_sync::StoreReady::Failed => return,
+                }
+            }
+        }),
+    );
+}
+
 // The desktop's Sync page commands the phone has, under their names and result types
 // (`phone_sync`).
 
@@ -1235,6 +1278,16 @@ pub fn run() {
     let built = builder
         .setup(|app| {
             let slot = Arc::new(StoreSlot::default());
+            // Damaged items (T10.8e2b): what the banner and Repair show goes to this app's own
+            // web view, counts and flags only.
+            {
+                use tauri::Emitter;
+                let handle = app.handle().clone();
+                slot.damage
+                    .hear(Arc::new(move |e: phone_damage::PhoneDamageEvent| {
+                        let _ = handle.emit(phone_damage::DAMAGE_EVENT, e);
+                    }));
+            }
             app.manage(PhoneState {
                 slot: Arc::clone(&slot),
             });
@@ -1298,11 +1351,15 @@ pub fn run() {
                     shared_notes,
                     Arc::new(move || open.services(Duration::ZERO).ok()),
                 );
+                // What a tick says of damaged rows, and the end of a Repair (T10.8e2b), heard
+                // before the first start, as on the desktop.
+                sync.hear_damage(damage_listener(Arc::clone(&slot)));
                 let open = Arc::clone(&slot);
                 sync.run_with_screen(Box::new(move || store_ready(&open)), spawn_named);
                 app.manage(sync);
             }
             start_opening(&slot, root);
+            start_damage_scan(&slot, spawn_named);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

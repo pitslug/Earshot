@@ -680,8 +680,9 @@ pub fn details<E: From<DamageState> + 'static>(
     })
 }
 
-/// Starts a Repair from sync (the runtime's `start_repair`, which needs sync on) and asks the
-/// sync thread for a tick.
+/// Starts a Repair from sync (the runtime's `start_repair`, which needs sync on), then runs
+/// `tick`, the app's own way of asking its sync thread for a tick (the desktop starts or nudges
+/// it; the phone only nudges a running one, because its screen lifecycle alone starts it).
 ///
 /// # Errors
 /// [`DamageError::SyncOff`] with sync off or never set up; [`DamageError::Busy`] while a Repair
@@ -689,6 +690,7 @@ pub fn details<E: From<DamageState> + 'static>(
 pub fn repair<E: From<DamageState> + 'static>(
     scans: &Scans<E>,
     sync: &SyncHost,
+    tick: impl FnOnce(&Services),
 ) -> Result<(), DamageError> {
     let services = &scans.services;
     let v = crate::sync::view(services, sync).map_err(DamageError::Sync)?;
@@ -700,7 +702,7 @@ pub fn repair<E: From<DamageState> + 'static>(
         RepairStart::SyncOff => Err(DamageError::SyncOff),
         RepairStart::Started => {
             scans.repair_started();
-            sync.sync_now(services);
+            tick(services);
             Ok(())
         }
     }

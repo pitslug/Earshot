@@ -171,7 +171,7 @@ pub fn details(scans: &Scans, sync: &SyncHost) -> Result<DamagedView, IpcError> 
 /// # Errors
 /// `invalid` with sync off or never set up; `busy` while a Repair runs; `internal`.
 pub fn repair(scans: &Scans, sync: &SyncHost) -> Result<(), IpcError> {
-    shared::repair(scans, sync).map_err(ipc_error)
+    shared::repair(scans, sync, |services| sync.sync_now(services)).map_err(ipc_error)
 }
 
 /// Whether the banner shows (the record; no scan). An unreadable record counts as nothing

@@ -498,6 +498,12 @@ impl Computer {
     }
 
     /// The computer's own sync thread, running.
+    /// Stops the computer's sync thread `host` and waits for it (the phone's own files never
+    /// name the host's thread calls: network_scan).
+    fn stop(host: &SyncHost) {
+        host.stop_thread_and_wait();
+    }
+
     fn sync(&self) -> SyncHost {
         let host = SyncHost::with_timing(Arc::clone(&self.vault) as Arc<dyn SyncVault>, quick());
         host.start_if_on(&self.svc);
@@ -510,11 +516,14 @@ impl Computer {
 }
 
 fn lists(svc: &Services, meeting: earshot_core::identity::EntityId) -> bool {
-    crate::meeting_list(svc)
-        .unwrap()
-        .meetings
-        .iter()
-        .any(|m| m.id == meeting.to_string())
+    crate::meeting_list(
+        svc,
+        &crate::phone_damage::PhoneDamage::default().reports(svc),
+    )
+    .unwrap()
+    .meetings
+    .iter()
+    .any(|m| m.id == meeting.to_string())
 }
 
 /// One step that ran: its screen, what `still_shown` said (starts only) and its thread's name.
@@ -868,7 +877,12 @@ fn sync_phone_pulls_a_meeting_recorded_on_another_device() {
     wait_for("the computer's meeting never reached the phone", || {
         lists(&phone.svc, theirs.meeting)
     });
-    let detail = crate::meeting_detail(&phone.svc, theirs.meeting).unwrap();
+    let detail = crate::meeting_detail(
+        &phone.svc,
+        theirs.meeting,
+        &crate::phone_damage::PhoneDamage::default().reports(&phone.svc),
+    )
+    .unwrap();
     assert!(!detail.audio_kept, "the recording is on the computer");
     host.stop_thread_and_wait();
     phone.sync.close(CLOSE_WAIT);
@@ -989,3 +1003,7 @@ fn sync_event_is_the_desktops_shape() {
         .collect();
     assert_eq!(keys, ["meetings", "people"], "{ty}");
 }
+
+// Damaged items on the phone (T10.8e2b), over these helpers.
+#[path = "phone_damage_tests.rs"]
+mod damage;

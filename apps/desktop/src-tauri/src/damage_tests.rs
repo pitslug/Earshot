@@ -712,49 +712,6 @@ fn damaged_done_follows_every_later_scan() {
     }
 }
 
-/// B2: a scan already running when the Repair ends is not the closing scan; the closing one is
-/// the next to start. Control: with no scan in flight, the next scan closes it at once.
-#[test]
-fn damaged_a_scan_in_flight_when_a_repair_ends_does_not_close_it() {
-    let dir = TempDir::new("damaged-closing-in-flight");
-    let svc = services(&dir);
-    let m = a_meeting(&svc, "Invented Talloway planning");
-    let w = Watch::new(&svc);
-    let sync = sync_on(&svc);
-    repair(&w.scans, &sync).unwrap();
-    // A scan starts (held) while the line is damaged.
-    damage(
-        &dir,
-        "UPDATE meeting SET template = 'invented-word' WHERE id = ?1",
-        m,
-    );
-    w.scans.scan_soon();
-    assert_eq!(w.held(), 1, "the scan is in flight");
-    // The Repair ends while that scan is still in flight.
-    svc.store()
-        .delete_local_value(earshot_runtime::sync::DAMAGE_REPAIR_KEY)
-        .unwrap();
-    w.scans.heard_tick(&TickDamage {
-        damaged: 0,
-        repair_ended: true,
-    });
-    // Run only the scan that started before the end: it does not close the Repair.
-    let first = w.jobs.lock().unwrap().remove(0);
-    first();
-    assert_eq!(w.scans.repair_view(&sync), RepairView::Idle);
-    // The closing scan, forced, starts at once after it and closes it with what is left.
-    w.run();
-    assert_eq!(
-        w.scans.repair_view(&sync),
-        RepairView::Done {
-            left: DamageCountsView {
-                meetings: 1,
-                ..DamageCountsView::default()
-            }
-        }
-    );
-}
-
 /// A2: a search's count covers meeting rows as its figure does, so a damaged meeting row a
 /// scan already counted causes no scan. Control: a gate that has not scanned asks.
 #[test]
