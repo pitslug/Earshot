@@ -2,9 +2,11 @@
 //!
 //! The one rule: comments and literals are blanked ([`blank`]) and then only the item each
 //! `#[cfg(test)]` guards is dropped ([`without_test_items`]), never the rest of the file. Test
-//! only; std only. earshot-capture-wasapi compiles this same file into its loop tests by
-//! `#[path]` (it cannot depend on the runtime), so a change here changes both crates' scans;
-//! nothing here may name `crate::`.
+//! only; std only. Crates that cannot reach this private module compile this same file into
+//! their tests by `#[path]`: earshot-capture-wasapi, earshot-onnx, earshot-store,
+//! earshot-worker, earshot-llm-local, earshot-vault-android, earshot-android, earshot-desktop
+//! and xtask (T10.8i, T10.8k). A change here changes every one of their scans, so it re-runs all
+//! their scan tests; nothing here may name `crate::`.
 
 /// `src` with every comment, string, raw string, byte string and character literal blanked to
 /// spaces (newlines kept, so offsets and line numbers stay), so SQL text or prose never counts.

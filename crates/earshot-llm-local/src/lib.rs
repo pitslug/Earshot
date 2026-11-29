@@ -872,14 +872,6 @@ mod tests {
         (files, found)
     }
 
-    /// The guard for the one rule that keeps the two ggml copies apart (crate docs): Rust
-    /// names no `ggml_*`/`gguf_*` item except reviewed types. An un-imported reference binds
-    /// to whisper.cpp's static ggml instead of `ggml.dll` (measured: docs/local-llm.md).
-    /// Scans every `.rs` file of the crate: `src/` recursively, `tests/`, `examples/` and
-    /// `build.rs`, comments included.
-    /// Every way into `ffi.rs` that does not need an `Engine` starts at `init`, and `init` starts
-    /// at the gate; an `Engine` exists only after that. `greedy_with_grammar` calls nothing itself:
-    /// it works on what it is given.
     /// What the scans of this crate's sources read: the text with every `#[cfg(test)]` item
     /// blanked, everything else as it was (T10.8k).
     fn shipped(source: &str) -> String {
@@ -969,6 +961,11 @@ mod tests {
         }
     }
 
+    /// The guard for the one rule that keeps the two ggml copies apart (crate docs): Rust
+    /// names no `ggml_*`/`gguf_*` item except reviewed types. An un-imported reference binds
+    /// to whisper.cpp's static ggml instead of `ggml.dll` (measured: docs/local-llm.md).
+    /// Scans every `.rs` file of the crate: `src/` recursively, `tests/`, `examples/` and
+    /// `build.rs`, comments included.
     #[test]
     fn ffi_calls_only_llama_functions() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));

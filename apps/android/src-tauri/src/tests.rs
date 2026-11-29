@@ -606,10 +606,14 @@ fn phone_a_panicking_command_thread_is_its_kinds_fixed_copy() {
 #[test]
 fn phone_commands_name_whether_they_read_or_change() {
     let code = crate::shipped_scan::shipped(include_str!("lib.rs"));
-    let body = |name: &str| {
-        let found = crate::shipped_scan::items(&code, &format!("async fn {name}("));
-        assert_eq!(found.len(), 1, "command {name} once");
-        found[0]
+    let jobs = |name: &str| {
+        let start = format!("async fn {name}(");
+        assert_eq!(
+            crate::shipped_scan::items(&code, &start).len(),
+            1,
+            "command {name} once"
+        );
+        jobs_named(&code, &[&start])
     };
     for name in [
         "link_speaker",
@@ -621,7 +625,7 @@ fn phone_commands_name_whether_they_read_or_change() {
         "clear_phone_vault",
         "phone_recovered_seen",
     ] {
-        assert!(body(name).contains("Job::Change"), "{name}");
+        assert!(jobs(name).contains(&"Job::Change"), "{name}");
     }
     for name in [
         "list_persons",
@@ -629,7 +633,7 @@ fn phone_commands_name_whether_they_read_or_change() {
         "phone_vault",
         "phone_recovered_recordings",
     ] {
-        assert!(body(name).contains("Job::Read"), "{name}");
+        assert!(jobs(name).contains(&"Job::Read"), "{name}");
     }
 }
 

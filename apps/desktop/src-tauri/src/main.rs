@@ -52,9 +52,9 @@ mod shell;
 mod shipped_scan;
 #[cfg(windows)]
 mod shutdown_win;
+mod slot_job;
 // The runtime's source-scan reader, the same file compiled here (T10.8k): the runtime keeps it
 // private to its own tests.
-mod slot_job;
 #[cfg(test)]
 #[path = "../../../../crates/earshot-runtime/src/source_scan.rs"]
 mod source_scan;

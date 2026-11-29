@@ -1493,13 +1493,7 @@ fn cuda_settings_every_app_path_to_onnx_runtime_waits_for_the_choice() {
     let at = jobs.find("host::settled_order()");
     assert!(at.is_some() && at < load, "jobs.rs");
     let meeting = shipped(include_str!("meeting.rs"));
-    for direct in [
-        concat!("init_onnx", "_for("),
-        concat!("host::settled", "_order"),
-        concat!("host::live", "_factory("),
-    ] {
-        assert!(!meeting.contains(direct), "{direct}");
-    }
+    assert_eq!(direct_onnx_calls(&meeting), Vec::<&str>::new());
     assert_eq!(meeting_models(&meeting), 1);
     let host = shipped(include_str!(
         "../../../../crates/earshot-runtime/src/host.rs"
@@ -1510,8 +1504,51 @@ fn cuda_settings_every_app_path_to_onnx_runtime_waits_for_the_choice() {
     assert!(settled < init, "the order is read after the choice");
     // Nothing holding a pass that refuses meetings waits (`activity` refuses it first).
     let child = shipped(include_str!("check_child.rs"));
-    assert!(!child.contains(concat!("wait_for", "_onnx")));
+    assert_eq!(onnx_waits(&child), 0);
     assert!(shipped(include_str!("main.rs")).contains("WorkGate::for_app()"));
+}
+
+/// The ways a meeting could reach ONNX Runtime without `MeetingModels`, written split so this
+/// file does not hold them.
+const DIRECT_ONNX: [&str; 3] = [
+    concat!("init_onnx", "_for("),
+    concat!("host::settled", "_order"),
+    concat!("host::live", "_factory("),
+];
+
+/// Each of [`DIRECT_ONNX`] `code` holds, once per occurrence.
+fn direct_onnx_calls(code: &str) -> Vec<&'static str> {
+    DIRECT_ONNX
+        .iter()
+        .flat_map(|d| code.matches(d).map(move |_| *d))
+        .collect()
+}
+
+/// How many times `code` waits for ONNX Runtime's choice.
+fn onnx_waits(code: &str) -> usize {
+    code.matches(concat!("wait_for", "_onnx")).count()
+}
+
+/// The direct-call and wait scans, through their own matchers on what they read, see a call
+/// placed after each kind of test-only item, once (T10.8k).
+#[test]
+fn cuda_settings_direct_and_wait_scans_find_shipped_code_after_test_items() {
+    let direct = format!("let o = {}a);", DIRECT_ONNX[0]);
+    for planted in crate::source_scan::after_test_items(&direct) {
+        assert_eq!(
+            direct_onnx_calls(&crate::shipped_scan::shipped(&planted)),
+            [DIRECT_ONNX[0]],
+            "{planted}"
+        );
+    }
+    let wait = concat!("cuda::wait_for", "_onnx();");
+    for planted in crate::source_scan::after_test_items(wait) {
+        assert_eq!(
+            onnx_waits(&crate::shipped_scan::shipped(&planted)),
+            1,
+            "{planted}"
+        );
+    }
 }
 
 /// How many times `code` builds the meeting's models.

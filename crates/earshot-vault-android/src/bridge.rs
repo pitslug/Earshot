@@ -212,17 +212,17 @@ mod tests {
         crate::source_scan::without_test_items(source)
     }
 
-    /// The `bridge::X` each `Calls` method of `android.rs` calls, with the argument labels it
-    /// passes in order (`("label", Arg::...)`). A method with no bridge call is not listed, so
-    /// the count of one per bridge method catches it.
-    fn android_calls(text: &str) -> Vec<(String, Vec<String>)> {
+    /// For each `Calls` method of `android.rs`, in order: the `bridge::X` it calls with the
+    /// argument labels it passes in order (`("label", Arg::...)`), or `None` for a method with no
+    /// bridge call.
+    fn android_calls(text: &str) -> Vec<Option<(String, Vec<String>)>> {
         let body = text
             .split_once("impl Calls for JniCalls {")
             .expect("impl Calls for JniCalls")
             .1;
         body.split("\n    fn ")
             .skip(1)
-            .filter_map(|f| {
+            .map(|f| {
                 let (_, after) = f.split_once("bridge::")?;
                 let name: String = after
                     .chars()
@@ -238,8 +238,19 @@ mod tests {
             .collect()
     }
 
+    /// Every `Calls` method of `text` with its bridge call; panics on a method with none, which
+    /// would reach Kotlin outside the pinned bridge.
+    fn bridge_calls(text: &str) -> Vec<(String, Vec<String>)> {
+        android_calls(text)
+            .into_iter()
+            .enumerate()
+            .map(|(i, c)| c.unwrap_or_else(|| panic!("Calls method {i} makes no bridge call")))
+            .collect()
+    }
+
     /// The call scan, through its own matcher on what it reads, sees a bridge call placed in a
-    /// method after each kind of test-only item, once (T10.8k).
+    /// method after each kind of test-only item, once (T10.8k). The planted items include
+    /// methods with no bridge call, so only this control leaves them out.
     #[test]
     fn bridge_android_call_scan_finds_shipped_code_after_test_items() {
         let line =
@@ -248,8 +259,12 @@ mod tests {
             // As `android.rs` holds them: methods indented inside the impl.
             let indented: String = planted.lines().map(|l| format!("    {l}\n")).collect();
             let text = format!("impl Calls for JniCalls {{\n{indented}}}\n");
+            let found: Vec<_> = android_calls(&shipped(&text))
+                .into_iter()
+                .flatten()
+                .collect();
             assert_eq!(
-                android_calls(&shipped(&text)),
+                found,
                 [("READ".to_owned(), vec!["doc".to_owned(), "max".to_owned()])],
                 "{text}"
             );
@@ -269,7 +284,7 @@ mod tests {
             ("WRITE", WRITE),
         ];
         assert!(named.iter().all(|(_, m)| METHODS.contains(m)));
-        let calls = android_calls(&shipped(include_str!("android.rs")));
+        let calls = bridge_calls(&shipped(include_str!("android.rs")));
         assert_eq!(
             calls.len(),
             METHODS.len(),
@@ -290,13 +305,17 @@ mod tests {
         // The scan sees a wrong label list.
         let wrong = "impl Calls for JniCalls {\n    fn create() {\n        let args = [(\"dir\", Arg::Str(d)), (\"name\", Arg::Str(n)), (\"mime\", Arg::Str(m))];\n        self.call(bridge::CREATE, &args, f)\n    }\n}";
         assert_eq!(
-            android_calls(wrong),
+            bridge_calls(wrong),
             [(
                 "CREATE".to_owned(),
                 vec!["dir".to_owned(), "name".to_owned(), "mime".to_owned()]
             )]
         );
         assert!(!CREATE.args_match(&["dir", "name", "mime"]));
+        // The scan refuses a method that reaches Kotlin without a bridge call.
+        let unbridged = "impl Calls for JniCalls {\n    fn create() {\n        self.call(bridge::CREATE, &args, f)\n    }\n    fn other() {\n        self.raw_call(\"other\", f)\n    }\n}";
+        assert_eq!(android_calls(unbridged)[1], None);
+        assert!(std::panic::catch_unwind(|| bridge_calls(unbridged)).is_err());
     }
 
     #[test]

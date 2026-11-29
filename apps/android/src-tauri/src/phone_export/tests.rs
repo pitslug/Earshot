@@ -559,8 +559,7 @@ fn item(source: &str, start: &str) -> String {
 fn phone_export_command_runs_off_the_main_thread() {
     let body = item(include_str!("../lib.rs"), "async fn export_phone_meeting(");
     assert!(body.contains("off_main(&state, Job::Export,"), "{body}");
-    assert!(body.contains("phone_export::export("), "{body}");
-    assert_eq!(body.matches("phone_export::export(").count(), 1, "{body}");
+    assert_eq!(exports(&body), 1, "{body}");
 }
 
 #[test]
@@ -579,6 +578,11 @@ fn phone_export_tree_run_holds_one_attachment_around_the_export() {
     assert_eq!(body.matches("export(").count(), 1, "{body}");
 }
 
+/// How many times `text` runs the phone's export.
+fn exports(text: &str) -> usize {
+    text.matches("phone_export::export(").count()
+}
+
 /// How many attachments `text` takes.
 fn attachments(text: &str) -> usize {
     text.matches("attach()").count()
@@ -595,12 +599,9 @@ fn phone_export_item_scans_find_shipped_code_after_test_items() {
             .iter()
             .flat_map(|s| crate::shipped_scan::items(&code, s))
             .collect();
-        let exports: usize = bodies
-            .iter()
-            .map(|b| b.matches("phone_export::export(").count())
-            .sum();
+        let exported: usize = bodies.iter().map(|b| exports(b)).sum();
         let attached: usize = bodies.iter().map(|b| attachments(b)).sum();
-        assert_eq!((exports, attached), (1, 1), "{planted}");
+        assert_eq!((exported, attached), (1, 1), "{planted}");
     }
 }
 
