@@ -1286,6 +1286,15 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn local_shipped_code_keeps_a_field_after_a_test_only_field_named_union() {
+        // `union` is a contextual keyword: a test-only field of that name is not a block item.
+        let src = "struct S {\n    #[cfg(test)]\n    union: X,\n    shipped_field: u8,\n}\n";
+        let code = shipped_code(src);
+        assert!(code.contains("shipped_field"), "{code}");
+        assert!(!code.contains("union"), "{code}");
+    }
+
+    #[test]
     fn local_shipped_code_drops_test_items_only() {
         let src = "fn a() {}\n#[cfg(test)]\nfn t() {\n    x();\n}\nfn b() {}\n#[cfg(test)]\nmod tests;\nfn c() {}\n";
         let code = shipped_code(src);

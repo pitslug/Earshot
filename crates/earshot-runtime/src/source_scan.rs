@@ -100,7 +100,7 @@ fn raw_string_start(rest: &[u8]) -> Option<usize> {
 /// Items are found on the [`blank`]ed text, so an attribute or bracket inside a literal or
 /// comment never counts. After the attribute and any further attributes:
 /// - an item whose head is a block item ([`opens_a_block`]: `fn`, `impl`, `mod`, `struct`,
-///   `enum`, `trait`, `union`, `macro_rules!`, after any `pub`, `pub(..)`, `const`, `async`,
+///   `enum`, `trait`, `macro_rules!`, after any `pub`, `pub(..)`, `const`, `async`,
 ///   `unsafe`, `extern` or `default`) ends at the matching `}` of its first `{`, or at a `;`
 ///   outside brackets before any `{` (`mod x;`, `struct S;`, `struct T(u8);`, a trait's
 ///   `fn f();`), never at a `,`, so a generic list or return type (`fn t<A, B>()`,
@@ -204,14 +204,16 @@ pub(crate) fn without_test_items(text: &str) -> String {
 /// declaration ending in `;`): its first word, after any visibility and qualifiers, is a block
 /// item keyword.
 fn opens_a_block(code: &str) -> bool {
-    const BLOCK: [&str; 8] = [
+    // `union` is left out: it is a contextual keyword, so a test-only field or statement named
+    // `union` would read as a block item and swallow shipped code after it. A test-only union
+    // falls under the other rule, which can only read more code, never less.
+    const BLOCK: [&str; 7] = [
         "fn",
         "impl",
         "mod",
         "struct",
         "enum",
         "trait",
-        "union",
         "macro_rules!",
     ];
     const QUALIFIERS: [&str; 6] = ["const", "async", "unsafe", "extern", "default", "pub"];
