@@ -817,6 +817,8 @@ async fn export_phone_meeting(
 // ---- sync (T10.8d) ----
 //
 // ---- damaged items (T10.8e2b) ----
+//
+// The desktop's damage commands under their names and result types (`phone_damage`).
 
 /// What each sync tick says of damaged rows here, and the end of a Repair, goes to the store's
 /// scans (nothing before the store has opened). Set on the host before its first start.
@@ -848,6 +850,99 @@ fn start_damage_scan(slot: &Arc<StoreSlot>, spawn: Spawn) {
             }
         }),
     );
+}
+
+/// Runs `step` with the store's damage scans and the store once it has opened (waiting at most
+/// `wait`), and the phone's sync host when this build has one.
+fn damage_step<T>(
+    slot: &StoreSlot,
+    sync: Option<&phone_sync::PhoneSync>,
+    wait: Duration,
+    step: impl FnOnce(
+        &phone_damage::PhoneDamage,
+        &Services,
+        Option<&phone_sync::PhoneSync>,
+    ) -> Result<T, PhoneError>,
+) -> Result<T, PhoneError> {
+    step(&slot.damage, &slot.services(wait)?, sync)
+}
+
+/// The phone's sync a damage step needs (Details, Repair); fixed copy without one.
+fn sync_of(sync: Option<&phone_sync::PhoneSync>) -> Result<&phone_sync::PhoneSync, PhoneError> {
+    sync.ok_or_else(|| PhoneError::new("not_on_phone", phone_sync::SYNC_NOT_HERE_COPY, false))
+}
+
+/// [`damage_step`] off the main thread (a scan or the store).
+async fn with_damage<T: Send + 'static>(
+    app: &tauri::AppHandle,
+    state: &PhoneState,
+    kind: Job,
+    step: impl FnOnce(
+        &phone_damage::PhoneDamage,
+        &Services,
+        Option<&phone_sync::PhoneSync>,
+    ) -> Result<T, PhoneError>
+    + Send
+    + 'static,
+) -> Result<T, PhoneError> {
+    let sync = app
+        .try_state::<Arc<phone_sync::PhoneSync>>()
+        .map(|s| Arc::clone(&s));
+    off_main(state, kind, move |slot| {
+        damage_step(slot, sync.as_deref(), OPEN_WAIT, step)
+    })
+    .await
+}
+
+/// Details: a scan, counts by kind, the switches and where a Repair is (the desktop's
+/// `damaged_items`).
+#[tauri::command]
+async fn damaged_items(
+    app: tauri::AppHandle,
+    state: State<'_, PhoneState>,
+) -> Result<earshot_views::damage::DamagedView, PhoneError> {
+    with_damage(&app, &state, Job::Read, |damage, services, sync| {
+        phone_damage::details(damage, services, sync_of(sync)?)
+    })
+    .await
+}
+
+/// Repair from sync: reads everything from the relay again; removes nothing (the desktop's
+/// `repair_from_sync`).
+#[tauri::command]
+async fn repair_from_sync(
+    app: tauri::AppHandle,
+    state: State<'_, PhoneState>,
+) -> Result<(), PhoneError> {
+    with_damage(&app, &state, Job::Change, |damage, services, sync| {
+        phone_damage::repair(damage, services, sync_of(sync)?)
+    })
+    .await
+}
+
+/// Whether the banner shows (the stored record; no scan) (the desktop's `damage_banner`).
+#[tauri::command]
+async fn damage_banner(
+    app: tauri::AppHandle,
+    state: State<'_, PhoneState>,
+) -> Result<bool, PhoneError> {
+    with_damage(&app, &state, Job::Read, |damage, services, _| {
+        phone_damage::banner(damage, services)
+    })
+    .await
+}
+
+/// Dismisses the banner until a scan finds more damaged items in any kind (the desktop's
+/// `dismiss_damage_banner`).
+#[tauri::command]
+async fn dismiss_damage_banner(
+    app: tauri::AppHandle,
+    state: State<'_, PhoneState>,
+) -> Result<(), PhoneError> {
+    with_damage(&app, &state, Job::Change, |damage, services, _| {
+        phone_damage::dismiss(damage, services)
+    })
+    .await
 }
 
 // The desktop's Sync page commands the phone has, under their names and result types
@@ -1395,7 +1490,11 @@ pub fn run() {
             join_sync,
             set_sync_voiceprints,
             set_sync_dictionary,
-            remove_sync_device
+            remove_sync_device,
+            damaged_items,
+            repair_from_sync,
+            damage_banner,
+            dismiss_damage_banner
         ])
         .build(tauri::generate_context!());
     match built {

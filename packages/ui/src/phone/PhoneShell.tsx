@@ -73,6 +73,8 @@ import { ReadOnlySummary, ReadOnlyTranscript } from "../detail/MeetingDetailView
 import { SpeakersPanel } from "../detail/SpeakersPanel";
 import { choiceName, exportedText, headerLine, personNameOf, voiceKept } from "../detail/detail";
 import { ReexportQuestion } from "../detail/ReexportQuestion";
+import { PHONE_DAMAGED_COPY } from "../ipc/damagedCopy";
+import { DamageBanner, DamagedDetails, useDamageBanner } from "../shell/DamagedDetails";
 import { useSamplePlayer } from "../detail/samplePlayer";
 import { linkedText, notThisPersonText, savedVoiceText } from "../detail/voiceSampleCopy";
 import { scrollLineIntoView } from "../detail/scrollLine";
@@ -587,6 +589,12 @@ export function PhoneShell({
   const [tab, setTab] = useState<Tab>("summary");
   // The third-party notices, opened from Settings (T10.6d).
   const [noticesOpen, setNoticesOpen] = useState(false);
+  // Damaged items (T10.8e2b): the desktop's banner on every page while the last scan found any,
+  // and its Details as a dialog over the page, both in the phone's words and touch size.
+  const ipc = usePhoneIpc();
+  const [damageShown, setDamageShown] = useDamageBanner(ipc);
+  const [damageDetails, setDamageDetails] = useState(false);
+  const page = useRef<HTMLElement | null>(null);
   const choose = (s: Section) => {
     // Meetings pressed on Meetings goes back to the list, as the system's tabs do, and Settings
     // on Settings from the notices.
@@ -598,11 +606,13 @@ export function PhoneShell({
   const recovered = usePhoneRecovered();
   const meetingShown = section === "meetings" && open !== null;
   const noticesShown = section === "settings" && noticesOpen;
-  // What the Android Back closes now, if anything: registered only while there is one.
-  const closable = meetingShown ? "meeting" : noticesShown ? "notices" : null;
+  // What the Android Back closes now, if anything: registered only while there is one. Details
+  // closes first.
+  const closable = damageDetails ? "damage" : meetingShown ? "meeting" : noticesShown ? "notices" : null;
   useEffect(() => {
     if (closable === null || backButton === undefined) return;
     return backButton(() => {
+      if (closable === "damage") return setDamageDetails(false);
       if (closable === "notices") return setNoticesOpen(false);
       // The open meeting's question (T10.5c) closes first.
       if (backFirst.current?.() === true) return;
@@ -611,7 +621,26 @@ export function PhoneShell({
   }, [closable, backButton]);
   return (
     <div className={styles.app}>
-      <main className={styles.page}>
+      <main className={styles.page} ref={page} tabIndex={-1}>
+        {damageShown && (
+          <DamageBanner
+            copy={PHONE_DAMAGED_COPY}
+            className={mergeClasses(styles.note, styles.dialogTouch)}
+            onDetails={() => setDamageDetails(true)}
+            onDismiss={() => {
+              setDamageShown(false);
+              ipc.dismissDamageBanner().catch(() => {});
+            }}
+            onGoneWithFocus={() => page.current?.focus()}
+          />
+        )}
+        <DamagedDetails
+          ipc={ipc}
+          copy={PHONE_DAMAGED_COPY}
+          surfaceClassName={styles.dialogTouch}
+          open={damageDetails}
+          onClose={() => setDamageDetails(false)}
+        />
         {section === "meetings" ? (
           open === null ? (
             <MeetingsPage timer={timer} now={now} onOpen={setOpen} recovered={recovered} />

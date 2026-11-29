@@ -38,6 +38,8 @@ import { MOCK_NOTICES, createMockPhoneAbout } from "../ipc/mockPhoneAbout";
 import { MOCK_FINISH_MS, createMockPhoneFinish } from "../ipc/mockPhoneFinish";
 import { createMockPhoneRecovery } from "../ipc/mockPhoneRecovery";
 import { MOCK_SYNC_CODE } from "../ipc/mockSync";
+import { MOCK_REPAIR_STEP_MS } from "../ipc/mockDamage";
+import { DAMAGED_COPY, PHONE_DAMAGED_COPY } from "../ipc/damagedCopy";
 import { REEXPORT_COPY } from "../detail/reexportCopy";
 import { choiceName, exportedText } from "../detail/detail";
 import { TABSTER_HIDE_PASS_MS } from "../test/meetingDetail";
@@ -744,10 +746,16 @@ describe("phone shell", () => {
     sampleMeetings(SAMPLE_NOW).map((m, i) => (i === 2 ? { ...m, state: "Unprocessed" as const } : m));
   /** The phone for one part of the tour; with `failing` its first meeting read is refused, so the
    * tour walks a failed read and Try again too. */
-  function renderTour(failing = false) {
+  function renderTour(failing = false, damaged = false) {
     const timer = createManualTimer(SAMPLE_NOW);
     const meetings = tourMeetings();
-    const base = createMockIpc({ now: SAMPLE_NOW, meetings });
+    const base = createMockIpc({
+      now: SAMPLE_NOW,
+      meetings,
+      damaged: damaged ? { counts: { meetings: 1 }, syncOn: true } : undefined,
+      // The mock's Repair steps on the tour's timer.
+      timer: damaged ? timer : undefined,
+    });
     const rendered = renderPhone(failing ? failingOnce(base) : base, timer, {
       models: createMockPhoneModels({ now: timer.now, held: { "parakeet-tdt-110m": 1_000_000 } }),
       recorder: createMockPhoneRecorder({ now: timer.now, cleanup: { ms: 0, note: tourNote } }),
@@ -863,6 +871,28 @@ describe("phone shell", () => {
     await user.click(await screen.findByRole("button", { name: PHONE_FINISH }));
     await screen.findByRole("status");
     keepTour(calls);
+  });
+
+  it("phone shell: tour 5, damaged items: the banner, Details, Repair and Dismiss", async () => {
+    const { calls, user, timer } = renderTour(false, true);
+    await listLoaded();
+    await user.click(await within(main()).findByRole("button", { name: PHONE_DAMAGED_COPY.details_button }));
+    const dialog = await screen.findByRole("dialog");
+    await user.click(await within(dialog).findByRole("button", { name: PHONE_DAMAGED_COPY.repair_button }));
+    act(() => timer.advance(MOCK_REPAIR_STEP_MS));
+    act(() => timer.advance(MOCK_REPAIR_STEP_MS));
+    await within(dialog).findByText(PHONE_DAMAGED_COPY.result_none);
+    await user.click(within(dialog).getByRole("button", { name: PHONE_DAMAGED_COPY.close }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    keepTour(calls);
+    // Dismiss, on a phone whose damage stays (no Repair).
+    cleanup();
+    const again = renderTour(false, true);
+    await listLoaded();
+    const bar = (await within(main()).findByText(PHONE_DAMAGED_COPY.banner)).closest("[role=status]") as HTMLElement;
+    await again.user.click(within(bar).getByRole("button", { name: PHONE_DAMAGED_COPY.dismiss }));
+    await waitFor(() => expect(again.calls).toContain("dismissDamageBanner"));
+    keepTour(again.calls);
   });
 
   it("phone shell: the tour's parts together call every command the phone registers", () => {
@@ -1052,6 +1082,44 @@ describe("phone shell", () => {
     expect(line("Today")).toEqual(["10:15 · 30 min"]);
     expect(line("Yesterday")).toEqual(["16:40 · 45 min"]);
     expect(line("Last week")).toEqual(["28 Oct 2026 09:00 · 20 min"]);
+  });
+
+  it("phone damage: the banner in the phone's words opens Details over the page, Back closes it, and Dismiss hides the banner", async () => {
+    const pressed: (() => void)[] = [];
+    const backButton: BackButton = (onBack) => {
+      pressed.push(onBack);
+      return () => {};
+    };
+    const base = createMockIpc({ now: SAMPLE_NOW, damaged: { counts: { meetings: 1 }, syncOn: true } });
+    const { user, calls } = renderPhone(base, undefined, { backButton });
+    await listLoaded();
+    // The banner: the phone's words, never the computer's, at the phone's touch size.
+    const bar = await within(main()).findByRole("status");
+    expect(within(bar).getByText(PHONE_DAMAGED_COPY.banner)).toBeInTheDocument();
+    expect(PHONE_DAMAGED_COPY.banner).not.toBe(DAMAGED_COPY.banner);
+    expect(screen.queryByText(DAMAGED_COPY.banner)).toBeNull();
+    expect(phoneShellSource).toContain("className={mergeClasses(styles.note, styles.dialogTouch)}");
+    // Details lists the damaged meeting; Back closes it first.
+    expect(pressed).toEqual([]);
+    await user.click(within(bar).getByRole("button", { name: PHONE_DAMAGED_COPY.details_button }));
+    const dialog = await screen.findByRole("dialog");
+    expect(await within(dialog).findByText(PHONE_DAMAGED_COPY.kinds.meetings.one)).toBeInTheDocument();
+    expect(within(dialog).getByText(PHONE_DAMAGED_COPY.repair_intro)).toBeInTheDocument();
+    expect(calls).toContain("damagedItems");
+    await waitFor(() => expect(pressed).toHaveLength(1));
+    act(() => pressed[0]());
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    // Dismiss hides the banner and tells Rust.
+    await user.click(within(main()).getByRole("button", { name: PHONE_DAMAGED_COPY.dismiss }));
+    await waitFor(() => expect(within(main()).queryByText(PHONE_DAMAGED_COPY.banner)).toBeNull());
+    expect(calls).toContain("dismissDamageBanner");
+  });
+
+  it("phone damage: with nothing damaged no banner shows", async () => {
+    renderPhone();
+    await listLoaded();
+    expect(within(main()).queryByText(PHONE_DAMAGED_COPY.banner)).toBeNull();
+    expect(within(main()).queryByRole("button", { name: PHONE_DAMAGED_COPY.details_button })).toBeNull();
   });
 
   it("phone shell: the hardware Back closes an open meeting and is left to Android on the list", async () => {

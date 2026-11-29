@@ -205,6 +205,11 @@ export const PHONE_COMMANDS = [
   "speakerSample",
   // Pairing and the Sync section (T10.8d): the desktop's Sync page commands the phone has.
   ...PHONE_SYNC_COMMANDS,
+  // Damaged items (T10.8e2b): the desktop's banner, Details and Repair from sync.
+  "damagedItems",
+  "repairFromSync",
+  "damageBanner",
+  "dismissDamageBanner",
   // The Obsidian vault folder (T10.5bc), the recording screen (T10.4h), the third-party
   // notices (T10.6d) and the models page (T10.4g).
   ...PHONE_ONLY_COMMANDS,
@@ -213,9 +218,10 @@ export const PHONE_COMMANDS = [
 /** The desktop's commands the phone registers. */
 type SharedCommand = Exclude<(typeof PHONE_COMMANDS)[number], (typeof PHONE_ONLY_COMMANDS)[number]>;
 
-/** The desktop's events the phone sends (T10.8e): what a sync tick brought, by id. Every other
- * event subscribes to nothing on the phone. */
-export const PHONE_EVENTS = ["onSyncEvent"] as const;
+/** The desktop's events the phone sends: what a sync tick brought, by id (T10.8e), and what the
+ * damaged-items banner and Repair show (T10.8e2b). Every other event subscribes to nothing on the
+ * phone. */
+export const PHONE_EVENTS = ["onSyncEvent", "onDamageEvent"] as const;
 
 /** The desktop's events the phone sends. */
 type SharedEvent = (typeof PHONE_EVENTS)[number];
@@ -302,6 +308,11 @@ export function phoneIpc(
     ipc[name] = () => Promise.resolve(() => {});
   }
   ipc.onSyncEvent = (handler: Parameters<Ipc["onSyncEvent"]>[0]) => base.onSyncEvent(handler);
+  ipc.onDamageEvent = (handler: Parameters<Ipc["onDamageEvent"]>[0]) => base.onDamageEvent(handler);
+  ipc.damagedItems = () => base.damagedItems();
+  ipc.repairFromSync = () => base.repairFromSync();
+  ipc.damageBanner = () => base.damageBanner();
+  ipc.dismissDamageBanner = () => base.dismissDamageBanner();
   ipc.listMeetings = () => base.listMeetings();
   ipc.getMeeting = (meeting: string) => base.getMeeting(meeting);
   ipc.appInfo = () => base.appInfo();
