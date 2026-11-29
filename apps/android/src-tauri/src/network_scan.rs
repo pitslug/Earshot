@@ -161,14 +161,16 @@ const HOST_THREAD_CALLS_NEVER: &[&str] = &[
     concat!(".copy_ignores_", "without_vault("),
 ];
 
-/// `text` without its comment lines (doc comments included), so a count is of code. Not the
-/// shipped-code reader the runtime's host scans use (not on this branch): T10.8k moves this scan
-/// onto it, which also leaves out `#[cfg(test)]` items.
-fn code_lines(text: &str) -> String {
-    text.lines()
-        .filter(|l| !l.trim_start().starts_with("//"))
-        .map(|l| format!("{l}\n"))
-        .collect()
+/// The shipped code of `text` through the shared reader (`shipped_scan::shipped`: every
+/// `#[cfg(test)]` item left out), with comments and literals blanked, lines and offsets kept.
+fn code_of(text: &str) -> String {
+    crate::source_scan::blank(&crate::shipped_scan::shipped(text))
+}
+
+/// `code` with all white space removed, so a call split across lines (`host\n    .pause(`)
+/// reads as one: the pins match `.<name>(` in it.
+fn calls_in(code: &str) -> String {
+    code.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
 /// The computer's side of pairing, which only the pairing tests name.
@@ -209,7 +211,8 @@ fn network_requests_go_only_through_the_models_download_and_the_sync_relay() {
         .find(|(p, _)| is(p, "phone_sync.rs"))
         .unwrap()
         .1;
-    let code = code_lines(lib);
+    let shipped = code_of(lib);
+    let code = calls_in(&shipped);
     // Each call once, in code (a doc comment naming it does not count).
     for call in [
         concat!(".join_unless_", "set_up("),
@@ -234,10 +237,11 @@ fn network_requests_go_only_through_the_models_download_and_the_sync_relay() {
     }
     // The start, the gone and the stop are made only by the screen lifecycle's host steps, so
     // they run on its thread: each sits inside `impl ScreenSteps for HostSteps`.
-    let steps = code
+    let steps = shipped
         .split_once("impl ScreenSteps for HostSteps {")
         .map(|(_, rest)| rest.split_once("\n}\n").map_or(rest, |(body, _)| body))
         .unwrap_or_default();
+    let steps = calls_in(steps);
     for call in &HOST_THREAD_CALLS[..3] {
         assert!(steps.contains(call), "{call} is a screen step");
     }
@@ -246,7 +250,7 @@ fn network_requests_go_only_through_the_models_download_and_the_sync_relay() {
         if is(path, "phone_sync.rs") || is(path, "phone_sync_tests.rs") {
             continue;
         }
-        let code = code_lines(text);
+        let code = calls_in(&code_of(text));
         for call in HOST_THREAD_CALLS.iter().chain(HOST_THREAD_CALLS_NEVER) {
             if *call == concat!(".bac", "k(") {
                 continue;
@@ -258,10 +262,22 @@ fn network_requests_go_only_through_the_models_download_and_the_sync_relay() {
     for word in &computer_side {
         assert!(!lib.contains(word.as_str()), "the phone never {word}");
     }
-    // A control: the code reader drops a doc comment naming a call and keeps the call itself.
+    // Controls: the code reader drops a doc comment naming a call and keeps the call itself, and
+    // it finds a call whose own text is split by white space (inside the pinned `.<name>(`).
     let call = HOST_THREAD_CALLS[0];
     let sample = format!("/// see host{call})\nhost{call});\n");
-    assert_eq!(code_lines(&sample).matches(call).count(), 1);
+    assert_eq!(calls_in(&code_of(&sample)).matches(call).count(), 1);
+    let name = call.trim_start_matches('.').trim_end_matches('(');
+    for split in [
+        format!("fn f() {{\n    host.{name}\n        (&services);\n}}\n"),
+        format!("fn f() {{\n    host\n        . {name} (&services);\n}}\n"),
+    ] {
+        assert_eq!(
+            calls_in(&code_of(&split)).matches(call).count(),
+            1,
+            "{split}"
+        );
+    }
     // The one network path: one downloader per download, over the manifest's hosts, in
     // `android_models.rs`, handed to `phone_models::download` and nowhere else.
     let entry = concat!("Downloader::", "for_manifest");
@@ -282,6 +298,22 @@ fn network_requests_go_only_through_the_models_download_and_the_sync_relay() {
     )
     .unwrap();
     assert!(forbidden().iter().any(|w| runtime.contains(w.as_str())));
+}
+
+/// The control (T10.8k): the network scan's matcher, on what its reader reads, sees each host
+/// call placed after each kind of test-only item exactly once.
+#[test]
+fn network_scan_finds_a_host_call_after_test_items() {
+    for call in HOST_THREAD_CALLS.iter().chain(HOST_THREAD_CALLS_NEVER) {
+        let line = format!("host{call}&services);");
+        for planted in crate::source_scan::after_test_items(&line) {
+            assert_eq!(
+                calls_in(&code_of(&planted)).matches(call).count(),
+                1,
+                "{planted}"
+            );
+        }
+    }
 }
 
 /// What the phone's Rust names of `in_person_meeting`, comment lines skipped: every identifier

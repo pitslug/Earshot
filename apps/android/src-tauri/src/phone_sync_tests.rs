@@ -864,26 +864,33 @@ fn sync_phone_with_the_screen_away_does_not_sync_while_the_process_lives() {
     host.stop_thread_and_wait();
 }
 
-/// T10.8f review: a meeting pulled from another device has no recording on the phone. T10.8f
-/// (`recorded_elsewhere`) is not on this branch: until it merges, `audio_kept` false is what the
-/// phone's detail says.
+/// T10.8f review: a meeting pulled from another device has no recording on the phone, and its
+/// detail says it was recorded elsewhere (`recorded_elsewhere`). The control: the phone's own
+/// meeting, after the same sync, does not say so.
 #[test]
 fn sync_phone_pulls_a_meeting_recorded_on_another_device() {
     let (_env, computer, phone) = joined(quick());
     let theirs = earshot_views_testkit::call_meeting(&computer.svc, 42);
+    let ours = earshot_views_testkit::call_meeting(&phone.svc, 41);
     let host = computer.sync();
     let life = run_screen(&phone);
     assert!(life.settled(SETTLE));
     wait_for("the computer's meeting never reached the phone", || {
         lists(&phone.svc, theirs.meeting)
     });
-    let detail = crate::meeting_detail(
-        &phone.svc,
-        theirs.meeting,
-        &crate::phone_damage::PhoneDamage::default().reports(&phone.svc),
-    )
-    .unwrap();
+    let detail_of = |meeting| {
+        crate::meeting_detail(
+            &phone.svc,
+            meeting,
+            &crate::phone_damage::PhoneDamage::default().reports(&phone.svc),
+        )
+        .unwrap()
+    };
+    let detail = detail_of(theirs.meeting);
     assert!(!detail.audio_kept, "the recording is on the computer");
+    assert!(detail.recorded_elsewhere, "recorded on the computer");
+    let own = detail_of(ours.meeting);
+    assert!(!own.recorded_elsewhere, "the phone's own meeting");
     host.stop_thread_and_wait();
     phone.sync.close(CLOSE_WAIT);
 }

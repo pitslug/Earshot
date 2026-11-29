@@ -1441,8 +1441,8 @@ Kept (the owner, 2026-11-27):
 - `repair_intro`: "Repair reads everything from the sync server again, so damaged items can be replaced by good copies from your other computers. Nothing is removed or sent."
 - `no_repair_sync_off`: "Turn sync on to repair them from your other computers. This computer can't repair them on its own yet."
 - `nothing_healable`: "The sync server has no good copies of the rest, so they stay as they are for now."
-- `kind_off_voice`: "Saved voice data doesn't sync now. Turning on voice sync on the Sync page lets Repair fix it."
-- `kind_off_words`: "Dictionary words don't sync now. Turning on Dictionary sync on the Sync page lets Repair fix them."
+- `kind_off_voice`: "Saved voice data doesn't sync now. Turning on Sync voiceprints on the Sync page lets Repair fix it."
+- `kind_off_words`: "Dictionary words don't sync now. Turning on Sync Dictionary words on the Sync page lets Repair fix them."
 - `result_some`: "Repair fixed what it could. These are still damaged:" followed by the list of 17.1.
 - `repair_button`: "Repair"; `repair_reading_start`: "Reading everything from the sync server again..."; `repair_reading`: "Reading everything from the sync server again: {percent}%."; `repair_stopped`: "Repair is waiting because sync has stopped. The Sync page says why."
 - `result_none`: "Repaired. Nothing damaged is left on this computer."
