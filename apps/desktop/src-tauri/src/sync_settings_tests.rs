@@ -204,6 +204,173 @@ fn sync_set_up_join_and_remove_through_the_page_carry_no_secret() {
     assert!(!b.vault.has().unwrap());
 }
 
+/// T10.8l: the page's join goes through the checked join. A computer that is set up is refused
+/// with the table's `already_set_up` before anything is sent (the code it was given still works
+/// on another computer), keeps its own vault and starts no thread; a computer that is not set
+/// up joins and starts syncing.
+#[test]
+fn sync_a_join_on_a_computer_that_is_set_up_is_refused_and_sends_nothing() {
+    let table = table();
+    assert_eq!(Some(ALREADY_SET_UP_COPY), table["already_set_up"].as_str());
+    let env = relay();
+    let a = computer("sync-rejoin-a");
+    let b = computer("sync-rejoin-b");
+    let c = computer("sync-rejoin-c");
+    let url = env.relay.url();
+    set_up(&a.svc, &a.host, &url, SECRET).unwrap();
+    let joined = join(
+        &b.svc,
+        &b.host,
+        &url,
+        &offer_code(&a.svc, &a.host).unwrap().code,
+    )
+    .unwrap();
+    assert!(joined.set_up && joined.running, "{joined:?}");
+    // With its thread stopped, so a thread the refusal started would show.
+    b.host.stop_thread_and_wait();
+    assert!(!b.host.running());
+    let token = b.vault.load().unwrap().unwrap().token.as_str().to_owned();
+
+    let fresh = offer_code(&a.svc, &a.host).unwrap().code;
+    let again = join(&b.svc, &b.host, &url, &fresh).unwrap_err();
+    assert_eq!(
+        (again.kind.as_str(), again.message.as_str()),
+        (ALREADY_SET_UP_KIND, ALREADY_SET_UP_COPY)
+    );
+    assert!(!b.host.running(), "a refused join starts no thread");
+    assert_eq!(
+        b.vault.load().unwrap().unwrap().token.as_str(),
+        token,
+        "the vault is the one it joined with"
+    );
+    let json = serde_json::to_string(&again).unwrap();
+    assert_holds_no_secret(&json, &[&fresh, &url, &token]);
+
+    // Nothing was sent: the relay still holds the code for another computer.
+    let other = join(&c.svc, &c.host, &url, &fresh).unwrap();
+    assert!(other.set_up && other.running, "{other:?}");
+    assert_eq!(devices(&a.svc, &a.host).unwrap().len(), 3);
+
+    // What the copy says to do works: remove it from sync, then join again with a new code.
+    let gone = remove(&b.svc, &b.host).unwrap();
+    assert!(!gone.set_up, "{gone:?}");
+    let back = join(
+        &b.svc,
+        &b.host,
+        &url,
+        &offer_code(&a.svc, &a.host).unwrap().code,
+    )
+    .unwrap();
+    assert!(back.set_up && back.running, "{back:?}");
+    assert!(b.host.running());
+    assert_eq!(devices(&a.svc, &a.host).unwrap().len(), 3);
+    a.host.stop_thread_and_wait();
+    b.host.stop_thread_and_wait();
+    c.host.stop_thread_and_wait();
+}
+
+/// T10.8l review: a set up on a computer that is set up is refused with the same copy before
+/// anything is sent, keeps its vault and starts no thread; the vault it has still works.
+#[test]
+fn sync_a_set_up_on_a_computer_that_is_set_up_is_refused_and_sends_nothing() {
+    let env = relay();
+    let a = computer("sync-reset-a");
+    let url = env.relay.url();
+    set_up(&a.svc, &a.host, &url, SECRET).unwrap();
+    a.host.stop_thread_and_wait();
+    let before = a.vault.load().unwrap().unwrap();
+    let token = before.token.as_str().to_owned();
+    let key = before.key.as_bytes().to_vec();
+
+    let again = set_up(&a.svc, &a.host, &url, SECRET).unwrap_err();
+    assert_eq!(
+        (again.kind.as_str(), again.message.as_str()),
+        (ALREADY_SET_UP_KIND, ALREADY_SET_UP_COPY)
+    );
+    assert!(!a.host.running(), "a refused set up starts no thread");
+    let after = a.vault.load().unwrap().unwrap();
+    assert_eq!(after.token.as_str(), token, "the token is the one it had");
+    assert_eq!(
+        after.key.as_bytes().to_vec(),
+        key,
+        "the key is the one it had"
+    );
+    assert_holds_no_secret(&serde_json::to_string(&again).unwrap(), &[SECRET, &token]);
+    // The relay still answers to that token: nothing replaced it.
+    let list = devices(&a.svc, &a.host).unwrap();
+    assert_eq!(list.len(), 1);
+    assert!(list[0].this_device);
+}
+
+/// T10.8l review: a set up racing a join on one computer keeps one vault. The join goes to a
+/// relay another computer set up, the set up to a second relay; whichever runs first wins and
+/// the other is refused as set up. A join that lost sent nothing (its code still works); a set
+/// up that lost left the second relay free for a first device.
+#[test]
+fn sync_a_set_up_racing_a_join_pairs_once() {
+    let joined_relay = relay();
+    let fresh_relay = relay();
+    let a = computer("sync-race-a");
+    let c = Arc::new(computer("sync-race-c"));
+    let join_url = joined_relay.relay.url();
+    let set_up_url = fresh_relay.relay.url();
+    set_up(&a.svc, &a.host, &join_url, SECRET).unwrap();
+    let code = offer_code(&a.svc, &a.host).unwrap().code;
+
+    let start = Arc::new(std::sync::Barrier::new(2));
+    let joining = {
+        let (c, url, code, start) = (
+            Arc::clone(&c),
+            join_url.clone(),
+            code.clone(),
+            Arc::clone(&start),
+        );
+        std::thread::spawn(move || {
+            start.wait();
+            join(&c.svc, &c.host, &url, &code).map(|v| v.set_up)
+        })
+    };
+    let setting_up = {
+        let (c, url, start) = (Arc::clone(&c), set_up_url.clone(), Arc::clone(&start));
+        std::thread::spawn(move || {
+            start.wait();
+            set_up(&c.svc, &c.host, &url, SECRET).map(|v| v.set_up)
+        })
+    };
+    let joined = joining.join().unwrap();
+    let set = setting_up.join().unwrap();
+    let refused = |r: &Result<bool, IpcError>| {
+        r.as_ref()
+            .err()
+            .is_some_and(|e| e.kind == ALREADY_SET_UP_KIND && e.message == ALREADY_SET_UP_COPY)
+    };
+    let shown = view(&c.svc, &c.host).unwrap();
+    if matches!(joined, Ok(true)) {
+        assert!(refused(&set), "{set:?}");
+        assert_eq!(shown.address.as_deref(), Some(join_url.as_str()));
+        assert_eq!(devices(&a.svc, &a.host).unwrap().len(), 2);
+        // The second relay never heard of it: another computer is its first device.
+        let d = computer("sync-race-d");
+        assert!(set_up(&d.svc, &d.host, &set_up_url, SECRET).unwrap().set_up);
+        assert_eq!(devices(&d.svc, &d.host).unwrap().len(), 1);
+        d.host.stop_thread_and_wait();
+    } else {
+        assert!(
+            matches!(set, Ok(true)),
+            "one went through: {joined:?} {set:?}"
+        );
+        assert!(refused(&joined), "{joined:?}");
+        assert_eq!(shown.address.as_deref(), Some(set_up_url.as_str()));
+        assert_eq!(devices(&a.svc, &a.host).unwrap().len(), 1);
+        // The join sent nothing: its code still works for another computer.
+        let d = computer("sync-race-d");
+        assert!(join(&d.svc, &d.host, &join_url, &code).unwrap().set_up);
+        d.host.stop_thread_and_wait();
+    }
+    a.host.stop_thread_and_wait();
+    c.host.stop_thread_and_wait();
+}
+
 #[test]
 fn sync_removing_another_computer_from_its_row() {
     let env = relay();
@@ -470,16 +637,41 @@ fn sync_the_summaries_page_asks_for_the_computers_only_while_sync_is_on() {
 /// claimed request.
 #[test]
 fn sync_the_apps_host_hears_presence_through_the_name_cache() {
-    let src = include_str!("sync_settings.rs");
-    let at = src
-        .find("pub fn with_timing(")
-        .expect("SyncHost::with_timing");
-    let body = &src[at..];
-    let body = &body[..body.find("\n    }\n").expect("its body ends")];
-    assert!(
-        body.contains("host.set_presence_listener(Arc::new(crate::offload::hear_presence));"),
-        "{body}"
-    );
+    let code = crate::shipped_scan::shipped(include_str!("sync_settings.rs"));
+    let bodies = crate::shipped_scan::bodies(&code, "pub fn with_timing(", "\n    }\n");
+    assert_eq!(bodies.len(), 1, "SyncHost::with_timing once");
+    assert_eq!(presence_listeners(&bodies), 1, "{}", bodies[0]);
+}
+
+/// The line that gives a thread the app's cache of computer names.
+const PRESENCE_LISTENER: &str =
+    "host.set_presence_listener(Arc::new(crate::offload::hear_presence));";
+
+/// How many times `bodies` set the app's presence listener.
+fn presence_listeners(bodies: &[&str]) -> usize {
+    bodies
+        .iter()
+        .map(|b| b.matches(PRESENCE_LISTENER).count())
+        .sum()
+}
+
+/// The two thread scans, through their own matchers on what they read, see the listener and the
+/// start-up call placed in a shipped function after each kind of test-only item, once (T10.8k).
+#[test]
+fn sync_thread_scans_find_shipped_code_after_test_items() {
+    let line = format!("{PRESENCE_LISTENER} {START_UP_CALL};");
+    for planted in crate::source_scan::after_test_items(&line) {
+        let code = crate::shipped_scan::shipped(&planted);
+        let bodies: Vec<&str> = ["fn t(", "fn shipped("]
+            .iter()
+            .flat_map(|s| crate::shipped_scan::bodies(&code, s, "\n}\n"))
+            .collect();
+        assert_eq!(
+            (presence_listeners(&bodies), start_up_calls(&bodies)),
+            (1, 1),
+            "{planted}"
+        );
+    }
 }
 
 #[cfg(windows)]
@@ -522,16 +714,12 @@ fn sync_sleep_says_gone_at_once_and_resume_says_online_again() {
 /// `main.rs` starts sync or runs the repair.
 #[test]
 fn sync_host_start_up_is_what_the_sync_start_thread_runs() {
-    let main = include_str!("main.rs");
-    let at = main
-        .find("\"earshot-sync-start\"")
-        .expect("the sync start thread");
-    let body = &main[at..];
-    let body = &body[..body.find("});").expect("its closure ends")];
-    assert!(
-        body.contains("sync_for_start.start_up(&services)"),
-        "the thread runs start_up"
-    );
+    // Shipped code only (T10.8k): a test's call is not the app's thread.
+    let main = crate::shipped_scan::shipped(include_str!("main.rs"));
+    let threads = crate::shipped_scan::bodies(&main, "\"earshot-sync-start\"", "});");
+    assert_eq!(threads.len(), 1, "the sync start thread once");
+    let body = threads[0];
+    assert_eq!(start_up_calls(&threads), 1, "the thread runs start_up");
     assert!(!body.contains("if "), "unconditionally");
     for other in [
         "start_if_on(",
@@ -542,10 +730,12 @@ fn sync_host_start_up_is_what_the_sync_start_thread_runs() {
     }
     // The order inside `start_up`: a thread test cannot see it, because the new thread's first
     // tick comes after the repair either way, so its source is pinned.
-    let host = include_str!("../../../../crates/earshot-runtime/src/sync/host.rs");
-    let at = host.find("pub fn start_up(").expect("SyncHost::start_up");
-    let body = &host[at..];
-    let body = &body[..body.find("\n    }\n").expect("its body ends")];
+    let host = crate::shipped_scan::shipped(include_str!(
+        "../../../../crates/earshot-runtime/src/sync/host.rs"
+    ));
+    let start_ups = crate::shipped_scan::bodies(&host, "pub fn start_up(", "\n    }\n");
+    assert_eq!(start_ups.len(), 1, "SyncHost::start_up once");
+    let body = start_ups[0];
     let pos = |call: &str| {
         body.find(call)
             .unwrap_or_else(|| panic!("start_up calls {call}"))
@@ -556,4 +746,15 @@ fn sync_host_start_up_is_what_the_sync_start_thread_runs() {
         "the ignore copy, then the removal repair, then the sync thread"
     );
     assert!(!body.contains("if "), "each unconditionally");
+}
+
+/// The call by which the sync start thread runs [`SyncHost::start_up`].
+const START_UP_CALL: &str = "sync_for_start.start_up(&services)";
+
+/// How many times `bodies` call [`START_UP_CALL`].
+fn start_up_calls(bodies: &[&str]) -> usize {
+    bodies
+        .iter()
+        .map(|b| b.matches(START_UP_CALL).count())
+        .sum()
 }

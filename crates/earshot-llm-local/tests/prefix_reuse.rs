@@ -138,7 +138,9 @@ fn prefix_reuse_scan_catches_method_and_ufcs_calls() {
 }
 
 /// T12.25: prefix reuse is evaluation only (`sum_eval --prefix-reuse`) until the owner turns it
-/// on: no shipped file calls `set_prefix_reuse`, the one that defines it included.
+/// on: no shipped file calls `set_prefix_reuse`, the one that defines it included. Files are
+/// read whole (T10.8k): an absence, so test code in them can only make it stricter, never
+/// satisfy it.
 #[test]
 fn prefix_reuse_is_used_by_no_shipped_code() {
     let found: Vec<_> = shipped_sources()

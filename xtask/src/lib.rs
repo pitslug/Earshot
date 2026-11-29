@@ -41,6 +41,12 @@ pub mod ui;
 pub mod update;
 pub mod vulkan_parity;
 
+// The runtime's source-scan reader, the same file compiled here (T10.8k): xtask never depends on
+// the runtime.
+#[cfg(test)]
+#[path = "../../crates/earshot-runtime/src/source_scan.rs"]
+mod source_scan;
+
 /// The `asr_eval` reference rules (AMI words, headsets and segments: `refs::parse_ami_words`,
 /// `parse_ami_channels`, `parse_ami_segments`), compiled here too so the AMI rules of xtask and
 /// the evaluation examples are one copy (`fixtures`, `t613`, `common_words`).

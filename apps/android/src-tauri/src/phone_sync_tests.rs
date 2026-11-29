@@ -504,17 +504,26 @@ impl Computer {
         host
     }
 
+    /// Stops the computer's sync thread `host` and waits for it (the phone's own files never
+    /// name the host's thread calls: network_scan).
+    fn stop(host: &SyncHost) {
+        host.stop_thread_and_wait();
+    }
+
     fn lists(&self, meeting: earshot_core::identity::EntityId) -> bool {
         lists(&self.svc, meeting)
     }
 }
 
 fn lists(svc: &Services, meeting: earshot_core::identity::EntityId) -> bool {
-    crate::meeting_list(svc)
-        .unwrap()
-        .meetings
-        .iter()
-        .any(|m| m.id == meeting.to_string())
+    crate::meeting_list(
+        svc,
+        &crate::phone_damage::PhoneDamage::default().reports(svc),
+    )
+    .unwrap()
+    .meetings
+    .iter()
+    .any(|m| m.id == meeting.to_string())
 }
 
 /// One step that ran: its screen, what `still_shown` said (starts only) and its thread's name.
@@ -855,21 +864,33 @@ fn sync_phone_with_the_screen_away_does_not_sync_while_the_process_lives() {
     host.stop_thread_and_wait();
 }
 
-/// T10.8f review: a meeting pulled from another device has no recording on the phone. T10.8f
-/// (`recorded_elsewhere`) is not on this branch: until it merges, `audio_kept` false is what the
-/// phone's detail says.
+/// T10.8f review: a meeting pulled from another device has no recording on the phone, and its
+/// detail says it was recorded elsewhere (`recorded_elsewhere`). The control: the phone's own
+/// meeting, after the same sync, does not say so.
 #[test]
 fn sync_phone_pulls_a_meeting_recorded_on_another_device() {
     let (_env, computer, phone) = joined(quick());
     let theirs = earshot_views_testkit::call_meeting(&computer.svc, 42);
+    let ours = earshot_views_testkit::call_meeting(&phone.svc, 41);
     let host = computer.sync();
     let life = run_screen(&phone);
     assert!(life.settled(SETTLE));
     wait_for("the computer's meeting never reached the phone", || {
         lists(&phone.svc, theirs.meeting)
     });
-    let detail = crate::meeting_detail(&phone.svc, theirs.meeting).unwrap();
+    let detail_of = |meeting| {
+        crate::meeting_detail(
+            &phone.svc,
+            meeting,
+            &crate::phone_damage::PhoneDamage::default().reports(&phone.svc),
+        )
+        .unwrap()
+    };
+    let detail = detail_of(theirs.meeting);
     assert!(!detail.audio_kept, "the recording is on the computer");
+    assert!(detail.recorded_elsewhere, "recorded on the computer");
+    let own = detail_of(ours.meeting);
+    assert!(!own.recorded_elsewhere, "the phone's own meeting");
     host.stop_thread_and_wait();
     phone.sync.close(CLOSE_WAIT);
 }
@@ -1326,3 +1347,7 @@ fn sync_pass_after_cleanup_is_wired_to_the_recording_screens_cleanups() {
     assert!(!finish.contains("pass_after_cleanup"));
     assert!(!finish.contains("with_after_cleanup"));
 }
+
+// Damaged items on the phone (T10.8e2b), over these helpers.
+#[path = "phone_damage_tests.rs"]
+mod damage;

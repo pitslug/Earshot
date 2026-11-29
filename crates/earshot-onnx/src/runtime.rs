@@ -1143,31 +1143,60 @@ mod tests {
         );
     }
 
+    /// What the source scans of `runtime.rs` read: its text with every `#[cfg(test)]` item
+    /// blanked, everything else as it was (T10.8k).
+    fn shipped(source: &str) -> String {
+        crate::source_scan::without_test_items(source)
+    }
+
+    /// The CUDA provider scan of `code`: the CUDA arm of `Provider::dispatch` (if found), how
+    /// many CUDA providers are built, and which typed option setters are named.
+    fn cuda_provider_scan(code: &str) -> (Option<&str>, usize, Vec<&'static str>) {
+        let arm = code
+            .find("Provider::Cuda { device_id } => Some(")
+            .and_then(|start| {
+                code[start..]
+                    .find("}),")
+                    .map(|end| &code[start..start + end])
+            });
+        let setters = [
+            "with_device_id(",
+            "with_arena_extend_strategy(",
+            "with_conv_algorithm_search(",
+        ]
+        .into_iter()
+        .filter(|s| code.contains(s))
+        .collect();
+        (
+            arm,
+            code.matches("ort::ep::CUDA::default()").count(),
+            setters,
+        )
+    }
+
     /// Review finding 4: `Provider::dispatch` is `cfg(feature = "cuda")`, so a source check pins
     /// that it builds the CUDA provider only from [`cuda_provider_options`] and sets nothing else.
     #[test]
     fn runtime_cuda_provider_is_built_only_from_its_options() {
-        let src = include_str!("runtime.rs");
-        let code = &src[..src
-            .find("#[cfg(test)]\nmod tests")
-            .expect("the tests module")];
-        let start = code
-            .find("Provider::Cuda { device_id } => Some(")
-            .expect("the CUDA arm of Provider::dispatch");
-        let arm = &code[start..start + code[start..].find("}),").expect("the arm's end")];
+        let code = shipped(include_str!("runtime.rs"));
+        let (arm, providers, setters) = cuda_provider_scan(&code);
+        let arm = arm.expect("the CUDA arm of Provider::dispatch");
         assert!(arm.contains("cuda_provider_options(device_id)"), "{arm}");
         assert!(arm.contains("with_arbitrary_config(key, value)"), "{arm}");
         // The one CUDA provider of the crate, with no typed option beside the list.
-        assert_eq!(code.matches("ort::ep::CUDA::default()").count(), 1);
-        for setter in [
-            "with_device_id(",
-            "with_arena_extend_strategy(",
-            "with_conv_algorithm_search(",
-        ] {
-            assert!(
-                !code.contains(setter),
-                "{setter} outside cuda_provider_options"
-            );
+        assert_eq!(providers, 1);
+        assert!(
+            setters.is_empty(),
+            "{setters:?} outside cuda_provider_options"
+        );
+    }
+
+    /// The CUDA provider scan, through its own matcher on what it reads, sees a provider built
+    /// after each kind of test-only item, once (T10.8k).
+    #[test]
+    fn runtime_cuda_provider_scan_finds_shipped_code_after_test_items() {
+        for planted in crate::source_scan::after_test_items("let p = ort::ep::CUDA::default();") {
+            assert_eq!(cuda_provider_scan(&shipped(&planted)).1, 1, "{planted}");
         }
     }
 

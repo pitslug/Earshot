@@ -5,7 +5,7 @@ import { act, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 import { type Ipc, type MeetingListItem, type MockIpcData, createMockIpc, sampleMeetings } from "../ipc";
-import { renderApp } from "./app";
+import { renderApp, untilShown } from "./app";
 import { createManualTimer } from "../time";
 
 export const ITEM: MeetingListItem = { ...sampleMeetings()[1], started_at_ms: 2_000 };
@@ -25,8 +25,11 @@ export async function setup(data: MockIpcData = {}) {
   });
   const user = userEvent.setup();
   renderApp(ipc, { timer });
-  await screen.findByRole("heading", { level: 1, name: ITEM.title });
-  return { calls, timer, ipc, user };
+  // By rounds inside `act`, never `findByRole`, whose 1 s wall-clock wait gave up on a loaded host
+  // before the page rendered (T10.8n: about 1 run in 140). `rounds` is pinned to one by
+  // `test/waits.test.tsx`.
+  const rounds = await untilShown(() => screen.getByRole("heading", { level: 1, name: ITEM.title }));
+  return { calls, timer, ipc, user, rounds };
 }
 
 export const panel = () => screen.getByRole("complementary", { name: "Speakers" });

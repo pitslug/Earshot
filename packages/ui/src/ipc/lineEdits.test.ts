@@ -101,6 +101,7 @@ function detailOf(c: Case): MeetingDetail {
     summary_stale: false,
     summary_stale_names: false,
     audio_kept: true,
+    recorded_elsewhere: false,
     exported: false,
     waiting_for: null, waiting_device: null,
     summary_run: null,

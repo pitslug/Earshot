@@ -575,7 +575,9 @@ fn sync_host_gives_its_presence_listener_to_the_threads_it_starts() {
 // and literals are blanked (`local::tests::blank`) and then only the item each `#[cfg(test)]`
 // guards is dropped (`without_test_items`), never the rest of the file.
 
-use crate::local::tests::{blank, production_files, test_support_packages, workspace_members};
+use crate::local::tests::{
+    production_files, shipped_code, test_support_packages, workspace_members,
+};
 
 /// The workspace root (this crate is `crates/earshot-runtime`).
 fn workspace_root() -> std::path::PathBuf {
@@ -609,98 +611,6 @@ fn shipped_files(apps_only: bool) -> Vec<std::path::PathBuf> {
         files.extend(production_files(&root.join(app)));
     }
     files
-}
-
-/// Blanked `code` with every item guarded by an outer `#[cfg(test)]` blanked too (newlines
-/// kept): after the attribute and any further attributes, the item ends at the matching `}` of
-/// its first `{`, or at a `;` or `,` outside brackets before any `{` (a `mod x;`, a const, a
-/// struct field or a field initialiser), or before a `}`, `)` or `]` that closes the block or
-/// list around it (the last element of a list with no trailing comma). Literals and comments
-/// are blank already, so a bracket inside one never counts. `<` and `>` are not counted
-/// (`->` and comparisons make them unreliable): a generic argument list inside the item holds
-/// no `;` or `{`, so its commas only end the item early (more code read, never less), and the
-/// one case left, `#[cfg(test)]` on the last generic parameter of an item's own `<..>` list,
-/// is not written in this workspace.
-fn without_test_items(code: &str) -> String {
-    const ATTR: &str = "#[cfg(test)]";
-    let b = code.as_bytes();
-    let mut out = b.to_vec();
-    let mut from = 0;
-    while let Some(found) = code[from..].find(ATTR) {
-        let start = from + found;
-        let mut i = start + ATTR.len();
-        // Further attributes on the same item.
-        loop {
-            while i < b.len() && b[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if !code[i..].starts_with("#[") {
-                break;
-            }
-            let mut depth = 0;
-            while i < b.len() {
-                match b[i] {
-                    b'[' => depth += 1,
-                    b']' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            i += 1;
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-                i += 1;
-            }
-        }
-        let (mut brackets, mut braces, mut opened) = (0i64, 0i64, false);
-        let mut end = b.len();
-        while i < b.len() {
-            match b[i] {
-                b'(' | b'[' => brackets += 1,
-                // The last element of a list with no trailing comma: its closing bracket ends
-                // the item, as `}` does below.
-                b')' | b']' if !opened && brackets == 0 => {
-                    end = i;
-                    break;
-                }
-                b')' | b']' => brackets -= 1,
-                b'{' => {
-                    braces += 1;
-                    opened = true;
-                }
-                b'}' if !opened => {
-                    end = i;
-                    break;
-                }
-                b'}' => {
-                    braces -= 1;
-                    if braces == 0 {
-                        end = i + 1;
-                        break;
-                    }
-                }
-                b';' | b',' if !opened && brackets == 0 => {
-                    end = i + 1;
-                    break;
-                }
-                _ => {}
-            }
-            i += 1;
-        }
-        for c in &mut out[start..end] {
-            if *c != b'\n' {
-                *c = b' ';
-            }
-        }
-        from = end.max(start + ATTR.len());
-    }
-    String::from_utf8(out).unwrap_or_default()
-}
-
-/// The shipped code of a source file: literals, comments and test items blanked.
-fn shipped_code(text: &str) -> String {
-    without_test_items(&blank(text))
 }
 
 /// Uses of `word` as a whole identifier in `code` not directly preceded by one of `not_after`.
@@ -1230,4 +1140,112 @@ fn sync_host_pass_limit_on_a_wall_clock_counts_a_sleep() {
     assert_eq!(outcome, PassOutcome::LimitReached);
     release.send(()).unwrap();
     wait_until("the stopped pass never ended", || !b.host.passing());
+}
+
+/// The calls that keep a vault, by name: only the checked join and set up, which hold the
+/// lifecycle lock, and the worker (a headless device with no host) may call them.
+const VAULT_KEEPERS: [&str; 2] = ["set_up_first_device", "join_with_code"];
+
+/// Where [`VAULT_KEEPERS`] may be called in shipped code (T10.8l review).
+const VAULT_KEEPER_CALLERS: [&str; 2] = [
+    "crates/earshot-runtime/src/sync/host.rs",
+    "crates/earshot-worker/src/worker.rs",
+];
+
+/// The one other shipped naming of [`VAULT_KEEPERS`]: the sync module's re-export
+/// (`pub use setup::{..}`), the path the worker imports them through. It calls nothing.
+const VAULT_KEEPER_REEXPORT: &str = "crates/earshot-runtime/src/sync/mod.rs";
+
+/// The uses of `name` in `code` (shipped code: comments and literals blanked, test items
+/// dropped): any naming of it as a whole identifier, a call, a path or a value, except its
+/// declaration (`fn name`).
+fn vault_keeper_uses(code: &str, name: &str) -> usize {
+    uses_of(code, name, &["fn "])
+}
+
+/// The control: the matcher, on what the scan reads, sees a call placed after each kind of
+/// test-only item exactly once; it counts a function value and an argument, and not a
+/// declaration, a doc link or a longer name.
+#[test]
+fn sync_vault_keeper_scan_finds_a_use_after_test_items() {
+    for name in VAULT_KEEPERS {
+        let line = format!("let x = super::{name}(a, b);");
+        for planted in crate::local::tests::after_test_items(&line) {
+            assert_eq!(
+                vault_keeper_uses(&shipped_code(&planted), name),
+                1,
+                "{planted}"
+            );
+        }
+        for value in [
+            format!("let f = sync::{name};\n"),
+            format!("let r = codes.map({name});\n"),
+        ] {
+            assert_eq!(vault_keeper_uses(&shipped_code(&value), name), 1, "{value}");
+        }
+        let not_uses = format!("pub fn {name}(\n/// [`{name}`] or {name}(..)\nmy_{name}(x)\n");
+        assert_eq!(
+            vault_keeper_uses(&shipped_code(&not_uses), name),
+            0,
+            "{name}"
+        );
+    }
+}
+
+/// The scan reads only the files the shared walker reaches (`production_files`: module
+/// declarations followed from each crate's `lib.rs` and `main.rs`, none under `#[cfg(test)]`),
+/// so it asserts that both apps' page files, where a direct call would be, were among them.
+#[test]
+fn sync_vault_keepers_are_called_only_by_the_checked_calls_and_the_worker() {
+    let root = workspace_root();
+    let files = shipped_files(false);
+    let rel = |f: &std::path::Path| {
+        f.strip_prefix(&root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/")
+    };
+    let mut found = Vec::new();
+    for file in &files {
+        let code = shipped_code(&std::fs::read_to_string(file).unwrap());
+        for name in VAULT_KEEPERS {
+            if vault_keeper_uses(&code, name) > 0 {
+                found.push(format!("{}: {name}", rel(file)));
+            }
+        }
+    }
+    found.sort();
+    // The scan reads the allowed callers too: the host calls both, the module re-exports both
+    // and the worker joins.
+    assert_eq!(
+        found,
+        [
+            format!("{}: join_with_code", VAULT_KEEPER_CALLERS[0]),
+            format!("{}: set_up_first_device", VAULT_KEEPER_CALLERS[0]),
+            format!("{VAULT_KEEPER_REEXPORT}: join_with_code"),
+            format!("{VAULT_KEEPER_REEXPORT}: set_up_first_device"),
+            format!("{}: join_with_code", VAULT_KEEPER_CALLERS[1]),
+        ],
+        "join and set up go through SyncHost::join_unless_set_up / set_up_unless_set_up"
+    );
+    // The re-export file names each exactly once (its `pub use`), so a call added there fails.
+    let reexport = files
+        .iter()
+        .find(|f| rel(f) == VAULT_KEEPER_REEXPORT)
+        .expect("the sync module is scanned");
+    let code = shipped_code(&std::fs::read_to_string(reexport).unwrap());
+    for name in VAULT_KEEPERS {
+        assert_eq!(
+            vault_keeper_uses(&code, name),
+            1,
+            "{VAULT_KEEPER_REEXPORT} names {name} once"
+        );
+    }
+    // And it read the desktop's and the phone's page code, where a direct call would be.
+    for page in [
+        "apps/desktop/src-tauri/src/sync_settings.rs",
+        "apps/android/src-tauri/src/phone_sync.rs",
+    ] {
+        assert!(files.iter().any(|f| rel(f) == page), "{page} not scanned");
+    }
 }

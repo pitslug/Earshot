@@ -1485,58 +1485,161 @@ fn cuda_settings_the_check_after_a_start_gives_way_to_a_meeting() {
 fn cuda_settings_every_app_path_to_onnx_runtime_waits_for_the_choice() {
     // A job waits at the gate. A meeting's capture never reaches it: everything of a meeting that
     // loads ONNX Runtime goes through `MeetingModels`, on the session's hold thread or in its turn.
-    let jobs = include_str!("jobs.rs");
+    // Shipped code only (T10.8k): a test's call proves nothing about a path of the app.
+    use crate::shipped_scan::shipped;
+    let jobs = shipped(include_str!("jobs.rs"));
     let load = jobs.find("host::init_onnx_for(&");
     assert!(load.is_some(), "jobs.rs loads it");
     let at = jobs.find("host::settled_order()");
     assert!(at.is_some() && at < load, "jobs.rs");
-    let meeting = include_str!("meeting.rs");
-    for direct in [
-        concat!("init_onnx", "_for("),
-        concat!("host::settled", "_order"),
-        concat!("host::live", "_factory("),
-    ] {
-        assert!(!meeting.contains(direct), "{direct}");
-    }
-    assert!(meeting.contains("MeetingModels::new("));
-    let host = include_str!("../../../../crates/earshot-runtime/src/host.rs");
+    let meeting = shipped(include_str!("meeting.rs"));
+    assert_eq!(direct_onnx_calls(&meeting), Vec::<&str>::new());
+    assert_eq!(meeting_models(&meeting), 1);
+    let host = shipped(include_str!(
+        "../../../../crates/earshot-runtime/src/host.rs"
+    ));
     let resolve = host.find("pub fn resolve(&self)").unwrap();
     let settled = host[resolve..].find("settled_order()").unwrap();
     let init = host[resolve..].find("init_onnx_for(").unwrap();
     assert!(settled < init, "the order is read after the choice");
     // Nothing holding a pass that refuses meetings waits (`activity` refuses it first).
-    let child = include_str!("check_child.rs");
-    assert!(!child.contains(concat!("wait_for", "_onnx")));
-    assert!(include_str!("main.rs").contains("WorkGate::for_app()"));
+    let child = shipped(include_str!("check_child.rs"));
+    assert_eq!(onnx_waits(&child), 0);
+    assert!(shipped(include_str!("main.rs")).contains("WorkGate::for_app()"));
+}
+
+/// The ways a meeting could reach ONNX Runtime without `MeetingModels`, written split so this
+/// file does not hold them.
+const DIRECT_ONNX: [&str; 3] = [
+    concat!("init_onnx", "_for("),
+    concat!("host::settled", "_order"),
+    concat!("host::live", "_factory("),
+];
+
+/// Each of [`DIRECT_ONNX`] `code` holds, once per occurrence.
+fn direct_onnx_calls(code: &str) -> Vec<&'static str> {
+    DIRECT_ONNX
+        .iter()
+        .flat_map(|d| code.matches(d).map(move |_| *d))
+        .collect()
+}
+
+/// How many times `code` waits for ONNX Runtime's choice.
+fn onnx_waits(code: &str) -> usize {
+    code.matches(concat!("wait_for", "_onnx")).count()
+}
+
+/// The direct-call and wait scans, through their own matchers on what they read, see a call
+/// placed after each kind of test-only item, once (T10.8k).
+#[test]
+fn cuda_settings_direct_and_wait_scans_find_shipped_code_after_test_items() {
+    let direct = format!("let o = {}a);", DIRECT_ONNX[0]);
+    for planted in crate::source_scan::after_test_items(&direct) {
+        assert_eq!(
+            direct_onnx_calls(&crate::shipped_scan::shipped(&planted)),
+            [DIRECT_ONNX[0]],
+            "{planted}"
+        );
+    }
+    let wait = concat!("cuda::wait_for", "_onnx();");
+    for planted in crate::source_scan::after_test_items(wait) {
+        assert_eq!(
+            onnx_waits(&crate::shipped_scan::shipped(&planted)),
+            1,
+            "{planted}"
+        );
+    }
+}
+
+/// How many times `code` builds the meeting's models.
+fn meeting_models(code: &str) -> usize {
+    code.matches("MeetingModels::new(").count()
+}
+
+/// The meeting scan, through its own matcher on what it reads, sees the models built after each
+/// kind of test-only item, once (T10.8k).
+#[test]
+fn cuda_settings_onnx_path_scan_finds_shipped_code_after_test_items() {
+    for planted in crate::source_scan::after_test_items("let m = MeetingModels::new(a);") {
+        assert_eq!(
+            meeting_models(&crate::shipped_scan::shipped(&planted)),
+            1,
+            "{planted}"
+        );
+    }
 }
 
 /// The app runs on the real files; the fake is this test file's.
 #[test]
 fn cuda_settings_main_uses_the_real_files() {
-    let main = include_str!("main.rs");
-    assert!(main.contains("ManifestCudaFiles::new("));
-    assert!(!main.contains(concat!("NoCuda", "FilesYet")));
+    // Shipped code only (T10.8k): a test's files are not the app's.
+    let main = crate::shipped_scan::shipped(include_str!("main.rs"));
+    assert_eq!(cuda_files_built(&main), (1, 0));
+}
+
+/// How many times `code` builds the real CUDA files, and how many times the fake.
+fn cuda_files_built(code: &str) -> (usize, usize) {
+    (
+        code.matches("ManifestCudaFiles::new(").count(),
+        code.matches(concat!("NoCuda", "FilesYet")).count(),
+    )
+}
+
+/// The files scan, through its own matcher on what it reads, sees the real files built after
+/// each kind of test-only item, once (T10.8k).
+#[test]
+fn cuda_settings_files_scan_finds_shipped_code_after_test_items() {
+    for planted in crate::source_scan::after_test_items("let f = ManifestCudaFiles::new(d);") {
+        assert_eq!(
+            cuda_files_built(&crate::shipped_scan::shipped(&planted)),
+            (1, 0),
+            "{planted}"
+        );
+    }
+}
+
+/// What `main`'s setup does after the switch begins, each of which must come later.
+const AFTER_BEGIN: [&str; 6] = [
+    "recovery::spawn(",
+    "MeetingDriver::new(",
+    "JobRunner::new(",
+    "ModelJobs::new(",
+    "BenchmarkJobs::new(",
+    "build_tray()",
+];
+
+/// Where `code` begins the CUDA switch.
+fn switch_begins(code: &str) -> Vec<usize> {
+    code.match_indices("cuda_settings::begin(")
+        .map(|(at, _)| at)
+        .collect()
 }
 
 /// Nothing in `main` may reach llama.cpp before the gate closes.
 #[test]
 fn cuda_settings_begin_comes_first_in_the_apps_setup() {
-    let main = include_str!("main.rs");
-    let begin = main
-        .find("cuda_settings::begin(")
-        .expect("main begins the switch");
-    for later in [
-        "recovery::spawn(",
-        "MeetingDriver::new(",
-        "JobRunner::new(",
-        "ModelJobs::new(",
-        "BenchmarkJobs::new(",
-        "build_tray()",
-    ] {
+    // Shipped code only (T10.8k): a test's call is not the app's setup.
+    let main = crate::shipped_scan::shipped(include_str!("main.rs"));
+    let begins = switch_begins(&main);
+    assert_eq!(begins.len(), 1, "main begins the switch once");
+    for later in AFTER_BEGIN {
         let at = main
             .find(later)
             .unwrap_or_else(|| panic!("{later} in main"));
-        assert!(begin < at, "{later} comes before the gate closes");
+        assert!(begins[0] < at, "{later} comes before the gate closes");
+    }
+}
+
+/// The setup scan, through its own matcher on what it reads, sees the switch begun after each
+/// kind of test-only item, once (T10.8k).
+#[test]
+fn cuda_settings_setup_scan_finds_shipped_code_after_test_items() {
+    for planted in crate::source_scan::after_test_items("cuda_settings::begin(&app, &state);") {
+        assert_eq!(
+            switch_begins(&crate::shipped_scan::shipped(&planted)).len(),
+            1,
+            "{planted}"
+        );
     }
 }
 

@@ -265,6 +265,10 @@ describe("phone ipc", () => {
     await ipc.phoneMeetingFinish(m);
     await ipc.phoneRecoveredRecordings();
     await ipc.phoneRecoveredSeen(m);
+    await ipc.damagedItems();
+    await ipc.repairFromSync();
+    await ipc.damageBanner();
+    await ipc.dismissDamageBanner();
     for (const name of others) await expect(call(ipc, name)).rejects.toMatchObject({ error: NOT_ON_PHONE });
     for (const name of EVENT_METHODS) (await (call(ipc, name) as Promise<() => void>))();
     expect(invoked.mock.calls.map((c) => c[0])).toEqual([
@@ -294,9 +298,16 @@ describe("phone ipc", () => {
       "phone_meeting_finish",
       "phone_recovered_recordings",
       "phone_recovered_seen",
+      "damaged_items",
+      "repair_from_sync",
+      "damage_banner",
+      "dismiss_damage_banner",
     ]);
-    // The one event the phone listens to (T10.8e): the desktop's sync event.
-    expect(vi.mocked(listen).mock.calls.map((c) => c[0])).toEqual(["sync-event"]);
+    // The events the phone listens to: the desktop's sync event (T10.8e) and damage event
+    // (T10.8e2b).
+    expect(vi.mocked(listen).mock.calls.map((c) => c[0])).toEqual(["sync-event", "damage-event"]);
+    // The damage commands (T10.8e2b) take no arguments.
+    for (const c of invoked.mock.calls.slice(26, 30)) expect(c).toHaveLength(1);
     // The vault folder's commands take no arguments; export names its meeting.
     for (const c of invoked.mock.calls.slice(10, 13)) expect(c).toHaveLength(1);
     expect(invoked.mock.calls[13][1]).toEqual({ meeting: m });

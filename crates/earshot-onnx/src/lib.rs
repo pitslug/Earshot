@@ -17,6 +17,12 @@ pub mod shared_encoder;
 pub mod shared_weights;
 pub mod silero;
 
+// The runtime's source-scan reader, the same file compiled here (T10.8k): the runtime depends
+// on this crate, so it cannot be a dependency.
+#[cfg(test)]
+#[path = "../../earshot-runtime/src/source_scan.rs"]
+mod source_scan;
+
 pub use runtime::{
     CPU_EP, CUDA_EP, DeviceBlock, ORT_ANDROID_LIB, ORT_ANDROID_LIB_NAME, ORT_ANDROID_LIB_SHA256,
     ORT_CPU_DYLIB, ORT_CPU_DYLIB_ARM64, ORT_CPU_DYLIB_ARM64_SHA256, ORT_CPU_DYLIB_SHA256,

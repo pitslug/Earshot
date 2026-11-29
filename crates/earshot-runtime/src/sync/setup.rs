@@ -11,7 +11,7 @@ use super::client::Relay;
 use super::engine::SyncClient;
 use super::{
     DeviceToken, SYNC_CURSOR_KEY, SYNC_ON_KEY, SYNC_SERVER_KEY, SYNC_STATUS_KEY,
-    SYNC_VOICEPRINTS_KEY, SyncProblem, SyncVault, check_address, encode_cursor,
+    SYNC_VOICEPRINTS_KEY, SyncProblem, SyncVault, check_address,
 };
 use crate::local::{self, DeviceRecord};
 use crate::services::Services;
@@ -74,7 +74,14 @@ fn keep(
             &DeviceRecord::SyncServer.key(),
             address.as_str().as_bytes(),
         )?;
-        local::set_tx(tx, &DeviceRecord::SyncCursor.key(), &encode_cursor(0))?;
+        // A new vault: nothing known of any, the pull rewound from whatever record is here
+        // (T10.8s), so a page of an earlier vault still on the way cannot move it.
+        let stored = super::decode_cursor(tx.local_value(SYNC_CURSOR_KEY)?);
+        local::set_tx(
+            tx,
+            &DeviceRecord::SyncCursor.key(),
+            &super::encode_cursor_record(&stored.for_new_vault()),
+        )?;
         local::set_tx(tx, &DeviceRecord::SyncOn.key(), b"on")?;
         // Dictionary sync is on by default: rows for the words here, the list from the rows.
         crate::vocabulary::syncing_turned_on_tx(tx, stamp)?;
@@ -198,8 +205,10 @@ pub fn remove_other_device(
     )
 }
 
-/// Removes this device from sync: the server revokes its token, then the key, the token, the
-/// address, the cursor, the status and the voiceprint switch are deleted here. Meetings stay. A token the server no
+/// Removes this device from sync: the server revokes its token, then the key and the token are
+/// deleted, and in one transaction the address, the status, the switches, the summary offer and
+/// any Repair are deleted and the cursor is rewound and kept (it then reads as the start of the
+/// vault and keeps only its rewind count, T10.8s). Meetings stay. A token the server no
 /// longer knows counts as revoked, and a device whose last sync said it was removed asks the
 /// server nothing. Afterwards it may join again with a pairing code from a live device: the
 /// relay registers its id again (T11.6c). The host stops its [`super::SyncThread`] first, or a tick in
@@ -236,18 +245,29 @@ pub fn remove_this_device(
     }
     vault.remove()?;
     let mut db = services.store();
-    // Voiceprint sync is cleared too: joining a vault again asks for it afresh (biometric).
-    for key in [
-        SYNC_SERVER_KEY,
-        SYNC_CURSOR_KEY,
-        SYNC_STATUS_KEY,
-        SYNC_ON_KEY,
-        SYNC_VOICEPRINTS_KEY,
-        super::OFFER_SUMMARIES_KEY,
-        // Removing this device ends a Repair from sync (docs/sync-spec.md 17.4).
-        super::DAMAGE_REPAIR_KEY,
-    ] {
-        db.delete_local_value(key)?;
-    }
-    Ok(())
+    db.transaction(|tx| -> Result<(), SyncProblem> {
+        // The cursor is rewound rather than deleted (T10.8s): it then reads as the start of
+        // the vault, as an absent one does, and a page of this vault still on the way cannot
+        // move it.
+        let stored = super::decode_cursor(tx.local_value(SYNC_CURSOR_KEY)?);
+        local::set_tx(
+            tx,
+            &DeviceRecord::SyncCursor.key(),
+            &super::encode_cursor_record(&stored.for_new_vault()),
+        )?;
+        // Voiceprint sync is cleared too: joining a vault again asks for it afresh
+        // (biometric).
+        for key in [
+            SYNC_SERVER_KEY,
+            SYNC_STATUS_KEY,
+            SYNC_ON_KEY,
+            SYNC_VOICEPRINTS_KEY,
+            super::OFFER_SUMMARIES_KEY,
+            // Removing this device ends a Repair from sync (docs/sync-spec.md 17.4).
+            super::DAMAGE_REPAIR_KEY,
+        ] {
+            tx.delete_local_value(key)?;
+        }
+        Ok(())
+    })
 }

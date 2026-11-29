@@ -143,6 +143,8 @@ pub mod word_choices;
 #[cfg(test)]
 mod meeting_list_damaged_tests;
 #[cfg(test)]
+mod source_scan;
+#[cfg(test)]
 mod sync_damaged_scan;
 #[cfg(test)]
 mod sync_damaged_tests;

@@ -79,6 +79,16 @@ export function createAndroidIpc(): PhoneAppIpc {
     removeSyncDevice: async () => unwrap(await commands.removeSyncDevice()),
     // What a sync tick brought, by id (T10.8e).
     onSyncEvent: (handler) => events.syncEvent.listen((event) => handler(event.payload)),
+    // Damaged items (T10.8e2b): the desktop's commands and event.
+    onDamageEvent: (handler) => events.damageEvent.listen((event) => handler(event.payload)),
+    damagedItems: async () => unwrap(await commands.damagedItems()),
+    repairFromSync: async () => {
+      unwrap(await commands.repairFromSync());
+    },
+    damageBanner: async () => unwrap(await commands.damageBanner()),
+    dismissDamageBanner: async () => {
+      unwrap(await commands.dismissDamageBanner());
+    },
   }, {
     // The Obsidian vault folder (T10.5bc).
     phoneVault: () => phoneCommand("phone_vault"),

@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
 
 import { DATA_FOLDER_COPY, type Ipc, IpcFailure, type MeetingListItem, POST_STEP_MS, createMockIpc } from "../ipc";
-import { renderApp } from "../test/app";
+import { listLoaded, renderApp } from "../test/app";
 import { ITEM, listRow, setup } from "../test/meetingDetail";
 import { setWindowWatched } from "../test/windowWatched";
 import { createManualTimer } from "../time";
@@ -27,6 +27,7 @@ function renderShell(ipc: Ipc) {
 describe("AppShell", () => {
   it("lists meetings grouped by day with their date, time and length", async () => {
     renderShell(createMockIpc({ meetings: MEETINGS }));
+    await listLoaded();
     const list = await screen.findByRole("list", { name: "Meetings" });
     const headings = within(list).getAllByRole("heading").map((h) => h.textContent);
     // 2 Nov 2026 is a Monday: the meeting of Tuesday 27 October was last week (T12.103).
@@ -50,6 +51,7 @@ describe("AppShell", () => {
   it("closes and opens a group from its heading, greying its count while closed (T12.103)", async () => {
     const user = userEvent.setup();
     renderShell(createMockIpc({ meetings: MEETINGS }));
+    await listLoaded();
     const list = await screen.findByRole("list", { name: "Meetings" });
     const toggle = within(list).getByRole("button", { name: "Yesterday" });
     expect(toggle).toHaveAttribute("aria-expanded", "true");
@@ -74,6 +76,7 @@ describe("AppShell", () => {
   it("keeps a closed group closed when the window opens again (T12.103)", async () => {
     window.localStorage.setItem(COLLAPSED_GROUPS_KEY, JSON.stringify(["today", "last-week"]));
     renderShell(createMockIpc({ meetings: MEETINGS }));
+    await listLoaded();
     const list = await screen.findByRole("list", { name: "Meetings" });
     // The newest meeting is shown on opening, and its closed group still stays closed.
     expect(within(list).getByRole("button", { name: "Today" })).toHaveAttribute("aria-expanded", "false");
@@ -85,6 +88,7 @@ describe("AppShell", () => {
   it("reads damaged stored groups as all open (T12.103)", async () => {
     window.localStorage.setItem(COLLAPSED_GROUPS_KEY, "not json");
     renderShell(createMockIpc({ meetings: MEETINGS }));
+    await listLoaded();
     const list = await screen.findByRole("list", { name: "Meetings" });
     for (const name of ["Today", "Yesterday", "Last week"]) {
       expect(within(list).getByRole("button", { name })).toHaveAttribute("aria-expanded", "true");
@@ -95,6 +99,7 @@ describe("AppShell", () => {
     const user = userEvent.setup();
     const timer = createManualTimer(NOW);
     renderApp(createMockIpc({ meetings: MEETINGS, timer }), { timer });
+    await listLoaded();
     const list = await screen.findByRole("list", { name: "Meetings" });
     await user.click(within(list).getByRole("button", { name: "Today" }));
     expect(within(list).getByRole("button", { name: "Today" })).toHaveAttribute("aria-expanded", "false");
@@ -114,6 +119,7 @@ describe("AppShell", () => {
   it("opens a closed group when the meeting shown moves into it (T12.103)", async () => {
     const user = userEvent.setup();
     renderShell(createMockIpc({ meetings: MEETINGS }));
+    await listLoaded();
     const list = await screen.findByRole("list", { name: "Meetings" });
     await user.click(within(list).getByRole("button", { name: "Yesterday" }));
     expect(within(list).queryByRole("button", { name: /^Supplier call/ })).toBeNull();
@@ -233,6 +239,7 @@ describe("AppShell status dots (T12.76)", () => {
 
   it("gives each state the recording dot's style in its own colour, with its word", async () => {
     renderShell(createMockIpc({ meetings: STATES }));
+    await listLoaded();
     await screen.findByRole("list", { name: "Meetings" });
     const cases: [RegExp, string | null, string][] = [
       [/^Read meeting/, null, "2 Nov 2026 14:00 · 34 min"],
@@ -263,6 +270,7 @@ describe("AppShell status dots (T12.76)", () => {
       },
     };
     renderShell(spied);
+    await listLoaded();
     await screen.findByRole("list", { name: "Meetings" });
     await waitFor(() => expect(dot(row(/^Unread meeting/))).toBe("newSummary"));
     await user.click(row(/^Unread meeting/));
@@ -284,6 +292,7 @@ describe("AppShell status dots (T12.76)", () => {
         return ipc.markSummarySeen(meeting, summary);
       },
     });
+    await listLoaded();
     await screen.findByRole("list", { name: "Meetings" });
     await user.click(row(/^Unread meeting/));
     // The summary is on screen, but nobody is looking at the window.

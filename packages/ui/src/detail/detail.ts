@@ -13,6 +13,7 @@ import {
 import { ORDER_COPY, fillCopy } from "../ipc/summaryOrder";
 import { clock } from "../meeting/liveMeeting";
 import { clockTime } from "../shell/meetings";
+import { RECORDED_ELSEWHERE_COPY } from "./recordedElsewhereCopy";
 
 /** How long "Copy summary" says "Copied". */
 export const COPIED_MS = 2_000;
@@ -177,20 +178,30 @@ export function savedText(name: string, outcome: RememberOutcome): string {
       return `Saved ${name}. They did not speak long enough for their voice to be remembered, so later meetings will not recognise it yet.`;
     case "NoStoredVoice":
       return `Saved ${name}. There is no stored voice for them yet: voices are kept once the meeting has been processed.`;
+    case "RecordedElsewhere":
+      return RECORDED_ELSEWHERE_COPY.saved_recorded_elsewhere.replace("{name}", () => name);
     case "Unsupported":
       return `Saved ${name}. The speaker model in use cannot remember voices, so no voiceprint was kept.`;
   }
 }
 
-/** No recording of the meeting is there to use: it was recorded and its recordings were
- * deleted (audio retention, or by hand), or Earshot closed during it and start-up recovery
- * (T9.18) gave it no audio (none was saved, or recovery could not read it this time). While it
+/** No recording of the meeting is there to use: another device recorded it (T10.8f), it was
+ * recorded here and its recordings were deleted (audio retention, or by hand), or Earshot
+ * closed during it and start-up recovery (T9.18) gave it no audio (none was saved, or recovery could not read it this time). While it
  * records or is being finished, nothing is gone. */
 export function recordingsGone(detail: MeetingDetail): boolean {
   return (
     !detail.audio_kept &&
     (detail.state === "Ready" || detail.state === "Unprocessed" || detail.state === "Interrupted")
   );
+}
+
+/** The speaker card's line when there is no recording to play (T10.8f): a meeting another device
+ * recorded says so, since its recording stays there; otherwise this device no longer keeps it. */
+export function noAudioNote(detail: MeetingDetail): string {
+  return detail.recorded_elsewhere
+    ? RECORDED_ELSEWHERE_COPY.recorded_elsewhere
+    : RECORDED_ELSEWHERE_COPY.no_audio_here;
 }
 
 /** Why Re-transcribe is unavailable, for a meeting [`recordingsGone`] says so of: one copy for

@@ -338,6 +338,14 @@ describe("MeetingDetailView", () => {
     await user.click(within(await accessibleDialog()).getByRole("button", { name: "Stop and delete" }));
     expect(await screen.findByText("The meeting was not deleted")).toBeInTheDocument();
     expect(screen.getByText("Writing a new summary")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Cancel the new summary" })).not.toHaveAttribute("aria-disabled");
+    // The job is put back in the same render as the refusal; the page may still be aria-hidden.
+    expect(screen.getByRole("button", { name: "Cancel the new summary", hidden: true })).not.toHaveAttribute(
+      "aria-disabled",
+    );
+    // Found once the closed dialog's deferred aria-hidden pass has let the page go (tabster):
+    // the text queries above see through it, a role query does not.
+    expect(await screen.findByRole("button", { name: "Cancel the new summary" })).not.toHaveAttribute(
+      "aria-disabled",
+    );
   });
 });

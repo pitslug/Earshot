@@ -9,6 +9,7 @@ use earshot_runtime::RuntimeError;
 use earshot_views::ViewError;
 
 use super::*;
+use crate::phone_damage::PhoneDamage;
 
 /// A directory under the system temp dir, removed on drop.
 struct TempDir(PathBuf);
@@ -40,7 +41,12 @@ fn phone_store_is_created_in_the_folder_it_is_given_and_lists_no_meetings() {
         root.join("earshot.db").is_file(),
         "the store is in the app's own folder"
     );
-    assert_eq!(meeting_list(&services).unwrap().meetings, []);
+    assert_eq!(
+        meeting_list(&services, &PhoneDamage::default().reports(&services))
+            .unwrap()
+            .meetings,
+        []
+    );
     // Opening again reads the same store.
     drop(services);
     assert!(open_services(&root).is_ok());
@@ -174,7 +180,12 @@ fn phone_store_opens_on_its_own_thread_into_the_slot() {
     let slot = Arc::new(StoreSlot::default());
     start_opening(&slot, Ok(dir.0.join("app-data")));
     let services = slot.services(Duration::from_secs(600)).unwrap();
-    assert_eq!(meeting_list(&services).unwrap().meetings, []);
+    assert_eq!(
+        meeting_list(&services, &PhoneDamage::default().reports(&services))
+            .unwrap()
+            .meetings,
+        []
+    );
     // A folder Android could not name is the data folder error, through the same slot.
     let none = Arc::new(StoreSlot::default());
     start_opening(&none, Err(data_folder_error(None)));
@@ -207,7 +218,12 @@ fn phone_store_open_does_not_run_on_the_callers_thread() {
     );
     release.send(()).unwrap();
     let services = slot.services(Duration::from_secs(600)).unwrap();
-    assert_eq!(meeting_list(&services).unwrap().meetings, []);
+    assert_eq!(
+        meeting_list(&services, &PhoneDamage::default().reports(&services))
+            .unwrap()
+            .meetings,
+        []
+    );
 }
 
 /// A panicking open fills the slot with the data folder error (and the thread ends normally).
@@ -427,6 +443,39 @@ fn phone_link_speaker_names_a_voice_and_refuses_with_the_shared_words() {
     assert_eq!(e.kind, "speaker_not_found");
 }
 
+/// A meeting another device recorded (T10.8f), as sync leaves it on the phone: the detail says
+/// so (no audio here, recorded elsewhere) and Save says the voice is saved on that device.
+#[test]
+fn phone_a_meeting_recorded_on_another_device_says_so() {
+    let dir = TempDir::new("elsewhere");
+    let (slot, f) = speakers_slot(&dir, 26);
+    let m = f.meeting.to_string();
+    let here = detail_from(&slot, &m, Duration::ZERO).unwrap();
+    assert!(!here.audio_kept && !here.recorded_elsewhere);
+    earshot_views_testkit::recorded_on_another_device(
+        &slot.services(Duration::ZERO).unwrap(),
+        f.meeting,
+    );
+    let d = detail_from(&slot, &m, Duration::ZERO).unwrap();
+    assert!(!d.audio_kept);
+    assert!(d.recorded_elsewhere);
+    let saved = save_from(
+        &slot,
+        &m,
+        &f.unnamed.to_string(),
+        &LinkChoice::Existing {
+            person: f.priya_person.to_string(),
+        },
+        Duration::ZERO,
+    )
+    .unwrap();
+    assert_eq!(
+        saved.outcome,
+        earshot_views::speakers::RememberOutcome::RecordedElsewhere
+    );
+    assert_eq!(card_of(&slot, &m, f.unnamed).0, "Priya Shah");
+}
+
 /// Save names and links the voice; the voice is remembered only from one this phone stored
 /// for it (the meeting's final pass), so the unnamed voice of the fixture says no stored voice.
 #[test]
@@ -605,13 +654,15 @@ fn phone_a_panicking_command_thread_is_its_kinds_fixed_copy() {
 /// Every command that changes something runs as a change, every read as a read.
 #[test]
 fn phone_commands_name_whether_they_read_or_change() {
-    let source = include_str!("lib.rs");
-    let body = |name: &str| {
-        let start = source
-            .find(&format!("async fn {name}("))
-            .unwrap_or_else(|| panic!("no command {name}"));
-        let end = source[start..].find("\n}\n").unwrap() + start;
-        &source[start..end]
+    let code = crate::shipped_scan::shipped(include_str!("lib.rs"));
+    let jobs = |name: &str| {
+        let start = format!("async fn {name}(");
+        assert_eq!(
+            crate::shipped_scan::items(&code, &start).len(),
+            1,
+            "command {name} once"
+        );
+        jobs_named(&code, &[&start])
     };
     for name in [
         "link_speaker",
@@ -623,7 +674,7 @@ fn phone_commands_name_whether_they_read_or_change() {
         "clear_phone_vault",
         "phone_recovered_seen",
     ] {
-        assert!(body(name).contains("Job::Change"), "{name}");
+        assert!(jobs(name).contains(&"Job::Change"), "{name}");
     }
     for name in [
         "list_persons",
@@ -631,7 +682,37 @@ fn phone_commands_name_whether_they_read_or_change() {
         "phone_vault",
         "phone_recovered_recordings",
     ] {
-        assert!(body(name).contains("Job::Read"), "{name}");
+        assert!(jobs(name).contains(&"Job::Read"), "{name}");
+    }
+}
+
+/// The jobs (`Job::Read`, `Job::Change`) named in every item of `code` starting with one of
+/// `starts`.
+fn jobs_named<'a>(code: &'a str, starts: &[&str]) -> Vec<&'a str> {
+    starts
+        .iter()
+        .flat_map(|s| crate::shipped_scan::items(code, s))
+        .flat_map(|body| {
+            ["Job::Read", "Job::Change"]
+                .into_iter()
+                .flat_map(move |job| body.matches(job))
+        })
+        .collect()
+}
+
+/// The command scan, through the shared item matcher on what it reads, sees a job named in a
+/// shipped function after each kind of test-only item, once (T10.8k).
+#[test]
+fn phone_command_scan_finds_shipped_code_after_test_items() {
+    for planted in crate::source_scan::after_test_items("off_main(&state, Job::Change, f);") {
+        assert_eq!(
+            jobs_named(
+                &crate::shipped_scan::shipped(&planted),
+                &["fn t(", "fn shipped("]
+            ),
+            ["Job::Change"],
+            "{planted}"
+        );
     }
 }
 
@@ -728,7 +809,12 @@ static RECOVER_GATE: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>> =
 
 /// A recovery held at a gate: the store it is given is open and reads.
 fn gated_recover(services: &Services) -> earshot_runtime::recover::RecoveryReport {
-    assert_eq!(meeting_list(services).unwrap().meetings, []);
+    assert_eq!(
+        meeting_list(services, &PhoneDamage::default().reports(services))
+            .unwrap()
+            .meetings,
+        []
+    );
     RECOVER_ENTERED.store(true, std::sync::atomic::Ordering::SeqCst);
     let gate = RECOVER_GATE.lock().unwrap().take().unwrap();
     let _ = gate.recv_timeout(Duration::from_secs(600));
@@ -760,7 +846,12 @@ fn phone_store_open_recovers_before_any_command_gets_the_store() {
     );
     release.send(()).unwrap();
     let services = slot.services(Duration::from_secs(600)).unwrap();
-    assert_eq!(meeting_list(&services).unwrap().meetings, []);
+    assert_eq!(
+        meeting_list(&services, &PhoneDamage::default().reports(&services))
+            .unwrap()
+            .meetings,
+        []
+    );
 }
 
 static PANICKING_RECOVERIES: std::sync::atomic::AtomicUsize =
@@ -781,7 +872,12 @@ fn phone_store_open_whose_recovery_panics_still_opens() {
         spawn_named,
     );
     let services = slot.services(Duration::from_secs(600)).unwrap();
-    assert_eq!(meeting_list(&services).unwrap().meetings, []);
+    assert_eq!(
+        meeting_list(&services, &PhoneDamage::default().reports(&services))
+            .unwrap()
+            .meetings,
+        []
+    );
     assert_eq!(
         PANICKING_RECOVERIES.load(std::sync::atomic::Ordering::SeqCst),
         1

@@ -470,6 +470,36 @@ impl PhoneSync {
             }));
     }
 
+    /// Who hears what each tick says of damaged rows here and the end of a Repair (T10.8e2b),
+    /// set before the first start, as the desktop does: threads started from now on tell it.
+    pub fn hear_damage(&self, listener: earshot_runtime::sync::DamageListener) {
+        self.host.set_damage_listener(listener);
+    }
+
+    /// Details' view of damaged items over this phone's sync (T10.8e2b,
+    /// `earshot_views::damage::details`).
+    ///
+    /// # Errors
+    /// The shared [`DamageError`](earshot_views::damage::DamageError); the caller words it.
+    pub fn damage_details<E: From<earshot_views::damage::DamageState> + 'static>(
+        &self,
+        scans: &earshot_views::damage::Scans<E>,
+    ) -> Result<earshot_views::damage::DamagedView, earshot_views::damage::DamageError> {
+        earshot_views::damage::details(scans, &self.host)
+    }
+
+    /// Starts a Repair from sync (T10.8e2b, `earshot_views::damage::repair`) and asks a running
+    /// sync thread for a tick now; it never starts one, because only the screen lifecycle does.
+    ///
+    /// # Errors
+    /// The shared [`DamageError`](earshot_views::damage::DamageError); the caller words it.
+    pub fn start_repair<E: From<earshot_views::damage::DamageState> + 'static>(
+        &self,
+        scans: &earshot_views::damage::Scans<E>,
+    ) -> Result<(), earshot_views::damage::DamageError> {
+        earshot_views::damage::repair(scans, &self.host, |_| self.tick_soon())
+    }
+
     /// Starts the lifecycle (once; later calls change nothing): sync runs with the screen from
     /// now on, the store taken from `services` when it is needed, the thread started by `spawn`.
     pub fn run_with_screen(
@@ -531,7 +561,7 @@ impl PhoneSync {
     }
 }
 
-fn sync_error(problem: SyncProblem) -> PhoneError {
+pub(crate) fn sync_error(problem: SyncProblem) -> PhoneError {
     PhoneError::new(
         SYNC_ERROR_KIND,
         command_copy_in(problem, Wording::Phone),

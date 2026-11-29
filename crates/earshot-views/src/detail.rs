@@ -11,7 +11,7 @@ use earshot_core::asr::Segment;
 use earshot_core::capture::TrackId;
 use earshot_core::diar::SpeakerRole;
 use earshot_core::identity::{DeviceId, EntityId};
-use earshot_core::model::{AudioFileRepo, Speaker, TranscriptPass};
+use earshot_core::model::{AudioFileRepo, MeetingRepo, Speaker, TranscriptPass};
 use earshot_core::summary::SummaryV1;
 use earshot_runtime::edit::{self, EditError, PersonInfo};
 use earshot_runtime::identities::SpeakerIdentity;
@@ -330,6 +330,11 @@ pub struct MeetingDetail {
     /// At least one track's recording is still kept: re-transcription and speaker samples
     /// need it (T7.4k: audio retention deletes recordings, everything else stays).
     pub audio_kept: bool,
+    /// Another device recorded the meeting ([`recorded_elsewhere`], T10.8f): its Meeting row
+    /// was created there, so its recording and the voices its final pass stored are there, not
+    /// here (audio and `speaker-identities` never sync). Tells such a meeting apart from one whose
+    /// recording this device no longer keeps.
+    pub recorded_elsewhere: bool,
     /// This computer exported the meeting to Obsidian before (its export record,
     /// `earshot_runtime::export::was_exported`): exporting again replaces the whole note, so
     /// the page asks first (T14.63).
@@ -460,6 +465,26 @@ fn named_by_voiceprint(row: &Speaker, identities: &[SpeakerIdentity], legacy: bo
             && i.given_person == row.person_id
             && !i.edited(row, legacy)
     })
+}
+
+/// Whether another device recorded `meeting` (T10.8f): its live Meeting row was created by a
+/// device other than `here` (`SyncMeta::origin_device_id`). The one production creation path
+/// (`earshot_runtime::live`'s session start) creates the Meeting row and its Track rows in one
+/// transaction on the recording device; every later write re-reads the row and only `touch`es
+/// it (`updated_at`), which keeps the origin, and sync stores the origin it receives. The
+/// Meeting row is read rather than the tracks because sync can hold a child row back (a later
+/// pull page, `parent`), while the meeting row is there whenever the detail is. An unknown or
+/// deleted meeting is not recorded elsewhere.
+///
+/// # Errors
+/// Store errors.
+pub fn recorded_elsewhere(
+    repo: &dyn MeetingRepo,
+    here: DeviceId,
+    meeting: EntityId,
+) -> Result<bool, RuntimeError> {
+    let row = repo.meeting(meeting).map_err(RuntimeError::from)?;
+    Ok(row.is_some_and(|m| !m.meta.deleted && m.meta.origin_device_id != here))
 }
 
 /// What the Speakers panel reads beside the meeting's rows, from one snapshot.
@@ -599,7 +624,7 @@ fn meeting_detail_read(
         identities,
         backend,
         handovers,
-        audio_kept,
+        (audio_kept, recorded_elsewhere),
         kept_local,
         words,
         dictionary,
@@ -661,6 +686,7 @@ fn meeting_detail_read(
             .map_err(RuntimeError::from)?
             .iter()
             .any(|f| services.data.resolve(&f.path).is_ok_and(|p| p.exists()));
+        let recorded_elsewhere = recorded_elsewhere(&**db, db.device(), meeting)?;
         let kept_local = crate::keep_local::kept_local_view(&db, meeting);
         let words = word_choices::word_marks(&db, &view)?;
         let dictionary = if view.pass == Some(TranscriptPass::Final) {
@@ -692,7 +718,7 @@ fn meeting_detail_read(
             identities,
             backend,
             handovers,
-            audio_kept,
+            (audio_kept, recorded_elsewhere),
             kept_local,
             words,
             dictionary,
@@ -828,6 +854,7 @@ fn meeting_detail_read(
         summary_stale,
         summary_stale_names,
         audio_kept,
+        recorded_elsewhere,
         exported,
         handovers: handovers
             .entries
