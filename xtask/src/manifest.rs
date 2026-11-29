@@ -49,7 +49,7 @@ pub struct Manifest {
 /// The parts of the app's opt-in CUDA download.
 pub const CUDA_PARTS: [&str; 2] = ["summaries", "transcription"];
 /// The archive formats the app extracts (earshot-runtime `archive::Format`).
-pub const CUDA_FORMATS: [&str; 2] = ["zip", "tar.bz2"];
+pub const CUDA_FORMATS: [&str; 1] = ["zip"];
 
 /// An archive that fills part of the app's opt-in CUDA folder.
 #[derive(Debug, Clone, Deserialize)]
@@ -180,7 +180,7 @@ pub struct Artefact {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Extract {
-    /// `tar.gz`, `tar.bz2` or `zip`.
+    /// `tar.gz` or `zip` (the app extracts only `zip`).
     pub format: String,
     /// Directory (relative to the cache) the archive is extracted into.
     pub into: String,

@@ -32,8 +32,9 @@
 # them too. helpers-x64 and helpers-arm64 = what the app downloads for "Speech helpers" (T9.1f,
 # earshot-runtime `catalogue`): Silero, segmentation, CAM++ and that architecture's CPU build
 # of ONNX Runtime, never a CUDA or QNN library (T8.4a, T8.4). The app extracts only the
-# `[[artefact.extract.member]]` files of an archive, so a file it must keep (a licence) is a
-# member. helpers-android = the phone's "Speech helpers" (T10.4g, the Android app's in-app download,
+# `[[artefact.extract.member]]` files of an archive (zips only), so a file it must keep (a
+# licence) is either a pinned member of its archive or its own plain artefact (`<id>-licence`,
+# as segmentation's since T10.4s). helpers-android = the phone's "Speech helpers" (T10.4g, the Android app's in-app download,
 # D26): Silero, segmentation and CAM++ only, because the phone's ONNX Runtime comes in the APK
 # (T10.4f), never a Windows library from here. qnn-models = Earshot's own NPU conversions of the NPU ladder's Parakeet models (T8.4g),
 # which the ARM64 app offers as downloads on its Models page (never x64, never ci or desktop).

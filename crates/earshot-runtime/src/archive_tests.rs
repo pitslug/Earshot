@@ -152,30 +152,6 @@ fn with_zip64_fields(z: &[u8], sizes: bool, offsets: bool) -> Vec<u8> {
     out
 }
 
-fn tar_header(path: &str, len: usize, kind: tar::EntryType) -> tar::Header {
-    let mut h = tar::Header::new_gnu();
-    // The raw name, so the builder's own path checks cannot hide a bad entry.
-    let name = &mut h.as_old_mut().name;
-    name[..path.len()].copy_from_slice(path.as_bytes());
-    h.set_size(len as u64);
-    h.set_entry_type(kind);
-    h.set_mode(0o644);
-    h.set_cksum();
-    h
-}
-
-fn tar_bz2(entries: &[(&str, &[u8], tar::EntryType)]) -> Vec<u8> {
-    let mut b = tar::Builder::new(Vec::new());
-    for (path, data, kind) in entries {
-        b.append(&tar_header(path, data.len(), *kind), *data)
-            .unwrap();
-    }
-    let raw = b.into_inner().unwrap();
-    let mut e = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::default());
-    e.write_all(&raw).unwrap();
-    e.finish().unwrap()
-}
-
 /// Extracts `archive` under a fresh directory; returns the result and the directory.
 fn run(tag: &str, x: &Extract, archive: &[u8]) -> (Result<(), ExtractError>, TempDir) {
     let dir = TempDir::new(&format!("archive-{tag}"));
@@ -239,25 +215,6 @@ fn download_archive_zip_extracts_only_the_pinned_members_with_xtasks_marker() {
 }
 
 #[test]
-fn download_archive_tar_bz2_extracts_only_the_pinned_members() {
-    let t = tar_bz2(&[
-        ("top/", b"", tar::EntryType::Directory),
-        ("top/model.onnx", b"weights", tar::EntryType::Regular),
-        ("top/README.md", b"not wanted", tar::EntryType::Regular),
-    ]);
-    let x = extract("tar.bz2", vec![member("top/model.onnx", b"weights")]);
-    let (out, dir) = run("tar-ok", &x, &t);
-    out.unwrap();
-    let into = dir.0.join("out");
-    assert_eq!(
-        std::fs::read(into.join("top/model.onnx")).unwrap(),
-        b"weights"
-    );
-    assert!(!into.join("top/README.md").exists());
-    assert!(into.join(MARKER).is_file());
-}
-
-#[test]
 fn download_archive_refuses_an_unknown_format_and_an_archive_with_no_members() {
     let z = zip_bytes(&[("a", b"x", false, FILE, 0)]);
     assert_refused("rar", &extract("rar", vec![member("a", b"x")]), &z, "rar");
@@ -266,6 +223,13 @@ fn download_archive_refuses_an_unknown_format_and_an_archive_with_no_members() {
         &extract("tar.gz", vec![member("a", b"x")]),
         &z,
         "tar.gz",
+    );
+    // T10.4s: the segmentation archive was the only tar.bz2; the app extracts zips only.
+    assert_refused(
+        "tarbz2",
+        &extract("tar.bz2", vec![member("a", b"x")]),
+        &z,
+        "tar.bz2",
     );
     assert_refused("none", &extract("zip", Vec::new()), &z, "pins no file");
 }
@@ -292,45 +256,6 @@ fn download_archive_zip_refuses_escaping_names_anywhere_in_the_archive() {
             &extract("zip", vec![wanted.clone()]),
             &z,
             "archive entry",
-        );
-    }
-}
-
-#[test]
-fn download_archive_tar_refuses_escaping_names_and_links_anywhere_in_the_archive() {
-    let wanted = member("top/a", b"x");
-    for (i, bad) in ["../evil.txt", "top/../../evil.txt", "/abs.txt"]
-        .iter()
-        .enumerate()
-    {
-        let t = tar_bz2(&[
-            ("top/a", b"x", tar::EntryType::Regular),
-            (bad, b"x", tar::EntryType::Regular),
-        ]);
-        assert_refused(
-            &format!("tar-escape-{i}"),
-            &extract("tar.bz2", vec![wanted.clone()]),
-            &t,
-            "archive entry",
-        );
-    }
-    for (i, kind) in [
-        tar::EntryType::Symlink,
-        tar::EntryType::Link,
-        tar::EntryType::Fifo,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let t = tar_bz2(&[
-            ("top/a", b"x", tar::EntryType::Regular),
-            ("top/link", b"", kind),
-        ]);
-        assert_refused(
-            &format!("tar-link-{i}"),
-            &extract("tar.bz2", vec![wanted.clone()]),
-            &t,
-            "not a regular file",
         );
     }
 }
@@ -394,15 +319,6 @@ fn download_archive_refuses_duplicate_names_also_by_case() {
         ]),
         "twice",
     );
-    assert_refused(
-        "tar-dup",
-        &extract("tar.bz2", vec![wanted()]),
-        &tar_bz2(&[
-            ("top/a.txt", b"one", tar::EntryType::Regular),
-            ("top/a.txt", b"two", tar::EntryType::Regular),
-        ]),
-        "twice",
-    );
 }
 
 #[test]
@@ -424,11 +340,6 @@ fn download_archive_never_writes_past_the_declared_size() {
     assert_eq!(patched, 2);
     let x = extract("zip", vec![member("top/bomb.bin", &big[..10])]);
     assert_refused("zip-bomb", &x, &z, "past its size");
-
-    // A tar member larger than the manifest says stops at the manifest's size.
-    let t = tar_bz2(&[("top/big.bin", &big, tar::EntryType::Regular)]);
-    let x = extract("tar.bz2", vec![member("top/big.bin", &big[..10])]);
-    assert_refused("tar-bomb", &x, &t, "past its size");
 }
 
 /// Python's `zipfile` gives the local header offset of an entry past 2 GiB (and sizes past
@@ -634,9 +545,6 @@ fn download_archive_refuses_a_member_the_manifest_does_not_recognise() {
     let z = zip_bytes(&[("top/a", b"hello", false, FILE, 0)]);
     let x = extract("zip", vec![member("top/a", b"jello")]);
     assert_refused("zip-sha", &x, &z, "sha256");
-    let t = tar_bz2(&[("top/a", b"hello", tar::EntryType::Regular)]);
-    let x = extract("tar.bz2", vec![member("top/a", b"jello")]);
-    assert_refused("tar-sha", &x, &t, "sha256");
 }
 
 #[test]
@@ -671,17 +579,6 @@ fn download_archive_refuses_a_missing_member_and_damaged_archives() {
     let mut zip64 = z.clone();
     zip64[end + 16..end + 20].copy_from_slice(&u32::MAX.to_le_bytes());
     assert_refused("zip-64", &want("top/a"), &zip64, "zip64");
-
-    let t = tar_bz2(&[("top/a", b"hello", tar::EntryType::Regular)]);
-    let x = extract("tar.bz2", vec![member("top/a", b"hello")]);
-    assert_refused(
-        "tar-missing",
-        &extract("tar.bz2", vec![member("b", b"x")]),
-        &t,
-        "does not hold",
-    );
-    assert_refused("tar-garbage", &x, b"this is not an archive", "tar.bz2");
-    assert_refused("tar-cut", &x, &t[..t.len() / 2], "tar.bz2");
 }
 
 #[test]

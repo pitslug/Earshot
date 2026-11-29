@@ -7,7 +7,6 @@ publish.workspace = true
 
 [dependencies]
 anyhow = "1"
-bzip2 = "0.6"
 clap = { version = "4", features = ["derive"] }
 # `echo-nl` decodes the smoke FLACs for the call simulator (T1.2a).
 claxon = "0.4.3"

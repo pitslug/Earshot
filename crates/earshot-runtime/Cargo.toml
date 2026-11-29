@@ -20,9 +20,7 @@ engines = [
     "dep:earshot-update",
     "dep:claxon",
     "dep:toml",
-    "dep:bzip2",
     "dep:flate2",
-    "dep:tar",
 ]
 # CUDA for whisper.cpp, the ONNX Runtime CUDA provider and llama.cpp (local summaries)
 # (CUDA 13.x, cuDNN 9 and `cargo xtask fetch-models --set cuda` at run time). The default
@@ -94,11 +92,9 @@ serde_json = "1.0.154"
 # and acceptance/aec_scenarios.toml (same version and features as xtask, so no feature
 # widening).
 toml = { version = "1", optional = true }
-# Archive-backed downloads the app extracts (T9.1f: ONNX Runtime is a zip, segmentation a
-# tar.bz2). Same versions and features as xtask, so no feature widening; none speaks HTTP.
-bzip2 = { version = "0.6", optional = true }
+# Archive-backed downloads the app extracts (T9.1f): zips, deflated through flate2 (zip only
+# since T10.4s). Same version and features as xtask, so no feature widening; it speaks no HTTP.
 flate2 = { version = "1", optional = true }
-tar = { version = "0.4", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 # Live capture (WASAPI mic + loopback).

@@ -100,11 +100,10 @@ fn io_at(what: impl FnOnce() -> String) -> impl FnOnce(io::Error) -> ExtractErro
     }
 }
 
-/// The archive formats the app extracts.
+/// The archive formats the app extracts: zip only since T10.4s, when the segmentation
+/// archive (the one tar.bz2) became plain files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Format {
-    /// bzip2-compressed tar.
-    TarBz2,
     /// zip with stored or deflated entries (no zip64, no encryption).
     Zip,
 }
@@ -113,7 +112,6 @@ impl Format {
     /// The manifest spelling; `None` for a format the app does not extract.
     pub(crate) fn parse(s: &str) -> Option<Self> {
         match s {
-            "tar.bz2" => Some(Self::TarBz2),
             "zip" => Some(Self::Zip),
             _ => None,
         }
@@ -312,7 +310,6 @@ fn write_members(
     };
     match format {
         Format::Zip => extract_zip(reader, &mut entries)?,
-        Format::TarBz2 => extract_tar(bzip2::read::BzDecoder::new(reader), &mut entries)?,
     }
     match x
         .members
@@ -480,41 +477,6 @@ fn hex(bytes: &[u8]) -> String {
         let _ = write!(s, "{b:02x}");
     }
     s
-}
-
-fn extract_tar(reader: impl Read, entries: &mut Entries<'_>) -> Result<(), ExtractError> {
-    let damaged = |e: io::Error| refused(format!("the tar.bz2 archive is damaged: {e}"));
-    let mut ar = tar::Archive::new(reader);
-    let mut files = 0usize;
-    for entry in ar.entries().map_err(damaged)? {
-        let mut entry = entry.map_err(damaged)?;
-        let raw = entry
-            .path()
-            .map_err(damaged)?
-            .to_string_lossy()
-            .into_owned();
-        let kind = entry.header().entry_type();
-        // GNU and PAX metadata headers are consumed by the tar crate; anything else that is
-        // not a regular file or directory (symlinks, hard links, devices) is refused.
-        let dir = kind.is_dir();
-        if !(dir || kind.is_file() || kind.is_contiguous()) {
-            return Err(refused(format!(
-                "archive entry `{raw}` is not a regular file ({kind:?})"
-            )));
-        }
-        let member = entries.entry(&raw)?;
-        if dir {
-            continue;
-        }
-        files += 1;
-        if let Some(m) = member {
-            entries.write(m, &mut entry)?;
-        }
-    }
-    if files == 0 {
-        return Err(refused("the tar.bz2 archive holds no files"));
-    }
-    Ok(())
 }
 
 fn le16(b: &[u8], at: usize) -> usize {

@@ -407,7 +407,7 @@ pub(crate) fn file_problem(
 /// Extraction of an archive artefact.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Extract {
-    /// `tar.gz`, `tar.bz2` or `zip`.
+    /// The archive format (`zip`, the only one the app extracts).
     pub format: String,
     /// Directory (relative to the models directory) the archive is extracted into.
     pub into: String,
@@ -503,7 +503,7 @@ pub struct CudaArchive {
     pub part: CudaPart,
     /// The artefact that is the archive (its url, cache path, size and SHA-256).
     pub artefact: String,
-    /// `zip` or `tar.bz2`.
+    /// `zip`, the only format the app extracts.
     pub format: String,
     /// The files taken from it; nothing else of the archive is written.
     pub files: Vec<CudaFile>,
@@ -662,6 +662,14 @@ impl Catalogue {
             let extract = match a.extract {
                 None => None,
                 Some(x) => {
+                    // Every archive of this manifest is one the app extracts (zip only since
+                    // T10.4s): another format is refused here, never half supported.
+                    if archive::Format::parse(&x.format).is_none() {
+                        return Err(manifest_err(format!(
+                            "artefact `{}` is a `{}` archive; the app extracts only zip",
+                            a.id, x.format
+                        )));
+                    }
                     for path in extract_cache_paths(&x.into) {
                         check_path(&path)?;
                     }
@@ -1185,13 +1193,55 @@ impl Catalogue {
     /// the install needs no new download. Call it at start, before any download can run: it would
     /// otherwise race that download's own swap. Goes on past a failure, which costs only that
     /// download; returns how many came back.
+    ///
+    /// Also tidies each [`RETIRED_EXTRACTIONS`] entry this catalogue no longer extracts
+    /// ([`Self::tidy_retired`]); a folder put back there counts too.
     #[must_use]
     pub fn recover_extractions(&self, models: &ModelDir) -> usize {
-        self.artefacts
+        let current = self
+            .artefacts
             .iter()
             .filter_map(|a| a.extract.as_ref()?.dir(models).ok())
             .filter(|into| matches!(archive::restore_aside(into), Ok(true)))
-            .count()
+            .count();
+        current + self.tidy_retired(models)
+    }
+
+    /// For each [`RETIRED_EXTRACTIONS`] entry whose folder and archive no artefact of this
+    /// catalogue names: puts `<into>.old` back when a crash left it without `<into>` (the
+    /// files there are what the plain artefacts that replaced the archive read), else removes a
+    /// stale `<into>.old` and `<into>.tmp`; then removes the archive and its `.part`. Every path
+    /// comes from the fixed entry, jailed under `models` and never from a listing; the
+    /// extraction marker inside `<into>` is left alone. A failure costs only that item. Returns
+    /// how many folders were put back.
+    fn tidy_retired(&self, models: &ModelDir) -> usize {
+        let mut restored = 0;
+        for r in &RETIRED_EXTRACTIONS {
+            let claimed = self.artefacts.iter().any(|a| {
+                a.path == r.archive || a.extract.as_ref().is_some_and(|x| x.into == r.into)
+            });
+            if claimed {
+                continue;
+            }
+            if let Ok(into) = jail_join(models.root(), r.into) {
+                match archive::restore_aside(&into) {
+                    Ok(true) => restored += 1,
+                    Ok(false) => {
+                        // `<into>` is there (or nothing is): an aside or temp copy is stale.
+                        if into.exists() {
+                            let _ = remove_entry(&archive::aside_dir(&into));
+                        }
+                        let _ = remove_entry(&archive::tmp_dir(&into));
+                    }
+                    Err(_) => {}
+                }
+            }
+            if let Ok(file) = jail_join(models.root(), r.archive) {
+                let _ = remove_entry(&part_path(&file));
+                let _ = remove_entry(&file);
+            }
+        }
+        restored
     }
 
     /// Whether every file of model `name` is in `models` with its manifest size.
@@ -1594,6 +1644,44 @@ pub enum FileState {
     /// The manifest size, but a refused load found other bytes in it
     /// ([`Catalogue::check_after_refused_load`]): replaced by the next download.
     Damaged,
+}
+
+/// An archive the manifest no longer has, which older versions extracted (manifest paths
+/// relative to the models folder).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RetiredExtraction {
+    /// Its former `extract.into`.
+    pub(crate) into: &'static str,
+    /// Its former `path`.
+    pub(crate) archive: &'static str,
+}
+
+/// Archives replaced by plain artefacts at their members' paths, tidied at start by
+/// [`Catalogue::recover_extractions`]. T10.4s: the sherpa-onnx segmentation archive, whose
+/// `model.onnx` and `LICENSE` are now plain files inside the same folder.
+pub(crate) const RETIRED_EXTRACTIONS: [RetiredExtraction; 1] = [RetiredExtraction {
+    into: "pyannote-segmentation-3.0",
+    archive: "archives/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2",
+}];
+
+/// Removes `path` if something is there: a folder with everything in it, a file, or a link
+/// itself (never what it points to). Absent is success.
+fn remove_entry(path: &Path) -> io::Result<()> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let kind = meta.file_type();
+    if kind.is_symlink() {
+        // A link to a folder is a directory entry on Windows: try both forms of the link.
+        return std::fs::remove_file(path).or_else(|_| std::fs::remove_dir(path));
+    }
+    if kind.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    }
 }
 
 pub(crate) fn file_state(path: &Path, size: u64) -> FileState {

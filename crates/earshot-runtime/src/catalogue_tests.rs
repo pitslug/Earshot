@@ -775,11 +775,223 @@ fn catalogue_helpers_installed_from_the_segmentation_archive_read_as_installed()
                 "{set}: {id}"
             );
         }
-        // Start-up recovery does not touch the folder, which no extraction owns any more.
-        let _ = cat.recover_extractions(&models);
-        assert_eq!(std::fs::metadata(&archive).unwrap().len(), 6_958_444);
+        // Start-up recovery removes only the retired archive: the marker and the files stay,
+        // and the install still reads as installed.
+        assert_eq!(cat.recover_extractions(&models), 0, "{set}");
+        assert!(!archive.exists(), "{set}");
         assert_eq!(std::fs::read(&marker).unwrap(), b"old marker");
         assert!(cat.is_installed(&models, HELPERS_MODEL), "{set}");
+    }
+}
+
+/// The retired segmentation extraction's paths under `root` (T10.4s), and a sibling file in
+/// every folder they live in that nothing may touch.
+struct RetiredLayout {
+    into: PathBuf,
+    aside: PathBuf,
+    tmp: PathBuf,
+    archive: PathBuf,
+    part: PathBuf,
+    siblings: Vec<PathBuf>,
+}
+
+fn retired_layout(root: &Path) -> RetiredLayout {
+    let r = RETIRED_EXTRACTIONS[0];
+    let into = root.join(r.into);
+    let archive = root.join(r.archive);
+    let siblings = vec![
+        root.join("pyannote-segmentation-3.0-mine.txt"),
+        root.join("pyannote-segmentation-3.0.older"),
+        root.join("archives/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2.keep"),
+        root.join("archives/other.tar.bz2"),
+    ];
+    for s in &siblings {
+        sized_file(s, 3);
+    }
+    RetiredLayout {
+        aside: root.join(format!("{}.old", r.into)),
+        tmp: root.join(format!("{}.tmp", r.into)),
+        part: root.join(format!("{}.part", r.archive)),
+        into,
+        archive,
+        siblings,
+    }
+}
+
+fn assert_siblings_kept(l: &RetiredLayout) {
+    for s in &l.siblings {
+        assert_eq!(std::fs::metadata(s).unwrap().len(), 3, "{}", s.display());
+    }
+}
+
+#[test]
+fn catalogue_retired_segmentation_aside_without_the_folder_is_put_back() {
+    // A crash while an older version replaced the extraction left `<into>.old` and no `<into>`:
+    // the files in it are the plain artefacts' files, so putting it back costs no download.
+    let c = catalogue();
+    let dir = TempDir::new("catalogue-retired-aside");
+    let models = ModelDir::new(dir.0.join("models"));
+    let l = retired_layout(models.root());
+    let inner = "sherpa-onnx-pyannote-segmentation-3-0";
+    sized_file(&l.aside.join(inner).join("model.onnx"), 5_992_913);
+    sized_file(&l.aside.join(inner).join("LICENSE"), 1061);
+    std::fs::write(l.aside.join(archive::MARKER), b"old marker").unwrap();
+    sized_file(&l.archive, 10);
+    sized_file(&l.part, 4);
+
+    assert_eq!(c.recover_extractions(&models), 1);
+    assert!(!l.aside.exists());
+    assert_eq!(
+        std::fs::metadata(models.root().join(SEGMENTATION))
+            .unwrap()
+            .len(),
+        5_992_913
+    );
+    assert_eq!(
+        std::fs::metadata(models.root().join(SEGMENTATION_LICENCE))
+            .unwrap()
+            .len(),
+        1061
+    );
+    assert_eq!(
+        std::fs::read(l.into.join(archive::MARKER)).unwrap(),
+        b"old marker"
+    );
+    assert!(!l.archive.exists() && !l.part.exists());
+    assert_siblings_kept(&l);
+    let installed = c.install_state(&models, HELPERS_MODEL).unwrap();
+    for id in [
+        "pyannote-segmentation-3.0",
+        "pyannote-segmentation-3.0-licence",
+    ] {
+        assert!(
+            installed
+                .files
+                .iter()
+                .any(|(f, s)| f == id && *s == FileState::Present),
+            "{id}"
+        );
+    }
+    // Nothing is left to do the second time.
+    assert_eq!(c.recover_extractions(&models), 0);
+    assert_siblings_kept(&l);
+}
+
+#[test]
+fn catalogue_retired_segmentation_stale_copies_beside_the_folder_are_removed() {
+    // `<into>` is there: an aside or temp copy beside it is a crash's leftover.
+    let c = catalogue();
+    let dir = TempDir::new("catalogue-retired-stale");
+    let models = ModelDir::new(dir.0.join("models"));
+    let l = retired_layout(models.root());
+    sized_file(&models.root().join(SEGMENTATION), 5_992_913);
+    sized_file(&models.root().join(SEGMENTATION_LICENCE), 1061);
+    std::fs::write(l.into.join(archive::MARKER), b"old marker").unwrap();
+    sized_file(&l.aside.join("x/model.onnx"), 7);
+    sized_file(&l.tmp.join("x/model.onnx"), 7);
+    sized_file(&l.part, 4);
+
+    assert_eq!(c.recover_extractions(&models), 0);
+    assert!(!l.aside.exists() && !l.tmp.exists() && !l.part.exists());
+    assert_eq!(
+        std::fs::read(l.into.join(archive::MARKER)).unwrap(),
+        b"old marker"
+    );
+    assert_eq!(
+        std::fs::metadata(models.root().join(SEGMENTATION))
+            .unwrap()
+            .len(),
+        5_992_913
+    );
+    assert_siblings_kept(&l);
+}
+
+#[test]
+fn catalogue_retired_segmentation_temp_without_the_folder_is_removed() {
+    // No `<into>` and no aside: a temp copy is an unfinished extraction, removed; nothing is
+    // put back and the folder is not created.
+    let c = catalogue();
+    let dir = TempDir::new("catalogue-retired-tmp");
+    let models = ModelDir::new(dir.0.join("models"));
+    let l = retired_layout(models.root());
+    sized_file(&l.tmp.join("x/model.onnx"), 7);
+
+    assert_eq!(c.recover_extractions(&models), 0);
+    assert!(!l.tmp.exists() && !l.into.exists());
+    assert_siblings_kept(&l);
+    // An empty models folder (a clean install) is fine too.
+    let empty = TempDir::new("catalogue-retired-empty");
+    assert_eq!(
+        c.recover_extractions(&ModelDir::new(empty.0.join("models"))),
+        0
+    );
+}
+
+#[test]
+fn catalogue_retired_extraction_is_left_alone_while_a_manifest_still_extracts_it() {
+    // A catalogue that still names the folder as an extraction owns it: the tidy skips it, so
+    // the list can never act against a live artefact.
+    let r = RETIRED_EXTRACTIONS[0];
+    let member = "[[artefact.extract.member]]\npath = \"a\"\nsha256 = \"".to_owned()
+        + &"0".repeat(64)
+        + "\"\nsize = 1\n";
+    let text = format!(
+        "sets = [\"{HELPERS_SET}\"]\nhosts = [\"example.org\"]\n\n\
+         [[artefact]]\nid = \"seg\"\nsets = [\"{HELPERS_SET}\"]\nlocation = \"cache\"\n\
+         url = \"https://example.org/seg\"\npath = \"{}\"\nsha256 = \"{}\"\nsize = 1\n\
+         licence = \"MIT\"\nattribution = \"t\"\n\n\
+         [artefact.extract]\nformat = \"zip\"\ninto = \"{}\"\n\n{member}",
+        r.archive,
+        "0".repeat(64),
+        r.into
+    );
+    let c = Catalogue::parse(&text).unwrap();
+    let dir = TempDir::new("catalogue-retired-claimed");
+    let models = ModelDir::new(dir.0.join("models"));
+    let l = retired_layout(models.root());
+    sized_file(&l.archive, 10);
+    sized_file(&l.tmp.join("x"), 1);
+    assert_eq!(c.recover_extractions(&models), 0);
+    assert!(l.archive.exists(), "a current artefact's archive is kept");
+    // `<into>.tmp` belongs to that catalogue's extraction, which clears it itself.
+    assert!(l.tmp.exists());
+    assert_siblings_kept(&l);
+}
+
+#[test]
+fn catalogue_retired_paths_are_jailed_and_belong_to_no_current_artefact() {
+    let c = catalogue();
+    let root = Path::new("models-root");
+    for r in RETIRED_EXTRACTIONS {
+        let into = jail_join(root, r.into).unwrap();
+        let archive = jail_join(root, r.archive).unwrap();
+        assert!(into.starts_with(root) && archive.starts_with(root));
+        // The removed paths: never a current artefact's file, `.part` or extraction folder, and
+        // never a folder holding one (`<into>` itself is kept, never removed).
+        let removed = [
+            format!("{}.old", r.into),
+            format!("{}.tmp", r.into),
+            r.archive.to_owned(),
+            format!("{}.part", r.archive),
+        ];
+        for a in c.artefacts() {
+            let mut owned = vec![a.path.clone(), format!("{}.part", a.path)];
+            if let Some(x) = &a.extract {
+                owned.extend(extract_cache_paths(&x.into));
+            }
+            for o in &owned {
+                for d in &removed {
+                    let (o, d) = (Path::new(o), Path::new(d));
+                    assert!(
+                        !o.starts_with(d) && !d.starts_with(o),
+                        "{} and {}",
+                        o.display(),
+                        d.display()
+                    );
+                }
+            }
+            assert!(a.extract.as_ref().is_none_or(|x| x.into != r.into));
+        }
     }
 }
 
@@ -871,8 +1083,8 @@ fn catalogue_helpers_are_never_removed_whatever_the_caller_protects() {
     assert!(models.root().join(SILERO).is_file());
 }
 
-/// A manifest of this build's helpers with small files: `silero` plain, `seg` a tar.bz2 and
-/// `ort` a zip, as the real ones are. The sizes and digests are of the bytes given.
+/// A manifest of this build's helpers with small files: `silero` plain, `seg` and `ort`
+/// zips (the app extracts only zips). The sizes and digests are of the bytes given.
 struct SmallHelpers {
     catalogue: Catalogue,
     files: Vec<(&'static str, Vec<u8>)>,
@@ -927,26 +1139,11 @@ fn stored_zip(name: &str, data: &[u8]) -> Vec<u8> {
     out
 }
 
-fn tar_bz2_of(name: &str, data: &[u8]) -> Vec<u8> {
-    use std::io::Write as _;
-    let mut h = tar::Header::new_gnu();
-    h.set_path(name).unwrap();
-    h.set_size(data.len() as u64);
-    h.set_mode(0o644);
-    h.set_cksum();
-    let mut b = tar::Builder::new(Vec::new());
-    b.append(&h, data).unwrap();
-    let raw = b.into_inner().unwrap();
-    let mut e = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::default());
-    e.write_all(&raw).unwrap();
-    e.finish().unwrap()
-}
-
 fn small_helpers() -> SmallHelpers {
     let silero = b"silero bytes".to_vec();
     let seg_member = b"segmentation bytes".to_vec();
     let ort_member = b"library bytes".to_vec();
-    let seg = tar_bz2_of("seg/model.onnx", &seg_member);
+    let seg = stored_zip("seg/model.onnx", &seg_member);
     let ort = stored_zip("ort/lib/library.dll", &ort_member);
     let head = |id: &str, path: &str, bytes: &[u8]| {
         let (sha, size) = (sha_of(bytes), bytes.len());
@@ -965,8 +1162,8 @@ fn small_helpers() -> SmallHelpers {
     };
     let mut text = format!("sets = [\"{HELPERS_SET}\"]\nhosts = [\"example.org\"]\n\n");
     text += &head("silero", "silero/silero.onnx", &silero);
-    text += &head("seg", "archives/seg.tar.bz2", &seg);
-    text += &extract("tar.bz2", "seg-dir", "seg/model.onnx", &seg_member);
+    text += &head("seg", "archives/seg.zip", &seg);
+    text += &extract("zip", "seg-dir", "seg/model.onnx", &seg_member);
     text += &head("ort", "archives/ort.zip", &ort);
     text += &extract("zip", "ort-dir", "ort/lib/library.dll", &ort_member);
     SmallHelpers {
@@ -1031,7 +1228,7 @@ fn catalogue_helpers_download_extract_delete_the_archives_and_read_as_installed(
     assert!(root.join("ort-dir/ort/lib/library.dll").is_file());
     assert!(root.join("ort-dir/.earshot-extracted").is_file());
     assert!(!root.join("archives/ort.zip").exists(), "the archive goes");
-    assert!(!root.join("archives/seg.tar.bz2").exists());
+    assert!(!root.join("archives/seg.zip").exists());
 
     // Installed: a second run asks for no archive again.
     asked.borrow_mut().clear();
@@ -1338,7 +1535,7 @@ fn catalogue_helpers_cancelled_before_the_extraction_keep_the_archive_for_the_ne
         .download(&models, HELPERS_MODEL, &cancel, &mut |_, _| {}, &mut fetch)
         .unwrap_err();
     assert!(e.cancelled() && e.retryable());
-    assert!(models.root().join("archives/seg.tar.bz2").is_file());
+    assert!(models.root().join("archives/seg.zip").is_file());
     assert!(!models.root().join("seg-dir").exists());
 }
 
@@ -1361,6 +1558,8 @@ fn catalogue_refuses_a_helper_archive_it_cannot_extract() {
         "[artefact.extract]\nformat = \"zip\"\ninto = \"h\"\n".to_owned(),
         // xtask reads tar.gz; the app has no helper in it and cannot extract it.
         format!("[artefact.extract]\nformat = \"tar.gz\"\ninto = \"h\"\n\n{member}"),
+        // The segmentation archive was the one tar.bz2 (T10.4s); the app no longer reads it.
+        format!("[artefact.extract]\nformat = \"tar.bz2\"\ninto = \"h\"\n\n{member}"),
     ] {
         assert!(
             matches!(
@@ -1773,7 +1972,11 @@ fn catalogue_refuses_a_broken_npu_version() {
             "sets = [\"qnn-models\", \"ci\"]",
             "another set",
         ),
-        ("format = \"zip\"", "format = \"tar.bz2\"", "not a zip"),
+        (
+            "format = \"zip\"",
+            "format = \"tar.bz2\"",
+            "extracts only zip",
+        ),
         (
             "into = \"parakeet-qnn/p\"",
             "into = \"parakeet-qnn/q\"",
