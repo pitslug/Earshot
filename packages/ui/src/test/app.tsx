@@ -1,7 +1,7 @@
 // The app as the UI tests render it, and the way they reach a Settings page (T12.55): one copy
 // of the render tree and the Settings navigation for every test file.
 
-import { type RenderResult, render, screen, waitFor, within } from "@testing-library/react";
+import { type RenderResult, act, render, screen, within } from "@testing-library/react";
 import { expect } from "vitest";
 import type userEvent from "@testing-library/user-event";
 
@@ -20,13 +20,47 @@ export function renderApp(ipc: Ipc, props: AppShellProps = {}): RenderResult {
   );
 }
 
+/** How many rounds `untilShown` gives the page. The mocks answer in promises and the tests' clocks
+ * are manual timers, so what a test waits for takes a fixed number of rounds (the meeting page's
+ * heading takes one, measured), never a span of time. */
+const ACT_ROUNDS = 100;
+
+/** One round inside `act`: the promises already answered and one turn of the event loop (which
+ * runs React's scheduled work, passive effects included) run inside it, and the renders and
+ * effects they cause have run when it returns. */
+export async function actRound(): Promise<void> {
+  await act(() => new Promise<void>((resolve) => setTimeout(resolve, 0)));
+}
+
+/** Lets the page run a round at a time until `shown()` holds; says whether it did. A wait by
+ * rounds, never by `findBy`/`waitFor`, whose wait ends after 1 s of wall-clock time and so gave
+ * up on a loaded host before the page rendered (T10.8n). */
+export async function untilShown(shown: () => boolean): Promise<boolean> {
+  for (let round = 0; round < ACT_ROUNDS; round++) {
+    if (shown()) return true;
+    await actRound();
+  }
+  return shown();
+}
+
 /** Waits until the home screen has the window's first meeting-list read (T14.49: that read waits
  * for the sync subscription, so right after a render the home screen shows only the "Loading
- * meetings" spinner). Call it before reading home or list content synchronously, and before
- * asserting that something there is absent, which would otherwise pass while still loading. */
+ * meetings" spinner), and the effects of the render that showed it have run (T10.8n: waiting only
+ * for the spinner to go raced the list's passive effects). Call it before reading home or list
+ * content synchronously, and before asserting that something there is absent, which would
+ * otherwise pass while still loading. */
 export async function listLoaded(): Promise<void> {
-  const main = await screen.findByRole("main");
-  await waitFor(() => expect(within(main).queryByRole("progressbar", { name: "Loading meetings" })).toBeNull());
+  const loading = () => {
+    const main = screen.queryByRole("main");
+    return main === null || within(main).queryByRole("progressbar", { name: "Loading meetings" }) !== null;
+  };
+  if (!(await untilShown(() => !loading()))) {
+    const main = screen.getByRole("main");
+    expect(within(main).queryByRole("progressbar", { name: "Loading meetings" })).toBeNull();
+  }
+  // The render that took the spinner away may have happened outside `act` (while a caller's own
+  // `findBy` waited), leaving its effects scheduled: one more round runs them.
+  await actRound();
 }
 
 /** Opens Settings from the app and picks `section` in its navigation; resolves with the

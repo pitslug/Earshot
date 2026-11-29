@@ -5,7 +5,7 @@ import { act, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 import { type Ipc, type MeetingListItem, type MockIpcData, createMockIpc, sampleMeetings } from "../ipc";
-import { renderApp } from "./app";
+import { renderApp, untilShown } from "./app";
 import { createManualTimer } from "../time";
 
 export const ITEM: MeetingListItem = { ...sampleMeetings()[1], started_at_ms: 2_000 };
@@ -25,7 +25,11 @@ export async function setup(data: MockIpcData = {}) {
   });
   const user = userEvent.setup();
   renderApp(ipc, { timer });
-  await screen.findByRole("heading", { level: 1, name: ITEM.title });
+  // By rounds inside `act`, never `findByRole`, whose 1 s wall-clock wait gave up on a loaded host
+  // before the page rendered (T10.8n: about 1 run in 140). The heading takes one round.
+  const heading = () => screen.queryByRole("heading", { level: 1, name: ITEM.title }) !== null;
+  // Not shown in that many rounds, no amount of waiting shows it: say what is there instead.
+  if (!(await untilShown(heading))) screen.getByRole("heading", { level: 1, name: ITEM.title });
   return { calls, timer, ipc, user };
 }
 

@@ -43,6 +43,7 @@ import { ReadOnlySummary } from "../detail/MeetingDetailView";
 import { DAY_CHECK_MS } from "../meeting/hooks";
 import { secondaryLine } from "../shell/meetings";
 import { CRASH_COPY } from "../shell/RootErrorBoundary";
+import { actRound, untilShown } from "../test/app";
 import { recordingIpc } from "../test/recordingIpc";
 import { EarshotThemeProvider } from "../theme/EarshotThemeProvider";
 import { setWindowWatched } from "../test/windowWatched";
@@ -216,9 +217,17 @@ function themeValue(v: string): string {
 const nav = () => screen.getByRole("navigation", { name: "Sections" });
 const main = () => screen.getByRole("main");
 
-/** Waits for the meeting list's first read. */
+/** Waits for the meeting list's read and for the effects of the render that showed it (the
+ * list's effect tells the recovery notices the list has loaded): by rounds inside `act`, never a
+ * `waitFor`, which saw the spinner go before that effect ran (T10.8n). */
 async function listLoaded() {
-  await waitFor(() => expect(screen.queryByRole("progressbar", { name: "Loading meetings" })).toBeNull());
+  const loading = () => screen.queryByRole("progressbar", { name: "Loading meetings" }) !== null;
+  if (!(await untilShown(() => !loading()))) {
+    expect(screen.queryByRole("progressbar", { name: "Loading meetings" })).toBeNull();
+  }
+  // The render that took the spinner away may have happened outside `act` (while a test's own
+  // `findBy` waited), leaving its effects scheduled: one more round runs them.
+  await actRound();
 }
 
 /** Noon on Tuesday 3 Nov 2026, local time: 2 Nov is Yesterday, 1 Nov is Last week. */
@@ -1906,34 +1915,17 @@ describe("phone shell", () => {
     return { recovery, pending };
   }
 
-  it("phone recovery: a read that fails after the list loaded is retried once at once", async () => {
-    const held = createMockPhoneRecovery({ recovered: [recoveredOf()] });
-    const { recovery, pending } = heldReads(held);
-    const { calls } = renderPhone(undefined, undefined, { recovery });
-    // The list loads first; the notices read is still out.
-    await listLoaded();
-    expect(pending).toHaveLength(1);
-    // It fails: one retry follows at once, with no further list load.
-    await act(async () => pending[0].reject(new IpcFailure(BUSY)));
-    await waitFor(() => expect(pending).toHaveLength(2));
-    await act(async () => pending[1].resolve(await held.phoneRecoveredRecordings()));
-    expect(await within(main()).findByText("Recording recovered")).toBeInTheDocument();
-    await waitFor(() => expect(calls.filter((c) => c === "phoneRecoveredSeen")).toHaveLength(1));
-    expect(pending).toHaveLength(2);
-  });
-
-  it("phone recovery: a retry that fails too waits for the next list load", async () => {
-    const held = createMockPhoneRecovery({ recovered: [recoveredOf()] });
-    const { recovery, pending } = heldReads(held);
-    // The list's first read is answered by the test, inside `act`, so the list's effect that
-    // tells the notices the list has loaded has run before the first notices read fails. Waiting
-    // only for the spinner to go raced that effect: a read failing before it counts as failing
-    // before the list loaded, the list load then reads again, and that read gets the one retry.
+  /** An app part whose first list read is answered by the test, inside `act`, so the list's
+   * effect that tells the notices the list has loaded has run before a notices read fails.
+   * Waiting only for the spinner to go raced that effect: a read failing before it counts as
+   * failing before the list loaded, the list load then reads again, and that read gets the one
+   * retry (T10.8m, T10.8n). */
+  async function heldList() {
     const base = createMockIpc({ now: SAMPLE_NOW });
     const view = await base.listMeetings();
     let answerList = () => {};
     let holdList = true;
-    const heldList: Ipc = {
+    const ipc: Ipc = {
       ...base,
       listMeetings: () => {
         if (!holdList) return base.listMeetings();
@@ -1943,9 +1935,36 @@ describe("phone shell", () => {
         });
       },
     };
-    const { user } = renderPhone(heldList, undefined, { recovery });
+    return { ipc, answerList: () => act(async () => answerList()) };
+  }
+
+  it("phone recovery: a read that fails after the list loaded is retried once at once", async () => {
+    const held = createMockPhoneRecovery({ recovered: [recoveredOf()] });
+    const { recovery, pending } = heldReads(held);
+    const list = await heldList();
+    const { calls } = renderPhone(list.ipc, undefined, { recovery });
+    // The list loads first; the notices read is still out.
     expect(pending).toHaveLength(1);
-    await act(async () => answerList());
+    await list.answerList();
+    await listLoaded();
+    expect(pending).toHaveLength(1);
+    // It fails: one retry follows at once, within one flush, with no further list load.
+    await act(async () => pending[0].reject(new IpcFailure(BUSY)));
+    await act(async () => {});
+    expect(pending).toHaveLength(2);
+    await act(async () => pending[1].resolve(await held.phoneRecoveredRecordings()));
+    expect(await within(main()).findByText("Recording recovered")).toBeInTheDocument();
+    await waitFor(() => expect(calls.filter((c) => c === "phoneRecoveredSeen")).toHaveLength(1));
+    expect(pending).toHaveLength(2);
+  });
+
+  it("phone recovery: a retry that fails too waits for the next list load", async () => {
+    const held = createMockPhoneRecovery({ recovered: [recoveredOf()] });
+    const { recovery, pending } = heldReads(held);
+    const list = await heldList();
+    const { user } = renderPhone(list.ipc, undefined, { recovery });
+    expect(pending).toHaveLength(1);
+    await list.answerList();
     await listLoaded();
     expect(pending).toHaveLength(1);
     await act(async () => pending[0].reject(new IpcFailure(BUSY)));
