@@ -2430,7 +2430,9 @@ mod tests {
 
     /// T12.25 part 2: the merge by selection is evaluation only. No shipped crate names it;
     /// in this crate only the summarizer and the grammar do (definitions and tests), and the
-    /// production summary paths never call it. The `sum_eval` example may.
+    /// production summary paths never call it. The `sum_eval` example may. The other crates'
+    /// files are read whole (T10.8k): an absence, so test code in them can only make it
+    /// stricter, never satisfy it.
     #[test]
     fn summarize_merge_by_selection_is_used_by_no_shipped_code() {
         fn scan(dir: &std::path::Path, names: &[&str], found: &mut Vec<String>) {

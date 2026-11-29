@@ -1535,30 +1535,74 @@ fn cuda_settings_onnx_path_scan_finds_shipped_code_after_test_items() {
 /// The app runs on the real files; the fake is this test file's.
 #[test]
 fn cuda_settings_main_uses_the_real_files() {
-    let main = include_str!("main.rs");
-    assert!(main.contains("ManifestCudaFiles::new("));
-    assert!(!main.contains(concat!("NoCuda", "FilesYet")));
+    // Shipped code only (T10.8k): a test's files are not the app's.
+    let main = crate::shipped_scan::shipped(include_str!("main.rs"));
+    assert_eq!(cuda_files_built(&main), (1, 0));
+}
+
+/// How many times `code` builds the real CUDA files, and how many times the fake.
+fn cuda_files_built(code: &str) -> (usize, usize) {
+    (
+        code.matches("ManifestCudaFiles::new(").count(),
+        code.matches(concat!("NoCuda", "FilesYet")).count(),
+    )
+}
+
+/// The files scan, through its own matcher on what it reads, sees the real files built after
+/// each kind of test-only item, once (T10.8k).
+#[test]
+fn cuda_settings_files_scan_finds_shipped_code_after_test_items() {
+    for planted in crate::source_scan::after_test_items("let f = ManifestCudaFiles::new(d);") {
+        assert_eq!(
+            cuda_files_built(&crate::shipped_scan::shipped(&planted)),
+            (1, 0),
+            "{planted}"
+        );
+    }
+}
+
+/// What `main`'s setup does after the switch begins, each of which must come later.
+const AFTER_BEGIN: [&str; 6] = [
+    "recovery::spawn(",
+    "MeetingDriver::new(",
+    "JobRunner::new(",
+    "ModelJobs::new(",
+    "BenchmarkJobs::new(",
+    "build_tray()",
+];
+
+/// Where `code` begins the CUDA switch.
+fn switch_begins(code: &str) -> Vec<usize> {
+    code.match_indices("cuda_settings::begin(")
+        .map(|(at, _)| at)
+        .collect()
 }
 
 /// Nothing in `main` may reach llama.cpp before the gate closes.
 #[test]
 fn cuda_settings_begin_comes_first_in_the_apps_setup() {
-    let main = include_str!("main.rs");
-    let begin = main
-        .find("cuda_settings::begin(")
-        .expect("main begins the switch");
-    for later in [
-        "recovery::spawn(",
-        "MeetingDriver::new(",
-        "JobRunner::new(",
-        "ModelJobs::new(",
-        "BenchmarkJobs::new(",
-        "build_tray()",
-    ] {
+    // Shipped code only (T10.8k): a test's call is not the app's setup.
+    let main = crate::shipped_scan::shipped(include_str!("main.rs"));
+    let begins = switch_begins(&main);
+    assert_eq!(begins.len(), 1, "main begins the switch once");
+    for later in AFTER_BEGIN {
         let at = main
             .find(later)
             .unwrap_or_else(|| panic!("{later} in main"));
-        assert!(begin < at, "{later} comes before the gate closes");
+        assert!(begins[0] < at, "{later} comes before the gate closes");
+    }
+}
+
+/// The setup scan, through its own matcher on what it reads, sees the switch begun after each
+/// kind of test-only item, once (T10.8k).
+#[test]
+fn cuda_settings_setup_scan_finds_shipped_code_after_test_items() {
+    for planted in crate::source_scan::after_test_items("cuda_settings::begin(&app, &state);") {
+        assert_eq!(
+            switch_begins(&crate::shipped_scan::shipped(&planted)).len(),
+            1,
+            "{planted}"
+        );
     }
 }
 
