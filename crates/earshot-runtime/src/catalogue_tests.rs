@@ -9,6 +9,10 @@ use crate::model_check::{LADDERS, MODELS};
 use crate::summary_model::SUMMARY_MODELS;
 use crate::testutil::TempDir;
 
+/// The segmentation model's licence (MIT, CNRS), kept beside it.
+const SEGMENTATION_LICENCE: &str =
+    "pyannote-segmentation-3.0/sherpa-onnx-pyannote-segmentation-3-0/LICENSE";
+
 fn catalogue() -> &'static Catalogue {
     Catalogue::embedded().expect("the embedded manifest is a valid catalogue")
 }
@@ -156,23 +160,12 @@ fn catalogue_helper_models_are_never_listed_one_by_one() {
         .flat_map(|m| c.artefacts_of(&m.name).unwrap())
         .map(|a| a.path.clone())
         .collect();
-    for helper in [SILERO, CAMPPLUS] {
+    // The segmentation model and its licence are plain files since T10.4s, where the
+    // archive's extraction used to put them.
+    for helper in [SILERO, CAMPPLUS, SEGMENTATION, SEGMENTATION_LICENCE] {
         assert!(c.artefacts().iter().any(|a| a.path == helper), "{helper}");
         assert!(!model_paths.contains(helper), "{helper} is a model file");
     }
-    // The segmentation model is an extracted archive member, not a model file.
-    let seg = c
-        .artefacts()
-        .iter()
-        .find_map(|a| {
-            let x = a.extract.as_ref()?;
-            x.members
-                .iter()
-                .any(|m| format!("{}/{}", x.into, m.path) == SEGMENTATION)
-                .then_some(a)
-        })
-        .expect("segmentation is a manifest member");
-    assert!(!model_paths.contains(&seg.path));
     for m in c.models() {
         assert!(c.model(&m.name).is_some());
         assert!(!["silero-vad", "campplus-en-voxceleb"].contains(&m.name.as_str()));
@@ -667,7 +660,13 @@ fn catalogue_helpers_hold_what_a_meeting_loads_on_each_architecture() {
             earshot_onnx::ORT_CPU_DYLIB_ARM64_SHA256,
         ),
     ] {
-        for rel in [SILERO, SEGMENTATION, CAMPPLUS, library] {
+        for rel in [
+            SILERO,
+            SEGMENTATION,
+            SEGMENTATION_LICENCE,
+            CAMPPLUS,
+            library,
+        ] {
             assert!(helper_provides(c, set, rel), "{set} lacks {rel}");
         }
         let files: Vec<&Artefact> = c
@@ -675,7 +674,7 @@ fn catalogue_helpers_hold_what_a_meeting_loads_on_each_architecture() {
             .iter()
             .filter(|a| a.sets.iter().any(|s| s == set))
             .collect();
-        assert_eq!(files.len(), 4, "{set}");
+        assert_eq!(files.len(), 5, "{set}");
         // The DLL `earshot_onnx::init` checks is the one the manifest pins.
         let pinned = files.iter().find_map(|a| {
             let x = a.extract.as_ref()?;
@@ -718,6 +717,72 @@ fn catalogue_helpers_hold_what_a_meeting_loads_on_each_architecture() {
     assert_eq!(c.download_size(HELPERS_MODEL).unwrap(), total);
 }
 
+/// A file of `size` bytes (contents unread: install state is a size check).
+fn sized_file(path: &Path, size: u64) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::File::create(path).unwrap().set_len(size).unwrap();
+}
+
+#[test]
+fn catalogue_helpers_installed_from_the_segmentation_archive_read_as_installed() {
+    // T10.4s: segmentation was a sherpa-onnx archive extracted under
+    // `pyannote-segmentation-3.0` (archive, marker, then the two members); it is now two plain
+    // files at those members' paths. An install laid out the old way, on every helpers set,
+    // reads as installed with nothing to download, and the archive and marker are left alone.
+    let c = catalogue();
+    for set in [HELPERS_SET_X64, HELPERS_SET_ARM64, HELPERS_SET_ANDROID] {
+        let dir = TempDir::new("catalogue-old-segmentation");
+        let models = ModelDir::new(dir.0.join("models"));
+        let root = models.root();
+        let cat = Catalogue::parse_for(MODELS_MANIFEST, false, set).unwrap();
+        for a in c
+            .artefacts()
+            .iter()
+            .filter(|a| a.sets.iter().any(|s| s == set))
+        {
+            match &a.extract {
+                // Only ONNX Runtime is still an archive: the app deleted it after extracting.
+                Some(x) => {
+                    for m in &x.members {
+                        let into = jail_join(root, &x.into).unwrap();
+                        sized_file(&jail_join(&into, &m.path).unwrap(), m.size);
+                    }
+                }
+                None if a.id.starts_with("pyannote-segmentation-3.0") => {}
+                None => sized_file(&jail_join(root, &a.path).unwrap(), a.size),
+            }
+        }
+        // The old segmentation layout: xtask kept the archive, both tools wrote the marker.
+        let archive = root.join("archives/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2");
+        sized_file(&archive, 6_958_444);
+        sized_file(&root.join(SEGMENTATION), 5_992_913);
+        sized_file(&root.join(SEGMENTATION_LICENCE), 1061);
+        let marker = root.join("pyannote-segmentation-3.0").join(archive::MARKER);
+        std::fs::write(&marker, b"old marker").unwrap();
+
+        let install = cat.install_state(&models, HELPERS_MODEL).unwrap();
+        assert_eq!(install.state, InstallState::Installed, "{set}: {install:?}");
+        assert_eq!(install.held, install.total, "{set}");
+        for id in [
+            "pyannote-segmentation-3.0",
+            "pyannote-segmentation-3.0-licence",
+        ] {
+            assert!(
+                install
+                    .files
+                    .iter()
+                    .any(|(f, s)| f == id && *s == FileState::Present),
+                "{set}: {id}"
+            );
+        }
+        // Start-up recovery does not touch the folder, which no extraction owns any more.
+        let _ = cat.recover_extractions(&models);
+        assert_eq!(std::fs::metadata(&archive).unwrap().len(), 6_958_444);
+        assert_eq!(std::fs::read(&marker).unwrap(), b"old marker");
+        assert!(cat.is_installed(&models, HELPERS_MODEL), "{set}");
+    }
+}
+
 #[test]
 fn catalogue_helper_set_and_npu_versions_follow_the_platform() {
     assert_eq!(helpers_set_for(false, false), HELPERS_SET_X64);
@@ -742,7 +807,7 @@ fn catalogue_helper_set_and_npu_versions_follow_the_platform() {
 #[test]
 fn catalogue_android_helpers_hold_the_models_and_no_library() {
     let c = catalogue();
-    for rel in [SILERO, SEGMENTATION, CAMPPLUS] {
+    for rel in [SILERO, SEGMENTATION, SEGMENTATION_LICENCE, CAMPPLUS] {
         assert!(
             helper_provides(c, HELPERS_SET_ANDROID, rel),
             "the phone's helpers lack {rel}"
@@ -753,7 +818,7 @@ fn catalogue_android_helpers_hold_the_models_and_no_library() {
         .iter()
         .filter(|a| a.sets.iter().any(|s| s == HELPERS_SET_ANDROID))
         .collect();
-    assert_eq!(files.len(), 3);
+    assert_eq!(files.len(), 4);
     // ONNX Runtime comes in the APK (T10.4f): no library of any system is downloaded.
     for a in &files {
         let mut names = vec![a.path.to_lowercase()];

@@ -47,11 +47,9 @@
 # Checksum provenance (`publisher_checksum`):
 # - whisper.cpp: sha256 equals the Hugging Face LFS oid of the file at the pinned commit.
 # - Silero VAD: the git blob sha1 of the file at the pinned commit (GitHub contents API).
-# - sherpa-onnx release asset (the segmentation archive): GitHub publishes no digest for it; the
-#   sha256 of its ONNX member was checked against the Hugging Face LFS oid of the same file in the
-#   sherpa-onnx author's mirror (csukuangfj/...).
-# - sherpa-onnx models on Hugging Face (CAM++, Parakeet): sha256 equals the Hugging Face LFS oid
-#   of the file at the pinned commit of the author's mirror (csukuangfj/...).
+# - sherpa-onnx models on Hugging Face (segmentation, CAM++, Parakeet): sha256 equals the Hugging
+#   Face LFS oid of the file at the pinned commit of the author's mirror (csukuangfj/...); a small
+#   file stored without LFS (the segmentation LICENSE) carries its git blob sha1 at that commit.
 # - ONNX Runtime: the sha256 digest GitHub publishes for the release asset.
 
 sets = ["ci", "desktop", "choice", "cuda", "eval", "arm64", "qnn", "qnn-x64", "llm-eval", "summary", "helpers-x64", "helpers-arm64", "cuda-libraries", "qnn-models", "stream-eval", "android", "helpers-android"]
@@ -164,37 +162,37 @@ publisher_checksum = "git-blob-sha1:80c5592ef1f4c9ede3e357bbd02eb863358a6a9d"
 licence = "MIT"
 attribution = "Silero VAD v6.2.3, Silero Team, https://github.com/snakers4/silero-vad"
 
-# pyannote segmentation-3.0 exported to ONNX by sherpa-onnx (release tag
-# speaker-segmentation-models). Licence: MIT (CNRS, LICENSE file inside the archive).
-# A release asset upstream can replace in place (as it did CAM++'s, T10.4p); no commit-pinned host
-# serves this archive's bytes (checked 2026-11-29, T10.4q), so it is allowed in
-# `models_helpers_come_from_fixed_urls` until a decision moves it.
+# pyannote segmentation-3.0 exported to ONNX by sherpa-onnx, with its licence file. Licence: MIT
+# (CNRS). Fetched from the sherpa-onnx author's Hugging Face mirror at a pinned commit (T10.4s);
+# until then it came from a sherpa-onnx release asset (tag speaker-segmentation-models, a
+# .tar.bz2) that upstream could replace in place. The two files are the archive's members, byte
+# for byte, written where its extraction put them, so loaders, calibrations and existing installs
+# are unchanged; an older install keeps the archive (xtask) and the extraction marker, which
+# nothing reads any more.
 
 [[artefact]]
 id = "pyannote-segmentation-3.0"
 sets = ["ci", "desktop", "helpers-x64", "helpers-arm64", "helpers-android"]
 location = "cache"
-url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2"
-path = "archives/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2"
-sha256 = "24615ee884c897d9d2ba09bb4d30da6bb1b15e685065962db5b02e76e4996488"
-size = 6958444
-publisher_checksum = "member model.onnx = hf-lfs-sha256:220ad67ca923bef2fa91f2390c786097bf305bceb5e261d4af67b38e938e1079 (csukuangfj/sherpa-onnx-pyannote-segmentation-3-0)"
+url = "https://huggingface.co/csukuangfj/sherpa-onnx-pyannote-segmentation-3-0/resolve/9403a6902bb58e3d5ae8c7e77c3422de279db2e0/model.onnx"
+path = "pyannote-segmentation-3.0/sherpa-onnx-pyannote-segmentation-3-0/model.onnx"
+sha256 = "220ad67ca923bef2fa91f2390c786097bf305bceb5e261d4af67b38e938e1079"
+size = 5992913
+publisher_checksum = "hf-lfs-sha256:220ad67ca923bef2fa91f2390c786097bf305bceb5e261d4af67b38e938e1079 (csukuangfj/sherpa-onnx-pyannote-segmentation-3-0@9403a6902bb58e3d5ae8c7e77c3422de279db2e0)"
 licence = "MIT"
 attribution = "pyannote/segmentation-3.0 (Herve Bredin, Alexis Plaquet, CNRS), ONNX export by the k2-fsa sherpa-onnx project"
 
-[artefact.extract]
-format = "tar.bz2"
-into = "pyannote-segmentation-3.0"
-
-[[artefact.extract.member]]
-path = "sherpa-onnx-pyannote-segmentation-3-0/model.onnx"
-sha256 = "220ad67ca923bef2fa91f2390c786097bf305bceb5e261d4af67b38e938e1079"
-size = 5992913
-
-[[artefact.extract.member]]
-path = "sherpa-onnx-pyannote-segmentation-3-0/LICENSE"
+[[artefact]]
+id = "pyannote-segmentation-3.0-licence"
+sets = ["ci", "desktop", "helpers-x64", "helpers-arm64", "helpers-android"]
+location = "cache"
+url = "https://huggingface.co/csukuangfj/sherpa-onnx-pyannote-segmentation-3-0/resolve/9403a6902bb58e3d5ae8c7e77c3422de279db2e0/LICENSE"
+path = "pyannote-segmentation-3.0/sherpa-onnx-pyannote-segmentation-3-0/LICENSE"
 sha256 = "14d7016ad68e7394d6e6b78d96cc2ae431c905287b89674cfdf021e79e62b8ba"
 size = 1061
+publisher_checksum = "git-blob-sha1:e5e0c2daded4524693e062d3e4fd016bbfb9a308 (csukuangfj/sherpa-onnx-pyannote-segmentation-3-0@9403a6902bb58e3d5ae8c7e77c3422de279db2e0)"
+licence = "MIT"
+attribution = "pyannote/segmentation-3.0 licence (CNRS), as published with the sherpa-onnx ONNX export"
 
 # CAM++ speaker embedding (3D-Speaker, English VoxCeleb, 16 kHz), exported to ONNX by sherpa-onnx.
 # Licence: Apache-2.0 (3D-Speaker / ModelScope iic/speech_campplus_sv_en_voxceleb_16k). Fetched from

@@ -222,6 +222,7 @@ mod tests {
             let want: std::collections::BTreeSet<&str> = [
                 "silero-vad",
                 "pyannote-segmentation-3.0",
+                "pyannote-segmentation-3.0-licence",
                 "campplus-en-voxceleb",
             ]
             .into_iter()
@@ -239,6 +240,7 @@ mod tests {
             "whisper-large-v3-turbo-q5_0",
             "silero-vad",
             "pyannote-segmentation-3.0",
+            "pyannote-segmentation-3.0-licence",
             "campplus-en-voxceleb",
             "onnxruntime-win-x64",
             "onnxruntime-win-x64-gpu-cuda13",
@@ -267,6 +269,7 @@ mod tests {
             "whisper-base.en",
             "silero-vad",
             "pyannote-segmentation-3.0",
+            "pyannote-segmentation-3.0-licence",
             "campplus-en-voxceleb",
             "onnxruntime-win-x64",
         ]
@@ -819,6 +822,60 @@ mod tests {
     }
 
     #[test]
+    fn models_segmentation_files_are_commit_pinned_at_their_former_extracted_paths() {
+        // T10.4s: the sherpa-onnx release archive was replaced by its two members, fetched
+        // from a fixed commit of the author's Hugging Face mirror and written where the
+        // extraction put them, so loaders, calibrations and existing installs are unchanged.
+        const COMMIT: &str = "9403a6902bb58e3d5ae8c7e77c3422de279db2e0";
+        const DIR: &str = "pyannote-segmentation-3.0/sherpa-onnx-pyannote-segmentation-3-0";
+        let m = load();
+        for (id, file, sha, size) in [
+            (
+                "pyannote-segmentation-3.0",
+                "model.onnx",
+                "220ad67ca923bef2fa91f2390c786097bf305bceb5e261d4af67b38e938e1079",
+                5_992_913,
+            ),
+            (
+                "pyannote-segmentation-3.0-licence",
+                "LICENSE",
+                "14d7016ad68e7394d6e6b78d96cc2ae431c905287b89674cfdf021e79e62b8ba",
+                1061,
+            ),
+        ] {
+            let a = m.artefacts.iter().find(|a| a.id == id).expect(id);
+            assert!(a.extract.is_none(), "{id}");
+            assert_eq!(a.path, format!("{DIR}/{file}"), "{id}");
+            assert_eq!(
+                a.url,
+                format!(
+                    "https://huggingface.co/csukuangfj/sherpa-onnx-pyannote-segmentation-3-0/resolve/{COMMIT}/{file}"
+                ),
+                "{id}"
+            );
+            assert_eq!((a.sha256.as_str(), a.size), (sha, size), "{id}");
+            assert_eq!(
+                a.sets,
+                [
+                    "ci",
+                    "desktop",
+                    "helpers-x64",
+                    "helpers-arm64",
+                    "helpers-android"
+                ],
+                "{id}"
+            );
+            assert_eq!(a.licence, "MIT", "{id}");
+        }
+        // Nothing fetches the archive any more.
+        assert!(
+            !m.artefacts
+                .iter()
+                .any(|a| a.url.contains("speaker-segmentation-models"))
+        );
+    }
+
+    #[test]
     fn models_archives_pin_their_onnx_member() {
         let m = load();
         for a in m.artefacts.iter().filter(|a| a.extract.is_some()) {
@@ -860,7 +917,7 @@ mod tests {
 
     /// Helper artefacts left on a mutable URL on purpose: (id, the exact URL allowed, reason).
     /// The URL is compared too, so moving an entry to another mutable URL fails.
-    const MUTABLE_URLS_ALLOWED: [(&str, &str, &str); 3] = [
+    const MUTABLE_URLS_ALLOWED: [(&str, &str, &str); 2] = [
         // ONNX Runtime 1.31.0's release URLs answer 404 today; the owner decided on
         // 2026-11-29 to leave these pins as they are for now.
         (
@@ -872,13 +929,6 @@ mod tests {
             "onnxruntime-win-arm64",
             "https://github.com/microsoft/onnxruntime/releases/download/v1.31.0/onnxruntime-win-arm64-1.31.0.zip",
             "ONNX Runtime release, left as is (the owner, 2026-11-29)",
-        ),
-        // T10.4q (2026-11-29): no commit-pinned host serves this archive's bytes; moving to
-        // the commit-pinned members changes the artefact's shape and waits for a decision.
-        (
-            "pyannote-segmentation-3.0",
-            "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2",
-            "sherpa-onnx release asset, no fixed copy of the archive (T10.4q, 2026-11-29)",
         ),
     ];
 
@@ -1021,25 +1071,31 @@ mod tests {
     #[test]
     fn models_mutable_helper_url_planted_in_the_manifest_is_found() {
         // Negative controls, through the same check the manifest test runs: CAM++ moved to a
-        // branch, Silero to its tag, and an allow-listed id (the segmentation archive) moved to
-        // another mutable URL are each refused; the real manifest refuses none of them.
+        // branch, Silero to its tag, the segmentation model to its mirror's main branch, and an
+        // allow-listed id (ONNX Runtime x64) moved to another mutable URL are each refused; the
+        // real manifest refuses none of them.
         let text = std::fs::read_to_string(manifest_path(&crate::repo_root())).unwrap();
         let cam = "resolve/0743f301363dec56491a490f6d6cbc9d67f9a3bf/3dspeaker";
         let silero = "silero-vad/5cd7945676eb32225748052e2e6a0580e4686a08/";
-        let seg = "releases/download/speaker-segmentation-models/sherpa-onnx-pyannote";
-        assert!(text.contains(cam) && text.contains(silero) && text.contains(seg));
+        let seg = "segmentation-3-0/resolve/9403a6902bb58e3d5ae8c7e77c3422de279db2e0/model.onnx";
+        let ort = "releases/download/v1.31.0/onnxruntime-win-x64-1.31.0.zip";
+        for planted_on in [cam, silero, seg, ort] {
+            assert_eq!(text.matches(planted_on).count(), 1, "{planted_on}");
+        }
         let planted = text
             .replace(cam, "resolve/main/3dspeaker")
             .replace(silero, "silero-vad/v6.2.3/")
+            .replace(seg, "segmentation-3-0/resolve/main/model.onnx")
             .replace(
-                seg,
-                "releases/download/speaker-segmentation-models-v2/sherpa-onnx-pyannote",
+                ort,
+                "releases/download/v1.31.1/onnxruntime-win-x64-1.31.0.zip",
             );
         let refused = disallowed_helper_urls(&Manifest::parse(&planted).unwrap());
         for id in [
             "campplus-en-voxceleb",
             "silero-vad",
             "pyannote-segmentation-3.0",
+            "onnxruntime-win-x64",
         ] {
             assert!(
                 refused.iter().any(|(f, _)| f == id),

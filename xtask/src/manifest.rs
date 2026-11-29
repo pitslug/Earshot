@@ -1051,6 +1051,67 @@ detects_language = false
     }
 
     #[test]
+    fn a_plain_file_where_an_extraction_put_it_reads_as_present_without_a_request() {
+        // T10.4s: an archive member became a plain artefact at the same path. A cache laid out
+        // the old way (the archive, the extraction marker and the member) holds the new file
+        // already: present with and without --verify, nothing downloaded, and the archive and
+        // marker left as they were.
+        use std::io::Write as _;
+        let dir = std::env::temp_dir().join(format!(
+            "earshot-xtask-mf-member-file-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("d")).unwrap();
+        let mut tb = tar::Builder::new(Vec::new());
+        let mut h = tar::Header::new_gnu();
+        h.set_size(5);
+        h.set_mode(0o644);
+        h.set_cksum();
+        tb.append_data(&mut h, "top/a.txt", &b"alpha"[..]).unwrap();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(&tb.into_inner().unwrap()).unwrap();
+        let bytes = gz.finish().unwrap();
+        let archive = dir.join("d").join("x.tar.gz");
+        std::fs::write(&archive, &bytes).unwrap();
+        let sha_of = |b: &[u8]| download::hex(&<sha2::Sha256 as sha2::Digest>::digest(b));
+        let old = Manifest::parse(&manifest(
+            &format!(
+                "{}\nextract = {{ format = \"tar.gz\", into = \"d/x\" }}",
+                good()
+            )
+            .replace(SHA, &sha_of(&bytes))
+            .replace("size = 10", &format!("size = {}", bytes.len())),
+        ))
+        .unwrap();
+        let old_arts: Vec<&Artefact> = old.artefacts.iter().collect();
+        let r = fetch_all(&old_arts, &dir, &dir, false, &old.policy()).unwrap();
+        assert_eq!(r[0].status, "extracted, verified");
+        let marker = dir.join("d").join("x").join(archive::MARKER);
+        let marker_bytes = std::fs::read(&marker).unwrap();
+
+        let new = Manifest::parse(&manifest(
+            &good()
+                .replace("d/x.tar.gz", "d/x/top/a.txt")
+                .replace(SHA, &sha_of(b"alpha"))
+                .replace("size = 10", "size = 5"),
+        ))
+        .unwrap();
+        let arts: Vec<&Artefact> = new.artefacts.iter().collect();
+        for (verify, status) in [(false, "present"), (true, "present, verified")] {
+            let r = fetch_all(&arts, &dir, &dir, verify, &new.policy()).unwrap();
+            assert_eq!(
+                (r[0].status, r[0].downloaded),
+                (status, 0),
+                "verify {verify}"
+            );
+        }
+        assert_eq!(std::fs::read(&archive).unwrap(), bytes);
+        assert_eq!(std::fs::read(&marker).unwrap(), marker_bytes);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn host_parsing() {
         assert_eq!(https_host("https://a.b/c?d").unwrap(), "a.b");
         assert!(https_host("http://a.b/c").is_err());

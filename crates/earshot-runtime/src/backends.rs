@@ -88,7 +88,7 @@ pub(crate) mod tests;
 
 /// Silero VAD, relative to the models directory (manifest set `ci`).
 pub const SILERO: &str = "silero/silero_vad.onnx";
-/// pyannote segmentation-3.0 (extracted member; set `ci`).
+/// pyannote segmentation-3.0 (a plain file where the old archive extracted it, T10.4s; set `ci`).
 pub const SEGMENTATION: &str =
     "pyannote-segmentation-3.0/sherpa-onnx-pyannote-segmentation-3-0/model.onnx";
 /// CAM++ VoxCeleb speaker embedding (set `ci`).

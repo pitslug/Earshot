@@ -12,7 +12,7 @@ use rand_core::SeedableRng;
 
 /// Silero VAD (models manifest id `silero-vad`).
 pub const SILERO: &str = "silero/silero_vad.onnx";
-/// pyannote segmentation-3.0 (manifest id `pyannote-segmentation-3.0`, extracted member).
+/// pyannote segmentation-3.0 (manifest id `pyannote-segmentation-3.0`, a plain file since T10.4s).
 pub const SEGMENTATION: &str =
     "pyannote-segmentation-3.0/sherpa-onnx-pyannote-segmentation-3-0/model.onnx";
 /// CAM++ VoxCeleb (manifest id `campplus-en-voxceleb`).
