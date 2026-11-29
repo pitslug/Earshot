@@ -24,10 +24,17 @@
 //! scored and the readings the owner did not choose reach the committed summary as Checks,
 //! because a measurement's detail does not; the alternatives never replace the gated value.
 //!
+//! T10.6 adds the APK build as a gating Check ([`APK_CHECK`]): the running xtask executable's
+//! `android build` (exact entries, JNI exports, one libc++, path scan), in a job object under
+//! [`APK_CHECK_TIMEOUT`]; a missing Android toolchain fails it with the install instruction,
+//! never a skip. An emulator or device reachable through adb is reported by an informational
+//! Check ([`DEVICE_CHECK`], counts only), and nothing is run on it.
+//!
 //! The row says CPU: `--backend` may only be `cpu` (or absent). The thresholds are read from
 //! `acceptance/thresholds.toml` by the framework, never here.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
@@ -35,7 +42,7 @@ use serde_json::Value;
 use super::m2::{EVAL_TIMEOUT, prod_build_args, prod_executable};
 use super::{Check, Ctx, Measurement, RunOutput};
 use crate::ci::cargo_command;
-use crate::proc::run_with_timeout;
+use crate::proc::{CmdOutput, run_in_job_with_timeout, run_with_timeout};
 
 /// The transcription model `asr.wer_ami_sdm` measures: the one place it is named. Parakeet
 /// TDT 0.6B v2 (its `backends::PARAKEET_MODELS` / manifest name), the first rung of the CPU
@@ -180,7 +187,20 @@ fn run_with(ctx: &Ctx, decided: Option<&str>) -> Result<RunOutput> {
     out.require_complete("m2_prod --in-person")?;
     let json: Value = serde_json::from_str(out.stdout.trim())
         .with_context(|| format!("m2_prod --in-person printed invalid JSON:\n{}", out.stdout))?;
-    evaluate(&json, model)
+    let mut output = evaluate(&json, model)?;
+    // The APK build (T10.6): the running xtask executable's `android build`, in a job object
+    // because the Tauri CLI, Gradle and cargo run below it.
+    let exe = std::env::current_exe().context("the running xtask executable")?;
+    let mut apk = apk_command(&exe, ctx.root);
+    eprintln!("accept m10: building the APK (cargo xtask android build)");
+    let built = run_in_job_with_timeout(&mut apk, APK_CHECK_TIMEOUT);
+    let home =
+        std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
+    output
+        .checks
+        .push(apk_check(built, ctx.root, home.as_deref()));
+    output.checks.push(device_check(&probe_adb()));
+    Ok(output)
 }
 
 fn num(v: &Value, key: &str, what: &str) -> Result<f64> {
@@ -1065,6 +1085,218 @@ pub fn evaluate(json: &Value, model: &str) -> Result<RunOutput> {
             pipeline_check(json)?,
         ],
     })
+}
+
+/// The Check of the release APK build (T10.6): `cargo xtask android build` with every check it
+/// makes of the APK it wrote.
+pub const APK_CHECK: &str = "APK build (cargo xtask android build)";
+/// Deadline of the APK build Check: `android build` may run Gradle twice (each bounded by its
+/// own hour), plus the checks after it.
+pub const APK_CHECK_TIMEOUT: Duration = Duration::from_secs(150 * 60);
+/// The lines `android build` prints once each of its APK checks has passed, by what they
+/// check. A build that exits 0 without printing every one of them fails the Check, so a check
+/// dropped from `android build` cannot pass unnoticed (the lines are pinned to android.rs by a
+/// test).
+pub const APK_MARKERS: [(&str, &str); 4] = [
+    ("exact entries", "xtask android: the APK holds exactly "),
+    ("JNI exports", "xtask android: the library exports all "),
+    ("libc++", "xtask android: one libc++ "),
+    ("path scan", "xtask android: none of the APK's "),
+];
+/// The messages `android build` (and the NDK lookup it uses) gives for a missing Android
+/// toolchain; any of them in a failed build's output adds [`TOOLCHAIN_INSTALL`].
+pub const TOOLCHAIN_SIGNS: [&str; 3] = [
+    "ANDROID_HOME is not set",
+    "JAVA_HOME is not set",
+    "no Android NDK",
+];
+/// What to install when the Android toolchain is missing.
+pub const TOOLCHAIN_INSTALL: &str = "the Android toolchain is missing: install Android Studio \
+     with its SDK, the NDK (Side by side) and its JDK, set ANDROID_HOME and JAVA_HOME (GATE-05; \
+     `cargo xtask doctor` lists what is missing; docs/android-build.md)";
+/// The informational Check of a reachable emulator or device.
+pub const DEVICE_CHECK: &str = "informational: emulator or device";
+/// adb's file name in the SDK's `platform-tools`.
+pub const ADB_EXE: &str = if cfg!(windows) { "adb.exe" } else { "adb" };
+/// Deadline of `adb devices` (it starts adb's server when none runs).
+pub const ADB_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The command that runs the APK build through the built xtask executable `exe` (the running
+/// one), never `cargo run`.
+#[must_use]
+pub fn apk_command(exe: &Path, root: &Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["android", "build"]).current_dir(root);
+    cmd
+}
+
+/// `text` with the repository root and the home folder replaced by `<repo>` and `<home>`: the
+/// report is committed, and the build user's folder names them.
+#[must_use]
+pub fn without_local_paths(text: &str, root: &Path, home: Option<&Path>) -> String {
+    let mut text = text.replace(&root.display().to_string(), "<repo>");
+    if let Some(home) = home {
+        let home = home.display().to_string();
+        if !home.is_empty() {
+            text = text.replace(&home, "<home>");
+        }
+    }
+    text
+}
+
+/// The APK build Check from the build's output (`None`: it could not start or ran past
+/// [`APK_CHECK_TIMEOUT`]). Passes only on exit 0, both streams read to their end and every
+/// [`APK_MARKERS`] line printed. Never a skip.
+#[must_use]
+pub fn apk_check(out: Option<CmdOutput>, root: &Path, home: Option<&Path>) -> Check {
+    let Some(out) = out else {
+        return Check::new(
+            APK_CHECK,
+            false,
+            format!(
+                "the APK build could not start or did not finish within the deadline ({} min)",
+                APK_CHECK_TIMEOUT.as_secs() / 60
+            ),
+        );
+    };
+    if !out.success || !out.complete() {
+        let mut detail = String::from("the APK build failed: ");
+        if !out.complete() {
+            detail.push_str("its output was not read to its end; ");
+        }
+        let text = format!("{}\n{}", out.stdout, out.stderr);
+        if TOOLCHAIN_SIGNS.iter().any(|s| text.contains(s)) {
+            detail.push_str(TOOLCHAIN_INSTALL);
+            detail.push_str("; ");
+        }
+        detail.push_str(&super::m7::tail(&without_local_paths(
+            &out.describe(),
+            root,
+            home,
+        )));
+        return Check::new(APK_CHECK, false, detail);
+    }
+    let mut found = Vec::new();
+    let mut missing = Vec::new();
+    for (what, marker) in APK_MARKERS {
+        match out.stderr.lines().find(|l| l.starts_with(marker)) {
+            Some(line) => found.push(format!(
+                "{what}: {}",
+                line.trim_start_matches("xtask android: ").trim()
+            )),
+            None => missing.push(what),
+        }
+    }
+    if !missing.is_empty() {
+        return Check::new(
+            APK_CHECK,
+            false,
+            format!(
+                "the APK build exited 0 but did not report these checks: {}",
+                missing.join(", ")
+            ),
+        );
+    }
+    Check::new(
+        APK_CHECK,
+        true,
+        without_local_paths(&found.join("; "), root, home),
+    )
+}
+
+/// One line of `adb devices`, without its serial (a device's serial is not committed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdbDevice {
+    /// The serial names an emulator (`emulator-<port>`).
+    pub emulator: bool,
+    /// adb's state is `device` (connected and authorised).
+    pub ready: bool,
+}
+
+/// The devices `adb devices` lists: the lines after `List of devices attached`.
+#[must_use]
+pub fn adb_devices(text: &str) -> Vec<AdbDevice> {
+    text.lines()
+        .skip_while(|l| !l.starts_with("List of devices attached"))
+        .skip(1)
+        .filter_map(|l| {
+            let mut parts = l.split_whitespace();
+            let serial = parts.next()?;
+            let state = parts.next()?;
+            Some(AdbDevice {
+                emulator: serial.starts_with("emulator-"),
+                ready: state == "device",
+            })
+        })
+        .collect()
+}
+
+/// What looking for an emulator or device found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdbProbe {
+    /// No adb in the SDK (or no SDK).
+    NoAdb,
+    /// adb ran but gave no complete answer.
+    Unanswered(String),
+    /// adb's list.
+    Listed(Vec<AdbDevice>),
+}
+
+/// adb under the SDK (`ANDROID_HOME`, else `ANDROID_SDK_ROOT`).
+#[must_use]
+pub fn adb_path(
+    android_home: Option<std::ffi::OsString>,
+    sdk_root: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    let sdk = android_home.or(sdk_root)?;
+    Some(PathBuf::from(sdk).join("platform-tools").join(ADB_EXE))
+}
+
+/// Runs `adb devices` when adb exists.
+fn probe_adb() -> AdbProbe {
+    let Some(adb) = adb_path(
+        std::env::var_os("ANDROID_HOME"),
+        std::env::var_os("ANDROID_SDK_ROOT"),
+    )
+    .filter(|p| p.is_file()) else {
+        return AdbProbe::NoAdb;
+    };
+    let mut cmd = std::process::Command::new(adb);
+    cmd.arg("devices");
+    match run_with_timeout(&mut cmd, ADB_TIMEOUT) {
+        None => AdbProbe::Unanswered("adb devices did not finish within the deadline".into()),
+        Some(out) if !out.success => {
+            AdbProbe::Unanswered(format!("adb devices failed ({})", out.status_text()))
+        }
+        Some(out) if !out.stdout_complete => {
+            AdbProbe::Unanswered("adb devices' output was not read to its end".into())
+        }
+        Some(out) => AdbProbe::Listed(adb_devices(&out.stdout)),
+    }
+}
+
+/// The informational device Check: always a pass, counts only (no serial). Nothing is run on a
+/// device: the app's checks there need a tap.
+#[must_use]
+pub fn device_check(probe: &AdbProbe) -> Check {
+    let detail = match probe {
+        AdbProbe::NoAdb => "no emulator (no adb in the Android SDK); not gated".to_owned(),
+        AdbProbe::Unanswered(why) => format!("no emulator known: {why}; not gated"),
+        AdbProbe::Listed(found) if found.is_empty() => {
+            "no emulator or device reachable through adb; not gated".to_owned()
+        }
+        AdbProbe::Listed(found) => {
+            let emulators = found.iter().filter(|d| d.emulator && d.ready).count();
+            let devices = found.iter().filter(|d| !d.emulator && d.ready).count();
+            let not_ready = found.iter().filter(|d| !d.ready).count();
+            format!(
+                "reachable through adb: {emulators} emulator(s), {devices} device(s), \
+                 {not_ready} not ready; nothing was run on them (the app's checks there need a \
+                 tap); not gated"
+            )
+        }
+    };
+    Check::new(DEVICE_CHECK, true, detail)
 }
 
 #[cfg(test)]
@@ -2106,5 +2338,226 @@ mod tests {
         assert!(fails(
             &|j| j["metrics"][0]["word_timed"]["reference_segments"] = json!(181)
         ));
+    }
+
+    fn out(success: bool, stderr: &str, complete: bool) -> CmdOutput {
+        CmdOutput {
+            success,
+            code: Some(if success { 0 } else { 1 }),
+            stdout: String::new(),
+            stderr: stderr.into(),
+            stdout_complete: true,
+            stderr_complete: complete,
+        }
+    }
+
+    /// The four summary lines `android build` prints after its checks, as it words them.
+    fn apk_report() -> String {
+        [
+            "xtask android: pnpm --filter @earshot/android tauri android build",
+            "xtask android: the APK holds exactly lib/x.so, assets/licences/y.txt under lib/ and \
+             assets/licences/, each carried file with the expected bytes",
+            "xtask android: the library exports all 12 JNI entry points",
+            "xtask android: one libc++ (libc++_shared.so) and no ggml or gguf export outside \
+             llama.cpp's set",
+            "xtask android: none of the APK's 40 entries, their names or the file's own bytes \
+             names the build user or their home folder",
+            r"xtask android: ok, C:\repo\apps\android\app.apk",
+        ]
+        .map(|l| format!("{l}\n"))
+        .concat()
+    }
+
+    #[test]
+    fn m10_apk_markers_are_the_lines_android_build_prints() {
+        // A reworded summary line in android.rs would otherwise fail a good build's Check.
+        let source = include_str!("../android.rs");
+        for (what, marker) in APK_MARKERS {
+            assert!(source.contains(&format!("\"{marker}")), "{what}: {marker}");
+        }
+    }
+
+    #[test]
+    fn m10_apk_toolchain_signs_are_the_messages_the_build_gives() {
+        let sources = [include_str!("../android.rs"), include_str!("../build.rs")].concat();
+        for sign in TOOLCHAIN_SIGNS {
+            assert!(sources.contains(sign), "{sign}");
+        }
+    }
+
+    #[test]
+    fn m10_apk_command_runs_the_built_xtask_directly() {
+        let cmd = apk_command(Path::new(r"C:\x\xtask.exe"), Path::new(r"C:\repo"));
+        assert_eq!(cmd.get_program(), r"C:\x\xtask.exe");
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(args, ["android", "build"]);
+        assert_eq!(cmd.get_current_dir(), Some(Path::new(r"C:\repo")));
+    }
+
+    #[test]
+    fn m10_apk_check_passes_only_with_every_check_reported() {
+        let root = Path::new(r"C:\repo");
+        let c = apk_check(Some(out(true, &apk_report(), true)), root, None);
+        assert!(c.pass, "{c:?}");
+        assert_eq!(c.name, APK_CHECK);
+        let detail = c.detail.unwrap();
+        assert!(detail.contains("holds exactly"), "{detail}");
+        assert!(
+            detail.contains("exports all 12 JNI entry points"),
+            "{detail}"
+        );
+        assert!(detail.contains("one libc++"), "{detail}");
+        assert!(detail.contains("none of the APK's 40 entries"), "{detail}");
+        // Never the APK's path (the report is committed).
+        assert!(!detail.contains(r"C:\repo"), "{detail}");
+        // Each summary line missing fails the Check, naming what was not reported.
+        for (what, marker) in APK_MARKERS {
+            let report: String = apk_report()
+                .lines()
+                .filter(|l| !l.starts_with(marker))
+                .map(|l| format!("{l}\n"))
+                .collect();
+            let c = apk_check(Some(out(true, &report, true)), root, None);
+            assert!(!c.pass, "{what}");
+            assert!(c.detail.unwrap().contains(what), "{what}");
+        }
+    }
+
+    #[test]
+    fn m10_apk_check_fails_on_a_failed_unfinished_or_cut_off_build() {
+        let root = Path::new(r"C:\repo");
+        let failed = apk_check(
+            Some(out(false, "Error: the APK build failed: boom", true)),
+            root,
+            None,
+        );
+        assert!(!failed.pass);
+        assert!(failed.detail.unwrap().contains("boom"));
+        let none = apk_check(None, root, None);
+        assert!(!none.pass);
+        assert!(none.detail.unwrap().contains("deadline"));
+        // A success whose output was not read to its end is not a pass, even with every line.
+        let cut = apk_check(Some(out(true, &apk_report(), false)), root, None);
+        assert!(!cut.pass);
+    }
+
+    #[test]
+    fn m10_apk_check_gives_the_install_instruction_for_a_missing_toolchain() {
+        let root = Path::new(r"C:\repo");
+        for sign in TOOLCHAIN_SIGNS {
+            let c = apk_check(
+                Some(out(false, &format!("Error: {sign} (x)"), true)),
+                root,
+                None,
+            );
+            assert!(!c.pass, "{sign}");
+            assert!(c.detail.unwrap().contains(TOOLCHAIN_INSTALL), "{sign}");
+        }
+        let other = apk_check(Some(out(false, "Error: gradle broke", true)), root, None);
+        assert!(!other.detail.unwrap().contains(TOOLCHAIN_INSTALL));
+    }
+
+    #[test]
+    fn m10_apk_check_never_names_the_repo_or_home_folder() {
+        let root = Path::new(r"C:\Users\someone\repo");
+        let home = Path::new(r"C:\Users\someone");
+        let c = apk_check(
+            Some(out(
+                false,
+                r"Error: no file C:\Users\someone\repo\a.apk nor C:\Users\someone\.gradle\b",
+                true,
+            )),
+            root,
+            Some(home),
+        );
+        let detail = c.detail.unwrap();
+        assert!(!detail.contains("someone"), "{detail}");
+        assert!(detail.contains(r"<repo>\a.apk"), "{detail}");
+        assert!(detail.contains(r"<home>\.gradle\b"), "{detail}");
+    }
+
+    #[test]
+    fn m10_adb_devices_reads_states_and_emulators() {
+        let text = [
+            "* daemon not running; starting now at tcp:5037",
+            "* daemon started successfully",
+            "List of devices attached",
+            "emulator-5554\tdevice",
+            "1A2B3C4D\tunauthorized",
+            "0123ABCD\tdevice product:x model:y",
+            "",
+        ]
+        .join("\n");
+        let found = adb_devices(&text);
+        assert_eq!(
+            found,
+            [
+                AdbDevice {
+                    emulator: true,
+                    ready: true
+                },
+                AdbDevice {
+                    emulator: false,
+                    ready: false
+                },
+                AdbDevice {
+                    emulator: false,
+                    ready: true
+                },
+            ]
+        );
+        assert!(adb_devices("List of devices attached\n\n").is_empty());
+    }
+
+    #[test]
+    fn m10_device_check_is_informational_and_names_no_serial() {
+        let three = vec![
+            AdbDevice {
+                emulator: true,
+                ready: true,
+            },
+            AdbDevice {
+                emulator: false,
+                ready: true,
+            },
+            AdbDevice {
+                emulator: false,
+                ready: false,
+            },
+        ];
+        for probe in [
+            AdbProbe::NoAdb,
+            AdbProbe::Unanswered("adb did not finish".into()),
+            AdbProbe::Listed(vec![]),
+            AdbProbe::Listed(three.clone()),
+        ] {
+            let c = device_check(&probe);
+            assert!(c.pass, "{probe:?}");
+            assert_eq!(c.name, DEVICE_CHECK);
+            let detail = c.detail.unwrap();
+            assert!(detail.contains("not gated"), "{detail}");
+        }
+        let none = device_check(&AdbProbe::Listed(vec![])).detail.unwrap();
+        assert!(none.contains("no emulator"), "{none}");
+        let some = device_check(&AdbProbe::Listed(three)).detail.unwrap();
+        assert!(some.contains("1 emulator"), "{some}");
+        assert!(some.contains("1 device"), "{some}");
+        assert!(some.contains("1 not ready"), "{some}");
+        assert!(some.contains("nothing was run"), "{some}");
+        let no_adb = device_check(&AdbProbe::NoAdb).detail.unwrap();
+        assert!(no_adb.contains("no emulator"), "{no_adb}");
+    }
+
+    #[test]
+    fn m10_adb_is_looked_for_in_the_sdk_platform_tools() {
+        assert_eq!(
+            adb_path(Some(r"C:\sdk".into()), None),
+            Some(Path::new(r"C:\sdk").join("platform-tools").join(ADB_EXE))
+        );
+        assert_eq!(
+            adb_path(None, Some(r"C:\sdk2".into())),
+            Some(Path::new(r"C:\sdk2").join("platform-tools").join(ADB_EXE))
+        );
+        assert_eq!(adb_path(None, None), None);
     }
 }
