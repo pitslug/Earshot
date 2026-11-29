@@ -1,9 +1,9 @@
 {
   "milestone": "m10",
   "requested_backend": null,
-  "timestamp": "2026-11-28T23:32:04Z",
+  "timestamp": "2026-11-29T00:18:59Z",
   "host": "x86_64-pc-windows-msvc",
-  "commit": "f8d7f18-dirty",
+  "commit": "9dead5e-dirty",
   "backends": [
     "cpu"
   ],
@@ -36,6 +36,11 @@
       "name": "informational: alternative WER readings",
       "pass": true,
       "detail": "informational readings not chosen, never the gated value (29.54%, tcORC-WER at the 5 s collar chosen after measuring): tcORC-WER at collar 0 s 109.36% (S 1734, D 2089, I 1153, N 4550); tcORC-WER at collar 1 s 46.59% (S 590, D 1233, I 297, N 4550) (meeteval estimates each reference word's interval inside its oracle segment by characters and widens only the hypothesis points: of 3317 words correct at 5 s, 2644 fall outside their character-estimated reference interval at 0 s and 647 are 1 s or more outside it); per-segment, membership by where a word starts, ties to the segment that started earlier, words in no segment as insertions (T10.6a's first rule) 34.86% (S 248, D 1137, I 201, N 4550); ties to the segment that started later 42.04% (S 361, D 1244, I 308, N 4550); membership by any overlap, words overlapping no segment as insertions 34.35% (S 253, D 1123, I 187, N 4550); every word in every segment its start lies in, words in no segment unscored (T10.6c) 37.85% (S 482, D 738, I 502, N 4550); every placement, words in no segment as insertions 39.41% (S 482, D 738, I 573, N 4550); each word once, words in no segment unscored 33.30% (S 248, D 1137, I 130, N 4550)"
+    },
+    {
+      "name": "informational: word-timed tcORC-WER (T10.6e)",
+      "pass": true,
+      "detail": "informational, never the gated value: tcORC-WER with each reference word at its own time from the AMI words files (ami_words), the same words and oracle segments as the gated reading; 4499 reference segments (22 of two or more words joined by the normaliser, 256 holding two or more tokens timed inside their span); at 0 s: word-timed 64.11% (S 481, D 1686, I 750, N 4550), character-estimated 109.36% (S 1734, D 2089, I 1153, N 4550); at 1 s: word-timed 28.92% (S 188, D 1032, I 96, N 4550), character-estimated 46.59% (S 590, D 1233, I 297, N 4550); at 5 s: word-timed 28.84% (S 186, D 1031, I 95, N 4550), character-estimated 29.54% (S 186, D 1047, I 111, N 4550); IS1009a: word-timed at 0 s 59.10% (S 189, D 615, I 329, N 1917), at 1 s 24.99% (S 71, D 347, I 61, N 1917), at 5 s 24.99% (S 71, D 347, I 61, N 1917); ES2004a: word-timed at 0 s 67.76% (S 292, D 1071, I 421, N 2633), at 1 s 31.79% (S 117, D 685, I 35, N 2633), at 5 s 31.64% (S 115, D 684, I 34, N 2633); T10.6e rule: word-timed 1 s minus word-timed 5 s is 0.09 points: outcome 1 (word-timed 1 s within 3 points of word-timed 5 s)"
     },
     {
       "name": "in-person pipeline",

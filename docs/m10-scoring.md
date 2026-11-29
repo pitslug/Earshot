@@ -60,9 +60,12 @@ must pass.
 | `hypothesis_word_timing` | character_based_points |
 | `reference_sort` | segment |
 | `hypothesis_sort` | segment |
+| `word_timed_collars_s` | [0.0, 1.0, 5.0] |
+| `word_timed_reference_times` | ami_words |
 
 The timing and sort values are labels of what the port claims. The behaviour itself is held by
-the port's test against meeteval's output.
+the port's test against meeteval's output. The last two rows are the word-timed readings'
+(below): informational, never gated.
 
 ## Informational readings (never gated)
 
@@ -86,6 +89,40 @@ the port's test against meeteval's output.
   reading with and without insertions, each word once with words in no segment unscored).
 - **Hypothesis grouping counts:** segments, joined segments, joined segments that cross a
   reference segment boundary, tokens.
+- **Word-timed tcORC-WER at collars 0, 1 and 5 s** (T10.6e, decided by the coordinator under
+  the owner's delegation, 2026-11-29), per meeting and in total, in the Check
+  "informational: word-timed tcORC-WER (T10.6e)" beside the character-estimated reading at
+  each collar. Everything is the gated reading's (pipeline, model, hypothesis segments and
+  their point times, sorting, speakers' words outside every segment as deletions, the port)
+  except how the reference words are timed:
+  - **How the reference word times are read:** the same AMI manual words files `refs` reads
+    (`asr_eval/refs.rs`, `parse_ami_words`, which now also keeps each `<w>`'s `endtime`), and
+    the same words and segments: each speaker's words starting in `[segment start, segment
+    end)` of each oracle segment, inside the UEM, in start order (checked against `refs`'
+    own reference text of the segment). Each word becomes its own reference segment from its
+    `starttime` to its `endtime`, which is how meeteval takes word-level references (one word
+    in a segment keeps the whole span under `character_based`; no character estimate across
+    words). A scored word with no `endtime`, or ending before it starts, fails the run (none
+    in the pinned meetings).
+  - **Normaliser joins:** words the Whisper normaliser joins inside one oracle segment
+    (spoken numbers) form one segment from their earliest start to their latest end, by the
+    hypothesis grouping rule above, applied segment by segment. So each oracle segment's
+    tokens are exactly the gated reference's, and N is the gated N (per meeting too). One
+    segment can still hold two or more tokens (a word the normaliser expands, such as a
+    contraction); meeteval's estimator times those tokens inside that word's own span. The
+    counts of segments, joined segments and segments holding two or more tokens are
+    reported.
+  - **Checks:** each reading's N equals the gated N, its WER matches its counts, errors do not
+    rise with the collar (`errors(0 s) >= errors(1 s) >= errors(5 s)`), and the totals are the
+    meetings' sums. The port is checked on word-timed cases too: `cargo xtask meeteval-cases`
+    generates invented word-timed cases (every reference word its own segment, some of zero
+    length, some holding two words, meeting-sized ones at each collar) and meeteval's counts
+    for them are in `fixtures/meeteval/tcorc_expected.json`.
+  - **Reading them:** T10.6e's rule (PLAN.md, fixed before measuring) compares the
+    word-timed 1 s reading with the word-timed 5 s reading: within 3 points is outcome 1, at
+    least 10 points above is outcome 2, anything between is outcome 3 (inconclusive). The
+    Check states the counts and the outcome. No outcome changes the gated definition, collar
+    or threshold.
 
 ## How each decision was made
 

@@ -50,6 +50,12 @@ fn asr_eval_ami_words_follow_the_reference_rules() {
     let texts: Vec<&str> = w.iter().map(|w| w.text.as_str()).collect();
     assert_eq!(texts, ["Okay", "I'm", "LCD"]);
     assert_eq!(w[0].start, 66.63);
+    // The end time is read when present (T10.6e), and its absence is not an error.
+    let ends: Vec<Option<f64>> = w.iter().map(|w| w.end).collect();
+    assert_eq!(ends, [Some(67.39), Some(69.85), Some(81.5)]);
+    let no_end = parse_ami_words("<w starttime=\"1\">x</w>").unwrap();
+    assert_eq!(no_end[0].end, None);
+    assert!(parse_ami_words("<w starttime=\"1\" endtime=\"z\">x</w>").is_err());
     assert!(parse_ami_words("<w nite:id=\"a\">x</w>").is_err());
     assert!(parse_ami_words("<w starttime=\"1\">x").is_err());
 }
@@ -58,6 +64,7 @@ fn asr_eval_ami_words_follow_the_reference_rules() {
 fn asr_eval_ami_reference_merges_speakers_by_time_inside_the_uem() {
     let w = |start: f64, t: &str| AmiWord {
         start,
+        end: None,
         text: t.into(),
     };
     let a = vec![w(1.0, "a1"), w(3.0, "a3"), w(10.0, "late")];
@@ -199,6 +206,7 @@ fn asr_eval_ami_parse_cases_shared_with_fetch_fixtures() {
 fn asr_eval_ami_segment_references_score_each_segment_as_an_utterance() {
     let w = |start: f64, t: &str| AmiWord {
         start,
+        end: None,
         text: t.into(),
     };
     let words = vec![
