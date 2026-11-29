@@ -3046,6 +3046,10 @@ Held from the review, with the reason (not done in this batch):
   - deps: T10.4
   - do: found by T10.4's review: the phone runs no `recover_interrupted`, so a recording cut by process death (battery, a low-memory kill) leaves its `.part` unadopted, and a cleanup that was stopped, failed or left has no second chance (the phone has no re-transcribe or finish command), so that meeting stays a live draft with no speakers. Run `earshot_runtime::recover::recover_interrupted` at the phone's start (as the desktop's `recovery::spawn` does, before anything else touches audio), and offer a way to finish a meeting whose cleanup did not complete (the in-person cleanup again, under the same rules: queue, watch, readings, no summary), with fixed copy and host tests through seams.
   - accept: `cargo test -p earshot-android`; `cargo test -p earshot-runtime recover`; `cargo xtask android build`
+- [ ] T10.4n Show the phone's recovery notice once
+  - deps: T10.4m
+  - do: the owner, 2026-11-29: the phone shows a recovered recording's notice ("recovered N minutes") once, as the desktop does through `recover::take_notices`: read once after recovery, shown on the phone's meeting list or the meeting's page with fixed copy, never again after it is shown. Host-tested; the copy is the desktop's where it exists, new copy listed for the owner.
+  - accept: `cargo test -p earshot-android`; `cmd /c pnpm -r test`; `cargo xtask android build`
 - [ ] T10.4a On-device summaries on the Pixel
   - deps: T10.4, T6.21b, T10.4d, T10.4g, T10.4k
   - do: D19. A spike first: Gemini Nano through AICore and the ML Kit GenAI APIs (Prompt API) on the Pixel's TPU from the Tauri Android app: availability on the Pixel 11, input limit, latency, battery; the existing split-and-combine planner sized to the input limit; output validated and repaired against `summary.v1`. Fallback when Gemini Nano is unavailable: the smallest T6.20 model that meets the thresholds, on the CPU via the T6.19 crate. Nothing leaves the phone unless the user opted in to a remote provider.
