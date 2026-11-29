@@ -759,6 +759,65 @@ fn session_config(accel: Accelerator) -> Result<SessionConfig, RuntimeError> {
     })
 }
 
+/// Where the phone's ONNX Runtime library is (T10.4j): the APK's own `libonnxruntime.so` in the
+/// app's native library folder, registered once before any ONNX load.
+pub struct AndroidOnnx(std::sync::OnceLock<PathBuf>);
+
+impl AndroidOnnx {
+    /// None registered yet.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self(std::sync::OnceLock::new())
+    }
+
+    /// Registers the library in `native_lib_dir` (`ApplicationInfo.nativeLibraryDir`); whether
+    /// this call registered it (a later call changes nothing, so the library a load used stays
+    /// the one named).
+    pub fn register(&self, native_lib_dir: &Path) -> bool {
+        self.0
+            .set(earshot_onnx::android_library(native_lib_dir))
+            .is_ok()
+    }
+
+    /// The registered library.
+    ///
+    /// # Errors
+    /// [`RuntimeError::Unavailable`] before any registration.
+    pub fn library(&self) -> Result<&Path, RuntimeError> {
+        self.0
+            .get()
+            .map(PathBuf::as_path)
+            .ok_or(RuntimeError::Unavailable(
+                "ONNX Runtime's library was not registered before the first load",
+            ))
+    }
+}
+
+impl Default for AndroidOnnx {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The ONNX Runtime library [`init_onnx`] loads before anything else: on Android (`android`) the
+/// one registered in `onnx`, elsewhere `None` (the models folder's).
+///
+/// # Errors
+/// On Android, [`RuntimeError::Unavailable`] when nothing was registered: no load is tried.
+pub fn android_library_for(
+    android: bool,
+    onnx: &AndroidOnnx,
+) -> Result<Option<&Path>, RuntimeError> {
+    if android {
+        onnx.library().map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+/// The process's [`AndroidOnnx`], read by [`init_onnx`] on Android only.
+pub static ANDROID_ONNX: AndroidOnnx = AndroidOnnx::new();
+
 /// Loads ONNX Runtime for `accel` from the models directory (once per process). For QNN
 /// that is the CPU library with Qualcomm's QNN plugin registered into it from
 /// [`qnn_package_dir`] (`earshot_onnx::qnn::register_qnn_in`, every library checksum-verified).
@@ -772,6 +831,12 @@ fn session_config(accel: Accelerator) -> Result<SessionConfig, RuntimeError> {
 pub fn init_onnx(models: &ModelDir, accel: Accelerator) -> Result<PathBuf, RuntimeError> {
     // The one door to ONNX Runtime in a host: the choice of library may still be being made.
     crate::cuda::wait_for_onnx();
+    // On the phone the library is the APK's own, with its pin (T10.4f), whatever `accel`.
+    if let Some(library) = android_library_for(cfg!(target_os = "android"), &ANDROID_ONNX)? {
+        earshot_onnx::init(library, earshot_onnx::ORT_ANDROID_LIB_SHA256)
+            .map_err(RuntimeError::Onnx)?;
+        return Ok(library.to_path_buf());
+    }
     // The shipped build's CUDA library, from the folder of the optional download.
     if accel == Accelerator::Cuda
         && !cfg!(feature = "cuda")
@@ -1003,6 +1068,13 @@ pub trait WhisperLoader {
         model: &Path,
         expected: BackendKind,
     ) -> Result<Self::Transcriber, AsrError>;
+
+    /// The CPU threads a live factory over this loader gives every live model, Parakeet's as well
+    /// as whisper's, when the host's rule fixed them (the in-person rule, T10.4j); `None`: the
+    /// T6.10b two-track budget ([`live_parakeet_threads`]).
+    fn live_threads(&self) -> Option<std::num::NonZeroUsize> {
+        None
+    }
 }
 
 /// A whisper model loaded on a verified backend.
@@ -2635,6 +2707,10 @@ impl WhisperLoader for EvidenceLoader {
             evidence,
         })
     }
+
+    fn live_threads(&self) -> Option<std::num::NonZeroUsize> {
+        self.threads
+    }
 }
 
 /// A whisper model whose backend was verified at load and is re-checked after every call
@@ -2786,11 +2862,25 @@ pub fn check_live_options(config: &ChunkerConfig) -> Result<(), RuntimeError> {
     }
 }
 
+/// Parakeet's CPU threads in a live factory on `backend` with `cores`: `threads` when the host's
+/// rule set them, else the two-track budget ([`live_whisper_threads`]).
+#[must_use]
+pub fn live_parakeet_threads(
+    threads: Option<std::num::NonZeroUsize>,
+    backend: BackendKind,
+    cores: usize,
+) -> usize {
+    threads.map_or_else(
+        || live_whisper_threads(backend, cores, 2).get(),
+        std::num::NonZeroUsize::get,
+    )
+}
+
 /// Live ASR for [`crate::live::start_live`]: per track, the live transcription model `model`
 /// (whisper or Parakeet, [`select_asr`]) on the best verified accelerator of `order` and a
 /// Silero VAD on `vad_accel` (ONNX Runtime must be initialised for it), with the default
-/// chunker settings. Parakeet gets the T6.10b live thread budget for a two-track session
-/// ([`live_whisper_threads`]). Segment ids
+/// chunker settings. Parakeet gets the loader's [`WhisperLoader::live_threads`], else the
+/// T6.10b live thread budget for a two-track session ([`live_parakeet_threads`]). Segment ids
 /// are UUIDv7 from `clock` and a generator seeded from `rng` per track
 /// ([`EntityId::generate`]); the refused backends go into the [`TrackAsr`].
 ///
@@ -2809,7 +2899,11 @@ where
 {
     Box::new(move |_track: TrackId, entity: EntityId| {
         let choice = select_asr(&*loader, &models, &model, &order, &|backend| {
-            Some(live_whisper_threads(backend, cores(), 2).get())
+            Some(live_parakeet_threads(
+                loader.live_threads(),
+                backend,
+                cores(),
+            ))
         })?;
         let vad = load_silero(&models, vad_accel)?;
         let config = ChunkerConfig::default();

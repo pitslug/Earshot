@@ -1,0 +1,1106 @@
+//! Tests of the in-person meeting driver (T10.4j). Every name contains `in_person`. Recordings
+//! are replays; the cleanup's work and readings are fakes; every wait is bounded.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use earshot_core::asr::{AsrError, BackendKind, CancelToken, FakeTranscriber};
+use earshot_core::audio::{MonoBuffer, PIPELINE_RATE};
+use earshot_core::capture::{DeviceTime, ReplayBuilder, ReplaySource, TrackId};
+use earshot_core::identity::EntityId;
+use earshot_core::model::{ClockDomain, MeetingRepo};
+use earshot_proc::HandClock;
+
+use super::*;
+use crate::in_person::DropReason;
+use crate::live::RuntimeWarning;
+use crate::meeting_queue::MeetingQueue;
+use crate::model_check::{LADDERS, Scope};
+use crate::testutil::{TempDir, services};
+
+/// How long a test waits for something it expects (a bound for a failing test only).
+const WAIT: Duration = Duration::from_secs(60);
+
+/// The CPU's English ladder, best first.
+fn cpu_english() -> Vec<&'static str> {
+    LADDERS
+        .iter()
+        .find(|l| l.backend == BackendKind::Cpu && l.scope == Scope::English)
+        .expect("the CPU has an English ladder")
+        .models
+        .to_vec()
+}
+
+fn plan_over(ladder: &[&str], thermal: ThermalState, power: PowerSupply) -> InPersonPlan {
+    plan_in_person(
+        ModelChoice {
+            model: ladder[0].to_owned(),
+            backend: None,
+        },
+        ModelSource::Requested,
+        ladder,
+        vec![Accelerator::Cpu],
+        (thermal, power),
+        8,
+    )
+}
+
+fn plan_on(thermal: ThermalState, power: PowerSupply) -> InPersonPlan {
+    plan_over(&cpu_english(), thermal, power)
+}
+
+#[test]
+fn in_person_plan_cool_on_mains_keeps_the_chosen_model_and_skips_the_retranscription() {
+    let plan = plan_on(ThermalState::Cool, PowerSupply::Mains);
+    assert_eq!(plan.live.model, cpu_english()[0]);
+    assert_eq!(
+        plan.live.threads.get(),
+        4,
+        "the one-track budget on 8 cores"
+    );
+    assert_eq!(
+        plan.retranscription,
+        Retranscription::Skipped(NoRetranscription::SameModel)
+    );
+}
+
+#[test]
+fn in_person_plan_hot_steps_down_and_retranscribes_with_the_chosen_model() {
+    let ladder = cpu_english();
+    let plan = plan_on(ThermalState::Hot, PowerSupply::Mains);
+    assert_eq!(plan.live.model, ladder[1], "one rung down");
+    assert_eq!(
+        plan.live.threads.get(),
+        2,
+        "the two-track budget on 8 cores"
+    );
+    assert_eq!(
+        plan.retranscription,
+        Retranscription::With(ladder[0].to_owned())
+    );
+}
+
+#[test]
+fn in_person_plan_on_battery_keeps_the_model_on_fewer_threads_and_skips() {
+    let plan = plan_on(ThermalState::Cool, PowerSupply::Battery);
+    assert_eq!(plan.live.model, cpu_english()[0]);
+    assert_eq!(plan.live.threads.get(), 2);
+    assert_eq!(
+        plan.retranscription,
+        Retranscription::Skipped(NoRetranscription::SameModel),
+        "no step down: nothing to re-transcribe"
+    );
+}
+
+/// Readings a test sets; each thermal read is counted (the driver reads it on every look).
+struct Fixed {
+    thermal: Mutex<ThermalState>,
+    backlog: Mutex<Duration>,
+    reads: AtomicUsize,
+}
+
+impl Fixed {
+    fn cool() -> Arc<Self> {
+        Arc::new(Self {
+            thermal: Mutex::new(ThermalState::Cool),
+            backlog: Mutex::new(Duration::ZERO),
+            reads: AtomicUsize::new(0),
+        })
+    }
+
+    fn set(&self, t: ThermalState) {
+        *self.thermal.lock().unwrap() = t;
+    }
+
+    fn set_backlog(&self, b: Duration) {
+        *self.backlog.lock().unwrap() = b;
+    }
+
+    /// Waits until the driver has looked `n` more times.
+    fn looked(&self, n: usize) {
+        let from = self.reads.load(Ordering::SeqCst);
+        let until = std::time::Instant::now() + WAIT;
+        while self.reads.load(Ordering::SeqCst) < from + n {
+            assert!(
+                std::time::Instant::now() < until,
+                "the driver stopped looking"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+impl Readings for Fixed {
+    fn thermal(&self) -> ThermalState {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        *self.thermal.lock().unwrap()
+    }
+
+    fn power(&self) -> PowerSupply {
+        PowerSupply::Mains
+    }
+
+    fn live_backlog(&self) -> Duration {
+        *self.backlog.lock().unwrap()
+    }
+}
+
+#[test]
+fn in_person_plan_for_a_meeting_without_its_models_is_a_models_refusal() {
+    let dir = TempDir::new("in-person-no-models");
+    let (svc, _) = services(&dir);
+    let models = ModelDir::new(dir.0.join("models"));
+    let e = plan_for_meeting(&svc, &models, &*Fixed::cool()).unwrap_err();
+    assert!(is_models_refusal(&e), "{e:?}");
+    assert!(!is_models_refusal(&RuntimeError::Internal("other")));
+}
+
+#[test]
+fn in_person_device_readings_pass_the_hosts_backlog_through() {
+    struct Hot;
+    impl ThermalSource for Hot {
+        fn state(&self) -> ThermalState {
+            ThermalState::Hot
+        }
+    }
+    struct Battery;
+    impl PowerSource for Battery {
+        fn supply(&self) -> PowerSupply {
+            PowerSupply::Battery
+        }
+    }
+    let readings = DeviceReadings::new(Hot, Battery, Box::new(|| Duration::from_secs(7)));
+    assert_eq!(readings.thermal(), ThermalState::Hot);
+    assert_eq!(readings.power(), PowerSupply::Battery);
+    assert_eq!(readings.live_backlog(), Duration::from_secs(7));
+}
+
+/// A loader that records the threads it was made with, every whisper model it was asked to load
+/// (it loads nothing), and every time a factory asked it for Parakeet's threads.
+struct Recording {
+    threads: Option<NonZeroUsize>,
+    seen: Seen,
+}
+
+/// What a [`Recording`] loader saw, in order.
+type Seen = Arc<Mutex<Vec<Asked>>>;
+
+/// One thing a [`Recording`] loader was asked.
+#[derive(Debug, Clone, PartialEq)]
+enum Asked {
+    /// A whisper load: the loader's threads and the model.
+    Whisper(Option<NonZeroUsize>, PathBuf),
+    /// The live threads (Parakeet's), answered with the loader's threads.
+    LiveThreads(Option<NonZeroUsize>),
+}
+
+/// A models folder holding stand-in files of `names`.
+fn stand_in_models(dir: &TempDir, names: &[&str]) -> ModelDir {
+    for name in names {
+        for rel in crate::backends::asr_model(name).unwrap().files() {
+            let path = dir.0.join("models").join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"stand-in").unwrap();
+        }
+    }
+    ModelDir::new(dir.0.join("models"))
+}
+
+/// Runs `plan`'s production factory over a [`Recording`] loader once; what it was asked.
+fn asked_of(dir: &TempDir, models: &ModelDir, plan: &InPersonPlan) -> Vec<Asked> {
+    let (svc, _) = services(dir);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let record = Arc::clone(&seen);
+    let mut factory = live_factory_for_on(
+        move |threads| Recording {
+            threads,
+            seen: record,
+        },
+        &svc,
+        models,
+        plan,
+    );
+    assert!(factory(TrackId::Mic, EntityId::from_bytes([3; 16])).is_err());
+    seen.lock().unwrap().clone()
+}
+
+impl WhisperLoader for Recording {
+    type Transcriber = FakeTranscriber;
+
+    fn load_verified(
+        &self,
+        model: &std::path::Path,
+        _expected: BackendKind,
+    ) -> Result<FakeTranscriber, AsrError> {
+        self.seen
+            .lock()
+            .unwrap()
+            .push(Asked::Whisper(self.threads, model.to_path_buf()));
+        Err(AsrError::Config("recorded only".into()))
+    }
+
+    fn live_threads(&self) -> Option<NonZeroUsize> {
+        self.seen
+            .lock()
+            .unwrap()
+            .push(Asked::LiveThreads(self.threads));
+        self.threads
+    }
+}
+
+#[test]
+fn in_person_live_factory_loads_the_live_whisper_model_with_the_plans_threads() {
+    // Through the production function's own seam: the threads the loader was made with and the
+    // model it loads.
+    let dir = TempDir::new("in-person-factory");
+    let ladder = ["small.en", "base.en"];
+    let models = stand_in_models(&dir, &ladder);
+    let plan = plan_over(&ladder, ThermalState::Hot, PowerSupply::Mains);
+    assert_eq!(
+        (plan.live.model.as_str(), plan.live.threads.get()),
+        ("base.en", 2)
+    );
+    let asked = asked_of(&dir, &models, &plan);
+    let live_file = crate::backends::asr_model("base.en").unwrap().files()[0].clone();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    let Asked::Whisper(threads, path) = &asked[0] else {
+        panic!("a whisper load: {asked:?}")
+    };
+    assert_eq!(*threads, Some(plan.live.threads), "the plan's threads");
+    assert!(
+        path.ends_with(&live_file),
+        "the live model, not the chosen one: {path:?}"
+    );
+}
+
+#[test]
+fn in_person_live_factory_gives_parakeet_the_plans_threads_from_the_same_loader() {
+    // The phone's live model is Parakeet on most rungs: the factory takes Parakeet's threads from
+    // the one loader made with the plan's threads (`WhisperLoader::live_threads`), before its
+    // load (which then fails on the stand-in files).
+    let dir = TempDir::new("in-person-factory-parakeet");
+    let ladder = ["parakeet-ctc-110m"];
+    let models = stand_in_models(&dir, &ladder);
+    let plan = plan_over(&ladder, ThermalState::Cool, PowerSupply::Battery);
+    assert_eq!(plan.live.threads.get(), 2);
+    let asked = asked_of(&dir, &models, &plan);
+    assert!(
+        asked.contains(&Asked::LiveThreads(Some(plan.live.threads))),
+        "Parakeet's threads came from the loader made with the plan's: {asked:?}"
+    );
+    assert!(
+        !asked.iter().any(|a| matches!(a, Asked::Whisper(..))),
+        "no whisper load for a Parakeet model: {asked:?}"
+    );
+}
+
+#[test]
+fn in_person_evidence_loader_gives_the_rules_threads_or_the_two_track_budget() {
+    let three = NonZeroUsize::new(3).unwrap();
+    let given = host::evidence_loader(Some(three));
+    assert_eq!((given.threads, given.live_tracks), (Some(three), None));
+    assert_eq!(given.live_threads(), Some(three), "Parakeet's too");
+    let budget = host::evidence_loader(None);
+    let two_track = crate::backends::EvidenceLoader::for_live(2);
+    assert_eq!(
+        (budget.threads, budget.live_tracks),
+        (two_track.threads, two_track.live_tracks)
+    );
+    assert_eq!(budget.live_threads(), None);
+}
+
+#[test]
+fn in_person_live_parakeet_threads_follow_the_hosts_rule_when_given() {
+    let three = NonZeroUsize::new(3);
+    assert_eq!(
+        crate::backends::live_parakeet_threads(three, BackendKind::Cpu, 16),
+        3
+    );
+    assert_eq!(
+        crate::backends::live_parakeet_threads(None, BackendKind::Cpu, 16),
+        crate::backends::live_whisper_threads(BackendKind::Cpu, 16, 2).get(),
+        "the two-track budget without a rule"
+    );
+}
+
+#[test]
+fn in_person_start_meeting_loads_onnx_runtime_before_anything_records() {
+    let dir = TempDir::new("in-person-onnx");
+    let (svc, _) = services(&dir);
+    let models = ModelDir::new(dir.0.join("models"));
+    let plan = plan_on(ThermalState::Cool, PowerSupply::Mains);
+    let e = start_meeting(room(1.0), &svc, &models, &plan, replay_config()).unwrap_err();
+    let library = std::path::Path::new(earshot_onnx::ORT_CPU_DYLIB)
+        .file_name()
+        .unwrap()
+        .to_owned();
+    assert!(
+        matches!(&e, RuntimeError::ModelMissing { path, .. }
+            if path.file_name() == Some(library.as_os_str())),
+        "ONNX Runtime's library first: {e:?}"
+    );
+    assert!(
+        svc.store().meetings().unwrap().is_empty(),
+        "nothing recorded"
+    );
+}
+
+#[test]
+fn in_person_android_library_is_asked_for_only_on_android_and_refused_unregistered() {
+    let onnx = crate::backends::AndroidOnnx::new();
+    assert!(matches!(
+        crate::backends::android_library_for(true, &onnx),
+        Err(RuntimeError::Unavailable(_))
+    ));
+    assert!(matches!(
+        crate::backends::android_library_for(false, &onnx),
+        Ok(None)
+    ));
+    let first = std::path::Path::new("first-lib-dir");
+    assert!(onnx.register(first));
+    assert!(!onnx.register(std::path::Path::new("second-lib-dir")));
+    let expected = earshot_onnx::android_library(first);
+    assert!(matches!(
+        crate::backends::android_library_for(true, &onnx),
+        Ok(Some(p)) if p == expected
+    ));
+}
+
+/// A mic-only recording of `seconds` of tone.
+fn room(seconds: f32) -> ReplaySource {
+    let n = (seconds * 16_000.0) as usize;
+    let tone = (0..n).map(|i| 0.2 * (i as f32 * 0.07).sin()).collect();
+    ReplayBuilder::new(
+        DeviceTime::from_ticks(5_000_000),
+        MonoBuffer::new(PIPELINE_RATE, tone),
+    )
+    .build()
+    .unwrap()
+}
+
+fn replay_config() -> LiveConfig {
+    LiveConfig {
+        clock_domain: ClockDomain::Replay,
+        idle_wait: Duration::from_millis(1),
+        ..LiveConfig::default()
+    }
+}
+
+/// An in-person meeting recorded through the driver, without live transcription.
+fn recorded_in_room(svc: &Services, plan: &InPersonPlan) -> LiveOutcome {
+    let session = start_in_person(room(2.0), svc, plan, replay_config(), &|_| None).unwrap();
+    run_session(session, &|| false, &mut |_| {}).unwrap()
+}
+
+#[test]
+fn in_person_start_records_the_room_and_runs_the_loop_to_ended() {
+    let dir = TempDir::new("in-person-start");
+    let (svc, _) = services(&dir);
+    let plan = plan_on(ThermalState::Hot, PowerSupply::Mains);
+    let asked = Mutex::new(Vec::new());
+    let factory = |p: &InPersonPlan| {
+        asked.lock().unwrap().push(p.live.model.clone());
+        None
+    };
+    let session = start_in_person(room(2.0), &svc, &plan, replay_config(), &factory).unwrap();
+    let mut ended = 0;
+    let outcome = run_session(session, &|| false, &mut |e| {
+        ended += usize::from(matches!(e, RuntimeEvent::Ended(_)));
+    })
+    .unwrap();
+    assert_eq!(asked.lock().unwrap().len(), 1, "the factory is asked once");
+    assert_eq!(ended, 1, "the loop ran to Ended");
+    let tracks: Vec<TrackId> = outcome.tracks.iter().map(|(t, _)| *t).collect();
+    assert_eq!(tracks, [TrackId::Mic], "the room: the microphone only");
+}
+
+#[test]
+fn in_person_start_refuses_a_source_with_a_reference_track() {
+    let dir = TempDir::new("in-person-call");
+    let (svc, _) = services(&dir);
+    let n = 16_000;
+    let call = ReplayBuilder::new(
+        DeviceTime::from_ticks(5_000_000),
+        MonoBuffer::new(PIPELINE_RATE, vec![0.0; n]),
+    )
+    .reference(MonoBuffer::new(PIPELINE_RATE, vec![0.0; n]))
+    .build()
+    .unwrap();
+    let plan = plan_on(ThermalState::Cool, PowerSupply::Mains);
+    let refused = start_in_person(call, &svc, &plan, replay_config(), &|_| None);
+    assert!(matches!(refused, Err(RuntimeError::Internal(_))));
+}
+
+#[test]
+fn in_person_session_stop_is_requested_once_asked() {
+    let dir = TempDir::new("in-person-stop");
+    let (svc, _) = services(&dir);
+    let plan = plan_on(ThermalState::Cool, PowerSupply::Mains);
+    // A long replay that only a stop ends early.
+    let session = start_in_person(room(600.0), &svc, &plan, replay_config(), &|_| None).unwrap();
+    let asked = AtomicUsize::new(0);
+    let outcome = run_session(
+        session,
+        &|| asked.fetch_add(1, Ordering::SeqCst) >= 1,
+        &mut |_| {},
+    )
+    .unwrap();
+    assert!(
+        outcome.end.as_millis() < 600_000,
+        "stopped before the replay ran out"
+    );
+}
+
+/// A finished step's outcome.
+fn done(post: HostPost) -> HostOutcome {
+    HostOutcome {
+        post: Ok(post),
+        ..HostOutcome::not_started(RuntimeError::Internal("unused"))
+    }
+}
+
+fn run_done(post: HostPost) -> RunResult {
+    RunResult {
+        host: done(post),
+        summary_stale: false,
+    }
+}
+
+fn cancelled() -> HostPost {
+    HostPost::Cancelled {
+        speaker_windows_deleted: Ok(0),
+    }
+}
+
+/// Work that records the order of steps: the final pass finishes; each re-transcription run is
+/// `run(n, token)`.
+fn work(
+    log: &Arc<Mutex<Vec<String>>>,
+    run: impl Fn(usize, &CancelToken) -> RunResult + Send + Sync + 'static,
+) -> CleanupWork {
+    let speakers_log = Arc::clone(log);
+    let runs_log = Arc::clone(log);
+    let run = Arc::new(run);
+    let n = Arc::new(AtomicUsize::new(0));
+    CleanupWork {
+        speakers: Box::new(move |_, _, _, _| {
+            speakers_log.lock().unwrap().push("speakers".into());
+            done(HostPost::NothingToProcess)
+        }),
+        retranscribe: Box::new(move || -> RunWork {
+            let (log, run, k) = (
+                Arc::clone(&runs_log),
+                Arc::clone(&run),
+                n.fetch_add(1, Ordering::SeqCst),
+            );
+            Box::new(move |_, _, cancel, _| {
+                log.lock().unwrap().push(format!("retranscribe {k}"));
+                run(k, cancel)
+            })
+        }),
+    }
+}
+
+fn clocks() -> CleanupClocks {
+    CleanupClocks {
+        poll: Duration::from_millis(5),
+        ..CleanupClocks::default()
+    }
+}
+
+/// Polls `cancel` until it is cancelled (a run that answers its cancel).
+fn until_cancelled(cancel: &CancelToken) -> RunResult {
+    while !cancel.is_cancelled() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    run_done(cancelled())
+}
+
+/// The cleanup on its own ticket of `queue` with a stop token nobody cancels, on this thread.
+fn cleanup_now(
+    svc: &Services,
+    outcome: &LiveOutcome,
+    plan: &InPersonPlan,
+    work: CleanupWork,
+    readings: &dyn Readings,
+    clocks: &CleanupClocks,
+) -> CleanupReport {
+    let queue = MeetingQueue::new();
+    cleanup(
+        svc,
+        outcome,
+        plan,
+        work,
+        &CleanupContext {
+            readings,
+            clocks,
+            ticket: &queue.enter(),
+            stop: &CancelToken::new(),
+        },
+    )
+}
+
+/// Runs `cleanup` on a thread of its own; its report arrives on the receiver.
+fn in_background(
+    cleanup: impl FnOnce() -> CleanupReport + Send + 'static,
+) -> mpsc::Receiver<CleanupReport> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(cleanup());
+    });
+    rx
+}
+
+#[test]
+fn in_person_cleanup_runs_speakers_and_skips_the_retranscription_for_the_same_model() {
+    let dir = TempDir::new("in-person-same-model");
+    let (svc, _) = services(&dir);
+    let plan = plan_on(ThermalState::Cool, PowerSupply::Mains);
+    let outcome = recorded_in_room(&svc, &plan);
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let report = cleanup_now(
+        &svc,
+        &outcome,
+        &plan,
+        work(&log, |_, _| panic!("no re-transcription")),
+        &*Fixed::cool(),
+        &clocks(),
+    );
+    assert_eq!(*log.lock().unwrap(), ["speakers"]);
+    assert_eq!(report.skipped, Some(NoRetranscription::SameModel));
+    assert_eq!(
+        report.outcome,
+        Some(CleanupOutcome::Complete {
+            retranscribed: false
+        })
+    );
+    assert_eq!(report.runs, 0);
+    assert!(report.speakers.is_some());
+    assert!(report.retranscription.is_none());
+}
+
+#[test]
+fn in_person_cleanup_runs_speakers_first_then_the_retranscription_after_a_step_down() {
+    let dir = TempDir::new("in-person-step-down");
+    let (svc, _) = services(&dir);
+    let plan = plan_on(ThermalState::Hot, PowerSupply::Mains);
+    let outcome = recorded_in_room(&svc, &plan);
+    let log = Arc::new(Mutex::new(Vec::new()));
+    // Cool again by the end of the meeting: capacity to spare.
+    let report = cleanup_now(
+        &svc,
+        &outcome,
+        &plan,
+        work(&log, |_, _| RunResult {
+            host: HostOutcome {
+                missing_tracks: vec![TrackId::Mic],
+                ..done(HostPost::NothingToProcess)
+            },
+            summary_stale: true,
+        }),
+        &*Fixed::cool(),
+        &clocks(),
+    );
+    assert_eq!(*log.lock().unwrap(), ["speakers", "retranscribe 0"]);
+    assert_eq!(report.skipped, None);
+    assert_eq!(
+        report.outcome,
+        Some(CleanupOutcome::Complete {
+            retranscribed: true
+        })
+    );
+    let run = report.retranscription.expect("the run's result is kept");
+    assert!(run.summary_stale, "the summary is out of date");
+    assert_eq!(run.host.missing_tracks, [TrackId::Mic]);
+}
+
+#[test]
+fn in_person_cleanup_carries_a_failed_runs_error() {
+    let dir = TempDir::new("in-person-run-error");
+    let (svc, _) = services(&dir);
+    let plan = plan_on(ThermalState::Hot, PowerSupply::Mains);
+    let outcome = recorded_in_room(&svc, &plan);
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let meeting = outcome.meeting;
+    let report = cleanup_now(
+        &svc,
+        &outcome,
+        &plan,
+        work(&log, move |_, _| RunResult {
+            host: HostOutcome::not_started(RuntimeError::MeetingBusy(meeting)),
+            summary_stale: false,
+        }),
+        &*Fixed::cool(),
+        &clocks(),
+    );
+    assert_eq!(
+        report.outcome,
+        Some(CleanupOutcome::LiveWordsStand(DropReason::Failed))
+    );
+    let run = report.retranscription.expect("the run's error is kept");
+    assert!(
+        matches!(run.host.post, Err(RuntimeError::MeetingBusy(m)) if m == meeting),
+        "{:?}",
+        run.host.post
+    );
+}
+
+/// Run 0 waits for its cancel and says when it returned; later runs finish at once and say they
+/// started.
+fn cancel_then_finish(
+    log: &Arc<Mutex<Vec<String>>>,
+) -> (CleanupWork, mpsc::Receiver<usize>, mpsc::Receiver<()>) {
+    let (started_tx, started) = mpsc::channel::<usize>();
+    let (returned_tx, returned) = mpsc::channel::<()>();
+    let (started_tx, returned_tx) = (Mutex::new(started_tx), Mutex::new(returned_tx));
+    let w = work(log, move |k, cancel| {
+        started_tx.lock().unwrap().send(k).unwrap();
+        if k == 0 {
+            let r = until_cancelled(cancel);
+            returned_tx.lock().unwrap().send(()).unwrap();
+            r
+        } else {
+            run_done(HostPost::NothingToProcess)
+        }
+    });
+    (w, started, returned)
+}
+
+#[test]
+fn in_person_cleanup_cancels_a_run_when_capacity_is_lost_and_runs_again_when_it_returns() {
+    let dir = TempDir::new("in-person-capacity");
+    let (svc, _) = services(&dir);
+    let plan = plan_on(ThermalState::Hot, PowerSupply::Mains);
+    let outcome = recorded_in_room(&svc, &plan);
+    let readings = Fixed::cool();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let (w, started, returned) = cancel_then_finish(&log);
+    let (svc2, r2) = (svc.clone(), Arc::clone(&readings));
+    let driver = in_background(move || cleanup_now(&svc2, &outcome, &plan, w, &*r2, &clocks()));
+    assert_eq!(started.recv_timeout(WAIT).expect("the run starts"), 0);
+    // Hot: the run is cancelled and waited for, and no other starts while hot.
+    readings.set(ThermalState::Hot);
+    returned
+        .recv_timeout(WAIT)
+        .expect("run 0 returns on its cancel");
+    readings.looked(10);
+    assert!(started.try_recv().is_err(), "no run while hot");
+    readings.set(ThermalState::Cool);
+    assert_eq!(
+        started
+            .recv_timeout(WAIT)
+            .expect("a new run once cool again"),
+        1
+    );
+    let report = driver.recv_timeout(WAIT).expect("the cleanup ends");
+    assert_eq!(report.runs, 2);
+    assert_eq!(
+        report.outcome,
+        Some(CleanupOutcome::Complete {
+            retranscribed: true
+        })
+    );
+}
+
+#[test]
+fn in_person_cleanup_cancels_a_run_while_a_live_meeting_falls_behind() {
+    let dir = TempDir::new("in-person-backlog");
+    let (svc, _) = services(&dir);
+    let plan = plan_on(ThermalState::Hot, PowerSupply::Mains);
+    let outcome = recorded_in_room(&svc, &plan);
+    let readings = Fixed::cool();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let (w, started, returned) = cancel_then_finish(&log);
+    let (svc2, r2) = (svc.clone(), Arc::clone(&readings));
+    let driver = in_background(move || cleanup_now(&svc2, &outcome, &plan, w, &*r2, &clocks()));
+    assert_eq!(started.recv_timeout(WAIT).expect("the run starts"), 0);
+    // The next meeting's live transcription is 5 s behind: no spare capacity.
+    readings.set_backlog(crate::live::CAUGHT_UP_BACKLOG);
+    returned
+        .recv_timeout(WAIT)
+        .expect("run 0 returns on its cancel");
+    readings.looked(10);
+    assert!(started.try_recv().is_err(), "no run while behind");
+    readings.set_backlog(Duration::ZERO);
+    assert_eq!(started.recv_timeout(WAIT).expect("caught up again"), 1);
+    let report = driver.recv_timeout(WAIT).expect("the cleanup ends");
+    assert_eq!(report.runs, 2);
+}
+
+#[test]
+fn in_person_cleanup_drops_a_running_retranscription_at_the_deadline() {
+    let dir = TempDir::new("in-person-deadline");
+    let (svc, _) = services(&dir);
+    let plan = plan_on(ThermalState::Hot, PowerSupply::Mains);
+    let outcome = recorded_in_room(&svc, &plan);
+    let wall = HandClock::default();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let (started_tx, started) = mpsc::channel::<()>();
+    let started_tx = Mutex::new(started_tx);
+    let w = work(&log, move |_, cancel| {
+        started_tx.lock().unwrap().send(()).unwrap();
+        until_cancelled(cancel)
+    });
+    let clocks = CleanupClocks {
+        deadline: DeadlineClock::from_clock(wall.wall()),
+        ..clocks()
+    };
+    let driver =
+        in_background(move || cleanup_now(&svc, &outcome, &plan, w, &*Fixed::cool(), &clocks));
+    started.recv_timeout(WAIT).expect("the run starts");
+    // The phone slept through the rest of the half hour.
+    wall.sleep(crate::in_person::CLEANUP_DEADLINE);
+    let report = driver.recv_timeout(WAIT).expect("the cleanup ends");
+    assert_eq!(
+        report.outcome,
+        Some(CleanupOutcome::LiveWordsStand(DropReason::Deadline))
+    );
+    assert_eq!(report.runs, 1);
+}
+
+#[test]
+fn in_person_cleanup_leaves_a_meeting_whose_live_work_stalled() {
+    let dir = TempDir::new("in-person-stalled");
+    let (svc, _) = services(&dir);
+    let plan = plan_on(ThermalState::Cool, PowerSupply::Mains);
+    let mut outcome = recorded_in_room(&svc, &plan);
+    outcome.problems.push(RuntimeWarning::LiveLoadStalled);
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let report = cleanup_now(
+        &svc,
+        &outcome,
+        &plan,
+        work(&log, |_, _| panic!("nothing runs")),
+        &*Fixed::cool(),
+        &clocks(),
+    );
+    assert!(log.lock().unwrap().is_empty(), "no step ran");
+    assert_eq!(report.left_before, Some(LeftUnprocessed::LiveLoadStalled));
+    assert_eq!(report.outcome, None);
+}
+
+/// The next meeting recorded and cleaned up on `ticket` while an earlier step hangs or waits.
+fn next_meeting_finishes(svc: &Services, ticket: QueueTicket) {
+    let plan = plan_on(ThermalState::Cool, PowerSupply::Mains);
+    let next = recorded_in_room(svc, &plan);
+    let svc = svc.clone();
+    // Bounded: its queue turn waits on a token nobody cancels.
+    let report = in_background(move || {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let w = work(&log, |_, _| panic!("no re-transcription"));
+        let ctx = CleanupContext {
+            readings: &*Fixed::cool(),
+            clocks: &clocks(),
+            ticket: &ticket,
+            stop: &CancelToken::new(),
+        };
+        cleanup(&svc, &next, &plan, w, &ctx)
+    })
+    .recv_timeout(WAIT)
+    .expect("the next meeting's cleanup ends");
+    assert_eq!(
+        report.outcome,
+        Some(CleanupOutcome::Complete {
+            retranscribed: false
+        })
+    );
+}
+
+#[test]
+fn in_person_cleanup_never_blocks_the_next_meeting_when_its_final_pass_hangs() {
+    // T9.22: a final pass that stops answering is left by the watch; the next meeting records
+    // and finishes its cleanup while the left thread still hangs.
+    let dir = TempDir::new("in-person-next");
+    let (svc, _) = services(&dir);
+    let plan = plan_on(ThermalState::Cool, PowerSupply::Mains);
+    let first = recorded_in_room(&svc, &plan);
+    let (release, hold) = mpsc::channel::<()>();
+    let hung = CleanupWork {
+        speakers: Box::new(move |_, _, _, _| {
+            let _ = hold.recv();
+            done(HostPost::NothingToProcess)
+        }),
+        retranscribe: Box::new(|| -> RunWork { Box::new(|_, _, _, _| unreachable!()) }),
+    };
+    let awake = HandClock::default();
+    let watch = CleanupClocks {
+        awake: awake.awake(),
+        ..clocks()
+    };
+    let queue = MeetingQueue::new();
+    let (t1, t2) = (queue.enter(), queue.enter());
+    let (svc1, plan1) = (svc.clone(), plan.clone());
+    let driver = in_background(move || {
+        cleanup(
+            &svc1,
+            &first,
+            &plan1,
+            hung,
+            &CleanupContext {
+                readings: &*Fixed::cool(),
+                clocks: &watch,
+                ticket: &t1,
+                stop: &CancelToken::new(),
+            },
+        )
+    });
+    awake.read_twice_more();
+    awake.advance(AfterBounds::default().load);
+    let report = driver.recv_timeout(WAIT).expect("the cleanup ends");
+    assert_eq!(report.outcome, Some(CleanupOutcome::SpeakersFailed));
+    assert!(report.speakers.is_none(), "left, not answered");
+    assert_eq!(report.speakers_missing, Some(NoOutcome::Left));
+    next_meeting_finishes(&svc, t2);
+    release.send(()).unwrap();
+}
+
+#[test]
+fn in_person_cleanup_leaves_a_hung_retranscription_and_the_next_meeting_finishes() {
+    let dir = TempDir::new("in-person-hung-run");
+    let (svc, _) = services(&dir);
+    let plan = plan_on(ThermalState::Hot, PowerSupply::Mains);
+    let first = recorded_in_room(&svc, &plan);
+    let (release, hold) = mpsc::channel::<()>();
+    let hold = Mutex::new(hold);
+    let (started_tx, started) = mpsc::channel::<usize>();
+    let started_tx = Mutex::new(started_tx);
+    let log = Arc::new(Mutex::new(Vec::new()));
+    // A run that never polls and never returns until released.
+    let w = work(&log, move |k, _| {
+        started_tx.lock().unwrap().send(k).unwrap();
+        let _ = hold.lock().unwrap().recv();
+        run_done(HostPost::NothingToProcess)
+    });
+    let awake = HandClock::default();
+    let watch = CleanupClocks {
+        awake: awake.awake(),
+        ..clocks()
+    };
+    let queue = MeetingQueue::new();
+    let (t1, t2) = (queue.enter(), queue.enter());
+    let (svc1, plan1) = (svc.clone(), plan.clone());
+    let driver = in_background(move || {
+        cleanup(
+            &svc1,
+            &first,
+            &plan1,
+            w,
+            &CleanupContext {
+                readings: &*Fixed::cool(),
+                clocks: &watch,
+                ticket: &t1,
+                stop: &CancelToken::new(),
+            },
+        )
+    });
+    assert_eq!(started.recv_timeout(WAIT).expect("the run starts"), 0);
+    awake.read_twice_more();
+    awake.advance(AfterBounds::default().load);
+    let report = driver.recv_timeout(WAIT).expect("the cleanup ends");
+    assert_eq!(
+        report.outcome,
+        Some(CleanupOutcome::LiveWordsStand(DropReason::Failed))
+    );
+    assert!(
+        report.retranscription.is_none(),
+        "the left run never answered"
+    );
+    next_meeting_finishes(&svc, t2);
+    release.send(()).unwrap();
+}
+
+#[test]
+fn in_person_cleanup_lets_the_next_meeting_record_and_finish_while_a_run_waits_then_stops() {
+    let dir = TempDir::new("in-person-pending");
+    let (svc, _) = services(&dir);
+    let plan = plan_on(ThermalState::Hot, PowerSupply::Mains);
+    let first = recorded_in_room(&svc, &plan);
+    // Hot through the cleanup: the re-transcription waits for spare capacity.
+    let readings = Fixed::cool();
+    readings.set(ThermalState::Hot);
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let w = work(&log, |_, _| panic!("no run while hot"));
+    let queue = MeetingQueue::new();
+    let (t1, t2) = (queue.enter(), queue.enter());
+    let stop = CancelToken::new();
+    let (svc1, plan1, r1, stop1) = (
+        svc.clone(),
+        plan.clone(),
+        Arc::clone(&readings),
+        stop.clone(),
+    );
+    let driver = in_background(move || {
+        cleanup(
+            &svc1,
+            &first,
+            &plan1,
+            w,
+            &CleanupContext {
+                readings: &*r1,
+                clocks: &clocks(),
+                ticket: &t1,
+                stop: &stop1,
+            },
+        )
+    });
+    readings.looked(10);
+    // The first meeting's place in the queue ended with its final pass: the next one records and
+    // finishes its own cleanup.
+    next_meeting_finishes(&svc, t2);
+    assert!(driver.try_recv().is_err(), "the first still waits");
+    stop.cancel();
+    let report = driver.recv_timeout(WAIT).expect("the stop ends it");
+    assert!(report.stopped);
+    assert_eq!(report.outcome, None);
+    assert_eq!(*log.lock().unwrap(), ["speakers"]);
+}
+
+#[test]
+fn in_person_cleanup_stop_cancels_a_running_step_without_waiting_for_it() {
+    let dir = TempDir::new("in-person-stop-step");
+    let (svc, _) = services(&dir);
+    let plan = plan_on(ThermalState::Cool, PowerSupply::Mains);
+    let first = recorded_in_room(&svc, &plan);
+    let (token_tx, token) = mpsc::channel::<CancelToken>();
+    let (release, hold) = mpsc::channel::<()>();
+    let hung = CleanupWork {
+        speakers: Box::new(move |_, _, cancel, _| {
+            token_tx.send(cancel.clone()).unwrap();
+            let _ = hold.recv();
+            done(HostPost::NothingToProcess)
+        }),
+        retranscribe: Box::new(|| -> RunWork { Box::new(|_, _, _, _| unreachable!()) }),
+    };
+    let queue = MeetingQueue::new();
+    let ticket = queue.enter();
+    let stop = CancelToken::new();
+    let stop1 = stop.clone();
+    let svc1 = svc.clone();
+    let driver = in_background(move || {
+        cleanup(
+            &svc1,
+            &first,
+            &plan,
+            hung,
+            &CleanupContext {
+                readings: &*Fixed::cool(),
+                clocks: &clocks(),
+                ticket: &ticket,
+                stop: &stop1,
+            },
+        )
+    });
+    let step_token = token.recv_timeout(WAIT).expect("the final pass runs");
+    stop.cancel();
+    let report = driver.recv_timeout(WAIT).expect("the stop ends it at once");
+    assert!(report.stopped);
+    assert!(step_token.is_cancelled(), "the running step is cancelled");
+    release.send(()).unwrap();
+}
+
+#[test]
+fn in_person_cleanup_counts_a_panicking_final_pass_as_failed() {
+    // A step's panic stays on its own thread (`run_after_watched` resumes it there): the step
+    // failed, and the caller hears one report.
+    let dir = TempDir::new("in-person-step-panic");
+    let (svc, _) = services(&dir);
+    let plan = plan_on(ThermalState::Cool, PowerSupply::Mains);
+    let outcome = recorded_in_room(&svc, &plan);
+    let panicking = CleanupWork {
+        speakers: Box::new(|_, _, _, _| panic!("a final pass that panics")),
+        retranscribe: Box::new(|| -> RunWork { Box::new(|_, _, _, _| unreachable!()) }),
+    };
+    let report = cleanup_now(&svc, &outcome, &plan, panicking, &*Fixed::cool(), &clocks());
+    assert_eq!(report.outcome, Some(CleanupOutcome::SpeakersFailed));
+    assert_eq!(report.speakers_missing, Some(NoOutcome::Panicked));
+    assert!(!report.panicked, "the driver itself did not panic");
+}
+
+#[test]
+fn in_person_cleanup_ends_with_one_report_when_the_driver_panics() {
+    struct Panics;
+    impl Readings for Panics {
+        fn thermal(&self) -> ThermalState {
+            panic!("a reading that panics")
+        }
+        fn power(&self) -> PowerSupply {
+            PowerSupply::Mains
+        }
+        fn live_backlog(&self) -> Duration {
+            Duration::ZERO
+        }
+    }
+    let dir = TempDir::new("in-person-driver-panic");
+    let (svc, _) = services(&dir);
+    let plan = plan_on(ThermalState::Cool, PowerSupply::Mains);
+    let outcome = recorded_in_room(&svc, &plan);
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let queue = MeetingQueue::new();
+    let (t1, t2) = (queue.enter(), queue.enter());
+    let report = cleanup(
+        &svc,
+        &outcome,
+        &plan,
+        work(&log, |_, _| panic!("no run")),
+        &CleanupContext {
+            readings: &Panics,
+            clocks: &clocks(),
+            ticket: &t1,
+            stop: &CancelToken::new(),
+        },
+    );
+    assert!(report.panicked);
+    assert_eq!(report.outcome, None);
+    // Its place in the queue ended with it.
+    assert!(!t2.behind_older_work());
+}
+
+#[test]
+fn in_person_cleanup_cancels_the_running_step_when_the_driver_panics() {
+    // The driver panics while the final pass runs: the pass is cancelled on the unwind, so it
+    // cannot run on beside the next meeting's once the place has ended.
+    struct PanicsSecond(AtomicUsize);
+    impl Readings for PanicsSecond {
+        fn thermal(&self) -> ThermalState {
+            assert!(
+                self.0.fetch_add(1, Ordering::SeqCst) == 0,
+                "a reading that panics on its second look"
+            );
+            ThermalState::Cool
+        }
+        fn power(&self) -> PowerSupply {
+            PowerSupply::Mains
+        }
+        fn live_backlog(&self) -> Duration {
+            Duration::ZERO
+        }
+    }
+    let dir = TempDir::new("in-person-unwind");
+    let (svc, _) = services(&dir);
+    let plan = plan_on(ThermalState::Cool, PowerSupply::Mains);
+    let outcome = recorded_in_room(&svc, &plan);
+    let (token_tx, token) = mpsc::channel::<CancelToken>();
+    let (release, hold) = mpsc::channel::<()>();
+    let hung = CleanupWork {
+        speakers: Box::new(move |_, _, cancel, _| {
+            token_tx.send(cancel.clone()).unwrap();
+            let _ = hold.recv();
+            done(HostPost::NothingToProcess)
+        }),
+        retranscribe: Box::new(|| -> RunWork { Box::new(|_, _, _, _| unreachable!()) }),
+    };
+    let queue = MeetingQueue::new();
+    let ticket = queue.enter();
+    let ctx = CleanupContext {
+        readings: &PanicsSecond(AtomicUsize::new(0)),
+        clocks: &clocks(),
+        ticket: &ticket,
+        stop: &CancelToken::new(),
+    };
+    let report = cleanup(&svc, &outcome, &plan, hung, &ctx);
+    assert!(report.panicked);
+    let step = token.recv_timeout(WAIT).expect("the final pass started");
+    assert!(step.is_cancelled(), "cancelled on the unwind");
+    release.send(()).unwrap();
+}

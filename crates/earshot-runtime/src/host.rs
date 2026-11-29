@@ -1424,12 +1424,24 @@ pub fn record_model_check(
 /// # Errors
 /// [`RuntimeError::UnknownModel`], or the first missing or incomplete model.
 pub fn require_models(models: &ModelDir, model: &str, post: bool) -> Result<(), RuntimeError> {
-    let mut needed = asr_model(model)?.files();
-    needed.push(SILERO.to_owned());
+    require_transcription_model(models, model)?;
+    let mut needed = vec![SILERO.to_owned()];
     if post {
         needed.extend([SEGMENTATION.to_owned(), CAMPPLUS.to_owned()]);
     }
     for rel in &needed {
+        models.require(rel)?;
+    }
+    Ok(())
+}
+
+/// Fails unless every file of transcription model `model` (whisper or Parakeet) is present: the
+/// transcription part of [`require_models`].
+///
+/// # Errors
+/// [`RuntimeError::UnknownModel`], or the first missing file.
+pub fn require_transcription_model(models: &ModelDir, model: &str) -> Result<(), RuntimeError> {
+    for rel in &asr_model(model)?.files() {
         models.require(rel)?;
     }
     Ok(())
@@ -1896,9 +1908,38 @@ pub fn live_factory(
     clock: SharedClock,
     speakers: bool,
 ) -> LiveAsrFactory {
-    let loader = Arc::new(EvidenceLoader::for_live(2));
+    live_factory_on(evidence_loader, models, model, order, clock, speakers, None)
+}
+
+/// The production whisper loader of a live factory with `threads` ([`live_factory_on`]): the
+/// two-track budget without them, else `threads` for every live model
+/// ([`crate::backends::WhisperLoader::live_threads`]).
+#[must_use]
+pub fn evidence_loader(threads: Option<std::num::NonZeroUsize>) -> EvidenceLoader {
+    threads.map_or_else(
+        || EvidenceLoader::for_live(2),
+        |t| EvidenceLoader {
+            threads: Some(t),
+            live_tracks: None,
+        },
+    )
+}
+
+/// [`live_factory`] with the loader from `make_loader` given `threads` (`None`: the two-track
+/// budget; the in-person rule's threads, T10.4j): that one loader yields whisper's threads and
+/// Parakeet's ([`crate::backends::WhisperLoader::live_threads`]). Production passes
+/// [`evidence_loader`]; tests record what reached it.
+pub fn live_factory_on<L: crate::backends::WhisperLoader + Send + Sync + 'static>(
+    make_loader: impl FnOnce(Option<std::num::NonZeroUsize>) -> L,
+    models: &ModelDir,
+    model: &str,
+    order: &[Accelerator],
+    clock: SharedClock,
+    speakers: bool,
+    threads: Option<std::num::NonZeroUsize>,
+) -> LiveAsrFactory {
     let factory = live_asr_factory(
-        loader,
+        Arc::new(make_loader(threads)),
         models.clone(),
         model.to_owned(),
         order.to_vec(),

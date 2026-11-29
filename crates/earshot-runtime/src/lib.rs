@@ -41,6 +41,8 @@ pub use earshot_onnx::OnnxError;
 use earshot_store::StoreError;
 
 #[cfg(feature = "engines")]
+pub mod after_watch;
+#[cfg(feature = "engines")]
 pub mod archive;
 pub mod audio_check;
 pub mod audio_settings;
@@ -75,6 +77,8 @@ pub mod identities;
 pub mod ignore_copy;
 #[cfg(feature = "engines")]
 pub mod in_person;
+#[cfg(feature = "engines")]
+pub mod in_person_meeting;
 pub mod keep_awake;
 pub mod keep_local;
 pub mod live;
