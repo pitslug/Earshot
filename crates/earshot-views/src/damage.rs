@@ -188,9 +188,8 @@ impl Gate {
     }
 
     /// The sleeper for the due request `at` could not be started: that request is dropped, and
-    /// nothing else (a scan running meanwhile keeps the gate). Public for the desktop's tests.
-    #[doc(hidden)]
-    pub fn due_not_started(&mut self, at: Duration) {
+    /// nothing else (a scan running meanwhile keeps the gate).
+    fn due_not_started(&mut self, at: Duration) {
         if self.due == Some(at) {
             self.due = None;
         }
@@ -203,16 +202,18 @@ impl Gate {
     }
 
     /// Whether one more scan is asked for (tests).
-    #[doc(hidden)]
+    #[cfg(test)]
     #[must_use]
     pub fn again_for_test(&self) -> bool {
         self.again
     }
 
-    /// Whether a scan runs (tests).
+    /// Whether a scan runs (tests; the desktop's tests too, so not `cfg(test)`: no shipped code
+    /// names a `*_for_test` method of this module, pinned by the runtime's
+    /// `damage_scan_tests`).
     #[doc(hidden)]
     #[must_use]
-    pub fn running(&self) -> bool {
+    pub fn running_for_test(&self) -> bool {
         self.running
     }
 }
@@ -544,12 +545,6 @@ impl<E: From<DamageState> + 'static> Scans<E> {
                 None => RepairView::Idle,
             },
         }
-    }
-
-    /// The store the scans read.
-    #[must_use]
-    pub fn services(&self) -> &Services {
-        &self.services
     }
 
     /// The gate's state (tests).

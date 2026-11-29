@@ -5,9 +5,9 @@
 //! (a sync tick, the People page's actions and list, the meeting list, a search, a meeting page
 //! with unreadable lines, a refusal of kind `damaged`) calls [`report`], which starts a scan
 //! only when its count is above the last scan's figure for that scope: at once when none ran in
-//! the last [`SCAN_DEBOUNCE`], else once when that time is up; a request during a scan runs one
-//! more after it. The scan itself reports nothing, so it never starts another. Counts only:
-//! nothing here names a damaged row.
+//! the last [`SCAN_DEBOUNCE`](earshot_views::damage::SCAN_DEBOUNCE), else once when that time is
+//! up; a request during a scan runs one more after it. The scan itself reports nothing, so it
+//! never starts another. Counts only: nothing here names a damaged row.
 //!
 //! The gate, its figures and the scan job are `earshot_views::damage` (T10.8e2, shared with the
 //! phone); this module keeps the app's one gate for reports from anywhere, the app's copy, its
