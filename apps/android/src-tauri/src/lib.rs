@@ -12,7 +12,7 @@
 //! command can use it, and a meeting whose cleanup did not complete can be finished from its page
 //! (`finish_meeting`). Since T10.8d the phone joins a computer's sync vault with a pairing code,
 //! lists the vault's devices, switches voiceprint and Dictionary sync and removes itself
-//! (`phone_sync`); sync itself does not run yet.
+//! (`phone_sync`); since T10.8e sync runs while the app's screen is in front.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -50,7 +50,8 @@ pub mod phone_export;
 /// The phone's in-person meetings over the runtime's driver (T10.4).
 #[cfg(target_os = "android")]
 pub mod phone_meeting;
-/// Pairing and the Sync screen (T10.8d): the phone's second network user, the paired relay.
+/// Pairing and the Sync screen (T10.8d), and sync while the screen is in front (T10.8e): the
+/// phone's second network user, the paired relay.
 pub mod phone_sync;
 /// The recording screen: Record starts an in-person meeting, the mic level and voice activity,
 /// Stop (T10.4h, T10.4).
@@ -1191,6 +1192,19 @@ fn exiting(app: &tauri::AppHandle) {
     if let Some(host) = app.try_state::<MeetingsHost>() {
         host.0.stop_cleanups();
     }
+    // Sync says gone, waited for on this thread at most `CLOSE_WAIT` (T10.8e).
+    if let Some(sync) = app.try_state::<Arc<phone_sync::PhoneSync>>() {
+        sync.close(phone_sync::CLOSE_WAIT);
+    }
+}
+
+/// The screen came to the front or left (T10.8e): recorded for the sync lifecycle, which acts on
+/// its own thread, so Android's main thread never waits here.
+#[cfg_attr(not(mobile), allow(dead_code))]
+fn screen(app: &tauri::AppHandle, screen: phone_sync::Screen) {
+    if let Some(sync) = app.try_state::<Arc<phone_sync::PhoneSync>>() {
+        sync.screen(screen);
+    }
 }
 
 /// Starts the app: the entry point Android calls, and `main` on a desktop build.
@@ -1246,10 +1260,32 @@ pub fn run() {
                 );
                 app.manage(ModelsHost(jobs));
             }
-            // The phone's sync host over its Android Keystore vault (T10.8d); nothing starts its
-            // thread yet (T10.8e).
+            // The phone's sync host over its Android Keystore vault (T10.8d), run while the screen
+            // is in front (T10.8e): what a tick brought goes to this app's own web view as ids
+            // only, a pulled meeting deletion sweeps the shared notes, and the lifecycle's own
+            // thread starts sync once the store has opened.
             #[cfg(target_os = "android")]
-            app.manage(Arc::new(phone_sync::PhoneSync::on_phone()));
+            {
+                let sync = Arc::new(phone_sync::PhoneSync::on_phone());
+                let handle = app.handle().clone();
+                let shared_notes = app
+                    .path()
+                    .app_cache_dir()
+                    .ok()
+                    .map(|cache| cache.join(vault_folder::SHARED_NOTES_DIR));
+                let open = Arc::clone(&slot);
+                sync.hear_changes(
+                    Arc::new(move |e: &phone_sync::SyncEvent| {
+                        use tauri::Emitter;
+                        let _ = handle.emit(phone_sync::SYNC_EVENT, e);
+                    }),
+                    shared_notes,
+                    Arc::new(move || open.services(Duration::ZERO).ok()),
+                );
+                let open = Arc::clone(&slot);
+                sync.run_with_screen(Box::new(move || open.services(OPEN_WAIT).ok()), spawn_named);
+                app.manage(sync);
+            }
             start_opening(&slot, root);
             Ok(())
         })
@@ -1290,10 +1326,22 @@ pub fn run() {
         ])
         .build(tauri::generate_context!());
     match built {
-        Ok(app) => app.run(|app, event| {
-            if let tauri::RunEvent::Exit = event {
-                exiting(app);
-            }
+        Ok(app) => app.run(|app, event| match event {
+            tauri::RunEvent::Exit => exiting(app),
+            // Sync runs while the screen is in front (T10.8e): `onResume`, or the window gaining
+            // focus (Tauri drops a new activity's first `onResume`); `onPause` hides it. The
+            // lifecycle only records these here and acts on its own thread.
+            #[cfg(mobile)]
+            tauri::RunEvent::WindowEvent {
+                event: tauri::WindowEvent::Resumed | tauri::WindowEvent::Focused(true),
+                ..
+            } => screen(app, phone_sync::Screen::Shown),
+            #[cfg(mobile)]
+            tauri::RunEvent::WindowEvent {
+                event: tauri::WindowEvent::Suspended,
+                ..
+            } => screen(app, phone_sync::Screen::Hidden),
+            _ => {}
         }),
         Err(e) => {
             // Nothing else can report it: the window never opened.

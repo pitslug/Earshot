@@ -1,13 +1,15 @@
 // The phone's `Ipc` (T10.2b2): only the commands `earshot-android` registers reach anything;
-// every other command is refused with fixed copy and every event subscribes to nothing.
+// every other command is refused with fixed copy and every event but what sync brought (T10.8e)
+// subscribes to nothing.
 import { describe, expect, it, vi } from "vitest";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(async () => ({ meetings: [] })) }));
-vi.mock("@tauri-apps/api/event", () => ({}));
+vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
 vi.mock("@tauri-apps/api/app", () => ({ onBackButtonPress: vi.fn() }));
 
 import { onBackButtonPress } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 
 import { commands } from "./bindings";
 import { EVENT_METHODS, type Ipc, IpcFailure } from "./ipc";
@@ -29,6 +31,7 @@ import {
   NOT_ON_PHONE,
   NO_PHONE_FINISH,
   PHONE_COMMANDS,
+  PHONE_EVENTS,
   PHONE_FINISH_COMMANDS,
   PHONE_RECOVERY_COMMANDS,
   PHONE_MODEL_COMMANDS,
@@ -189,7 +192,8 @@ describe("phone ipc", () => {
       expect(typeof stop).toBe("function");
       stop();
     }
-    expect(seen).toEqual([]);
+    // Of the events, only what sync brought (T10.8e) reaches the base.
+    expect(seen).toEqual([...PHONE_EVENTS]);
     expect(vaultSeen).toEqual(["phoneVault", "choosePhoneVault", "clearPhoneVault", "exportPhoneMeeting"]);
     expect(recorderSeen).toEqual([
       "startPhoneRecording",
@@ -291,6 +295,8 @@ describe("phone ipc", () => {
       "phone_recovered_recordings",
       "phone_recovered_seen",
     ]);
+    // The one event the phone listens to (T10.8e): the desktop's sync event.
+    expect(vi.mocked(listen).mock.calls.map((c) => c[0])).toEqual(["sync-event"]);
     // The vault folder's commands take no arguments; export names its meeting.
     for (const c of invoked.mock.calls.slice(10, 13)) expect(c).toHaveLength(1);
     expect(invoked.mock.calls[13][1]).toEqual({ meeting: m });

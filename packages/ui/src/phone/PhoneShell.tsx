@@ -63,7 +63,9 @@ import {
   type PhoneRecordingView,
   type PhoneVaultView,
   type RecoveredRecording,
+  IpcFailure,
   type SyncDeviceView,
+  type SyncEvent,
   type SyncView,
   errorText,
 } from "../ipc";
@@ -839,6 +841,16 @@ function MeetingsPage({
   const today = useLocalDay(timer, now);
   const [load, setLoad] = useState<ListLoad>({ status: "loading" });
   const [attempt, setAttempt] = useState(0);
+  // What sync brought is read again without a spinner; a failed read keeps what is shown, and
+  // only the latest read is applied (T10.8e).
+  const syncReads = useRef(0);
+  useSyncEvents(() => {
+    const n = ++syncReads.current;
+    ipc.listMeetings().then(
+      (view) => n === syncReads.current && setLoad({ status: "loaded", meetings: view.meetings }),
+      () => {},
+    );
+  });
   useEffect(() => {
     let live = true;
     setLoad({ status: "loading" });
@@ -941,6 +953,14 @@ function PhoneMeeting({
   const finished = useCallback(() => {
     reload().catch((e: unknown) => setError(errorText(e)));
   }, [reload]);
+  // Sync changed this meeting or a person (T10.8e): read it again quietly; a meeting deleted on
+  // another device goes back to the list with no error, as the desktop shows none.
+  useSyncEvents((e) => {
+    if (!e.people && !e.meetings.includes(item.id)) return;
+    ipc.getMeeting(item.id).then(setDetail, (err: unknown) => {
+      if (err instanceof IpcFailure && err.error.kind === "meeting_not_found") onBack();
+    });
+  });
   useEffect(() => {
     let live = true;
     setError(null);
@@ -1727,7 +1747,7 @@ function SettingsPage({ timer, onNotices }: { timer: Timer; onNotices(): void })
         <Caption1 className={styles.muted}>{PHONE_THEME_SYSTEM}</Caption1>
       </section>
       <VaultSection />
-      <SyncSection />
+      <SyncSection timer={timer} />
       <ModelsSection timer={timer} />
       <section className={styles.section} aria-label="About">
         <Subtitle2 as="h2" className={styles.heading}>
@@ -1798,6 +1818,37 @@ function NoticesPage({ onBack }: { onBack(): void }) {
 /** The phone's Sync words (T10.8d): the shared table's `phone.screen`, read by both suites. */
 export const PHONE_SYNC = syncTable.phone.screen;
 
+/** How often the Sync section reads whether sync runs while it is open and the phone is paired
+ * (T10.8e; the desktop's devices refresh). */
+export const SYNC_VIEW_POLL_MS = 10_000;
+
+/** Calls `onChange` with what each sync tick brought to this phone (T10.8e, ids only) while the
+ * calling screen is mounted. */
+function useSyncEvents(onChange: (e: SyncEvent) => void) {
+  const ipc = usePhoneIpc();
+  const latest = useRef(onChange);
+  latest.current = onChange;
+  useEffect(() => {
+    let live = true;
+    let stop: (() => void) | undefined;
+    ipc
+      .onSyncEvent((e) => {
+        if (live) latest.current(e);
+      })
+      .then(
+        (s) => {
+          if (live) stop = s;
+          else s();
+        },
+        () => {},
+      );
+    return () => {
+      live = false;
+      stop?.();
+    };
+  }, [ipc]);
+}
+
 /** A device's name in the phone's list: this phone, the name it gives itself, else its short id. */
 export function phoneDeviceName(d: SyncDeviceView): string {
   if (d.this_device) return PHONE_SYNC.this_device;
@@ -1808,9 +1859,10 @@ const EMPTY_JOIN: SyncForm = { address: "", secret: "", error: null };
 
 /** Sync (T10.8d): join a vault one of the person's computers set up, with its pairing code (the
  * desktop's own form), then the server, the devices, the Dictionary and voiceprint switches and
- * removing this phone, confirmed in place. The typed code is cleared after every attempt. Sync
- * does not run on the phone yet, and the section says so. Nothing is shown until it is read. */
-function SyncSection() {
+ * removing this phone, confirmed in place. The typed code is cleared after every attempt. Since
+ * T10.8e sync runs while Earshot is open, and the section says whether it runs now, read again
+ * every `SYNC_VIEW_POLL_MS` while the phone is paired. Nothing is shown until it is read. */
+function SyncSection({ timer }: { timer: Timer }) {
   const styles = useStyles();
   const ipc = usePhoneIpc();
   const headingId = useId();
@@ -1834,6 +1886,22 @@ function SyncSection() {
     };
   }, [ipc]);
   const setUp = view?.set_up ?? false;
+  // Whether sync runs changes with the screen and the relay: read again while paired; a failed
+  // read keeps what is shown.
+  useEffect(() => {
+    if (!setUp) return;
+    let live = true;
+    const stop = timer.setInterval(() => {
+      ipc.syncView().then(
+        (v) => live && setView(v),
+        () => {},
+      );
+    }, SYNC_VIEW_POLL_MS);
+    return () => {
+      live = false;
+      stop();
+    };
+  }, [ipc, setUp, timer]);
   // The devices are asked of the relay once the phone is paired, and again after each join.
   useEffect(() => {
     setDevices(null);
@@ -1908,7 +1976,7 @@ function SyncSection() {
         <>
           <Caption1 className={styles.muted}>Server</Caption1>
           <Body1 className={styles.rowTitle}>{view.address ?? "Not usable"}</Body1>
-          {!view.running && <Body1>{PHONE_SYNC.not_running}</Body1>}
+          <Body1>{view.running ? PHONE_SYNC.running : PHONE_SYNC.not_running}</Body1>
           {[view.address_problem, view.problem, view.refused_note, error].map(
             (text, i) =>
               text !== null && (

@@ -124,7 +124,8 @@
     "screen": {
       "intro": "Sync keeps your meetings the same on this phone and your computers, through a sync server you run yourself. The server stores them encrypted and cannot read them.",
       "join_how": "Set up sync on one of your computers first. Then, on that computer, open Settings, Sync, choose Show a pairing code, and type the server's address and the code here.",
-      "not_running": "This phone is paired. It does not send or fetch meetings yet: that comes in a later update.",
+      "running": "This phone syncs while Earshot is open on it, and stops when you leave the app.",
+      "not_running": "This phone is not syncing right now.",
       "this_device": "This phone",
       "other_device": "Device {short_id}",
       "devices": "Devices",

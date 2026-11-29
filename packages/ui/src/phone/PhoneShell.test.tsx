@@ -19,6 +19,7 @@ import {
 import {
   NOT_ON_PHONE,
   PHONE_COMMANDS,
+  PHONE_EVENTS,
   type PhoneAboutIpc,
   type PhoneFinishIpc,
   type PhoneFinishView,
@@ -828,7 +829,7 @@ describe("phone shell", () => {
     await user.click(within(main()).getByRole("button", { name: new RegExp(`^${tourMeetings[2].title}`) }));
     await user.click(await screen.findByRole("button", { name: PHONE_FINISH }));
     await screen.findByRole("status");
-    expect(new Set(calls)).toEqual(new Set(PHONE_COMMANDS));
+    expect(new Set(calls)).toEqual(new Set([...PHONE_COMMANDS, ...PHONE_EVENTS]));
   });
 
   it("phone finish: a meeting whose cleanup did not complete offers Finish, shows it running, then reads the meeting again", async () => {

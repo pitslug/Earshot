@@ -12,8 +12,10 @@
 //!   hop 0, its redirect hosts after), and pairing in `phone_sync.rs` (the runtime's sync host:
 //!   its join, device list and removal, whose one client's allowlist is exactly the paired
 //!   relay origin by the desktop's address rule: `https://`, or `http://` to a loopback address
-//!   only). `phone_sync.rs` makes none of the host's calls that start, wake or stop a sync
-//!   thread (T10.8e adds them), and its failed removal starts none. The pairing
+//!   only). Since T10.8e it runs the relay's sync thread while the screen is in front: of the
+//!   host's thread calls it makes exactly the screen lifecycle's start, gone and stop (on the
+//!   lifecycle's own thread) and the kind switches' tick, each once, and no other file of the
+//!   phone makes any. The pairing
 //!   tests (`phone_sync_tests.rs`, compiled only for tests) may also name the computer's side
 //!   of pairing, setting up the first device and offering a code, which the phone never does. It
 //!   is a scan of names: a runtime function that connects inside and is not on the list would
@@ -134,18 +136,24 @@ fn sync_words() -> Vec<String> {
     .collect()
 }
 
-/// The host's calls that start, wake or stop its sync thread (and its start-up steps), which
-/// pairing never makes: running sync on the phone is T10.8e's reviewed change.
+/// The host's thread calls the phone makes (T10.8e), each exactly once in `phone_sync.rs`'s
+/// code: the screen lifecycle's start when the screen is in front, its gone and stop when the
+/// screen leaves, and the kind switches' tick.
 const HOST_THREAD_CALLS: &[&str] = &[
     concat!(".start_", "if_on("),
+    concat!(".say_gone_", "within("),
+    concat!(".stop_", "soon("),
+    concat!(".nud", "ge("),
+];
+
+/// The host's calls that start, wake or stop its sync thread (and its start-up steps) that the
+/// phone never makes.
+const HOST_THREAD_CALLS_NEVER: &[&str] = &[
     concat!(".start_", "up("),
     concat!(".sync_", "now("),
     concat!(".tick_", "now("),
-    concat!(".nud", "ge("),
-    concat!(".stop_", "soon("),
     concat!(".stop_thread_", "and_wait("),
     concat!(".say_", "gone("),
-    concat!(".say_gone_", "within("),
     concat!(".bac", "k("),
     concat!(".repair_", "removals("),
     concat!(".copy_ignores_", "without_vault("),
@@ -213,7 +221,36 @@ fn network_requests_go_only_through_the_models_download_and_the_sync_relay() {
         );
     }
     for call in HOST_THREAD_CALLS {
+        assert_eq!(
+            code.matches(call).count(),
+            1,
+            "phone_sync.rs calls {call} once"
+        );
+    }
+    for call in HOST_THREAD_CALLS_NEVER {
         assert!(!code.contains(call), "phone_sync.rs calls {call}");
+    }
+    // The start, the gone and the stop are made only by the screen lifecycle's host steps, so
+    // they run on its thread: each sits inside `impl ScreenSteps for HostSteps`.
+    let steps = code
+        .split_once("impl ScreenSteps for HostSteps {")
+        .map(|(_, rest)| rest.split_once("\n}\n").map_or(rest, |(body, _)| body))
+        .unwrap_or_default();
+    for call in &HOST_THREAD_CALLS[..3] {
+        assert!(steps.contains(call), "{call} is a screen step");
+    }
+    // No other file of the phone makes them.
+    for (path, text) in &files {
+        if is(path, "phone_sync.rs") || is(path, "phone_sync_tests.rs") {
+            continue;
+        }
+        let code = code_lines(text);
+        for call in HOST_THREAD_CALLS.iter().chain(HOST_THREAD_CALLS_NEVER) {
+            if *call == concat!(".bac", "k(") {
+                continue;
+            }
+            assert!(!code.contains(call), "{} calls {call}", path.display());
+        }
     }
     assert!(lib.contains("#[cfg(test)]\n#[path = \"phone_sync_tests.rs\"]\nmod tests;"));
     for word in &computer_side {

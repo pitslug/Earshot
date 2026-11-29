@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use earshot_keystore_android::{Calls, IV_LEN, KeystoreVault, Secrets, TAG_LEN};
-use earshot_runtime::sync::{MemoryVault, SyncProblem, SyncVault};
+use earshot_runtime::sync::{MemoryVault, SyncHost, SyncProblem, SyncTiming, SyncVault};
 use earshot_sync_server::{Config, LocalRelay, Relay};
 use earshot_views::sync::{SyncView, problem_copy};
 use zeroize::Zeroizing;
@@ -193,7 +193,7 @@ fn sync_phone_joins_a_computers_vault_and_keeps_the_key_in_the_keystore() {
     assert!(joined.set_up && joined.on, "{joined:?}");
     assert!(
         !joined.running,
-        "nothing starts the sync thread yet (T10.8e)"
+        "without the screen lifecycle nothing starts the sync thread"
     );
     assert!(!phone.sync.running());
     assert_eq!(joined.address.as_deref(), Some(url.as_str()));
@@ -432,4 +432,404 @@ fn sync_phone_code_is_wiped_when_the_store_is_not_open() {
     .unwrap_err();
     assert_eq!(e.message, SYNC_NOT_HERE_COPY);
     assert_eq!(WIPES.with(std::cell::Cell::get), before + 2);
+}
+
+// ---- T10.8e: sync while the screen is in front ----
+
+fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !done() {
+        assert!(std::time::Instant::now() < deadline, "{what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// How long a test waits for the lifecycle's thread to act on what it heard (a failing case only).
+const SETTLE: Duration = Duration::from_secs(30);
+
+fn quick() -> SyncTiming {
+    SyncTiming {
+        tick: Duration::from_millis(100),
+        poll: Duration::from_millis(10),
+        presence: Duration::from_millis(50),
+    }
+}
+
+fn phone_with(timing: SyncTiming) -> Phone {
+    let dir = TempDir::new("phone");
+    let svc = open_services(&dir.0.join("data")).unwrap();
+    let vault = Arc::new(KeystoreVault::new(Secrets::new(MemoryKeystore::default())));
+    let sync = PhoneSync::with_timing(Arc::clone(&vault) as Arc<dyn SyncVault>, timing);
+    Phone {
+        svc,
+        sync,
+        vault,
+        _dir: dir,
+    }
+}
+
+/// A relay, a computer set up on it and a phone joined with `timing`.
+fn joined(timing: SyncTiming) -> (Env, Computer, Phone) {
+    let env = relay();
+    let url = env.relay.url();
+    let computer = Computer::set_up(&url);
+    let phone = phone_with(timing);
+    join(&phone.svc, &phone.sync, &url, computer.code()).unwrap();
+    (env, computer, phone)
+}
+
+/// Starts the phone's screen lifecycle over its open store, as `run()` does.
+fn run_screen(phone: &Phone) -> &SyncLifecycle {
+    let svc = phone.svc.clone();
+    phone
+        .sync
+        .run_with_screen(Box::new(move || Some(svc.clone())), crate::spawn_named);
+    phone.sync.lifecycle().unwrap()
+}
+
+impl Computer {
+    /// Whether this computer sees the phone online.
+    fn sees_phone_online(&self) -> bool {
+        self.devices()
+            .into_iter()
+            .find(|d| !d.this_device)
+            .is_some_and(|d| d.online)
+    }
+
+    /// The computer's own sync thread, running.
+    fn sync(&self) -> SyncHost {
+        let host = SyncHost::with_timing(Arc::clone(&self.vault) as Arc<dyn SyncVault>, quick());
+        host.start_if_on(&self.svc);
+        host
+    }
+
+    fn lists(&self, meeting: earshot_core::identity::EntityId) -> bool {
+        lists(&self.svc, meeting)
+    }
+}
+
+fn lists(svc: &Services, meeting: earshot_core::identity::EntityId) -> bool {
+    crate::meeting_list(svc)
+        .unwrap()
+        .meetings
+        .iter()
+        .any(|m| m.id == meeting.to_string())
+}
+
+/// One step that ran: its screen, what `still_shown` said (starts only) and its thread's name.
+type Call = (Screen, Option<bool>, Option<String>);
+
+/// Screen steps that record what ran, on which thread, and whether two ever ran at once; each
+/// waits while the gate is closed.
+#[derive(Default)]
+struct Recorded {
+    calls: Mutex<Vec<Call>>,
+    busy: std::sync::atomic::AtomicUsize,
+    overlapped: std::sync::atomic::AtomicBool,
+    closed: Mutex<bool>,
+    opened: std::sync::Condvar,
+}
+
+impl Recorded {
+    fn step(&self, screen: Screen, still: Option<&dyn Fn() -> bool>) {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.busy.fetch_add(1, SeqCst) > 0 {
+            self.overlapped.store(true, SeqCst);
+        }
+        let mut closed = self.closed.lock().unwrap();
+        while *closed {
+            closed = self.opened.wait(closed).unwrap();
+        }
+        drop(closed);
+        let name = std::thread::current().name().map(str::to_owned);
+        self.calls
+            .lock()
+            .unwrap()
+            .push((screen, still.map(|f| f()), name));
+        self.busy.fetch_sub(1, SeqCst);
+    }
+
+    fn gate(&self, closed: bool) {
+        *self.closed.lock().unwrap() = closed;
+        self.opened.notify_all();
+    }
+
+    fn screens(&self) -> Vec<Screen> {
+        self.calls.lock().unwrap().iter().map(|c| c.0).collect()
+    }
+}
+
+impl ScreenSteps for Recorded {
+    fn shown(&self, still_shown: &dyn Fn() -> bool) {
+        self.step(Screen::Shown, Some(still_shown));
+    }
+    fn hidden(&self) {
+        self.step(Screen::Hidden, None);
+    }
+}
+
+#[test]
+fn sync_screen_steps_run_one_at_a_time_on_the_lifecycles_thread_and_the_last_screen_holds() {
+    let rec = Arc::new(Recorded::default());
+    rec.gate(true);
+    // The app opens on its screen: the first step is a start, held at the gate.
+    let life = SyncLifecycle::new(Arc::clone(&rec) as Arc<dyn ScreenSteps>, crate::spawn_named);
+    wait_for("the first step never began", || {
+        rec.busy.load(std::sync::atomic::Ordering::SeqCst) == 1
+    });
+    // A quick hide and show while it runs: heard on this thread without waiting.
+    let heard_at = std::time::Instant::now();
+    for screen in [Screen::Hidden, Screen::Shown, Screen::Hidden, Screen::Shown] {
+        life.set(screen);
+    }
+    assert!(heard_at.elapsed() < Duration::from_secs(1), "set waited");
+    assert!(!life.settled(Duration::from_millis(50)), "the step is held");
+    rec.gate(false);
+    assert!(life.settled(SETTLE));
+    // The latest screen is acted on once, after the step that ran; never two at once.
+    assert_eq!(rec.screens(), [Screen::Shown, Screen::Shown]);
+    assert!(!rec.overlapped.load(std::sync::atomic::Ordering::SeqCst));
+    for (_, _, name) in rec.calls.lock().unwrap().iter() {
+        assert_eq!(name.as_deref(), Some(LIFECYCLE_THREAD));
+    }
+    life.set(Screen::Hidden);
+    assert!(life.settled(SETTLE));
+    assert_eq!(rec.screens().last(), Some(&Screen::Hidden));
+    assert_eq!(life.screen(), Screen::Hidden);
+
+    // A start held while the screen leaves finds it gone, and the hide follows.
+    let rec = Arc::new(Recorded::default());
+    rec.gate(true);
+    let life = SyncLifecycle::new(Arc::clone(&rec) as Arc<dyn ScreenSteps>, crate::spawn_named);
+    wait_for("the first step never began", || {
+        rec.busy.load(std::sync::atomic::Ordering::SeqCst) == 1
+    });
+    life.set(Screen::Hidden);
+    rec.gate(false);
+    assert!(life.settled(SETTLE));
+    let calls = rec.calls.lock().unwrap().clone();
+    assert_eq!(calls[0].0, Screen::Shown);
+    assert_eq!(calls[0].1, Some(false), "the start saw the screen gone");
+    assert_eq!(calls[1].0, Screen::Hidden);
+}
+
+#[test]
+fn sync_screen_lifecycle_without_a_thread_never_waits_and_tries_again() {
+    fn refuse(_: &'static str, _: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+        Err(io::ErrorKind::Other.into())
+    }
+    let rec = Arc::new(Recorded::default());
+    let life = SyncLifecycle::new(Arc::clone(&rec) as Arc<dyn ScreenSteps>, refuse);
+    life.set(Screen::Hidden);
+    assert!(
+        !life.settled(Duration::from_secs(5)),
+        "nothing runs the steps"
+    );
+    assert!(!life.close(Duration::from_secs(5)));
+    assert!(rec.screens().is_empty());
+}
+
+#[test]
+fn sync_phone_runs_while_the_screen_is_in_front_and_says_gone_when_it_leaves() {
+    let (_env, computer, phone) = joined(quick());
+    assert!(!phone.sync.running(), "nothing runs before the lifecycle");
+    let life = run_screen(&phone);
+    // The app opened on its screen: sync starts and the computer sees the phone.
+    assert!(life.settled(SETTLE));
+    assert!(phone.sync.running());
+    assert!(view(&phone.svc, &phone.sync).unwrap().running);
+    wait_for("the computer never saw the phone online", || {
+        computer.sees_phone_online()
+    });
+    // The screen leaves: gone said before the step ends, and the thread stopped.
+    phone.sync.screen(Screen::Hidden);
+    assert!(life.settled(SETTLE));
+    assert!(!phone.sync.running());
+    assert!(!view(&phone.svc, &phone.sync).unwrap().running);
+    assert!(!computer.sees_phone_online(), "the phone said gone");
+    // A quick show, hide and show: one running thread, online again.
+    for screen in [Screen::Shown, Screen::Hidden, Screen::Shown] {
+        phone.sync.screen(screen);
+    }
+    assert!(life.settled(SETTLE));
+    assert!(phone.sync.running());
+    wait_for("the phone never came back online", || {
+        computer.sees_phone_online()
+    });
+    // A focus that comes while it runs changes nothing.
+    phone.sync.screen(Screen::Shown);
+    assert!(life.settled(SETTLE));
+    assert!(phone.sync.running());
+    // Closing says gone, waited for.
+    phone.sync.close(CLOSE_WAIT);
+    assert!(!phone.sync.running());
+    assert!(!computer.sees_phone_online());
+}
+
+/// A recording's foreground service keeps the process alive with the screen away: that is no
+/// reason to sync. A meeting made meanwhile goes out only once the screen is back.
+#[test]
+fn sync_phone_with_the_screen_away_does_not_sync_while_the_process_lives() {
+    let (_env, computer, phone) = joined(quick());
+    let life = run_screen(&phone);
+    assert!(life.settled(SETTLE));
+    phone.sync.screen(Screen::Hidden);
+    assert!(life.settled(SETTLE));
+    let made = earshot_views_testkit::call_meeting(&phone.svc, 41);
+    // What else may run meanwhile starts nothing: a switch's tick and the lifecycle acting on
+    // the screen again (as after a join).
+    set_dictionary(&phone.svc, &phone.sync, true).unwrap();
+    life.again();
+    assert!(life.settled(SETTLE));
+    let host = computer.sync();
+    wait_for("the computer never synced", || {
+        earshot_views::sync::view_in(&computer.svc, &host, Wording::Computer)
+            .unwrap()
+            .last_success_unix_ms
+            .is_some()
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!phone.sync.running());
+    assert!(!computer.lists(made.meeting), "nothing went out");
+    // The screen is back: the meeting goes out.
+    phone.sync.screen(Screen::Shown);
+    wait_for("the phone's meeting never reached the computer", || {
+        computer.lists(made.meeting)
+    });
+    host.stop_thread_and_wait();
+}
+
+/// T10.8f review: a meeting pulled from another device has no recording on the phone. T10.8f
+/// (`recorded_elsewhere`) is not on this branch: until it merges, `audio_kept` false is what the
+/// phone's detail says.
+#[test]
+fn sync_phone_pulls_a_meeting_recorded_on_another_device() {
+    let (_env, computer, phone) = joined(quick());
+    let theirs = earshot_views_testkit::call_meeting(&computer.svc, 42);
+    let host = computer.sync();
+    let life = run_screen(&phone);
+    assert!(life.settled(SETTLE));
+    wait_for("the computer's meeting never reached the phone", || {
+        lists(&phone.svc, theirs.meeting)
+    });
+    let detail = crate::meeting_detail(&phone.svc, theirs.meeting).unwrap();
+    assert!(!detail.audio_kept, "the recording is on the computer");
+    host.stop_thread_and_wait();
+    phone.sync.close(CLOSE_WAIT);
+}
+
+#[test]
+fn sync_shared_notes_sweep_removes_every_share_and_nothing_else() {
+    let dir = TempDir::new("sweep");
+    let notes = dir.0.join(crate::vault_folder::SHARED_NOTES_DIR);
+    assert_eq!(sweep_shared_notes(&notes), 0, "no folder: nothing");
+    for share in ["a", "b"] {
+        std::fs::create_dir_all(notes.join(share)).unwrap();
+        std::fs::write(notes.join(share).join("Note.md"), "invented").unwrap();
+    }
+    std::fs::write(notes.join("stray"), "invented").unwrap();
+    std::fs::write(dir.0.join("beside.txt"), "kept").unwrap();
+    assert_eq!(sweep_shared_notes(&notes), 3);
+    assert_eq!(std::fs::read_dir(&notes).unwrap().count(), 0);
+    assert!(
+        dir.0.join("beside.txt").exists(),
+        "only the shared notes go"
+    );
+}
+
+/// What a tick brought reaches the screen as ids, and a pulled meeting deletion sweeps the
+/// shared notes (a meeting that arrives does not).
+#[test]
+fn sync_phone_hears_changes_and_a_pulled_deletion_sweeps_the_shared_notes() {
+    let (_env, computer, phone) = joined(quick());
+    let cache = TempDir::new("cache");
+    let notes = cache.0.join(crate::vault_folder::SHARED_NOTES_DIR);
+    for share in ["a", "b"] {
+        std::fs::create_dir_all(notes.join(share)).unwrap();
+        std::fs::write(notes.join(share).join("Note.md"), "invented").unwrap();
+    }
+    let heard: Arc<Mutex<Vec<SyncEvent>>> = Arc::default();
+    let told = Arc::clone(&heard);
+    let svc = phone.svc.clone();
+    phone.sync.hear_changes(
+        Arc::new(move |e: &SyncEvent| told.lock().unwrap().push(e.clone())),
+        Some(notes.clone()),
+        Arc::new(move || Some(svc.clone())),
+    );
+    let theirs = earshot_views_testkit::call_meeting(&computer.svc, 43);
+    let host = computer.sync();
+    let life = run_screen(&phone);
+    assert!(life.settled(SETTLE));
+    let id = theirs.meeting.to_string();
+    let heard_meeting = || {
+        heard
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.meetings.contains(&id))
+    };
+    wait_for("the phone never heard the meeting", heard_meeting);
+    let json = serde_json::to_value(heard.lock().unwrap()[0].clone()).unwrap();
+    let mut keys: Vec<_> = json.as_object().unwrap().keys().cloned().collect();
+    keys.sort();
+    assert_eq!(keys, ["meetings", "people"]);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        std::fs::read_dir(&notes).unwrap().count(),
+        2,
+        "a meeting that arrived sweeps nothing"
+    );
+    computer.svc.delete_meeting(theirs.meeting).unwrap();
+    wait_for("the pulled deletion never swept the shared notes", || {
+        std::fs::read_dir(&notes).unwrap().count() == 0
+    });
+    host.stop_thread_and_wait();
+    phone.sync.close(CLOSE_WAIT);
+}
+
+/// The kind switches ask the running thread for a tick now (restored in T10.8e), so a change
+/// goes out at once rather than at the next regular tick.
+#[test]
+fn sync_phone_kind_switches_tick_now() {
+    let slow = SyncTiming {
+        tick: Duration::from_secs(600),
+        poll: Duration::from_secs(600),
+        presence: Duration::from_secs(600),
+    };
+    let (_env, _computer, phone) = joined(slow);
+    let life = run_screen(&phone);
+    assert!(life.settled(SETTLE));
+    let last = || view(&phone.svc, &phone.sync).unwrap().last_success_unix_ms;
+    wait_for("the first tick never ran", || last().is_some());
+    for switch in [true, false] {
+        let before = last();
+        std::thread::sleep(Duration::from_millis(20));
+        if switch {
+            set_voiceprints(&phone.svc, &phone.sync, true).unwrap();
+        } else {
+            set_dictionary(&phone.svc, &phone.sync, false).unwrap();
+        }
+        wait_for("the switch did not tick now", || last() > before);
+    }
+    phone.sync.close(CLOSE_WAIT);
+}
+
+/// The screen's event has the desktop's shape: the shared bindings' `SyncEvent` keys and name.
+#[test]
+fn sync_event_is_the_desktops_shape() {
+    let bindings = include_str!("../../../../packages/ui/src/ipc/bindings.ts");
+    assert!(bindings.contains(&format!("makeEvent<SyncEvent>(\"{SYNC_EVENT}\")")));
+    let ty = bindings
+        .split_once("export type SyncEvent = {")
+        .and_then(|(_, rest)| rest.split_once('}'))
+        .map(|(body, _)| body)
+        .unwrap();
+    // Field lines only (doc comments start with `/` or `*`).
+    let keys: Vec<&str> = ty
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('/') && !l.starts_with('*'))
+        .filter_map(|l| l.split_once(':').map(|(k, _)| k))
+        .collect();
+    assert_eq!(keys, ["meetings", "people"], "{ty}");
 }

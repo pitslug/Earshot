@@ -77,6 +77,8 @@ export function createAndroidIpc(): PhoneAppIpc {
     setSyncVoiceprints: async (on) => unwrap(await commands.setSyncVoiceprints(on)),
     setSyncDictionary: async (on) => unwrap(await commands.setSyncDictionary(on)),
     removeSyncDevice: async () => unwrap(await commands.removeSyncDevice()),
+    // What a sync tick brought, by id (T10.8e).
+    onSyncEvent: (handler) => events.syncEvent.listen((event) => handler(event.payload)),
   }, {
     // The Obsidian vault folder (T10.5bc).
     phoneVault: () => phoneCommand("phone_vault"),

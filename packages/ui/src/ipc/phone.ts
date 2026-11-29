@@ -213,8 +213,15 @@ export const PHONE_COMMANDS = [
 /** The desktop's commands the phone registers. */
 type SharedCommand = Exclude<(typeof PHONE_COMMANDS)[number], (typeof PHONE_ONLY_COMMANDS)[number]>;
 
+/** The desktop's events the phone sends (T10.8e): what a sync tick brought, by id. Every other
+ * event subscribes to nothing on the phone. */
+export const PHONE_EVENTS = ["onSyncEvent"] as const;
+
+/** The desktop's events the phone sends. */
+type SharedEvent = (typeof PHONE_EVENTS)[number];
+
 /** What the phone can ask of Rust. */
-export type PhoneIpc = Pick<Ipc, SharedCommand> &
+export type PhoneIpc = Pick<Ipc, SharedCommand | SharedEvent> &
   PhoneVaultIpc &
   PhoneRecordingIpc &
   PhoneAboutIpc &
@@ -271,13 +278,13 @@ export type PhoneIpcExtras = {
   recovery?: PhoneRecoveryIpc;
 };
 
-/** A whole `Ipc` that reaches `base` only for `PHONE_COMMANDS`, and `vault`, `recording` and
+/** A whole `Ipc` that reaches `base` only for `PHONE_COMMANDS` and `PHONE_EVENTS`, and `vault`, `recording` and
  * `extras` (`PhoneIpcExtras`) for the phone's own:
- * every other command rejects with `NOT_ON_PHONE` and every event subscribes to nothing. The
+ * every other command rejects with `NOT_ON_PHONE` and every other event subscribes to nothing. The
  * command names come from the generated bindings (only their names are read here). The browser
  * preview wraps the mock with it, so the preview reaches what the phone reaches. */
 export function phoneIpc(
-  base: Pick<Ipc, SharedCommand>,
+  base: Pick<Ipc, SharedCommand | SharedEvent>,
   vault: PhoneVaultIpc,
   recording: PhoneRecordingIpc,
   {
@@ -294,6 +301,7 @@ export function phoneIpc(
   for (const name of EVENT_METHODS) {
     ipc[name] = () => Promise.resolve(() => {});
   }
+  ipc.onSyncEvent = (handler: Parameters<Ipc["onSyncEvent"]>[0]) => base.onSyncEvent(handler);
   ipc.listMeetings = () => base.listMeetings();
   ipc.getMeeting = (meeting: string) => base.getMeeting(meeting);
   ipc.appInfo = () => base.appInfo();
