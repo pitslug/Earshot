@@ -88,6 +88,10 @@ pub const LIBRARY_FALLBACK_COPY: &str =
 pub const CLEANUP_LEFT_COPY: &str = "The recording is saved, but finishing the transcript \
      stopped answering, so Earshot left this meeting unprocessed. Close Earshot and open it \
      again.";
+/// Why a recording ended when its meeting's start (the speech models loading) did not return
+/// within [`MEETING_START_LIMIT`] (T10.4): the meeting is left, as T9.22 leaves a load.
+pub const START_LEFT_COPY: &str = "Earshot's speech models did not finish loading, so the \
+     recording was stopped. Close Earshot and open it again.";
 /// The note when a meeting's cleanup could not run or failed (T10.4).
 pub const CLEANUP_FAILED_COPY: &str = "The recording is saved, but Earshot could not finish the \
      transcript or find the speakers.";
@@ -585,6 +589,43 @@ impl Shared {
 /// How the screen's threads are started (a seam: tests make it fail), as `lib.rs`'s `Spawn`.
 pub type Spawn = fn(&'static str, Box<dyn FnOnce() + Send>) -> std::io::Result<()>;
 
+/// How long a meeting's start (its models loading) may take before the screen leaves it: T9.22's
+/// load bound (`AfterBounds::load`, 600 s), on the awake clock.
+pub const MEETING_START_LIMIT: Duration = Duration::from_secs(600);
+
+/// How often the start's watch looks again.
+pub const START_WATCH_POLL: Duration = Duration::from_secs(1);
+
+/// The watch of a meeting's start: the clock, the limit and how often it looks (a seam).
+#[derive(Clone, Debug)]
+pub struct StartWatch {
+    /// Time awake.
+    pub awake: earshot_proc::AwakeClock,
+    /// How long the start may take.
+    pub limit: Duration,
+    /// How often the watch looks.
+    pub poll: Duration,
+}
+
+impl Default for StartWatch {
+    fn default() -> Self {
+        Self {
+            awake: earshot_proc::AwakeClock::system(),
+            limit: MEETING_START_LIMIT,
+            poll: START_WATCH_POLL,
+        }
+    }
+}
+
+/// Tells the start's watch the meeting's start returned (or unwound), when dropped.
+struct StartReturned(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for StartReturned {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 /// Reads the wall clock (Unix ms; a seam: tests pass a fixed time).
 pub type WallClock = fn() -> Option<u64>;
 
@@ -604,6 +645,7 @@ pub struct RecordScreen<C: Capture, M: Meetings<Source = C::Source>> {
     shared: Arc<Shared>,
     spawn: Spawn,
     clock: WallClock,
+    watch: StartWatch,
 }
 
 impl<C: Capture, M: Meetings<Source = C::Source>> RecordScreen<C, M> {
@@ -641,7 +683,52 @@ impl<C: Capture, M: Meetings<Source = C::Source>> RecordScreen<C, M> {
             }),
             spawn,
             clock,
+            watch: StartWatch::default(),
         }
+    }
+
+    /// The same screen watching its meetings' starts with `watch`.
+    #[must_use]
+    pub fn with_start_watch(mut self, watch: StartWatch) -> Self {
+        self.watch = watch;
+        self
+    }
+
+    /// Watches `generation`'s meeting start: past the limit with no return, the screen leaves it
+    /// (ends with [`START_LEFT_COPY`] under a new generation, its stop requested), so neither
+    /// Starting nor Stopping lasts for ever; the start, if it ever returns, owns nothing and its
+    /// meeting is stopped at once and finished. A watch that cannot start leaves no bound.
+    fn watch_start(&self, generation: u64) -> StartReturned {
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (shared, watch, seen) = (
+            Arc::clone(&self.shared),
+            self.watch.clone(),
+            Arc::clone(&done),
+        );
+        let body = Box::new(move || {
+            let begun = watch.awake.now();
+            loop {
+                if seen.load(Ordering::Acquire) {
+                    return;
+                }
+                if watch.awake.since(begun) >= watch.limit {
+                    shared.update(|i| {
+                        let waiting =
+                            matches!(i.state, ScreenState::Starting | ScreenState::Stopping);
+                        if i.generation == generation && waiting && !i.running {
+                            end(i, Some(START_LEFT_COPY.to_owned()));
+                            i.stop = true;
+                            i.pending = Pending::None;
+                            i.generation += 1;
+                        }
+                    });
+                    return;
+                }
+                std::thread::sleep(watch.poll);
+            }
+        });
+        let _ = (self.spawn)("earshot-start-watch", body);
+        StartReturned(done)
     }
 
     /// What the screen shows now.
@@ -785,7 +872,10 @@ impl<C: Capture, M: Meetings<Source = C::Source>> RecordScreen<C, M> {
             Ok(source) => source,
             Err(e) => return self.refused(owned, start_error(e)),
         };
-        let meeting = match self.meetings.start(ready, source) {
+        let returned = self.watch_start(generation);
+        let meeting = self.meetings.start(ready, source);
+        drop(returned);
+        let meeting = match meeting {
             Ok(meeting) => meeting,
             Err(e) => return self.refused(owned, e),
         };
@@ -797,9 +887,13 @@ impl<C: Capture, M: Meetings<Source = C::Source>> RecordScreen<C, M> {
                 i.state = ScreenState::Recording;
                 i.live_note = note;
             }
-            // The meeting's start: the press that now owns the screen (a takeover's included),
-            // else the one this start claimed with, never a later press's.
-            let recorded_ms = if mine { i.started_ms } else { claimed_ms };
+            // The meeting's start: the last press of this generation (a takeover's included, and
+            // after a Stop too), else the one this start claimed with, never a later press's.
+            let recorded_ms = if i.generation == generation {
+                i.started_ms
+            } else {
+                claimed_ms
+            };
             // A meeting that lost the screen while it started is stopped at once and still
             // finished (its recording kept, its cleanup run), changing nothing on screen.
             (i.view(), !mine, recorded_ms)
@@ -840,10 +934,15 @@ impl<C: Capture, M: Meetings<Source = C::Source>> RecordScreen<C, M> {
             }
         });
         if (self.spawn)("earshot-record-screen", body).is_err() {
-            // The body, and with it the meeting, was dropped unrun: its session stops itself.
+            // The body, and with it the meeting, was dropped unrun: its session stops itself. A
+            // screen stopping for it ends; one recording it is idle again.
             self.shared.update(|i| {
-                if i.live(generation) {
-                    i.state = ScreenState::Idle;
+                if i.generation == generation {
+                    match i.state {
+                        ScreenState::Recording => i.state = ScreenState::Idle,
+                        ScreenState::Stopping => end(i, None),
+                        _ => {}
+                    }
                 }
             });
             return owned.settle(Err(start_error(StartError::Failed)));

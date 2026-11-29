@@ -1809,3 +1809,189 @@ fn record_screen_a_meeting_that_lost_the_screen_names_its_own_press_never_a_late
     restarter.join().unwrap().unwrap();
     stop_and_end(&s);
 }
+
+// ---- the final review of T10.4 ----
+
+/// A screen whose meeting start waits at `gate`, its recorder answering `log`.
+fn meeting_start_held(log: &Arc<SourceLog>, spawn: Spawn) -> (Arc<Screen>, mpsc::Sender<()>) {
+    let meetings = FakeMeetings::default();
+    let (open, gate) = mpsc::channel();
+    *meetings.start_gate.lock().unwrap() = Some(gate);
+    let s = RecordScreen::with_spawn(
+        Arc::new(FakeCapture::answering(vec![Ok(Arc::clone(log))])),
+        Arc::new(meetings),
+        spawn,
+    );
+    (Arc::new(s), open)
+}
+
+fn no_recording_thread(name: &'static str, body: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+    if name == "earshot-record-screen" {
+        Err(std::io::Error::other("no thread (test)"))
+    } else {
+        crate::spawn_named(name, body)
+    }
+}
+
+#[test]
+fn record_screen_stopped_while_its_meeting_starts_then_no_recording_thread_ends_the_screen() {
+    let log = Arc::new(SourceLog::default());
+    let (s, open) = meeting_start_held(&log, no_recording_thread);
+    let starter = {
+        let s = Arc::clone(&s);
+        std::thread::spawn(move || s.start())
+    };
+    until(|| s.meetings.started.load(Ordering::SeqCst) == 1);
+    assert_eq!(s.stop().state, ScreenState::Stopping);
+    open.send(()).unwrap();
+    assert!(starter.join().unwrap().is_err());
+    assert_eq!(
+        s.view().state,
+        ScreenState::Ended,
+        "never Stopping for ever"
+    );
+    assert!(
+        log.dropped.load(Ordering::SeqCst),
+        "the meeting went with the body"
+    );
+}
+
+#[test]
+fn record_screen_stopped_while_its_meeting_starts_then_a_panic_leaves_the_screen_idle() {
+    let log = Arc::new(SourceLog::default());
+    let (s, open) = meeting_start_held(&log, crate::spawn_named);
+    s.meetings.start_panics.store(true, Ordering::SeqCst);
+    let starter = {
+        let s = Arc::clone(&s);
+        std::thread::spawn(move || s.start())
+    };
+    until(|| s.meetings.started.load(Ordering::SeqCst) == 1);
+    assert_eq!(s.stop().state, ScreenState::Stopping);
+    open.send(()).unwrap();
+    assert!(starter.join().unwrap().is_err());
+    // The start's own claim settled it on the unwind: idle, and Record starts afresh.
+    assert_eq!(s.view().state, ScreenState::Idle);
+    assert!(log.dropped.load(Ordering::SeqCst));
+    s.meetings.start_panics.store(false, Ordering::SeqCst);
+    s.capture
+        .answers
+        .lock()
+        .unwrap()
+        .push_back(Ok(Arc::default()));
+    assert_eq!(s.start().unwrap().state, ScreenState::Recording);
+    stop_and_end(&s);
+}
+
+#[test]
+fn record_screen_a_meeting_start_that_never_returns_is_left_after_the_limit() {
+    let log = Arc::new(SourceLog::default());
+    let (s, open) = meeting_start_held(&log, crate::spawn_named);
+    let hand = earshot_proc::HandClock::default();
+    let s = Arc::new(
+        Arc::try_unwrap(s)
+            .ok()
+            .unwrap()
+            .with_start_watch(StartWatch {
+                awake: hand.awake(),
+                limit: MEETING_START_LIMIT,
+                poll: Duration::from_millis(1),
+            }),
+    );
+    let starter = {
+        let s = Arc::clone(&s);
+        std::thread::spawn(move || s.start())
+    };
+    until(|| s.meetings.started.load(Ordering::SeqCst) == 1);
+    assert_eq!(s.stop().state, ScreenState::Stopping);
+    // Time asleep is not time loading: the screen still waits.
+    hand.sleep(MEETING_START_LIMIT * 2);
+    hand.read_twice_more();
+    assert_eq!(s.view().state, ScreenState::Stopping);
+    // Awake just short of the limit: still waiting.
+    hand.advance(MEETING_START_LIMIT - Duration::from_secs(1));
+    hand.read_twice_more();
+    assert_eq!(s.view().state, ScreenState::Stopping);
+    // Past it: the meeting is left and the screen ends with fixed copy.
+    hand.advance(Duration::from_secs(1));
+    assert!(s.wait_until(GUARD, |v| v.state == ScreenState::Ended));
+    assert_eq!(s.view().problem.as_deref(), Some(START_LEFT_COPY));
+    // Record starts afresh while the left start still hangs.
+    s.capture
+        .answers
+        .lock()
+        .unwrap()
+        .push_back(Ok(Arc::default()));
+    let next = Arc::clone(&s);
+    let restarter = std::thread::spawn(move || next.start());
+    until(|| s.capture.starts.load(Ordering::SeqCst) == 2);
+    // The left start returns at last: its meeting is stopped at once and finished, and the
+    // newer start is untouched.
+    open.send(()).unwrap();
+    starter.join().unwrap().unwrap();
+    until(|| log.stops.load(Ordering::SeqCst) == 1);
+    let v = restarter.join().unwrap().unwrap();
+    assert!(
+        matches!(v.state, ScreenState::Recording | ScreenState::Starting),
+        "{v:?}"
+    );
+    assert!(s.wait_until(GUARD, |v| v.state == ScreenState::Recording));
+    stop_and_end(&s);
+}
+
+#[test]
+fn record_screen_start_left_copy_is_pinned() {
+    assert_eq!(
+        START_LEFT_COPY,
+        "Earshot's speech models did not finish loading, so the recording was stopped. Close Earshot and open it again."
+    );
+    assert_eq!(MEETING_START_LIMIT, Duration::from_secs(600));
+}
+
+#[test]
+fn record_screen_a_takeover_then_a_stop_carries_the_takeovers_press() {
+    // Record 1 held at the recorder, Stop, Record again (the takeover, a later press), the
+    // meeting's start held, Stop again: the meeting's note carries the takeover's press.
+    let log = Arc::new(SourceLog::default());
+    let capture = FakeCapture::answering(vec![Ok(Arc::clone(&log))]);
+    let (open_capture, capture_gate) = mpsc::channel();
+    capture.gate.lock().unwrap().push_back(Some(capture_gate));
+    let meetings = FakeMeetings::default();
+    *meetings.cleanup.lock().unwrap() = Some(CleanupEnd::Left);
+    let (open_meeting, meeting_gate) = mpsc::channel();
+    *meetings.start_gate.lock().unwrap() = Some(meeting_gate);
+    let s = Arc::new(RecordScreen::with_seams(
+        Arc::new(capture),
+        Arc::new(meetings),
+        crate::spawn_named,
+        takeover_clock,
+    ));
+    let starter = {
+        let s = Arc::clone(&s);
+        std::thread::spawn(move || s.start())
+    };
+    until(|| s.capture.starts.load(Ordering::SeqCst) == 1);
+    let first_press = s.shared.lock().started_ms.unwrap();
+    assert_eq!(s.stop().state, ScreenState::Ended);
+    assert_eq!(
+        s.start().unwrap().state,
+        ScreenState::Starting,
+        "the takeover"
+    );
+    let takeover_press = s.shared.lock().started_ms.unwrap();
+    assert_ne!(first_press, takeover_press);
+    open_capture.send(()).unwrap();
+    until(|| s.meetings.started.load(Ordering::SeqCst) == 1);
+    assert_eq!(s.stop().state, ScreenState::Stopping);
+    open_meeting.send(()).unwrap();
+    starter.join().unwrap().unwrap();
+    until(|| !s.shared.lock().cleanup_notes.is_empty());
+    let recorded = s.shared.lock().cleanup_notes[0].recorded_ms;
+    assert_eq!(recorded, Some(takeover_press), "the takeover's press");
+}
+
+/// A second clock that moves on at each read (one test uses it).
+static TAKEOVER_TICKS: AtomicU64 = AtomicU64::new(5_000_000);
+
+fn takeover_clock() -> Option<u64> {
+    Some(TAKEOVER_TICKS.fetch_add(1_000, Ordering::SeqCst))
+}
