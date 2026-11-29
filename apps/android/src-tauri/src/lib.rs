@@ -1198,6 +1198,22 @@ fn exiting(app: &tauri::AppHandle) {
     }
 }
 
+/// The store for the sync lifecycle's start (T10.8e): waits at most `phone_sync::STORE_LOOK`, so
+/// a hide heard meanwhile is acted on soon; still opening is asked again, a failed open is not.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn store_ready(slot: &StoreSlot) -> phone_sync::StoreReady {
+    store_ready_within(slot, phone_sync::STORE_LOOK)
+}
+
+/// [`store_ready`], waiting at most `wait`.
+fn store_ready_within(slot: &StoreSlot, wait: Duration) -> phone_sync::StoreReady {
+    match slot.services(wait) {
+        Ok(services) => phone_sync::StoreReady::Open(services),
+        Err(e) if e.kind == opening_error().kind => phone_sync::StoreReady::StillOpening,
+        Err(_) => phone_sync::StoreReady::Failed,
+    }
+}
+
 /// The screen came to the front or left (T10.8e): recorded for the sync lifecycle, which acts on
 /// its own thread, so Android's main thread never waits here.
 #[cfg_attr(not(mobile), allow(dead_code))]
@@ -1283,7 +1299,7 @@ pub fn run() {
                     Arc::new(move || open.services(Duration::ZERO).ok()),
                 );
                 let open = Arc::clone(&slot);
-                sync.run_with_screen(Box::new(move || open.services(OPEN_WAIT).ok()), spawn_named);
+                sync.run_with_screen(Box::new(move || store_ready(&open)), spawn_named);
                 app.manage(sync);
             }
             start_opening(&slot, root);
@@ -1328,12 +1344,12 @@ pub fn run() {
     match built {
         Ok(app) => app.run(|app, event| match event {
             tauri::RunEvent::Exit => exiting(app),
-            // Sync runs while the screen is in front (T10.8e): `onResume`, or the window gaining
-            // focus (Tauri drops a new activity's first `onResume`); `onPause` hides it. The
-            // lifecycle only records these here and acts on its own thread.
+            // Sync runs while the screen is in front (T10.8e): `onResume` shows it, `onPause`
+            // hides it (never window focus: phone_sync's module docs). The lifecycle only records
+            // these here and acts on its own thread. Pinned by `phone_sync`'s wiring test.
             #[cfg(mobile)]
             tauri::RunEvent::WindowEvent {
-                event: tauri::WindowEvent::Resumed | tauri::WindowEvent::Focused(true),
+                event: tauri::WindowEvent::Resumed,
                 ..
             } => screen(app, phone_sync::Screen::Shown),
             #[cfg(mobile)]

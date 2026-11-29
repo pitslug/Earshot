@@ -736,16 +736,36 @@ describe("phone shell", () => {
     }
   });
 
-  it("phone shell: a tour of every screen calls only the commands the phone registers", async () => {
-    // Its first meeting read is refused, so the tour walks a failed read and Try again too.
+  // The tour of every screen, in four parts so each stays well inside the test timeout; the last
+  // test checks that together they called every command the phone registers, and nothing else.
+  const tourCalls = new Set<string>();
+  const tourNote = "An invented note the tour's cleanup leaves.";
+  const tourMeetings = () =>
+    sampleMeetings(SAMPLE_NOW).map((m, i) => (i === 2 ? { ...m, state: "Unprocessed" as const } : m));
+  /** The phone for one part of the tour; with `failing` its first meeting read is refused, so the
+   * tour walks a failed read and Try again too. */
+  function renderTour(failing = false) {
     const timer = createManualTimer(SAMPLE_NOW);
-    const tourNote = "An invented note the tour's cleanup leaves.";
-    const tourMeetings = sampleMeetings(SAMPLE_NOW).map((m, i) => (i === 2 ? { ...m, state: "Unprocessed" as const } : m));
-    const { calls, user } = renderPhone(failingOnce(createMockIpc({ now: SAMPLE_NOW, meetings: tourMeetings })), timer, {
+    const meetings = tourMeetings();
+    const base = createMockIpc({ now: SAMPLE_NOW, meetings });
+    const rendered = renderPhone(failing ? failingOnce(base) : base, timer, {
       models: createMockPhoneModels({ now: timer.now, held: { "parakeet-tdt-110m": 1_000_000 } }),
       recorder: createMockPhoneRecorder({ now: timer.now, cleanup: { ms: 0, note: tourNote } }),
-      recovery: createMockPhoneRecovery({ recovered: [{ meeting: tourMeetings[0].id, saved_ms: 90_000 }] }),
+      recovery: createMockPhoneRecovery({ recovered: [{ meeting: meetings[0].id, saved_ms: 90_000 }] }),
     });
+    return { ...rendered, timer, meetings };
+  }
+  /** What one part called: only what the phone registers, kept for the union. */
+  function keepTour(calls: string[]) {
+    const allowed = new Set<string>([...PHONE_COMMANDS, ...PHONE_EVENTS]);
+    for (const c of calls) {
+      expect(allowed.has(c), c).toBe(true);
+      tourCalls.add(c);
+    }
+  }
+
+  it("phone shell: tour 1, the recovery notice, a meeting's tabs and its Speakers", async () => {
+    const { calls, user } = renderTour(true);
     await listLoaded();
     // The recovery notice (T10.4n): drawn, reported, dismissed.
     await within(main()).findByText("Recording recovered");
@@ -779,6 +799,12 @@ describe("phone shell", () => {
     await user.click(await screen.findByRole("button", { name: "Not Priya Shaw" }));
     await user.click(screen.getByRole("button", { name: "Back to meetings" }));
     await listLoaded();
+    keepTour(calls);
+  });
+
+  it("phone shell: tour 2, recording, the theme and an export", async () => {
+    const { calls, user, timer, meetings } = renderTour();
+    await listLoaded();
     // The recording screen (T10.4h): Record starts, Stop stops; the cleanup's note is drawn and
     // acknowledged (T10.4).
     await user.click(within(nav()).getByRole("button", { name: "Record" }));
@@ -792,9 +818,15 @@ describe("phone shell", () => {
     // Export with no folder chosen: the share sheet (T10.5c).
     await user.click(within(nav()).getByRole("button", { name: "Meetings" }));
     await listLoaded();
-    await user.click(within(main()).getAllByRole("button")[1]);
+    await user.click(within(main()).getByRole("button", { name: new RegExp(`^${meetings[1].title}`) }));
     await user.click(await screen.findByRole("button", { name: PHONE_EXPORT }));
     await waitFor(() => expect(calls).toContain("exportPhoneMeeting"));
+    keepTour(calls);
+  });
+
+  it("phone shell: tour 3, Settings: the vault, the models, Sync and the notices", async () => {
+    const { calls, user } = renderTour();
+    await listLoaded();
     await user.click(within(nav()).getByRole("button", { name: "Settings" }));
     // The Obsidian vault folder (T10.5bc).
     await user.click(await within(main()).findByRole("button", { name: PHONE_VAULT_CHOOSE }));
@@ -807,7 +839,7 @@ describe("phone shell", () => {
     await user.click(await within(main()).findByRole("button", { name: "Stop Parakeet 110M" }));
     // Sync (T10.8d): join with a pairing code, the devices, both switches, remove the phone.
     const sync = within(main()).getByRole("region", { name: "Sync" });
-    await user.type(within(sync).getByRole("textbox", { name: "Server address" }), "https://sync.example.com");
+    await user.type(await within(sync).findByRole("textbox", { name: "Server address" }), "https://sync.example.com");
     await user.type(within(sync).getByRole("textbox", { name: "Pairing code" }), MOCK_SYNC_CODE);
     await user.click(within(sync).getByRole("button", { name: "Join" }));
     await within(sync).findByText(PHONE_SYNC.this_device);
@@ -820,16 +852,22 @@ describe("phone shell", () => {
     await user.click(within(main()).getByRole("button", { name: PHONE_NOTICES }));
     await within(main()).findByRole("document", { name: PHONE_NOTICES });
     await user.click(screen.getByRole("button", { name: "Back to Settings" }));
-    await user.click(within(nav()).getByRole("button", { name: "Meetings" }));
+    keepTour(calls);
+  });
+
+  it("phone shell: tour 4, finishing a meeting whose cleanup did not complete", async () => {
+    const { calls, user, meetings } = renderTour();
     await listLoaded();
-    // Finish on a meeting whose cleanup did not complete (T10.4m), from the list (Meetings
-    // reopened the meeting the tour exported).
-    await user.click(screen.getByRole("button", { name: "Back to meetings" }));
-    await listLoaded();
-    await user.click(within(main()).getByRole("button", { name: new RegExp(`^${tourMeetings[2].title}`) }));
+    // Finish on a meeting whose cleanup did not complete (T10.4m), from the list.
+    await user.click(within(main()).getByRole("button", { name: new RegExp(`^${meetings[2].title}`) }));
     await user.click(await screen.findByRole("button", { name: PHONE_FINISH }));
     await screen.findByRole("status");
-    expect(new Set(calls)).toEqual(new Set([...PHONE_COMMANDS, ...PHONE_EVENTS]));
+    keepTour(calls);
+  });
+
+  it("phone shell: the tour's parts together call every command the phone registers", () => {
+    // Runs after the four parts (tests in a file run in order).
+    expect(tourCalls).toEqual(new Set([...PHONE_COMMANDS, ...PHONE_EVENTS]));
   });
 
   it("phone finish: a meeting whose cleanup did not complete offers Finish, shows it running, then reads the meeting again", async () => {

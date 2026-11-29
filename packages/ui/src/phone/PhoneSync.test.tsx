@@ -58,19 +58,15 @@ describe("phone sync", () => {
     for (const text of Object.values(PHONE_SYNC)) expect(text.toLowerCase()).not.toContain("this computer");
   });
 
-  it("phone sync: joins with a pairing code, lists the devices and shows sync running once it starts", async () => {
-    const { user, calls, timer } = renderSync();
+  it("phone sync: joins with a pairing code, lists the devices and shows sync running", async () => {
+    const { user, calls } = renderSync();
     const region = await openSync(user);
     expect(within(region).getByText(PHONE_SYNC.intro)).toBeInTheDocument();
     expect(within(region).getByText(PHONE_SYNC.join_how)).toBeInTheDocument();
     await joinWith(user, region, "https://sync.example.com", MOCK_SYNC_CODE);
     expect(await within(region).findByText("https://sync.example.com")).toBeInTheDocument();
-    // The join answers before the lifecycle's thread starts sync; the section reads it again.
-    expect(within(region).getByText(PHONE_SYNC.not_running)).toBeInTheDocument();
-    await act(async () => timer.advance(SYNC_VIEW_POLL_MS - 1));
-    expect(within(region).getByText(PHONE_SYNC.not_running)).toBeInTheDocument();
-    await act(async () => timer.advance(1));
-    expect(await within(region).findByText(PHONE_SYNC.running)).toBeInTheDocument();
+    // The join answers once the lifecycle has started sync (T10.8e review).
+    expect(within(region).getByText(PHONE_SYNC.running)).toBeInTheDocument();
     expect(within(region).queryByText(PHONE_SYNC.not_running)).toBeNull();
     const list = await within(region).findByRole("list", { name: PHONE_SYNC.devices });
     expect(within(list).getByText(PHONE_SYNC.this_device)).toBeInTheDocument();
@@ -236,6 +232,80 @@ describe("phone sync events", () => {
     expect(screen.queryByText("This meeting no longer exists.")).toBeNull();
   });
 
+  it("phone sync events: an older list read never replaces a newer one", async () => {
+    const base = createMockIpc({ now: SAMPLE_NOW, sync: { phone: true, setUp: true } });
+    const all = await base.listMeetings();
+    const held: ((v: typeof all) => void)[] = [];
+    const { send } = renderWithEvents({
+      ...base,
+      listMeetings: () => new Promise((resolve) => held.push(resolve)),
+    });
+    await waitFor(() => expect(held).toHaveLength(1));
+    // The first load is still out when sync brings something: the sync read answers first.
+    await send({ meetings: [], people: true });
+    await waitFor(() => expect(held).toHaveLength(2));
+    const newer = { ...all, meetings: all.meetings.slice(0, 1) };
+    await act(async () => held[1](newer));
+    await waitFor(() => expect(screen.getAllByRole("button", { name: new RegExp(`^${all.meetings[0].title}`) })).toHaveLength(1));
+    // The first load answers late, with the older list: it is not applied.
+    await act(async () => held[0](all));
+    expect(screen.queryByRole("button", { name: new RegExp(`^${all.meetings[1].title}`) })).toBeNull();
+  });
+
+  it("phone sync events: an older meeting read never replaces a newer one", async () => {
+    const base = createMockIpc({ now: SAMPLE_NOW, sync: { phone: true, setUp: true } });
+    const item = sampleMeetings(SAMPLE_NOW)[1];
+    const real = await base.getMeeting(item.id);
+    const held: ((d: typeof real) => void)[] = [];
+    const { user, send } = renderWithEvents({
+      ...base,
+      getMeeting: () => new Promise((resolve) => held.push(resolve)),
+    });
+    await waitFor(() => expect(screen.queryByRole("progressbar", { name: "Loading meetings" })).toBeNull());
+    await user.click(screen.getByRole("button", { name: new RegExp(`^${item.title}`) }));
+    await waitFor(() => expect(held).toHaveLength(1));
+    await act(async () => held[0](real));
+    await screen.findByRole("heading", { level: 1, name: item.title });
+    // Two sync reads: the second answers first, with a new title; the first answers late.
+    await send({ meetings: [item.id], people: false });
+    await send({ meetings: [item.id], people: false });
+    await waitFor(() => expect(held).toHaveLength(3));
+    // The summary's TL;DR tells the two reads apart.
+    const titled = (tldr: string) => ({ ...real, summary: real.summary && { ...real.summary, tldr } });
+    expect(real.summary).not.toBeNull();
+    await act(async () => held[2](titled("An invented newer TL;DR.")));
+    await screen.findByText("An invented newer TL;DR.");
+    await act(async () => held[1](titled("An invented older TL;DR.")));
+    expect(screen.getByText("An invented newer TL;DR.")).toBeInTheDocument();
+    expect(screen.queryByText("An invented older TL;DR.")).toBeNull();
+  });
+
+  it("phone sync events: the Sync section reads whether sync runs again while it is open", async () => {
+    const base = createMockIpc({ now: SAMPLE_NOW, sync: { phone: true, setUp: true, running: false } });
+    let reads = 0;
+    const timer = createManualTimer(SAMPLE_NOW);
+    const ipc = phoneIpc(
+      {
+        ...base,
+        syncView: async () => {
+          reads += 1;
+          return { ...(await base.syncView()), running: reads > 1 };
+        },
+      },
+      createMockPhoneVault(),
+      createMockPhoneRecorder({ now: timer.now }),
+    );
+    const user = userEvent.setup();
+    render(<PhoneRoot ipc={ipc} timer={timer} />);
+    await waitFor(() => expect(screen.queryByRole("progressbar", { name: "Loading meetings" })).toBeNull());
+    await user.click(within(screen.getByRole("navigation", { name: "Sections" })).getByRole("button", { name: "Settings" }));
+    const region = screen.getByRole("region", { name: "Sync" });
+    expect(await within(region).findByText(PHONE_SYNC.not_running)).toBeInTheDocument();
+    await act(async () => timer.advance(SYNC_VIEW_POLL_MS - 1));
+    expect(reads).toBe(1);
+    await act(async () => timer.advance(1));
+    expect(await within(region).findByText(PHONE_SYNC.running)).toBeInTheDocument();
+  });
   it("phone sync events: a screen that unmounts stops listening", async () => {
     const { user, handlers } = renderWithEvents();
     await loaded();

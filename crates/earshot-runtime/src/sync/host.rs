@@ -498,6 +498,23 @@ impl SyncHost {
         retire_saying_gone(old);
     }
 
+    /// Stops syncing for a while (the phone's screen left, T10.8e review): the thread is stopped
+    /// on a thread of its own the way a replaced thread is. Unlike [`Self::stop_soon`] (sync
+    /// turned off) it says nothing to the other devices (the host says gone itself first, through
+    /// [`Self::say_gone_within`]) and hands nothing back, so a summary this device asked another
+    /// for stays asked while it is away. The next [`Self::start_if_on`] starts a new thread.
+    pub fn pause(&self) {
+        let _lifecycle = self.lifecycle();
+        let old = self.slot().take();
+        retire(old);
+    }
+
+    /// The running thread's client (tests: its audit log shows every request it made).
+    #[cfg(test)]
+    pub fn thread_client_for_test(&self) -> Option<Arc<SyncClient>> {
+        self.slot().as_ref().map(SyncThread::client)
+    }
+
     /// Stops the thread and waits for it (a request in flight ends at its timeout). The slot
     /// is not held while waiting, so the page's reads go on.
     fn stop_and_wait_locked(&self) {

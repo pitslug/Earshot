@@ -22,15 +22,21 @@
 //!
 //! Since T10.8e sync runs while Earshot's screen is in front, never as a standing background job
 //! (D26): [`SyncLifecycle`] starts the host's thread when the screen comes to the front (Android's
-//! `onResume`, or the window gaining focus, which a newly made activity gives where Tauri drops
-//! its first `onResume`) and sync is on and set up, and says gone and stops it when the screen
-//! leaves (`onPause`) or the app closes. Whether the screen is in front is all it reads: a
-//! recording's foreground service keeps the process alive with no screen, and the process alive
-//! is not a reason to sync. Every host call that takes its lifecycle lock (a join or a removal
-//! holds it across requests) runs on the lifecycle's own thread, never on Android's main thread,
-//! which only records what it heard. The two kind switches ask a running thread for a tick now.
-//! What a tick brought reaches the screen as ids only ([`SyncEvent`]), and a pulled meeting
-//! deletion sweeps the shared notes ([`sweep_shared_notes`]). No summary offload (T10.9).
+//! `onResume`) and sync is on and set up, and says gone and pauses it when the screen leaves
+//! (`onPause`) or the app closes. Window focus is not read: it comes and goes with dialogs and
+//! pickers, and a focus after an `onPause` could leave sync running behind a whole background
+//! recording. Tauri drops only the first activity's first `onResume`, which the lifecycle covers by
+//! starting with the screen in front; an activity recreated by a configuration change keeps its id,
+//! so its `onResume` arrives. An activity created and never resumed (behind the lock screen) counts
+//! as in front until its first `onPause`, so sync may run that long. Whether the screen is in front
+//! is all it reads: a recording's foreground service keeps the process alive with no screen, and
+//! the process alive is not a reason to sync. Every host call that takes its lifecycle lock (a join
+//! or a removal holds it across requests) runs on the lifecycle's own thread, never on Android's
+//! main thread, which only records what it heard. A hide is a pause ([`SyncHost::pause`]), not
+//! sync turned off: gone is said once and nothing this phone asked is handed back. The two kind
+//! switches ask a running thread for a tick now. What a tick brought reaches the screen as ids
+//! only ([`SyncEvent`]), and a pulled meeting deletion sweeps the shared notes
+//! ([`sweep_shared_notes`]). No summary offload (T10.9).
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
@@ -55,6 +61,10 @@ pub const HIDDEN_GONE_WAIT: Duration = Duration::from_millis(1500);
 /// How long closing the app waits on Android's main thread for the lifecycle's thread to have
 /// said gone, at most ([`HIDDEN_GONE_WAIT`] and a margin).
 pub const CLOSE_WAIT: Duration = Duration::from_secs(2);
+
+/// How long a join waits for the lifecycle to have started sync before it answers (a judgement:
+/// the start only spawns the thread).
+pub const JOIN_START_WAIT: Duration = Duration::from_secs(5);
 
 /// The name of the lifecycle's thread.
 pub const LIFECYCLE_THREAD: &str = "earshot-sync-screen";
@@ -83,8 +93,10 @@ pub fn sync_event(changes: &SyncChanges) -> SyncEvent {
 
 /// Deletes every entry of `dir` (the shared notes folder, `cacheDir/shared-notes`): each share's
 /// subfolder whole, since their names carry no meeting id, so a note of a meeting deleted on
-/// another device does not outlive it here (T10.5's rule). A share in progress loses its file
-/// and says it could not be written. Returns how many entries went; a missing folder is none.
+/// another device does not outlive it here (T10.5's rule). A share still being written loses its
+/// file and says it could not be written; a share the share sheet already handed to another app
+/// leaves that app with a missing file, and Earshot says nothing of it. Returns how many entries
+/// went; a missing folder is none.
 pub fn sweep_shared_notes(dir: &Path) -> usize {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
@@ -115,7 +127,7 @@ fn any_deleted(services: &Services, meetings: &[earshot_core::identity::EntityId
 /// Whether Earshot's screen is in front.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
-    /// In front (`onResume`, or the window gained focus).
+    /// In front (`onResume`, and at the app's start).
     Shown,
     /// Not in front (`onPause`), or the app is closing.
     Hidden,
@@ -126,32 +138,59 @@ pub trait ScreenSteps: Send + Sync + 'static {
     /// The screen is in front: sync starts unless it runs. `still_shown` says whether that is
     /// still so after a wait (the store opening).
     fn shown(&self, still_shown: &dyn Fn() -> bool);
-    /// The screen left: say gone (at most [`HIDDEN_GONE_WAIT`]) and stop.
+    /// The screen left: say gone (at most [`HIDDEN_GONE_WAIT`]) and pause.
     fn hidden(&self);
+}
+
+/// The store as a start finds it.
+pub enum StoreReady {
+    /// Open.
+    Open(Services),
+    /// Still opening (a long migration): asked again.
+    StillOpening,
+    /// It could not be opened: nothing starts.
+    Failed,
 }
 
 /// The host's steps: the only callers of its thread calls on the phone.
 struct HostSteps {
     sync: Arc<SyncHost>,
-    services: Box<dyn Fn() -> Option<Services> + Send + Sync>,
+    /// The store, waiting a short while for it (production: [`STORE_LOOK`] at a time).
+    services: Box<dyn Fn() -> StoreReady + Send + Sync>,
 }
 
+/// How long a start waits for the store at a time before it looks at the screen again.
+pub const STORE_LOOK: Duration = Duration::from_secs(5);
+
 impl ScreenSteps for HostSteps {
+    /// Waits for the store as long as the screen stays in front, so a store still opening when
+    /// the screen came forward still starts sync once it opens. A hide heard meanwhile is acted on
+    /// within one [`STORE_LOOK`]. A hide that lands between the last `still_shown` and the start
+    /// lets the new thread run until that hide's pause, which may let one tick go out.
     fn shown(&self, still_shown: &dyn Fn() -> bool) {
         if self.sync.running() {
             return;
         }
-        let Some(services) = (self.services)() else {
-            return;
-        };
-        if still_shown() {
-            self.sync.start_if_on(&services);
+        loop {
+            if !still_shown() {
+                return;
+            }
+            match (self.services)() {
+                StoreReady::Open(services) => {
+                    if still_shown() {
+                        self.sync.start_if_on(&services);
+                    }
+                    return;
+                }
+                StoreReady::StillOpening => {}
+                StoreReady::Failed => return,
+            }
         }
     }
 
     fn hidden(&self) {
         self.sync.say_gone_within(HIDDEN_GONE_WAIT);
-        self.sync.stop_soon();
+        self.sync.pause();
     }
 }
 
@@ -413,7 +452,7 @@ impl PhoneSync {
     /// now on, the store taken from `services` when it is needed, the thread started by `spawn`.
     pub fn run_with_screen(
         &self,
-        services: Box<dyn Fn() -> Option<Services> + Send + Sync>,
+        services: Box<dyn Fn() -> StoreReady + Send + Sync>,
         spawn: crate::Spawn,
     ) {
         let steps = Arc::new(HostSteps {
@@ -497,9 +536,12 @@ pub fn join(
     drop(code);
     match joined.map_err(sync_error)? {
         Join::Joined => {
-            // Sync starts now when the screen is in front (it is: the person just joined).
+            // Sync starts now when the screen is in front (it is: the person just joined), and the
+            // view is read once the lifecycle has acted, so it says whether sync runs (off the
+            // main thread: a command's own thread; at most JOIN_START_WAIT).
             if let Some(life) = sync.life.get() {
                 life.again();
+                let _ = life.settled(JOIN_START_WAIT);
             }
             view(services, sync)
         }

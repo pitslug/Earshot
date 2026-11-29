@@ -13,7 +13,7 @@
 //!   its join, device list and removal, whose one client's allowlist is exactly the paired
 //!   relay origin by the desktop's address rule: `https://`, or `http://` to a loopback address
 //!   only). Since T10.8e it runs the relay's sync thread while the screen is in front: of the
-//!   host's thread calls it makes exactly the screen lifecycle's start, gone and stop (on the
+//!   host's thread calls it makes exactly the screen lifecycle's start, gone and pause (on the
 //!   lifecycle's own thread) and the kind switches' tick, each once, and no other file of the
 //!   phone makes any. The pairing
 //!   tests (`phone_sync_tests.rs`, compiled only for tests) may also name the computer's side
@@ -137,18 +137,20 @@ fn sync_words() -> Vec<String> {
 }
 
 /// The host's thread calls the phone makes (T10.8e), each exactly once in `phone_sync.rs`'s
-/// code: the screen lifecycle's start when the screen is in front, its gone and stop when the
-/// screen leaves, and the kind switches' tick.
+/// code: the screen lifecycle's start when the screen is in front, its gone and pause when the
+/// screen leaves (never stop_soon, sync turned off, which hands back what this phone asked),
+/// and the kind switches' tick.
 const HOST_THREAD_CALLS: &[&str] = &[
     concat!(".start_", "if_on("),
     concat!(".say_gone_", "within("),
-    concat!(".stop_", "soon("),
+    concat!(".pau", "se("),
     concat!(".nud", "ge("),
 ];
 
 /// The host's calls that start, wake or stop its sync thread (and its start-up steps) that the
 /// phone never makes.
 const HOST_THREAD_CALLS_NEVER: &[&str] = &[
+    concat!(".stop_", "soon("),
     concat!(".start_", "up("),
     concat!(".sync_", "now("),
     concat!(".tick_", "now("),

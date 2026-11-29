@@ -841,22 +841,24 @@ function MeetingsPage({
   const today = useLocalDay(timer, now);
   const [load, setLoad] = useState<ListLoad>({ status: "loading" });
   const [attempt, setAttempt] = useState(0);
-  // What sync brought is read again without a spinner; a failed read keeps what is shown, and
-  // only the latest read is applied (T10.8e).
-  const syncReads = useRef(0);
+  // Every read of the list is numbered, the first load included, and only the latest is applied
+  // (T10.8e): an older answer never replaces a newer one. What sync brought is read again
+  // without a spinner; a failed read then keeps what is shown.
+  const listReads = useRef(0);
   useSyncEvents(() => {
-    const n = ++syncReads.current;
+    const n = ++listReads.current;
     ipc.listMeetings().then(
-      (view) => n === syncReads.current && setLoad({ status: "loaded", meetings: view.meetings }),
+      (view) => n === listReads.current && setLoad({ status: "loaded", meetings: view.meetings }),
       () => {},
     );
   });
   useEffect(() => {
     let live = true;
+    const n = ++listReads.current;
     setLoad({ status: "loading" });
     ipc.listMeetings().then(
-      (view) => live && setLoad({ status: "loaded", meetings: view.meetings }),
-      (e: unknown) => live && setLoad({ status: "failed", error: errorText(e) }),
+      (view) => live && n === listReads.current && setLoad({ status: "loaded", meetings: view.meetings }),
+      (e: unknown) => live && n === listReads.current && setLoad({ status: "failed", error: errorText(e) }),
     );
     return () => {
       live = false;
@@ -946,8 +948,13 @@ function PhoneMeeting({
   const rows = useRef(new Map<string, HTMLDivElement>());
   // Read again after a speaker change; a failure is the caller's to show (the change itself was
   // made).
+  // Every read of the meeting is numbered (the first, Try again, a reload and a sync read) and
+  // only the latest is applied (T10.8e): an older answer never replaces a newer one.
+  const detailReads = useRef(0);
   const reload = useCallback(async () => {
-    setDetail(await ipc.getMeeting(item.id));
+    const n = ++detailReads.current;
+    const d = await ipc.getMeeting(item.id);
+    if (n === detailReads.current) setDetail(d);
   }, [ipc, item.id]);
   // A finish ended (T10.4m): read the meeting again; a failed read says so with Try again.
   const finished = useCallback(() => {
@@ -957,16 +964,17 @@ function PhoneMeeting({
   // another device goes back to the list with no error, as the desktop shows none.
   useSyncEvents((e) => {
     if (!e.people && !e.meetings.includes(item.id)) return;
-    ipc.getMeeting(item.id).then(setDetail, (err: unknown) => {
+    reload().catch((err: unknown) => {
       if (err instanceof IpcFailure && err.error.kind === "meeting_not_found") onBack();
     });
   });
   useEffect(() => {
     let live = true;
+    const n = ++detailReads.current;
     setError(null);
     ipc.getMeeting(item.id).then(
-      (d) => live && setDetail(d),
-      (e: unknown) => live && setError(errorText(e)),
+      (d) => live && n === detailReads.current && setDetail(d),
+      (e: unknown) => live && n === detailReads.current && setError(errorText(e)),
     );
     return () => {
       live = false;

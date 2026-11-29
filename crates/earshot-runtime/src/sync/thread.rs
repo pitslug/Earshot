@@ -529,9 +529,12 @@ fn run(
                     .0;
             }
             if s.stop {
-                // Saying gone is turning sync off (the one caller of `stop_saying_gone`). A
-                // thread another has taken the place of says nothing and hands nothing back:
-                // the new thread announces itself and owns the hand-backs ([`Superseder`]).
+                // Saying gone here is turning sync off (`stop_saying_gone`, from the host's
+                // `stop_soon`). A thread stopped plainly (`stop`: replaced, removed, or paused
+                // by the host's `pause`, which says gone through `say_gone` before it stops)
+                // says nothing here, and a thread another has taken the place of says nothing
+                // and hands nothing back: the new thread announces itself and owns the
+                // hand-backs ([`Superseder`]).
                 let say_gone = s.gone && !s.superseded;
                 drop(s);
                 // Best effort: the other devices see this one go at once, not after the

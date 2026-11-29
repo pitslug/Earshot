@@ -481,9 +481,10 @@ fn joined(timing: SyncTiming) -> (Env, Computer, Phone) {
 /// Starts the phone's screen lifecycle over its open store, as `run()` does.
 fn run_screen(phone: &Phone) -> &SyncLifecycle {
     let svc = phone.svc.clone();
-    phone
-        .sync
-        .run_with_screen(Box::new(move || Some(svc.clone())), crate::spawn_named);
+    phone.sync.run_with_screen(
+        Box::new(move || StoreReady::Open(svc.clone())),
+        crate::spawn_named,
+    );
     phone.sync.lifecycle().unwrap()
 }
 
@@ -613,22 +614,177 @@ fn sync_screen_steps_run_one_at_a_time_on_the_lifecycles_thread_and_the_last_scr
     assert_eq!(calls[1].0, Screen::Hidden);
 }
 
-#[test]
-fn sync_screen_lifecycle_without_a_thread_never_waits_and_tries_again() {
-    fn refuse(_: &'static str, _: Box<dyn FnOnce() + Send>) -> io::Result<()> {
-        Err(io::ErrorKind::Other.into())
+/// Spawns refused so far by [`refuse_once`].
+static REFUSALS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Refuses the first thread asked of it, then starts them (as the system out of threads once).
+fn refuse_once(name: &'static str, body: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    if REFUSALS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+        return Err(io::ErrorKind::Other.into());
     }
-    let rec = Arc::new(Recorded::default());
-    let life = SyncLifecycle::new(Arc::clone(&rec) as Arc<dyn ScreenSteps>, refuse);
-    life.set(Screen::Hidden);
-    assert!(
-        !life.settled(Duration::from_secs(5)),
-        "nothing runs the steps"
-    );
-    assert!(!life.close(Duration::from_secs(5)));
-    assert!(rec.screens().is_empty());
+    crate::spawn_named(name, body)
 }
 
+fn refuse(_: &'static str, _: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    Err(io::ErrorKind::Other.into())
+}
+
+/// T10.8e review: with no lifecycle thread, waiting for it never waits (the main thread's close
+/// is bounded by nothing else), and the next screen event tries the thread again.
+#[test]
+fn sync_screen_lifecycle_without_a_thread_never_waits_and_tries_again() {
+    let rec = Arc::new(Recorded::default());
+    let life = SyncLifecycle::new(Arc::clone(&rec) as Arc<dyn ScreenSteps>, refuse_once);
+    // Never waits: asked to wait a minute, it answers at once.
+    let asked = std::time::Instant::now();
+    assert!(
+        !life.settled(Duration::from_secs(60)),
+        "nothing runs the steps"
+    );
+    assert!(asked.elapsed() < Duration::from_secs(5), "settled waited");
+    assert!(rec.screens().is_empty());
+    // Tries again: the next event gets its thread, which acts on the latest screen.
+    life.set(Screen::Hidden);
+    assert!(life.settled(SETTLE), "the second try runs the steps");
+    assert_eq!(rec.screens(), [Screen::Hidden]);
+    // A close with no thread answers at once too.
+    let never = SyncLifecycle::new(Arc::clone(&rec) as Arc<dyn ScreenSteps>, refuse);
+    let asked = std::time::Instant::now();
+    assert!(!never.close(Duration::from_secs(60)));
+    assert!(asked.elapsed() < Duration::from_secs(5), "close waited");
+}
+
+/// T10.8e review: the host's start acts only while the screen is in front, checked again after
+/// the store answers; it waits for a store still opening and gives up on one that failed; a hide
+/// pauses.
+#[test]
+fn sync_host_steps_start_only_while_shown_and_wait_for_the_store() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let (_env, _computer, phone) = joined(quick());
+    let svc = phone.svc.clone();
+    let looks = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&looks);
+    // The store opens on the third look.
+    let steps = HostSteps {
+        sync: Arc::clone(&phone.sync.host),
+        services: Box::new(move || match seen.fetch_add(1, SeqCst) {
+            0 | 1 => StoreReady::StillOpening,
+            _ => StoreReady::Open(svc.clone()),
+        }),
+    };
+    // The screen gone before the start: nothing is asked of the store and nothing starts.
+    steps.shown(&|| false);
+    assert_eq!(looks.load(SeqCst), 0);
+    assert!(!phone.sync.running());
+    // The screen left while the store opened: checked again once it answered, so nothing starts.
+    let checks = std::cell::Cell::new(0);
+    steps.shown(&|| {
+        checks.set(checks.get() + 1);
+        checks.get() < 4
+    });
+    assert_eq!(looks.load(SeqCst), 3, "asked again while it was opening");
+    assert!(
+        !phone.sync.running(),
+        "the screen had gone when the store answered"
+    );
+    // In front throughout: it starts.
+    steps.shown(&|| true);
+    assert!(phone.sync.running());
+    steps.hidden();
+    assert!(!phone.sync.running());
+    // A store that failed to open: one look, nothing starts.
+    let failed = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&failed);
+    let steps = HostSteps {
+        sync: Arc::clone(&phone.sync.host),
+        services: Box::new(move || {
+            counted.fetch_add(1, SeqCst);
+            StoreReady::Failed
+        }),
+    };
+    steps.shown(&|| true);
+    assert_eq!(failed.load(SeqCst), 1);
+    assert!(!phone.sync.running());
+}
+
+/// The production store look: still opening is asked again, a failed open is not.
+#[test]
+fn sync_store_ready_tells_opening_from_failed() {
+    let opening = crate::StoreSlot::default();
+    assert!(matches!(
+        crate::store_ready_within(&opening, Duration::ZERO),
+        StoreReady::StillOpening
+    ));
+    let failed = crate::StoreSlot::default();
+    failed.fill(Err(crate::data_folder_error(None)));
+    assert!(matches!(
+        crate::store_ready_within(&failed, Duration::ZERO),
+        StoreReady::Failed
+    ));
+    let dir = TempDir::new("store-ready");
+    let open = crate::StoreSlot::default();
+    open.fill(Ok(open_services(&dir.0.join("data")).unwrap()));
+    assert!(matches!(
+        crate::store_ready_within(&open, Duration::ZERO),
+        StoreReady::Open(_)
+    ));
+}
+
+/// T10.8e review: the run events reach the lifecycle as reviewed: `onResume` shows, `onPause`
+/// hides, the app's exit closes, and window focus is read nowhere. A whole-file read of lib.rs's
+/// code lines (T10.8k moves the phone's scans onto the shared shipped-code reader).
+#[test]
+fn sync_screen_events_are_wired_to_the_lifecycle() {
+    fn squeezed(text: &str) -> String {
+        text.lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .flat_map(str::split_whitespace)
+            .collect()
+    }
+    fn wired(code: &str) -> bool {
+        code.contains("tauri::RunEvent::Exit=>exiting(app),")
+            && code.contains(
+                "event:tauri::WindowEvent::Resumed,..}=>screen(app,phone_sync::Screen::Shown),",
+            )
+            && code.contains(
+                "event:tauri::WindowEvent::Suspended,..}=>screen(app,phone_sync::Screen::Hidden),",
+            )
+            && code.matches("screen(app,").count() == 2
+            && code.contains("sync.close(phone_sync::CLOSE_WAIT);")
+            && !code.contains("Focused")
+    }
+    let code = squeezed(include_str!("lib.rs"));
+    assert!(wired(&code));
+    // Controls: the screens swapped, and focus read again, are both refused.
+    let swapped = code
+        .replace("Screen::Shown)", "Screen::Swap)")
+        .replace("Screen::Hidden)", "Screen::Shown)")
+        .replace("Screen::Swap)", "Screen::Hidden)");
+    assert!(!wired(&swapped));
+    let focus = code.replace(
+        "WindowEvent::Resumed,",
+        "WindowEvent::Resumed|tauri::WindowEvent::Focused(true),",
+    );
+    assert!(!wired(&focus));
+    // A comment naming the wiring is not code.
+    assert!(!squeezed("// tauri::RunEvent::Exit => exiting(app),\n").contains("Exit"));
+}
+
+/// T10.8e review: a join with the screen in front answers once sync has started, so the section
+/// says it runs at once.
+#[test]
+fn sync_phone_join_answers_once_sync_runs() {
+    let env = relay();
+    let url = env.relay.url();
+    let computer = Computer::set_up(&url);
+    let phone = phone_with(quick());
+    let life = run_screen(&phone);
+    assert!(life.settled(SETTLE));
+    assert!(!phone.sync.running(), "not paired: nothing runs");
+    let joined = join(&phone.svc, &phone.sync, &url, computer.code()).unwrap();
+    assert!(joined.running, "{joined:?}");
+    phone.sync.close(CLOSE_WAIT);
+}
 #[test]
 fn sync_phone_runs_while_the_screen_is_in_front_and_says_gone_when_it_leaves() {
     let (_env, computer, phone) = joined(quick());
@@ -641,7 +797,7 @@ fn sync_phone_runs_while_the_screen_is_in_front_and_says_gone_when_it_leaves() {
     wait_for("the computer never saw the phone online", || {
         computer.sees_phone_online()
     });
-    // The screen leaves: gone said before the step ends, and the thread stopped.
+    // The screen leaves: gone said before the step ends, and the thread paused.
     phone.sync.screen(Screen::Hidden);
     assert!(life.settled(SETTLE));
     assert!(!phone.sync.running());
@@ -656,7 +812,7 @@ fn sync_phone_runs_while_the_screen_is_in_front_and_says_gone_when_it_leaves() {
     wait_for("the phone never came back online", || {
         computer.sees_phone_online()
     });
-    // A focus that comes while it runs changes nothing.
+    // An onResume heard while it runs changes nothing.
     phone.sync.screen(Screen::Shown);
     assert!(life.settled(SETTLE));
     assert!(phone.sync.running());

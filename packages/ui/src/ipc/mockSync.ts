@@ -249,8 +249,6 @@ export function createSyncMock(data: SyncMockData = {}): SyncCommands {
   let setUp = data.setUp ?? false;
   let on = data.on ?? setUp;
   let running = data.running ?? (setUp && on);
-  // A phone that just joined starts syncing by the next read (T10.8e).
-  let startsSoon = false;
   let voiceprints = data.voiceprints ?? false;
   let dictionary = data.dictionary ?? true;
   let address = data.address ?? (setUp ? "https://sync.example.com" : null);
@@ -328,10 +326,9 @@ export function createSyncMock(data: SyncMockData = {}): SyncCommands {
   const begin = (at: string) => {
     setUp = true;
     on = true;
-    // The phone's sync starts on its lifecycle's own thread after the join answers (T10.8e):
-    // the join's view says not running, the next read says running.
-    running = data.phone !== true;
-    startsSoon = data.phone === true;
+    // Set up or joined, sync runs (on the phone the join answers once its lifecycle has started it,
+    // T10.8e).
+    running = true;
     address = at;
     problem = null;
     stopped = false;
@@ -341,10 +338,6 @@ export function createSyncMock(data: SyncMockData = {}): SyncCommands {
   return {
     syncView: async () => {
       call("syncView");
-      if (startsSoon) {
-        startsSoon = false;
-        running = true;
-      }
       return view();
     },
     syncDevices: async () => {
