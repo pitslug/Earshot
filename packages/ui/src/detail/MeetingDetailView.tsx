@@ -1225,11 +1225,19 @@ export function MeetingDetailView({
                 <Title2 as="h1" className={styles.heading}>
                   {title}
                 </Title2>
-                {detail !== null && (
-                  <Button size="small" appearance="subtle" onClick={() => setEditingTitle(true)}>
-                    Rename
-                  </Button>
-                )}
+                {detail !== null &&
+                  (elsewhere ? (
+                    // Locked while it has not finished on another device (T10.8h).
+                    <Tooltip content={UNFINISHED_ELSEWHERE_COPY.page} relationship="description">
+                      <Button size="small" appearance="subtle" disabledFocusable>
+                        Rename
+                      </Button>
+                    </Tooltip>
+                  ) : (
+                    <Button size="small" appearance="subtle" onClick={() => setEditingTitle(true)}>
+                      Rename
+                    </Button>
+                  ))}
               </div>
             )}
             {detail !== null && (
@@ -2091,6 +2099,7 @@ function SummaryBanners({
           detail.waiting_for === null && detail.kept_local?.writer != null ? detail.kept_local : null
         }
         onAllow={onAllowWriter}
+        lockedReason={detail.state === "UnfinishedElsewhere" ? UNFINISHED_ELSEWHERE_COPY.page : undefined}
       />
     </>
   );

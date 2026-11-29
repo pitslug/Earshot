@@ -451,7 +451,7 @@ fn edit_retranscribe_keeps_a_renamed_speaker_and_reports_missing_audio() {
         let row = crate::testutil::unfinished_elsewhere(&svc, m);
         assert!(matches!(
             retranscribe_with(&svc, m, &cancel, fake_post, &mut |_| {}),
-            Err(RuntimeError::MeetingBusy(id)) if id == m
+            Err(RuntimeError::Edit(EditError::UnfinishedElsewhere(id))) if id == m
         ));
         crate::testutil::put_meeting_back(&svc, row);
     }

@@ -1935,6 +1935,9 @@ fn store_summary_answering<R: Rng + ?Sized>(
         if let Some(mut m) = tx.meeting(meeting)?
             && m.title.trim().is_empty()
             && !summary.title.trim().is_empty()
+            // Never over a row not finished on another device (T10.8h): no write of this device
+            // competes with that device's finish.
+            && !crate::unfinished_elsewhere(&m, stamp.hlc.node())
         {
             m.title = summary.title.clone();
             m.meta.touch(stamp.hlc, stamp.clock);

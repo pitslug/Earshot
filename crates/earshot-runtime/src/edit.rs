@@ -222,6 +222,10 @@ pub enum EditError {
     /// is for someone else ([`not_this_person`], T12.77); "This isn't me" ([`unmark_me`])
     /// covers the user's own row.
     UserRow(EntityId),
+    /// The meeting (the id) was recorded on another device and has not finished there yet
+    /// ([`crate::MeetingActivity::UnfinishedElsewhere`], T10.8h): it is locked as a recording
+    /// here is, and no write of this device competes with that device's finish.
+    UnfinishedElsewhere(EntityId),
 }
 
 /// What is wrong with a title or transcript text.
@@ -370,6 +374,10 @@ impl fmt::Display for EditError {
                 f,
                 "speaker {id} is you; \"Not <name>\" is for someone else's voice"
             ),
+            Self::UnfinishedElsewhere(id) => write!(
+                f,
+                "meeting {id} was recorded on another device and has not finished there yet"
+            ),
             Self::MeetingStillWorking(id) => write!(
                 f,
                 "meeting {id} is still being recorded or processed; allow the summary writer \
@@ -431,7 +439,8 @@ pub fn clean_segment_text(text: &str) -> Result<String, EditError> {
 /// current title writes nothing).
 ///
 /// # Errors
-/// [`EditError`] (unknown or deleted meeting, unusable title); store errors.
+/// [`EditError`] (unknown or deleted meeting, unusable title,
+/// [`EditError::UnfinishedElsewhere`]); store errors.
 pub fn rename_meeting(
     services: &Services,
     meeting: EntityId,
@@ -440,6 +449,10 @@ pub fn rename_meeting(
     let title = clean_title(title)?;
     write(services, |tx, stamp| {
         let mut row = live_meeting(&*tx, meeting)?;
+        // A whole-row write with no length would compete with that device's finish (T10.8h).
+        if crate::unfinished_elsewhere(&row, stamp.hlc.node()) {
+            return Err(EditError::UnfinishedElsewhere(meeting).into());
+        }
         if row.title == title {
             return Ok(false);
         }

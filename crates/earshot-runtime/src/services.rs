@@ -351,6 +351,15 @@ pub fn meeting_recorded_elsewhere(m: &earshot_core::model::Meeting, here: Device
     !m.meta.deleted && m.meta.origin_device_id != here
 }
 
+/// Whether the Meeting row `m` has not finished on another device (T10.8h): recorded elsewhere
+/// ([`meeting_recorded_elsewhere`]) with no duration yet. The one rule behind
+/// [`MeetingActivity::UnfinishedElsewhere`], also asked inside write transactions so that no
+/// write of this device to such a row competes with that device's finish.
+#[must_use]
+pub fn unfinished_elsewhere(m: &earshot_core::model::Meeting, here: DeviceId) -> bool {
+    m.duration_ms.is_none() && meeting_recorded_elsewhere(m, here)
+}
+
 /// What the rows of `store` say of the live meeting `m` when no job holds it.
 fn rows_activity(
     store: &Db,
@@ -360,7 +369,7 @@ fn rows_activity(
     Ok(if m.duration_ms.is_none() {
         // No duration: this device stopped during its recording, unless the recording is
         // another device's and its duration has not synced yet (T10.8h).
-        if meeting_recorded_elsewhere(m, store.device()) {
+        if unfinished_elsewhere(m, store.device()) {
             MeetingActivity::UnfinishedElsewhere
         } else {
             MeetingActivity::Interrupted
@@ -690,14 +699,15 @@ impl Services {
     /// then the store lock, each briefly and never nested), so the caller holds neither.
     ///
     /// # Errors
-    /// [`RuntimeError::MeetingBusy`] (retryable); store errors.
+    /// [`RuntimeError::MeetingBusy`] (retryable) as [`Services::lease_meeting_alone`];
+    /// [`crate::edit::EditError::UnfinishedElsewhere`]; store errors.
     pub fn lease_meeting_alone_finished(
         &self,
         meeting: EntityId,
         job: MeetingJob,
     ) -> Result<MeetingLease, RuntimeError> {
         if self.meeting_activity(meeting)? == Some(MeetingActivity::UnfinishedElsewhere) {
-            return Err(RuntimeError::MeetingBusy(meeting));
+            return Err(crate::edit::EditError::UnfinishedElsewhere(meeting).into());
         }
         self.lease_meeting_alone(meeting, job)
     }
@@ -727,9 +737,13 @@ impl Services {
         }))
     }
 
-    /// [`Services::meeting_activity`] for a deletion (T14.26): a meeting must always be
-    /// deletable, so a meeting row that does not read is still answered. Its jobs (held in
-    /// memory) decide as ever; with none, it reads as [`MeetingActivity::Ready`], which a
+    /// [`Services::meeting_activity`] for a deletion (T14.26): a meeting row that does not read
+    /// is still answered, so damage never makes a meeting undeletable. A readable row is read
+    /// as [`Services::meeting_activity`] reads it, so a meeting not finished on another device
+    /// answers [`MeetingActivity::UnfinishedElsewhere`], which the app's deletions refuse
+    /// (T10.8h: the desktop's `deletion::ask` and [`crate::folders::delete_with_meetings`]); a
+    /// pulled tombstone deletes it through [`Services::delete_meeting`], which asks nothing of
+    /// this. Its jobs (held in memory) decide as ever; with none, it reads as [`MeetingActivity::Ready`], which a
     /// deletion takes as free to go and which only deletions ask. A damaged row whose `deleted`
     /// column says deleted is `None`.
     ///

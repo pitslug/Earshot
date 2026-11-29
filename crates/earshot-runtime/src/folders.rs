@@ -269,7 +269,8 @@ pub fn rename(services: &Services, folder: EntityId, name: &str) -> Result<bool,
 /// changed.
 ///
 /// # Errors
-/// [`EditError::MeetingRecording`], [`EditError::MeetingNotFound`],
+/// [`EditError::MeetingRecording`], [`EditError::UnfinishedElsewhere`] (T10.8h),
+/// [`EditError::MeetingNotFound`],
 /// [`EditError::FolderNotFound`] (the target is deleted or unknown); store errors.
 pub fn move_meeting(
     services: &Services,
@@ -281,8 +282,11 @@ pub fn move_meeting(
     match services.meeting_activity(meeting)? {
         None => return Err(EditError::MeetingNotFound(meeting).into()),
         // A meeting not finished on another device is locked as a recording here is (T10.8h).
-        Some(MeetingActivity::Recording | MeetingActivity::UnfinishedElsewhere) => {
+        Some(MeetingActivity::Recording) => {
             return Err(EditError::MeetingRecording(meeting).into());
+        }
+        Some(MeetingActivity::UnfinishedElsewhere) => {
+            return Err(EditError::UnfinishedElsewhere(meeting).into());
         }
         Some(
             MeetingActivity::Processing
@@ -333,7 +337,14 @@ fn close_folder(
     folder: EntityId,
 ) -> Result<usize, RuntimeError> {
     delete_folder(&mut *tx, folder, stamp.hlc, stamp.clock)?;
-    let filed = members(tx.live_meetings_or_damaged()?, folder)?;
+    // A meeting not finished on another device keeps its row as it is (T10.8h): a write with no
+    // length would compete with that device's finish. Its folder is a tombstone now, which reads
+    // as no folder.
+    let here = stamp.hlc.node();
+    let filed: Vec<_> = members(tx.live_meetings_or_damaged()?, folder)?
+        .into_iter()
+        .filter(|m| !crate::unfinished_elsewhere(m, here))
+        .collect();
     let unfiled = filed.len();
     for mut m in filed {
         m.folder_id = None;
@@ -397,7 +408,7 @@ pub(crate) fn delete_with_meetings_then(
             // Not deleted here while it has not finished on another device (T10.8h): it counts
             // as left, and the folder stays with it. A pulled tombstone still deletes it.
             if services.deletion_activity(m)? == Some(MeetingActivity::UnfinishedElsewhere) {
-                return Err(RuntimeError::MeetingBusy(m));
+                return Err(EditError::UnfinishedElsewhere(m).into());
             }
             services.delete_meeting(m).map(drop)
         },

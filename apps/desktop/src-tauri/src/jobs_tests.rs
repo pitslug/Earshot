@@ -407,7 +407,7 @@ fn jobs_a_meeting_with_a_job_running_is_deleted_only_after_the_user_agreed_to_st
 
 /// T10.8h: a meeting another device recorded that has no length here (not finished there) is
 /// never deleted here, with the owner's words, even when asked to stop work; neither job starts
-/// on it (refused `meeting_busy`, as for a recording here); a pulled tombstone
+/// on it (refused with the page's words, never "being recorded"); a pulled tombstone
 /// (`Services::delete_meeting`) still deletes it. Control: once its length arrives both go.
 #[test]
 fn jobs_a_meeting_not_finished_on_another_device_is_kept_and_takes_no_job() {
@@ -443,7 +443,14 @@ fn jobs_a_meeting_not_finished_on_another_device_is_kept_and_takes_no_job() {
     assert!(!svc.store().meeting(m).unwrap().unwrap().meta.deleted);
     for job in [JobKind::Resummarise, JobKind::Retranscribe] {
         let e = jobs.start(&svc, m, job).unwrap_err();
-        assert_eq!(e.kind, "meeting_busy", "{job:?}");
+        assert_eq!(
+            (e.kind.as_str(), e.message.as_str()),
+            (
+                "meeting_unfinished_elsewhere",
+                earshot_views::speakers::UNFINISHED_ELSEWHERE_REFUSAL
+            ),
+            "{job:?}"
+        );
         assert!(!jobs.running(m));
     }
     assert!(rx.try_recv().is_err(), "no job event");

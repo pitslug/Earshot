@@ -168,7 +168,7 @@ pub fn delete(
         }
         DeleteAsk::Recording => Err(refused("meeting_recording", RECORDING, false)),
         DeleteAsk::UnfinishedElsewhere => Err(refused(
-            "meeting_unfinished_elsewhere",
+            earshot_views::speakers::UNFINISHED_ELSEWHERE_KIND,
             UNFINISHED_ELSEWHERE,
             false,
         )),

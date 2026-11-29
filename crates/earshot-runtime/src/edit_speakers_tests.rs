@@ -774,7 +774,7 @@ fn edit_not_this_person_waits_while_the_meeting_records_or_finishes() {
     let meeting_row = crate::testutil::unfinished_elsewhere(&svc, m);
     let r = not_this_person(&svc, m, s);
     assert!(
-        matches!(r, Err(RuntimeError::MeetingBusy(x)) if x == m),
+        matches!(r, Err(RuntimeError::Edit(EditError::UnfinishedElsewhere(x))) if x == m),
         "{r:?}"
     );
     assert_eq!(row(&svc, m, s), before, "elsewhere: nothing written");

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { IpcFailure, type JobEvent, type MeetingEvent, MOCK_DELETE_COPY, POST_STEP_MS, createMockIpc } from ".";
 import { createManualTimer } from "../time";
+import { UNFINISHED_ELSEWHERE_COPY } from "../shell/unfinishedElsewhereCopy";
 
 // T12.38: the mock follows `deletion::ask` and `deletion::delete`, so the preview and the UI tests
 // see what the app does.
@@ -65,9 +66,14 @@ describe("mock meeting deletion", () => {
       });
     }
     const folder = await mock.createFolder("Invented folder");
-    await expect(mock.moveToFolder(away.id, folder)).rejects.toMatchObject({ error: { kind: "meeting_recording" } });
-    await expect(mock.retranscribe(away.id)).rejects.toMatchObject({ error: { kind: "meeting_busy" } });
-    await expect(mock.resummarise(away.id)).rejects.toMatchObject({ error: { kind: "meeting_busy" } });
+    // Edits it locks answer with the page's words as a sentence, never "being recorded".
+    const refused = { error: { kind: "meeting_unfinished_elsewhere", message: UNFINISHED_ELSEWHERE_COPY.refusal } };
+    expect(UNFINISHED_ELSEWHERE_COPY.refusal).toBe(`${UNFINISHED_ELSEWHERE_COPY.page}.`);
+    await expect(mock.moveToFolder(away.id, folder)).rejects.toMatchObject(refused);
+    await expect(mock.retranscribe(away.id)).rejects.toMatchObject(refused);
+    await expect(mock.resummarise(away.id)).rejects.toMatchObject(refused);
+    await expect(mock.renameMeeting(away.id, "Invented title")).rejects.toMatchObject(refused);
+    await expect(mock.allowSummaryWriter(away.id)).rejects.toMatchObject(refused);
     expect((await mock.listMeetings()).meetings.map((m) => m.id)).toContain(away.id);
     // Control: another meeting goes.
     expect(await mock.meetingDeletion(rest[0].id)).toBe("Free");

@@ -571,8 +571,8 @@ fn detail_recorded_elsewhere_is_false_for_an_unknown_or_deleted_meeting() {
     assert!(elsewhere(&svc, f.meeting));
 }
 
-/// The recording-elsewhere table (`fixtures/ui/unfinished_elsewhere_copy_cases.json`, T10.8h),
-/// read by the UI's tests too.
+/// The not-finished-elsewhere table (`fixtures/ui/unfinished_elsewhere_copy_cases.json`,
+/// T10.8h), read by the UI's tests too.
 fn unfinished_elsewhere_cases() -> serde_json::Value {
     serde_json::from_str(include_str!(
         "../../../fixtures/ui/unfinished_elsewhere_copy_cases.json"
@@ -580,17 +580,27 @@ fn unfinished_elsewhere_cases() -> serde_json::Value {
     .unwrap()
 }
 
-/// Each case of the table through the real list and detail builders: a meeting another device
-/// has not finished reads as not finished elsewhere, never Interrupted; once its duration arrives it
-/// reads as today; a meeting recorded here with no duration is still Interrupted.
+/// Each case of the table through the real list and detail builders: a meeting not finished on
+/// another device reads as not finished elsewhere, never Interrupted; once its duration arrives
+/// it reads as today; a meeting recorded here with no duration is still Interrupted.
 #[test]
 fn detail_and_list_say_a_meeting_not_finished_on_another_device_is_unfinished_elsewhere() {
+    // The refusal of an edit to it is the page's words as a sentence (T10.8h review).
+    let copy = &unfinished_elsewhere_cases()["copy"];
+    assert_eq!(
+        copy["refusal"].as_str().unwrap(),
+        crate::speakers::UNFINISHED_ELSEWHERE_REFUSAL
+    );
+    assert_eq!(
+        format!("{}.", copy["page"].as_str().unwrap()),
+        crate::speakers::UNFINISHED_ELSEWHERE_REFUSAL
+    );
     let table = unfinished_elsewhere_cases();
     let cases = table["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 3);
     for (i, case) in cases.iter().enumerate() {
         let setup = case["setup"].as_str().unwrap();
-        let dir = TempDir::new("detail-recording-elsewhere");
+        let dir = TempDir::new("detail-unfinished-elsewhere");
         let svc = services(&dir);
         let f = call_meeting(&svc, 800 + 10 * i as u64);
         let (elsewhere, ended) = match setup {

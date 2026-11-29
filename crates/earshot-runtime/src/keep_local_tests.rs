@@ -163,6 +163,41 @@ fn summary_kept_local_allow_is_refused_while_the_meeting_is_still_worked_on() {
     assert_eq!(summary_privacy(&svc.store(), m), SummaryPrivacy::Writer);
 }
 
+/// T10.8h review: allowing the writer re-stamps the meeting row, a whole-row write with no
+/// length that would compete with the recording device's finish, so it is refused while the
+/// meeting has not finished on another device and nothing changes. Control: once its length
+/// arrives it is allowed.
+#[test]
+fn summary_kept_local_allow_is_refused_while_the_meeting_has_not_finished_elsewhere() {
+    use earshot_core::model::MeetingRepo;
+    let dir = TempDir::new("summary-kept-local-elsewhere");
+    let (svc, _) = services(&dir);
+    let m = meeting(&svc, "", 1);
+    crate::local::set(&mut svc.store(), &record_key(m), &encode()).unwrap();
+    {
+        let mut db = svc.store();
+        let (store, _) = db.parts();
+        let mut row = store.meeting(m).unwrap().unwrap();
+        row.summary_kept_local = true;
+        store.put_meeting(row).unwrap();
+    }
+    let before = crate::testutil::unfinished_elsewhere(&svc, m);
+    let row_before = svc.store().meeting(m).unwrap().unwrap();
+    assert!(matches!(
+        allow_writer(&svc, m),
+        Err(RuntimeError::Edit(crate::edit::EditError::UnfinishedElsewhere(id))) if id == m
+    ));
+    assert_eq!(
+        svc.store().meeting(m).unwrap().unwrap(),
+        row_before,
+        "row untouched"
+    );
+    assert_eq!(summary_privacy(&svc.store(), m), SummaryPrivacy::KeptLocal);
+    crate::testutil::put_meeting_back(&svc, before);
+    allow_writer(&svc, m).unwrap();
+    assert_eq!(summary_privacy(&svc.store(), m), SummaryPrivacy::Writer);
+}
+
 #[test]
 fn summary_kept_local_record_is_version_then_marker() {
     let mut want = RECORD_VERSION.to_le_bytes().to_vec();

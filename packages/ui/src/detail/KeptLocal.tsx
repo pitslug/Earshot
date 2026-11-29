@@ -14,6 +14,7 @@ import {
   MessageBarActions,
   MessageBarBody,
   MessageBarTitle,
+  Tooltip,
 } from "@fluentui/react-components";
 import { useState } from "react";
 
@@ -36,9 +37,13 @@ export function allowWriterText(writer: string): string {
 export function KeptLocal({
   keptLocal,
   onAllow,
+  lockedReason,
 }: {
   keptLocal: KeptLocalView | null;
   onAllow(): void;
+  /** Why allowing waits (T10.8h: a meeting not finished on another device), shown on the
+   * button, which is then off; absent when it can be allowed. */
+  lockedReason?: string;
 }) {
   const [asking, setAsking] = useState<string | null>(null);
   const writer = keptLocal?.writer ?? null;
@@ -52,9 +57,18 @@ export function KeptLocal({
           </MessageBarBody>
           {writer !== null && (
             <MessageBarActions>
-              <Button size="small" onClick={() => setAsking(writer)}>
-                Let {writer} summarise it
-              </Button>
+              {lockedReason !== undefined ? (
+                // Focusable, so a keyboard reaches the reason.
+                <Tooltip content={lockedReason} relationship="description">
+                  <Button size="small" disabledFocusable>
+                    Let {writer} summarise it
+                  </Button>
+                </Tooltip>
+              ) : (
+                <Button size="small" onClick={() => setAsking(writer)}>
+                  Let {writer} summarise it
+                </Button>
+              )}
             </MessageBarActions>
           )}
         </MessageBar>

@@ -734,6 +734,13 @@ describe("MeetingDetailView", () => {
       await user.click(item);
     }
     expect(calls.some((c) => c[0] === "retranscribe" || c[0] === "resummarise")).toBe(false);
+    // A rename writes the whole meeting row: it waits too (review; KeptLocal.test.tsx has Allow).
+    const rename = screen.getByRole("button", { name: "Rename" });
+    expect(rename).toHaveAttribute("aria-disabled", "true");
+    expect(rename).toHaveAccessibleDescription(unfinishedElsewhere.copy.page);
+    await user.click(rename);
+    expect(screen.queryByRole("textbox", { name: "Meeting title" })).toBeNull();
+    expect(calls.some((c) => c[0] === "renameMeeting")).toBe(false);
     // Line edits and word actions wait.
     await user.click(screen.getByRole("tab", { name: "Transcript" }));
     expect(screen.getByRole("button", { name: "More actions for line 1" })).toHaveAttribute("aria-disabled", "true");

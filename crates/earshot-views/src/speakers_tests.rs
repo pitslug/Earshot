@@ -451,6 +451,13 @@ fn speakers_edit_refusals_are_fixed_copy_or_each_apps_own() {
             ),
         ),
         (
+            EditError::UnfinishedElsewhere(id),
+            c(
+                "meeting_unfinished_elsewhere",
+                "Recorded on another device; it has not finished there yet.",
+            ),
+        ),
+        (
             EditError::UserRow(id),
             c(
                 "user_row",
@@ -487,7 +494,8 @@ fn speakers_edit_refusals_are_fixed_copy_or_each_apps_own() {
         .iter()
         .map(|(e, _)| format!("{e:?}").split('(').next().unwrap().to_owned())
         .collect();
-    assert_eq!(variants.len(), 40);
+    // 41 since T10.8h's `UnfinishedElsewhere`.
+    assert_eq!(variants.len(), 41);
 }
 
 /// Linking names the voice and stores no voice sample (only Save remembers a voice). The

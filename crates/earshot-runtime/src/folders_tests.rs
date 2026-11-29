@@ -525,8 +525,8 @@ fn folders_delete_with_a_busy_meeting_leaves_the_folder_holding_it() {
     assert!(list(&svc).unwrap().is_empty());
 }
 
-/// T10.8h: a meeting not finished on another device is neither moved nor deleted here: a move
-/// is refused as for a recording, and a folder's delete-with-meetings leaves it, and the folder
+/// T10.8h: a meeting not finished on another device is neither moved nor deleted here, and no
+/// folder deletion writes its row: a move is refused with its own refusal, and a folder's delete-with-meetings leaves it, and the folder
 /// with it. A tombstone pulled from its device still deletes it (`Services::delete_meeting`,
 /// what sync runs). Control: once its length arrives it moves and goes with the folder.
 #[test]
@@ -542,9 +542,30 @@ fn folders_keep_a_meeting_not_finished_on_another_device() {
     let row = crate::testutil::unfinished_elsewhere(&svc, away);
     assert_eq!(
         refused(move_meeting(&svc, away, Some(g))),
-        EditError::MeetingRecording(away)
+        EditError::UnfinishedElsewhere(away)
     );
     assert_eq!(stored_folder_id(&svc, away), Some(f));
+    // Deleting a folder that keeps its meetings leaves its row as it is (no write with no
+    // length); the folder is a tombstone, which reads as no folder.
+    let h = create(&svc, "Third").unwrap();
+    let held = meeting(&svc, "Held", 4);
+    move_meeting(&svc, held, Some(h)).unwrap();
+    let held_row = crate::testutil::unfinished_elsewhere(&svc, held);
+    let kept_row = svc.store().meeting(held).unwrap().unwrap();
+    let done = delete_keeping_meetings(&svc, h).unwrap();
+    assert!(done.folder_deleted);
+    assert_eq!(done.meetings_unfiled, 0);
+    assert_eq!(
+        svc.store().meeting(held).unwrap().unwrap(),
+        kept_row,
+        "row untouched"
+    );
+    assert_eq!(
+        folder_of(&svc, held).unwrap().map(|i| i.id),
+        None,
+        "reads as no folder"
+    );
+    crate::testutil::put_meeting_back(&svc, held_row);
     let done = delete_with_meetings(&svc, f).unwrap();
     assert_eq!(
         done,

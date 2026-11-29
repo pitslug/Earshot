@@ -627,7 +627,7 @@ fn offload_resummarise_on_another_computer_asks_it_only_when_it_would_be_asked()
             before
         };
         let busy = ask_helper(&a.svc, &a.host, &mid, &bid).unwrap_err();
-        assert_eq!(busy.kind, "meeting_busy");
+        assert_eq!(busy.kind, "meeting_unfinished_elsewhere");
         let mut db = a.svc.store();
         let (store, _) = db.parts();
         store.put_meeting(before).unwrap();
