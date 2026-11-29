@@ -546,25 +546,20 @@ fn phone_export_a_file_failure_during_the_run_is_the_vault_copy() {
     assert_eq!(other.message, EXPORT_FAILED_COPY);
 }
 
-/// The text of the item that starts at `start` in `source`, to its closing `}` at column 0.
-fn item<'a>(source: &'a str, start: &str) -> &'a str {
-    let at = source.find(start).unwrap_or_else(|| panic!("no {start}"));
-    let rest = &source[at..];
-    &rest[..rest
-        .find(
-            "
-}
-",
-        )
-        .expect("the item ends")]
+/// The text of the one item that starts at `start` in the shipped code of `source` (T10.8k: test
+/// items are not read), to its closing `}` at column 0.
+fn item(source: &str, start: &str) -> String {
+    let code = crate::shipped_scan::shipped(source);
+    let found = crate::shipped_scan::items(&code, start);
+    assert_eq!(found.len(), 1, "{start} once");
+    found[0].to_owned()
 }
 
 #[test]
 fn phone_export_command_runs_off_the_main_thread() {
     let body = item(include_str!("../lib.rs"), "async fn export_phone_meeting(");
     assert!(body.contains("off_main(&state, Job::Export,"), "{body}");
-    assert!(body.contains("phone_export::export("), "{body}");
-    assert_eq!(body.matches("phone_export::export(").count(), 1, "{body}");
+    assert_eq!(exports(&body), 1, "{body}");
 }
 
 #[test]
@@ -573,7 +568,7 @@ fn phone_export_tree_run_holds_one_attachment_around_the_export() {
         include_str!("../vault_plugin.rs"),
         "impl TreeVault for SafTrees",
     );
-    assert_eq!(body.matches("attach()").count(), 1, "{body}");
+    assert_eq!(attachments(&body), 1, "{body}");
     let attach = body.find("let _attached = earshot_vault_android::android::attach()");
     let run = body.find("export(&fs, Path::new(VAULT_ROOT))");
     assert!(
@@ -581,6 +576,33 @@ fn phone_export_tree_run_holds_one_attachment_around_the_export() {
         "the attachment is taken before the export runs and lives to its end: {body}"
     );
     assert_eq!(body.matches("export(").count(), 1, "{body}");
+}
+
+/// How many times `text` runs the phone's export.
+fn exports(text: &str) -> usize {
+    text.matches("phone_export::export(").count()
+}
+
+/// How many attachments `text` takes.
+fn attachments(text: &str) -> usize {
+    text.matches("attach()").count()
+}
+
+/// Both item scans, through the shared item matcher on what they read, see an export and an
+/// attachment placed in a shipped function after each kind of test-only item, once (T10.8k).
+#[test]
+fn phone_export_item_scans_find_shipped_code_after_test_items() {
+    let line = "let _attached = earshot_vault_android::android::attach(); phone_export::export(x);";
+    for planted in crate::source_scan::after_test_items(line) {
+        let code = crate::shipped_scan::shipped(&planted);
+        let bodies: Vec<&str> = ["fn t(", "fn shipped("]
+            .iter()
+            .flat_map(|s| crate::shipped_scan::items(&code, s))
+            .collect();
+        let exported: usize = bodies.iter().map(|b| exports(b)).sum();
+        let attached: usize = bodies.iter().map(|b| attachments(b)).sum();
+        assert_eq!((exported, attached), (1, 1), "{planted}");
+    }
 }
 
 // ---- T10.5: long notes as a file, and meetings recorded on the phone ----

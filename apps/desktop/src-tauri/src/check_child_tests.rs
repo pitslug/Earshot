@@ -1058,14 +1058,39 @@ fn check_child_bad_arguments_say_fixed_copy() {
         assert_eq!(e.message, crate::plain_text::INTERNAL);
         assert!(!e.message.contains("--") && !e.message.contains("zq-flag"));
     }
-    // No message in this module that can reach the page starts in lower case or names a flag.
-    let source = include_str!("check_child.rs");
-    for developer in [
-        concat!("unknown model check ", "argument"),
-        concat!("the model check ", "needs"),
-        concat!("the model check ", "has no output"),
-        concat!("the model check ", "runs on"),
-    ] {
-        assert!(!source.contains(developer), "{developer}");
+    // No message in this module that can reach the page starts in lower case or names a flag
+    // (shipped code only, T10.8k: a test's text never reaches a page).
+    let source = crate::shipped_scan::shipped(include_str!("check_child.rs"));
+    assert_eq!(developer_messages(&source), Vec::<&str>::new());
+}
+
+/// The developer messages the check child once gave, written split so this file does not hold
+/// them.
+const DEVELOPER_MESSAGES: [&str; 4] = [
+    concat!("unknown model check ", "argument"),
+    concat!("the model check ", "needs"),
+    concat!("the model check ", "has no output"),
+    concat!("the model check ", "runs on"),
+];
+
+/// Each of [`DEVELOPER_MESSAGES`] `text` holds, once per occurrence.
+fn developer_messages(text: &str) -> Vec<&'static str> {
+    DEVELOPER_MESSAGES
+        .iter()
+        .flat_map(|m| text.matches(m).map(move |_| *m))
+        .collect()
+}
+
+/// The message scan, through its own matcher on what it reads, sees a message placed after each
+/// kind of test-only item, once (T10.8k).
+#[test]
+fn check_child_message_scan_finds_shipped_code_after_test_items() {
+    let line = format!("let m = \"{} x\";", DEVELOPER_MESSAGES[1]);
+    for planted in crate::source_scan::after_test_items(&line) {
+        assert_eq!(
+            developer_messages(&crate::shipped_scan::shipped(&planted)),
+            [DEVELOPER_MESSAGES[1]],
+            "{planted}"
+        );
     }
 }

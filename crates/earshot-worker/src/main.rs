@@ -243,21 +243,52 @@ impl StopSignals {
     }
 }
 
+// The runtime's source-scan reader, the same file compiled here (T10.8k): the runtime keeps it
+// private to its own tests.
+#[cfg(test)]
+#[path = "../../earshot-runtime/src/source_scan.rs"]
+mod source_scan;
+
 #[cfg(test)]
 mod tests {
+    /// The three steps of `run` the removal repair sits between, in order.
+    const STEPS: [&str; 3] = [
+        "let services = open_services(&data)?;",
+        "earshot_runtime::sync::removal_repair(&services)",
+        "Worker::open(services, config)?",
+    ];
+
+    /// What the scan of `main.rs` reads: its text with every `#[cfg(test)]` item blanked,
+    /// everything else as it was (T10.8k).
+    fn shipped(source: &str) -> String {
+        crate::source_scan::without_test_items(source)
+    }
+
+    /// Where each of [`STEPS`] appears in `code`.
+    fn step_places(code: &str) -> [Vec<usize>; 3] {
+        STEPS.map(|s| code.match_indices(s).map(|(at, _)| at).collect())
+    }
+
     /// T14.49e (docs/sync-spec.md 7A.11, "The removal repair's placement"): `run` runs the
     /// removal repair once, after the store opens and before the worker opens.
     #[test]
     fn worker_runs_the_removal_repair_before_it_opens() {
-        let src = include_str!("main.rs");
-        let shipped = &src[..src.rfind("#[cfg(test)]").expect("this module")];
-        let at = |s: &str| {
-            assert_eq!(shipped.matches(s).count(), 1, "{s} once");
-            shipped.find(s).unwrap()
-        };
-        let opened = at("let services = open_services(&data)?;");
-        let repaired = at("earshot_runtime::sync::removal_repair(&services)");
-        let worker = at("Worker::open(services, config)?");
+        let places = step_places(&shipped(include_str!("main.rs")));
+        for (step, at) in STEPS.iter().zip(&places) {
+            assert_eq!(at.len(), 1, "{step} once");
+        }
+        let [opened, repaired, worker] = places.map(|at| at[0]);
         assert!(opened < repaired && repaired < worker);
+    }
+
+    /// The scan, through its own matcher on what it reads, sees the repair placed after each
+    /// kind of test-only item, once (T10.8k).
+    #[test]
+    fn worker_repair_scan_finds_shipped_code_after_test_items() {
+        for planted in crate::source_scan::after_test_items(
+            "earshot_runtime::sync::removal_repair(&services);",
+        ) {
+            assert_eq!(step_places(&shipped(&planted))[1].len(), 1, "{planted}");
+        }
     }
 }

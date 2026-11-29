@@ -2802,12 +2802,45 @@ mod tests {
         );
     }
 
-    /// The text of the function whose signature starts with `signature` in this file.
+    /// What the source scans of this file read: its text with every `#[cfg(test)]` item
+    /// blanked, everything else as it was (T10.8k).
+    fn shipped(source: &str) -> String {
+        crate::source_scan::without_test_items(source)
+    }
+
+    /// The text of the one function whose signature starts with `signature` in this file's
+    /// shipped code.
     fn function_body(signature: &str) -> String {
-        let source = include_str!("android.rs");
-        let start = source.find(signature).expect(signature);
-        let end = source[start..].find("\n}\n").expect("function end");
-        source[start..start + end].to_owned()
+        let code = shipped(include_str!("android.rs"));
+        let found = function_bodies(&code, signature);
+        assert_eq!(found.len(), 1, "{signature} once");
+        found[0].to_owned()
+    }
+
+    /// Every stretch of `code` from an occurrence of `signature` to its closing `}` at column 0.
+    fn function_bodies<'a>(code: &'a str, signature: &str) -> Vec<&'a str> {
+        code.match_indices(signature)
+            .map(|(at, _)| {
+                let rest = &code[at..];
+                &rest[..rest.find("\n}\n").unwrap_or(rest.len())]
+            })
+            .collect()
+    }
+
+    /// The function scan, through its own matcher on what it reads, sees a call placed in a
+    /// function after each kind of test-only item, once (T10.8k).
+    #[test]
+    fn android_function_scan_finds_shipped_code_after_test_items() {
+        let line = "run_in_job_with_progress(&mut cmd, t);";
+        for planted in crate::source_scan::after_test_items(line) {
+            let code = shipped(&planted);
+            let calls: usize = ["fn t(", "fn shipped("]
+                .iter()
+                .flat_map(|s| function_bodies(&code, s))
+                .map(|b| b.matches("run_in_job_with_progress(").count())
+                .sum();
+            assert_eq!(calls, 1, "{planted}");
+        }
     }
 
     #[test]

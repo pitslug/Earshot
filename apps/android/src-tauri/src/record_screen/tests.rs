@@ -1984,19 +1984,45 @@ fn record_screen_the_model_load_stop_and_its_copy_are_gone() {
     // T10.4o (4): the screen no longer stops a recording whose models are slow to load (the
     // hold loads them after the recording began; a load that never returns is left at the end
     // and said by the cleanup's note). Names written split so this file does not hold them.
-    let source = include_str!("../record_screen.rs");
-    let glue = include_str!("../phone_meeting.rs");
+    // Shipped code only (T10.8k): the copy matters where a user can meet it.
+    let source = crate::shipped_scan::shipped(include_str!("../record_screen.rs"));
+    let glue = crate::shipped_scan::shipped(include_str!("../phone_meeting.rs"));
     // The short start watch (T10.4o review) bounds the start's store work, never a model load.
-    for gone in [
-        concat!("START_LEFT_", "COPY"),
-        concat!("so the recording was ", "stopped"),
-        concat!("models did not finish loading, so the ", "recording"),
-    ] {
-        assert!(
-            !source.contains(gone),
-            "{gone} is still in record_screen.rs"
+    assert_eq!(
+        gone_copy(&source),
+        0,
+        "the stop's copy is still in record_screen.rs"
+    );
+    assert_eq!(
+        gone_copy(&glue),
+        0,
+        "the stop's copy is still in phone_meeting.rs"
+    );
+}
+
+/// The names and copy of the model-load stop, written split so this file does not hold them.
+const GONE_COPY: [&str; 3] = [
+    concat!("START_LEFT_", "COPY"),
+    concat!("so the recording was ", "stopped"),
+    concat!("models did not finish loading, so the ", "recording"),
+];
+
+/// How many times `text` holds any of [`GONE_COPY`].
+fn gone_copy(text: &str) -> usize {
+    GONE_COPY.iter().map(|g| text.matches(g).count()).sum()
+}
+
+/// The gone-copy scan, through its own matcher on what it reads, sees the copy placed after each
+/// kind of test-only item, once (T10.8k).
+#[test]
+fn record_screen_gone_copy_scan_finds_shipped_code_after_test_items() {
+    let line = format!("let c = {};", GONE_COPY[0]);
+    for planted in crate::source_scan::after_test_items(&line) {
+        assert_eq!(
+            gone_copy(&crate::shipped_scan::shipped(&planted)),
+            1,
+            "{planted}"
         );
-        assert!(!glue.contains(gone), "{gone} is still in phone_meeting.rs");
     }
 }
 

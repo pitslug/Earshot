@@ -2230,20 +2230,30 @@ mod tests {
     fn m10_failing_runtime_warnings_are_runtime_warning_variants() {
         // Pinned to the source, so a renamed variant cannot leave a name that never matches.
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-        let src =
-            std::fs::read_to_string(root.join("crates/earshot-runtime/src/live/mod.rs")).unwrap();
+        let src = shipped(
+            &std::fs::read_to_string(root.join("crates/earshot-runtime/src/live/mod.rs")).unwrap(),
+        );
         let start = src.find("pub enum RuntimeWarning {").unwrap();
-        let body = &src[start
-            ..start
-                + src[start..]
-                    .find(
-                        "
-}
-",
-                    )
-                    .unwrap()];
-        let variants: Vec<&str> = body
-            .lines()
+        let body = &src[start..start + src[start..].find("\n}\n").unwrap()];
+        let variants = enum_variants(body);
+        for name in FAILING_RUNTIME_WARNINGS {
+            let variant = name.strip_prefix("Warning.").unwrap();
+            assert!(
+                variants.contains(&variant),
+                "{variant} is not a RuntimeWarning variant"
+            );
+        }
+    }
+
+    /// What the source scans of this module read: the text with every `#[cfg(test)]` item
+    /// blanked, everything else as it was (T10.8k).
+    fn shipped(source: &str) -> String {
+        crate::source_scan::without_test_items(source)
+    }
+
+    /// The variant names of an enum body: lines indented by four spaces that start upper case.
+    fn enum_variants(body: &str) -> Vec<&str> {
+        body.lines()
             .filter_map(|l| l.strip_prefix("    "))
             .filter(|l| l.starts_with(|c: char| c.is_ascii_uppercase()))
             .map(|l| {
@@ -2251,12 +2261,20 @@ mod tests {
                     .next()
                     .unwrap()
             })
-            .collect();
-        for name in FAILING_RUNTIME_WARNINGS {
-            let variant = name.strip_prefix("Warning.").unwrap();
-            assert!(
-                variants.contains(&variant),
-                "{variant} is not a RuntimeWarning variant"
+            .collect()
+    }
+
+    /// The variant scan, through its own matcher on what it reads, sees a variant line placed
+    /// after each kind of test-only item, once (T10.8k).
+    #[test]
+    fn m10_variant_scan_finds_shipped_code_after_test_items() {
+        for planted in crate::source_scan::after_test_items("Planted,") {
+            let read = shipped(&planted);
+            let found = enum_variants(&read);
+            assert_eq!(
+                found.iter().filter(|v| **v == "Planted").count(),
+                1,
+                "{planted}"
             );
         }
     }
@@ -2471,15 +2489,49 @@ mod tests {
         Needles::new("someone", r"C:\Users\someone").unwrap()
     }
 
-    /// The body of the function declared by the line starting with `signature` in `source`: up
-    /// to the next line that starts a top-level item.
-    fn body_of<'a>(source: &'a str, signature: &str) -> &'a str {
-        let start = source
-            .find(&format!("\n{signature}"))
-            .unwrap_or_else(|| panic!("no {signature}"));
-        let rest = &source[start + 1..];
-        let end = rest.find("\n}\n").expect("end of the function");
-        &rest[..end]
+    /// The body of the one function declared by a line starting with `signature` in the shipped
+    /// code of `source` (T10.8k: test items are not read), to its closing `}` at column 0.
+    fn body_of(source: &str, signature: &str) -> String {
+        let code = shipped(source);
+        let found = bodies_of(&code, signature);
+        assert_eq!(found.len(), 1, "{signature} once");
+        found[0].to_owned()
+    }
+
+    /// Every function in `code` declared by a line starting with `signature` (the first line
+    /// included), each to its closing `}` at column 0.
+    fn bodies_of<'a>(code: &'a str, signature: &str) -> Vec<&'a str> {
+        let first = code.starts_with(signature).then_some(0);
+        first
+            .into_iter()
+            .chain(
+                code.match_indices(&format!("\n{signature}"))
+                    .map(|(at, _)| at + 1),
+            )
+            .map(|at| {
+                let rest = &code[at..];
+                &rest[..rest.find("\n}\n").unwrap_or(rest.len())]
+            })
+            .collect()
+    }
+
+    /// The path check's call, as [`CHECK_CALLS`] holds it (named, so a new check in the list
+    /// leaves it alone).
+    const APK_PATHS_CALL: &str = "check_apk_paths(apk, ";
+
+    /// The body scan, through its own matcher on what it reads, sees a check call placed in a
+    /// function after each kind of test-only item, once (T10.8k).
+    #[test]
+    fn m10_body_scan_finds_shipped_code_after_test_items() {
+        for planted in crate::source_scan::after_test_items("check_apk_paths(apk, x);") {
+            let code = shipped(&planted);
+            let calls: usize = ["fn t(", "fn shipped("]
+                .iter()
+                .flat_map(|s| bodies_of(&code, s))
+                .map(|b| b.matches(APK_PATHS_CALL).count())
+                .sum();
+            assert_eq!(calls, 1, "{planted}");
+        }
     }
 
     /// Each check `android build` makes of the APK, as `build_checked` calls it, in the order of
@@ -2491,6 +2543,11 @@ mod tests {
         "check_symbols(ndk, &extracted_library_path(root), &files)",
         "check_apk_paths(apk, ",
     ];
+
+    #[test]
+    fn m10_apk_paths_call_is_one_of_the_checks() {
+        assert!(CHECK_CALLS.contains(&APK_PATHS_CALL));
+    }
 
     #[test]
     fn m10_apk_markers_follow_their_own_checks_in_build_checked() {
