@@ -1,7 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <!-- No INTERNET permission in release builds: Earshot on the phone sends nothing (PLAN 3.9,
-         D26). Debug builds get it from src/debug/AndroidManifest.xml, for the dev server. -->
+    <!-- INTERNET only to download models (T10.4g, PLAN D26): every request goes through
+         earshot-net to the hosts of models/manifest.toml, and nothing about a meeting is sent.
+         Plain http stays off in release builds (usesCleartextTraffic, app/build.gradle.kts). -->
+    <uses-permission android:name="android.permission.INTERNET" />
 
     <!-- Recording (T10.3): the microphone, the foreground service that keeps it open with the
          screen off (type microphone, API 34), its notification (API 33) and a partial wake lock. -->

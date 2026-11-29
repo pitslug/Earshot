@@ -14,15 +14,38 @@ import { EVENT_METHODS, type Ipc, IpcFailure } from "./ipc";
 import { createMockIpc, sampleMeetings } from "./mock";
 import { createMockPhoneVault, mockNotePath } from "./mockPhoneVault";
 import { createMockPhoneRecorder } from "./mockPhoneRecorder";
+import {
+  MOCK_NOT_OFFERED,
+  MOCK_PHONE_MODELS,
+  MOCK_REMOVE_WHILE_DOWNLOADING,
+  createMockPhoneModels,
+  mockToDownload,
+} from "./mockPhoneModels";
 import { MOCK_NOTICES, createMockPhoneAbout } from "./mockPhoneAbout";
-import { NO_ABOUT, NOT_ON_PHONE, PHONE_COMMANDS, PHONE_ONLY_COMMANDS, PHONE_RECORDING_COMMANDS, phoneIpc } from "./phone";
+import {
+  NO_ABOUT,
+  NOT_ON_PHONE,
+  PHONE_COMMANDS,
+  PHONE_MODEL_COMMANDS,
+  PHONE_ONLY_COMMANDS,
+  PHONE_RECORDING_COMMANDS,
+  phoneIpc,
+} from "./phone";
 import { androidBackButton, createAndroidIpc } from "./tauri";
 import { recordingIpc } from "../test/recordingIpc";
 import androidLib from "../../../../apps/android/src-tauri/src/lib.rs?raw";
 import vaultViewTable from "../../../../fixtures/ui/phone_vault_view_cases.json";
 import exportDoneTable from "../../../../fixtures/ui/phone_export_done_cases.json";
 import recordingViewTable from "../../../../fixtures/ui/phone_recording_view_cases.json";
-import type { PhoneExportDone, PhoneRecordingState, PhoneRecordingView, PhoneVaultView } from "./phone";
+import modelsViewTable from "../../../../fixtures/ui/phone_models_view_cases.json";
+import type {
+  PhoneExportDone,
+  PhoneModelInstalled,
+  PhoneModelsView,
+  PhoneRecordingState,
+  PhoneRecordingView,
+  PhoneVaultView,
+} from "./phone";
 import { PHONE_COMMAND_FAILED, phoneRefusal } from "./tauri";
 
 /** Calls method `name` of `ipc` with no arguments. */
@@ -59,7 +82,8 @@ describe("phone ipc", () => {
     const { ipc: vault, calls: vaultSeen } = recordingIpc(createMockPhoneVault());
     const { ipc: recorder, calls: recorderSeen } = recordingIpc(createMockPhoneRecorder());
     const { ipc: about, calls: aboutSeen } = recordingIpc(createMockPhoneAbout());
-    const ipc = phoneIpc(base, vault, recorder, about);
+    const { ipc: models, calls: modelsSeen } = recordingIpc(createMockPhoneModels());
+    const ipc = phoneIpc(base, vault, recorder, { about, models });
     const list = await ipc.listMeetings();
     expect(list.meetings.map((m) => m.id)).toEqual(sampleMeetings().map((m) => m.id));
     await ipc.getMeeting(list.meetings[0].id);
@@ -91,6 +115,14 @@ describe("phone ipc", () => {
     // The third-party notices (T10.6d) reach the about part, not the base.
     expect(await ipc.thirdPartyNotices()).toBe(MOCK_NOTICES);
     expect(aboutSeen).toEqual(["thirdPartyNotices"]);
+    // The models page (T10.4g) reaches the models, not the base.
+    await ipc.phoneModels();
+    await ipc.downloadPhoneModel("parakeet-tdt-110m");
+    await ipc.stopPhoneModelDownload("parakeet-tdt-110m");
+    await ipc.removePhoneModel("parakeet-tdt-110m");
+    const modelCalls = ["phoneModels", "downloadPhoneModel", "stopPhoneModelDownload", "removePhoneModel"];
+    expect(modelsSeen).toEqual(modelCalls);
+    expect([...PHONE_MODEL_COMMANDS]).toEqual(modelCalls);
     expect(seen).toEqual([
       "listMeetings",
       "getMeeting",
@@ -120,6 +152,14 @@ describe("phone ipc", () => {
     expect(vaultSeen).toEqual(["phoneVault", "choosePhoneVault", "clearPhoneVault", "exportPhoneMeeting"]);
     expect(recorderSeen).toEqual(["startPhoneRecording", "phoneRecording", "stopPhoneRecording"]);
     expect(aboutSeen).toEqual(["thirdPartyNotices"]);
+    expect(modelsSeen).toEqual(modelCalls);
+  });
+
+  it("phone ipc: without models the model commands are refused like any unregistered command", async () => {
+    const ipc = phoneIpc(createMockIpc(), createMockPhoneVault(), createMockPhoneRecorder());
+    for (const name of PHONE_MODEL_COMMANDS) {
+      await expect(call(ipc, name)).rejects.toMatchObject({ error: NOT_ON_PHONE });
+    }
   });
 
   it("phone ipc: without an about part the notices are refused with the fixed copy", async () => {
@@ -156,6 +196,10 @@ describe("phone ipc", () => {
     await ipc.stopPhoneRecording();
     await ipc.phoneRecording();
     await ipc.thirdPartyNotices();
+    await ipc.phoneModels();
+    await ipc.downloadPhoneModel("base.en");
+    await ipc.stopPhoneModelDownload("base.en");
+    await ipc.removePhoneModel("base.en");
     for (const name of others) await expect(call(ipc, name)).rejects.toMatchObject({ error: NOT_ON_PHONE });
     for (const name of EVENT_METHODS) (await (call(ipc, name) as Promise<() => void>))();
     expect(invoked.mock.calls.map((c) => c[0])).toEqual([
@@ -177,12 +221,18 @@ describe("phone ipc", () => {
       "stop_phone_recording",
       "phone_recording",
       "third_party_notices",
+      "phone_models",
+      "download_phone_model",
+      "stop_phone_model_download",
+      "remove_phone_model",
     ]);
     // The vault folder's commands take no arguments; export names its meeting.
     for (const c of invoked.mock.calls.slice(10, 13)) expect(c).toHaveLength(1);
     expect(invoked.mock.calls[13][1]).toEqual({ meeting: m });
-    // The recording screen's commands take no arguments.
-    for (const c of invoked.mock.calls.slice(14)) expect(c).toHaveLength(1);
+    // The recording screen's commands, the notices and the models list take no arguments; the
+    // model commands (T10.4g) take the model's name.
+    for (const c of invoked.mock.calls.slice(14, 19)) expect(c).toHaveLength(1);
+    for (const c of invoked.mock.calls.slice(19)) expect(c[1]).toEqual({ model: "base.en" });
     expect(invoked.mock.calls[1][1]).toEqual({ meeting: "0190f1a2-0000-7000-8000-000000000004" });
     expect(invoked.mock.calls[4][1]).toEqual({ meeting: m, speaker: s, choice: { kind: "New", name: "Dana Kowal" } });
     expect(invoked.mock.calls[9][1]).toEqual({ meeting: m, speaker: s });
@@ -351,6 +401,58 @@ describe("phone ipc", () => {
     const on = await recorder.phoneRecording();
     expect(Object.keys(on).sort()).toEqual(Object.keys(cases[1]).sort());
     expect(on).toMatchObject({ state: "recording", elapsed_ms: 61_250, problem: null });
+  });
+
+  it("phone ipc: the models view has the shape earshot-android serialises", async () => {
+    // The table's views are the type (checked by tsc) and exactly its keys.
+    const views: PhoneModelsView[] = modelsViewTable.views as PhoneModelsView[];
+    const installed: PhoneModelInstalled[] = modelsViewTable.installed as PhoneModelInstalled[];
+    expect(installed).toEqual(["yes", "partly", "no"]);
+    const keys = ["downloading", "held", "installed", "name", "problem", "removable", "size", "title"];
+    const check = (v: PhoneModelsView) => {
+      expect(Object.keys(v).sort()).toEqual(["models", "to_download"]);
+      expect(typeof v.to_download).toBe("number");
+      for (const m of v.models) {
+        expect(Object.keys(m).sort()).toEqual(keys);
+        expect(installed).toContain(m.installed);
+        expect(m.problem === null || typeof m.problem === "string").toBe(true);
+        for (const k of ["size", "held"] as const) expect(typeof m[k]).toBe("number");
+        for (const k of ["removable", "downloading"] as const) expect(typeof m[k]).toBe("boolean");
+      }
+    };
+    for (const v of views) check(v);
+    // The mock answers in the same shape, listing what earshot-runtime's phone_models lists.
+    let now = 0;
+    const models = createMockPhoneModels({ now: () => now });
+    const first = await models.phoneModels();
+    check(first);
+    // Nothing downloaded: every size is still to download.
+    expect(first.to_download).toBe(MOCK_PHONE_MODELS.reduce((s, m) => s + m.size, 0));
+    expect(views[0].to_download).toBe(mockToDownload(views[0].models));
+    expect(first.models.map((m) => m.name)).toEqual([
+      "speech-helpers",
+      "parakeet-tdt-0.6b-v2",
+      "parakeet-tdt-110m",
+      "base.en",
+    ]);
+    expect(first.models.map((m) => m.title)).toEqual(MOCK_PHONE_MODELS.map((m) => m.title));
+    // A download moves with the clock, Remove waits for it to stop, and an unlisted model is
+    // refused.
+    const on = await models.downloadPhoneModel("parakeet-tdt-110m");
+    expect(on.models[2]).toMatchObject({ downloading: true, held: 0, removable: false });
+    now = 1_000;
+    expect((await models.phoneModels()).models[2].held).toBe(20_000_000);
+    await expect(models.removePhoneModel("parakeet-tdt-110m")).rejects.toMatchObject({
+      error: MOCK_REMOVE_WHILE_DOWNLOADING,
+    });
+    const stopped = await models.stopPhoneModelDownload("parakeet-tdt-110m");
+    expect(stopped.models[2]).toMatchObject({ downloading: false, installed: "partly", removable: true });
+    await expect(models.downloadPhoneModel("small.en")).rejects.toMatchObject({ error: MOCK_NOT_OFFERED });
+    // The speech helpers and Whisper base.en are always kept.
+    const all = createMockPhoneModels({ held: { "speech-helpers": 38_882_946, "base.en": 147_964_211 } });
+    const kept = (await all.phoneModels()).models;
+    expect(kept[0]).toMatchObject({ installed: "yes", removable: false });
+    expect(kept[3]).toMatchObject({ installed: "yes", removable: false });
   });
 
   it("phone ipc: a phone command's refusal is the phone's error, an Error as it is, else fixed copy", () => {

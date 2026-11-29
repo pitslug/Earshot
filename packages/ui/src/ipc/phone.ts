@@ -68,8 +68,51 @@ export const NO_ABOUT: PhoneAboutIpc = {
 /** The phone's recording commands, by their names in `PhoneRecordingIpc`. */
 export const PHONE_RECORDING_COMMANDS = ["startPhoneRecording", "stopPhoneRecording", "phoneRecording"] as const;
 
+/** A model's files on the phone (earshot-android's `Installed`, T10.4g). */
+export type PhoneModelInstalled = "yes" | "partly" | "no";
+
+/** One model on the phone's models page (earshot-android's `PhoneModelItem`, T10.4g; the shape
+ * pinned by `fixtures/ui/phone_models_view_cases.json`). `name` is what the commands take and is
+ * never shown; `title` is the name the user sees. `held` is the bytes held, while it downloads the
+ * bytes the download has reported; `problem` is why its last download failed (fixed copy). */
+export type PhoneModelItem = {
+  name: string;
+  title: string;
+  size: number;
+  installed: PhoneModelInstalled;
+  held: number;
+  removable: boolean;
+  downloading: boolean;
+  problem: string | null;
+};
+
+/** The phone's models page (earshot-android's `PhoneModelsView`, T10.4g): the models, and the
+ * bytes still to download over those not downloaded (each size less what it holds). */
+export type PhoneModelsView = { models: PhoneModelItem[]; to_download: number };
+
+/** The phone's model downloads (earshot-android's `phone_models`, `download_phone_model`,
+ * `stop_phone_model_download`, `remove_phone_model`, T10.4g). Each answers the page as it is. */
+export interface PhoneModelsIpc {
+  /** What the phone needs, with sizes, what is downloaded and each download's progress. */
+  phoneModels(): Promise<PhoneModelsView>;
+  /** Starts downloading `model`; answers at once. */
+  downloadPhoneModel(model: string): Promise<PhoneModelsView>;
+  /** Stops `model`'s download; what arrived is kept, so Download carries on from there. */
+  stopPhoneModelDownload(model: string): Promise<PhoneModelsView>;
+  /** Removes `model`'s files from the phone. */
+  removePhoneModel(model: string): Promise<PhoneModelsView>;
+}
+
+/** The phone's model commands, by their names in `PhoneModelsIpc`. */
+export const PHONE_MODEL_COMMANDS = [
+  "phoneModels",
+  "downloadPhoneModel",
+  "stopPhoneModelDownload",
+  "removePhoneModel",
+] as const;
+
 /** The commands only the phone registers, by their names in `PhoneVaultIpc`,
- * `PhoneRecordingIpc` and `PhoneAboutIpc`. */
+ * `PhoneRecordingIpc`, `PhoneAboutIpc` and `PhoneModelsIpc`. */
 export const PHONE_ONLY_COMMANDS = [
   "phoneVault",
   "choosePhoneVault",
@@ -77,6 +120,7 @@ export const PHONE_ONLY_COMMANDS = [
   "exportPhoneMeeting",
   ...PHONE_RECORDING_COMMANDS,
   "thirdPartyNotices",
+  ...PHONE_MODEL_COMMANDS,
 ] as const;
 
 /** The commands `earshot-android` registers (`apps/android/src-tauri`), by their `Ipc` (or
@@ -94,8 +138,8 @@ export const PHONE_COMMANDS = [
   "unignoreSpeaker",
   "notThisPerson",
   "speakerSample",
-  // The Obsidian vault folder (T10.5bc), the recording screen (T10.4h) and the third-party
-  // notices (T10.6d).
+  // The Obsidian vault folder (T10.5bc), the recording screen (T10.4h), the third-party
+  // notices (T10.6d) and the models page (T10.4g).
   ...PHONE_ONLY_COMMANDS,
 ] as const;
 
@@ -103,11 +147,11 @@ export const PHONE_COMMANDS = [
 type SharedCommand = Exclude<(typeof PHONE_COMMANDS)[number], (typeof PHONE_ONLY_COMMANDS)[number]>;
 
 /** What the phone can ask of Rust. */
-export type PhoneIpc = Pick<Ipc, SharedCommand> & PhoneVaultIpc & PhoneRecordingIpc & PhoneAboutIpc;
+export type PhoneIpc = Pick<Ipc, SharedCommand> & PhoneVaultIpc & PhoneRecordingIpc & PhoneAboutIpc & PhoneModelsIpc;
 
 /** The whole `Ipc` the phone's app runs on: the desktop's, refused outside the phone's
  * commands, and the phone's own. */
-export type PhoneAppIpc = Ipc & PhoneVaultIpc & PhoneRecordingIpc & PhoneAboutIpc;
+export type PhoneAppIpc = Ipc & PhoneVaultIpc & PhoneRecordingIpc & PhoneAboutIpc & PhoneModelsIpc;
 
 /** Every other command's answer on the phone: fixed copy in the app's error shape. */
 export const NOT_ON_PHONE: IpcError = {
@@ -116,8 +160,22 @@ export const NOT_ON_PHONE: IpcError = {
   retryable: false,
 };
 
+/** The model commands where no models were given to `phoneIpc`: every one refused with
+ * `NOT_ON_PHONE`, as an unregistered command. */
+export const NO_PHONE_MODELS: PhoneModelsIpc = {
+  phoneModels: () => Promise.reject(new IpcFailure(NOT_ON_PHONE)),
+  downloadPhoneModel: () => Promise.reject(new IpcFailure(NOT_ON_PHONE)),
+  stopPhoneModelDownload: () => Promise.reject(new IpcFailure(NOT_ON_PHONE)),
+  removePhoneModel: () => Promise.reject(new IpcFailure(NOT_ON_PHONE)),
+};
+
+/** The phone's own commands `phoneIpc` may be given besides the vault and the recorder: the
+ * third-party notices (T10.6d, `NO_ABOUT` when not given) and the models page (T10.4g,
+ * `NO_PHONE_MODELS` when not given). */
+export type PhoneIpcExtras = { about?: PhoneAboutIpc; models?: PhoneModelsIpc };
+
 /** A whole `Ipc` that reaches `base` only for `PHONE_COMMANDS`, and `vault`, `recording` and
- * `about` (the third-party notices; `NO_ABOUT` when not given) for the phone's own:
+ * `extras` (`PhoneIpcExtras`) for the phone's own:
  * every other command rejects with `NOT_ON_PHONE` and every event subscribes to nothing. The
  * command names come from the generated bindings (only their names are read here). The browser
  * preview wraps the mock with it, so the preview reaches what the phone reaches. */
@@ -125,7 +183,7 @@ export function phoneIpc(
   base: Pick<Ipc, SharedCommand>,
   vault: PhoneVaultIpc,
   recording: PhoneRecordingIpc,
-  about: PhoneAboutIpc = NO_ABOUT,
+  { about = NO_ABOUT, models = NO_PHONE_MODELS }: PhoneIpcExtras = {},
 ): PhoneAppIpc {
   const ipc: Record<string, unknown> = {};
   for (const name of Object.keys(commands)) {
@@ -152,5 +210,9 @@ export function phoneIpc(
   ipc.stopPhoneRecording = () => recording.stopPhoneRecording();
   ipc.phoneRecording = () => recording.phoneRecording();
   ipc.thirdPartyNotices = () => about.thirdPartyNotices();
+  ipc.phoneModels = () => models.phoneModels();
+  ipc.downloadPhoneModel = (model: string) => models.downloadPhoneModel(model);
+  ipc.stopPhoneModelDownload = (model: string) => models.stopPhoneModelDownload(model);
+  ipc.removePhoneModel = (model: string) => models.removePhoneModel(model);
   return ipc as unknown as PhoneAppIpc;
 }

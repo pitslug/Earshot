@@ -3030,7 +3030,7 @@ Held from the review, with the reason (not done in this batch):
   - deps: T10.1, T6.21b
   - do: split from T10.4a (needs no phone and no model on the phone). D19's CPU fallback starts with a build: `earshot-llm-local` joins `ANDROID_PACKAGES`, llama.cpp built for `aarch64-linux-android` through `cargo xtask build` with the T10.1 rules where they reach it (Ninja by full path, the forwarded flags; llama-cpp-sys-2 sets the NDK toolchain file and bindgen sysroot itself, found at T10.4d), dynamic-link as on the desktop so its ggml never meets whisper.cpp's static copy, and the built `.so` set named and checked the way `llama_dlls` checks the Windows DLLs. Nothing reaches the APK yet and no model is fetched for the phone (models reaching the phone are the owner's).
   - accept: `cargo xtask build --target aarch64-linux-android` builds `earshot-llm-local`; `cargo test -p xtask build`
-- [ ] T10.4g Model downloads on the phone
+- [x] T10.4g Model downloads on the phone
   - deps: T10.4f
   - do: the owner, 2026-11-29 (D26): models reach the phone by in-app download. The release APK gains `android.permission.INTERNET`, used only for downloads of `models/manifest.toml` artefacts: every request goes through `earshot-net` with `download::manifest_allowlist()` (manifest hosts on hop 0, `redirect_hosts` after), through `earshot_runtime::download` with the desktop's `.part`, resume, size and SHA-256 rules and its extraction path; no other destination. The phone's models page in Settings lists what the phone needs (the in-person ladder's models and the speech helpers for Android) with sizes, downloads, progress, removal, and refusals as fixed copy (the desktop's `models::catalogue_copy` rules); phone commands join `PHONE_COMMANDS` and `generate_handler!` together. The `xtask::android` pin on the release manifest pins exactly INTERNET plus the existing permissions; the net guard's Android rule (D26, `ALLOWED_BENEATH`) is re-checked unchanged and Tauri's dev proxy stays off in release builds (`custom-protocol` on by default, pinned). Network code: reviewed (AGENTS 3.5).
   - accept: `cargo test -p earshot-android`; `cargo test -p xtask android`; `cargo test -p xtask net_guard`; `cargo xtask android build` produces an APK; a download over the real network on the phone recorded by the owner (not gating)
@@ -3096,7 +3096,7 @@ Held from the review, with the reason (not done in this batch):
   - deps: T10.4f
   - do: the owner, 2026-11-29: before an APK goes to anyone other than the owner, it carries a full third-party notice file built the way `bundle::notices` builds the installer's: the Rust packages of `earshot-android`'s Android graph (`cargo tree -e normal,no-proc-macro --offline` for `aarch64-linux-android`, licence files from registry sources), the npm production closure of the phone UI, and native code (ONNX Runtime with its pinned LICENSE and ThirdPartyNotices.txt from T10.4f, llama.cpp, whisper.cpp, the NDK's libc++, the Gradle and AndroidX libraries the APK holds) listed by hand with a scan test; the licence allow-list is shared with the desktop's, and a new licence id joins it only from a real tree. `cargo xtask android build` writes it into the APK's assets and checks it in the built APK (exact bytes of what this checkout assembles); the phone's Settings shows it. The APK's `assets/licences/` is owned by T10.4f's exact-entry check (`android::expected_entries`, `NOTICES`): the notice file joins that list, never a file placed beside it.
   - accept: `cargo test -p xtask android`; `cargo test -p xtask notices`; `cargo xtask android build` produces an APK whose notice file it checks
-- [ ] T10.6f Build-machine path scan of the APK
+- [x] T10.6f Build-machine path scan of the APK
   - deps: T10.6d
   - do: decided by the coordinator under the owner's delegation, 2026-11-29: `cargo xtask android build` scans every file the built APK holds (decompressed) for build-machine paths and user names the way `bundle-check` scans an install (`bundle::paths`, UTF-8 and UTF-16, case-insensitive; `OWN_COPYRIGHT` the one allowed line) and fails on a hit, so no APK leaves the owner's devices with them. Before GATE-07.
   - accept: `cargo test -p xtask android`; `cargo xtask android build` passes its path scan
@@ -3104,8 +3104,12 @@ Held from the review, with the reason (not done in this batch):
   - deps: T10.4l
   - do: found by T10.4l's review: `#[cfg(not(windows))]` code in earshot-proc, earshot-store, earshot-llm-local, earshot-llm and earshot-runtime compiles on Android and Linux and is linted by neither the Windows clippy nor `cargo xtask android clippy` (which lints only crates with Android-only code), and linux-check lints only some of it. Extend linux-check's clippy step (or `cargo xtask android clippy`) so every crate with non-Windows code is linted with `-D warnings` somewhere ci or linux-check runs, fixing what it finds.
   - accept: the extended lint passes on main (linux-check run by hand on a `linux/**` branch, or `cargo xtask android clippy` locally)
+- [ ] T10.6h Path scan of the signed APK
+  - deps: T10.6f
+  - do: found by T10.6f's review: signing happens after `cargo xtask android build` and adds bytes its scan never sees (the APK signing block, and with v1 signing `META-INF/<ALIAS>.SF`/`.RSA`, which can carry the certificate's names). Wherever the owner signs, the signed file is scanned the same way (`android::check_apk_paths` through `cargo xtask android scan <apk>`, or the signing step itself) before it leaves the owner's devices; a certificate line that must be allowed is the owner's decision, by exact bytes.
+  - accept: `cargo test -p xtask android`; the scan run on a signed APK
 - [ ] GATE-07 v2 sign-off
-  - deps: GATE-06, T10.6d, T10.6f
+  - deps: GATE-06, T10.6d, T10.6f, T10.6h
 
 ### M11 - Future: sync container
 
