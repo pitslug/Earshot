@@ -2017,6 +2017,7 @@ fn never_returning_start(
                 awake: hand.awake(),
                 limit: MEETING_START_LIMIT,
                 poll: Duration::from_millis(1),
+                hook: None,
             }),
     );
     (s, open)
@@ -2160,4 +2161,109 @@ static TAKEOVER_TICKS: AtomicU64 = AtomicU64::new(5_000_000);
 
 fn takeover_clock() -> Option<u64> {
     Some(TAKEOVER_TICKS.fetch_add(1_000, Ordering::SeqCst))
+}
+
+#[test]
+fn record_screen_a_start_that_returns_as_the_watch_decides_keeps_its_mic() {
+    // T10.4o re-review: the watch decides under the screen's lock and stops the microphone only
+    // when it left the start; a start that returned between the watch's look at the clock and
+    // its decision owns its meeting and its microphone.
+    let log = Arc::new(SourceLog::default());
+    let hand = earshot_proc::HandClock::default();
+    let (deciding_tx, deciding) = mpsc::channel::<()>();
+    let (go, go_rx) = mpsc::channel::<()>();
+    let (decided_tx, decided) = mpsc::channel::<()>();
+    let hooks = Mutex::new((deciding_tx, go_rx, decided_tx));
+    let hook = WatchHook(Arc::new(move |step| {
+        let hooks = hooks.lock().unwrap();
+        match step {
+            WatchStep::Deciding => {
+                hooks.0.send(()).unwrap();
+                hooks.1.recv_timeout(GUARD).unwrap();
+            }
+            WatchStep::Decided => hooks.2.send(()).unwrap(),
+        }
+    }));
+    let (s, open) = meeting_start_held(&log, crate::spawn_named);
+    let s = Arc::new(
+        Arc::try_unwrap(s)
+            .ok()
+            .unwrap()
+            .with_start_watch(StartWatch {
+                awake: hand.awake(),
+                limit: MEETING_START_LIMIT,
+                poll: Duration::from_millis(1),
+                hook: Some(hook),
+            }),
+    );
+    let starter = {
+        let s = Arc::clone(&s);
+        std::thread::spawn(move || s.start())
+    };
+    until(|| s.meetings.started.load(Ordering::SeqCst) == 1);
+    hand.read_twice_more();
+    hand.advance(MEETING_START_LIMIT);
+    deciding.recv_timeout(GUARD).unwrap();
+    // The start returns while the watch is about to decide.
+    open.send(()).unwrap();
+    assert_eq!(
+        starter.join().unwrap().unwrap().state,
+        ScreenState::Recording
+    );
+    go.send(()).unwrap();
+    decided.recv_timeout(GUARD).unwrap();
+    assert_eq!(
+        log.stops.load(Ordering::SeqCst),
+        0,
+        "the meeting keeps its mic"
+    );
+    assert_eq!(s.view().state, ScreenState::Recording);
+    assert_eq!(s.view().problem, None);
+    stop_and_end(&s);
+    assert_eq!(log.stops.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn record_screen_says_a_replaced_library_once_per_meeting() {
+    // T10.4o re-review: a meeting whose recording said the library was replaced leaves no
+    // cleanup note saying it again; one that did not, does.
+    assert_eq!(
+        once_said(CleanupEnd::LibraryReplaced, true),
+        CleanupEnd::Done
+    );
+    assert_eq!(
+        once_said(CleanupEnd::LibraryReplaced, false),
+        CleanupEnd::LibraryReplaced
+    );
+    assert_eq!(once_said(CleanupEnd::Failed, true), CleanupEnd::Failed);
+    for said in [true, false] {
+        let log = Arc::new(SourceLog::default());
+        let meetings = FakeMeetings {
+            first: if said {
+                vec![ScreenUpdate::Note(LIBRARY_FALLBACK_COPY)]
+            } else {
+                Vec::new()
+            },
+            ..FakeMeetings::default()
+        };
+        *meetings.cleanup.lock().unwrap() = Some(CleanupEnd::LibraryReplaced);
+        let s = screen_with(FakeCapture::answering(vec![Ok(Arc::clone(&log))]), meetings);
+        s.start().unwrap();
+        log.push(100);
+        assert!(s.wait_until(GUARD, |v| v.elapsed_ms > 0));
+        s.stop();
+        assert!(s.wait_until(GUARD, |v| v.state == ScreenState::Ended && !v.finishing));
+        assert_eq!(s.meetings.cleanups.load(Ordering::SeqCst), 1);
+        let v = s.view();
+        assert_eq!(
+            v.note.as_deref(),
+            Some(LIBRARY_FALLBACK_COPY),
+            "said: {said}"
+        );
+        assert_eq!(
+            v.note_id.is_some(),
+            !said,
+            "a cleanup note only when the recording did not say it"
+        );
+    }
 }

@@ -172,6 +172,17 @@ pub enum CleanupEnd {
     Failed,
 }
 
+/// `end`, with a replaced speech library left unsaid when the meeting already said it
+/// (`library_said`: its recording's own note, or a finish's note, was [`LIBRARY_FALLBACK_COPY`]):
+/// the library is said once per meeting.
+#[must_use]
+pub fn once_said(end: CleanupEnd, library_said: bool) -> CleanupEnd {
+    match end {
+        CleanupEnd::LibraryReplaced if library_said => CleanupEnd::Done,
+        other => other,
+    }
+}
+
 /// The note a cleanup's end leaves on the screen ([`CleanupEnd`]); `None` when there is nothing
 /// to tell.
 #[must_use]
@@ -657,6 +668,10 @@ pub struct StartWatch {
     pub limit: Duration,
     /// How often the watch looks.
     pub poll: Duration,
+    /// Told when the watch has seen the limit pass and is about to decide, and when it has
+    /// decided (tests).
+    #[cfg(test)]
+    hook: Option<WatchHook>,
 }
 
 impl Default for StartWatch {
@@ -665,7 +680,31 @@ impl Default for StartWatch {
             awake: earshot_proc::AwakeClock::system(),
             limit: MEETING_START_LIMIT,
             poll: START_WATCH_POLL,
+            #[cfg(test)]
+            hook: None,
         }
+    }
+}
+
+/// Where the start's watch is (tests).
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WatchStep {
+    /// The limit passed; the watch decides next.
+    Deciding,
+    /// The watch decided (and stopped the microphone, or not).
+    Decided,
+}
+
+/// A test's hook on the start's watch.
+#[cfg(test)]
+#[derive(Clone)]
+struct WatchHook(Arc<dyn Fn(WatchStep) + Send + Sync>);
+
+#[cfg(test)]
+impl std::fmt::Debug for WatchHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WatchHook")
     }
 }
 
@@ -816,8 +855,13 @@ impl<C: Capture, M: Meetings<Source = MicSource<C::Source>>> RecordScreen<C, M> 
                     return;
                 }
                 if watch.awake.since(begun) >= watch.limit {
-                    // The start still holds the source: the microphone stops here.
-                    mic.stop();
+                    #[cfg(test)]
+                    if let Some(hook) = &watch.hook {
+                        (hook.0)(WatchStep::Deciding);
+                    }
+                    // Decided under the screen's lock: only a start that still owns the screen
+                    // is left (a start that returned meanwhile owns its meeting and its mic).
+                    let mut left = false;
                     shared.update(|i| {
                         let waiting =
                             matches!(i.state, ScreenState::Starting | ScreenState::Stopping);
@@ -826,8 +870,17 @@ impl<C: Capture, M: Meetings<Source = MicSource<C::Source>>> RecordScreen<C, M> 
                             i.stop = true;
                             i.pending = Pending::None;
                             i.generation += 1;
+                            left = true;
                         }
                     });
+                    if left {
+                        // The start still holds the source: the microphone stops here.
+                        mic.stop();
+                    }
+                    #[cfg(test)]
+                    if let Some(hook) = &watch.hook {
+                        (hook.0)(WatchStep::Decided);
+                    }
                     return;
                 }
                 std::thread::sleep(watch.poll);
@@ -1019,8 +1072,13 @@ impl<C: Capture, M: Meetings<Source = MicSource<C::Source>>> RecordScreen<C, M> 
                 forced || i.generation != generation || i.stop
             };
             let worker = Arc::clone(&shared);
+            // Whether this meeting said a replaced library while it recorded.
+            let mut library_said = false;
             let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                meeting.run(&stop, &mut |u| worker.apply(generation, u))
+                meeting.run(&stop, &mut |u| {
+                    library_said |= u == ScreenUpdate::Note(LIBRARY_FALLBACK_COPY);
+                    worker.apply(generation, u);
+                })
             }));
             let finished = ran.unwrap_or(Finished {
                 // The meeting was dropped while unwinding, which stopped the service.
@@ -1035,7 +1093,10 @@ impl<C: Capture, M: Meetings<Source = MicSource<C::Source>>> RecordScreen<C, M> 
             });
             match finished.cleanup {
                 // The meeting's count passes to its cleanup.
-                Some(cleanup) => run_cleanup(&shared, spawn, cleanup, recorded_ms),
+                Some(cleanup) => {
+                    let cleanup: CleanupFn = Box::new(move || once_said(cleanup(), library_said));
+                    run_cleanup(&shared, spawn, cleanup, recorded_ms);
+                }
                 None => shared.update(|i| i.finishing -= 1),
             }
         });

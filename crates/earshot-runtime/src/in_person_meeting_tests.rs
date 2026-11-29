@@ -2243,6 +2243,12 @@ fn in_person_live_load_waits_for_the_older_meeting_to_end() {
         .recv_timeout(WAIT)
         .expect("speaker work started behind an older final pass that is over");
     wait_for(&mic.delivered);
+    // Speaker work ran and the audio is in: behind an open older ticket no live load has begun.
+    assert_eq!(
+        *older_open_at_load.lock().unwrap(),
+        None,
+        "the live load began while the older ticket was open"
+    );
     drop(older);
     let limit = std::time::Instant::now() + WAIT;
     while older_open_at_load.lock().unwrap().is_none() {

@@ -361,3 +361,23 @@ fn finish_view_shape_is_the_shared_fixture() {
         assert_eq!(&serde_json::to_value(&view).unwrap(), case);
     }
 }
+
+#[test]
+fn finish_says_a_replaced_library_once() {
+    // T10.4o re-review: the finish's own note already says the library was replaced, so the
+    // cleanup's end does not say it again; without that note the cleanup's end says it.
+    for (note, problem) in [
+        (Some(LIBRARY_FALLBACK_COPY), None),
+        (None, Some(LIBRARY_FALLBACK_COPY.to_owned())),
+    ] {
+        let (jobs, _) = jobs();
+        let (fake, driver) = fake_noting(None, note);
+        let m = meeting(7);
+        jobs.start(&*fake, m).unwrap();
+        assert_eq!(driver.started.recv_timeout(GUARD).unwrap(), m);
+        driver.ends.send(Some(CleanupEnd::LibraryReplaced)).unwrap();
+        let view = settled(&jobs, m);
+        assert_eq!(view.problem, problem, "note: {note:?}");
+        assert_eq!(view.note.as_deref(), note);
+    }
+}
