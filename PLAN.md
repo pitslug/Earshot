@@ -3084,7 +3084,7 @@ Held from the review, with the reason (not done in this batch):
   - accept: `cargo run --release -p earshot-runtime --example phone_sync_cost` passes its checks and prints the figures. Reviewed.
 - [ ] T10.8b Share the sync host core
   - deps: T10.8a
-  - do: move the desktop's `SyncHost` lifecycle (start-if-on, slot and lock order, `stop_saying_gone`, replaced threads; `apps/desktop/src-tauri/src/sync_settings.rs`) into an ungated `earshot_runtime::sync::host` behind a `SyncVault` seam and an injected gone-on-suspend hook (no Tauri, no Credential Manager), and the Sync page's views and copy into `earshot-views::sync`; the desktop keeps `sync_vault.rs`, `power_win.rs` and thin command wrappers. A move, not a copy: behaviour unchanged.
+  - do: move the desktop's `SyncHost` lifecycle (start-if-on, slot and lock order, `stop_saying_gone`, replaced threads; `apps/desktop/src-tauri/src/sync_settings.rs`) into an ungated `earshot_runtime::sync::host` behind the existing `SyncVault` seam, with the presence listener injected and gone-on-suspend left as host methods the platform calls (`say_gone_within`, `back`; no Tauri, no Credential Manager), and the Sync page's views and copy into `earshot-views::sync`; the desktop keeps `sync_vault.rs`, `power_win.rs` and thin command wrappers. A move, not a copy: behaviour unchanged.
   - accept: `cargo test -p earshot-desktop --bin earshot sync`, `cargo test -p earshot-runtime sync`, `cargo test -p earshot-views` pass; `bindings.ts` byte-identical; `cargo xtask ci`. Reviewed.
 - [ ] T10.8c Android Keystore vault
   - deps: T10.8b
@@ -3092,7 +3092,7 @@ Held from the review, with the reason (not done in this batch):
   - accept: host tests of the seam; `cargo test -p xtask android`; `cargo xtask android build`; checked on the phone at the owner's check. Reviewed.
 - [ ] T10.8d Pairing and the phone's Sync screen
   - deps: T10.8c
-  - do: join an existing vault with a code (setting up the first device stays on the desktop), remove this device, and the kinds switches (voiceprints, Dictionary) with the desktop's defaults through `SyncKinds` / `SyncSettings::kinds`; the relay is the phone's second network user, its allowlist exactly the paired relay address, `network_scan` pinning exactly the model downloader and the sync client; the desktop's `JoinWithCodeForm` and Sync parts reused; new commands join `PHONE_COMMANDS` and `generate_handler!` together.
+  - do: join an existing vault with a code (setting up the first device stays on the desktop), remove this device, and the kinds switches (voiceprints, Dictionary) with the desktop's defaults through `SyncKinds` / `SyncSettings::kinds`; the relay is the phone's second network user, its allowlist exactly the paired relay address, `network_scan` pinning exactly the model downloader and the sync client; the desktop's `JoinWithCodeForm` and Sync parts reused; the shared Sync copy in `earshot-views::sync` says "this computer" today, so the phone's wording ("this phone" or a device-neutral form) is decided here with new copy listed for the owner; new commands join `PHONE_COMMANDS` and `generate_handler!` together.
   - accept: `cargo test -p earshot-android`; the phone UI tests; `network_scan`; `cargo xtask android build`. Reviewed (network and privacy).
 - [ ] T10.8e Run sync on the phone while the app is open
   - deps: T10.8d
