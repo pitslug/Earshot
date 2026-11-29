@@ -675,14 +675,17 @@ pub(crate) fn encode_cursor_record(cursor: &Cursor) -> Vec<u8> {
 }
 
 fn decode_cursor(bytes: Option<Vec<u8>>) -> Cursor {
-    bytes
-        .and_then(|b| {
-            let (v, payload) = split_version(&b)?;
-            (v == CURSOR_VERSION)
-                .then(|| serde_json::from_slice::<Cursor>(payload).ok())
-                .flatten()
-        })
-        .unwrap_or_default()
+    let read = bytes.and_then(|b| {
+        let (v, payload) = split_version(&b)?;
+        (v == CURSOR_VERSION)
+            .then(|| serde_json::from_slice::<Cursor>(payload).ok())
+            .flatten()
+    });
+    // Spelled out (not `unwrap_or_default`) so the cursor scan sees the default record.
+    let Some(cursor) = read else {
+        return Cursor::default();
+    };
+    cursor
 }
 
 /// The stored cursor record; the default (the start of the vault, no epoch seen) when none is
