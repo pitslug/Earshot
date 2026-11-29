@@ -287,13 +287,37 @@ where
     S: AudioSource + Send + 'static,
     S::Error: std::fmt::Debug,
 {
-    let mut library_fallbacks = Vec::new();
-    host::init_onnx_for(models, &plan.live.model, &plan.order, &mut |accel, _| {
-        library_fallbacks.push(accel);
-    })?;
-    let session = start_in_person(source, services, plan, config, &|p| {
+    let mut init = |on_fallback: &mut dyn FnMut(Accelerator, &RuntimeError)| {
+        host::init_onnx_for(models, &plan.live.model, &plan.order, on_fallback)
+    };
+    start_meeting_on(source, services, plan, config, &mut init, &|p| {
         Some(live_factory_for(services, models, p))
-    })?;
+    })
+}
+
+/// Loads ONNX Runtime, telling the caller of each library it replaced ([`start_meeting_on`]'s
+/// seam: production is [`host::init_onnx_for`]).
+pub(crate) type InitFn<'a> = &'a mut dyn FnMut(
+    &mut dyn FnMut(Accelerator, &RuntimeError),
+) -> Result<std::path::PathBuf, RuntimeError>;
+
+/// [`start_meeting`] with ONNX Runtime loaded by `init` and the live factory from `factory`
+/// (tests hear the fallbacks without a library).
+pub(crate) fn start_meeting_on<S>(
+    source: S,
+    services: &Services,
+    plan: &InPersonPlan,
+    config: LiveConfig,
+    init: InitFn<'_>,
+    factory: FactoryFn<'_>,
+) -> Result<StartedMeeting, RuntimeError>
+where
+    S: AudioSource + Send + 'static,
+    S::Error: std::fmt::Debug,
+{
+    let mut library_fallbacks = Vec::new();
+    init(&mut |accel, _| library_fallbacks.push(accel))?;
+    let session = start_in_person(source, services, plan, config, factory)?;
     Ok(StartedMeeting {
         session,
         library_fallbacks,
@@ -388,12 +412,14 @@ pub type RunWork = Box<
         + Send,
 >;
 
-/// The work of the cleanup's steps (production: [`production_work`]).
+/// The work of the cleanup's steps. Outside the runtime it is built only by [`production_work`],
+/// whose final pass runs no summary writer (T10.4: summaries on the phone are T10.4a), so a host
+/// that cleans up an in-person meeting cannot hand it one: its fields are the crate's.
 pub struct CleanupWork {
     /// The final pass.
-    pub speakers: AfterWork,
+    pub(crate) speakers: AfterWork,
     /// A re-transcription run, made for each run.
-    pub retranscribe: Box<dyn Fn() -> RunWork + Send>,
+    pub(crate) retranscribe: Box<dyn Fn() -> RunWork + Send>,
 }
 
 /// The production work of `plan`'s cleanup: the final pass with the live model and no summary,
@@ -482,6 +508,22 @@ pub struct CleanupClocks {
     pub deadline: DeadlineClock,
     /// How long the cleanup waits before asking the scheduler or the stop token again.
     pub poll: Duration,
+    /// Starts a step's thread ([`spawn_step_thread`]; tests make it fail).
+    pub spawn: StepSpawn,
+}
+
+/// Starts a cleanup step's thread.
+pub type StepSpawn = fn(Box<dyn FnOnce() + Send>) -> std::io::Result<()>;
+
+/// The production [`StepSpawn`]: a thread named `earshot-in-person-cleanup`.
+///
+/// # Errors
+/// The thread could not be started.
+pub fn spawn_step_thread(body: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name("earshot-in-person-cleanup".into())
+        .spawn(body)
+        .map(drop)
 }
 
 impl Default for CleanupClocks {
@@ -491,6 +533,7 @@ impl Default for CleanupClocks {
             awake: AwakeClock::system(),
             deadline: DeadlineClock::system(),
             poll: Duration::from_secs(1),
+            spawn: spawn_step_thread,
         }
     }
 }
@@ -619,21 +662,19 @@ fn spawn_step(
     let (tx, done) = mpsc::channel();
     let (svc, out, mc) = (services.clone(), outcome.clone(), cancel.clone());
     let (bounds, awake) = (clocks.bounds, clocks.awake.clone());
-    std::thread::Builder::new()
-        .name("earshot-in-person-cleanup".into())
-        .spawn(move || {
-            let host = run_after_watched(
-                after,
-                &svc,
-                &out,
-                &mc,
-                |_: &HostStep<'_>| None::<()>,
-                (bounds, &awake),
-                &|()| {},
-            );
-            let _ = tx.send(host);
-        })
-        .ok()?;
+    (clocks.spawn)(Box::new(move || {
+        let host = run_after_watched(
+            after,
+            &svc,
+            &out,
+            &mc,
+            |_: &HostStep<'_>| None::<()>,
+            (bounds, &awake),
+            &|()| {},
+        );
+        let _ = tx.send(host);
+    }))
+    .ok()?;
     Some(Step {
         running,
         cancel,

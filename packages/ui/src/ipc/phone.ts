@@ -31,20 +31,24 @@ export interface PhoneVaultIpc {
 /** Where the phone's recording screen is (earshot-android's `ScreenState`, T10.4h). */
 export type PhoneRecordingState = "idle" | "starting" | "recording" | "stopping" | "ended";
 
-/** What the recording screen shows (earshot-android's `PhoneRecordingView`, T10.4h; the shape
- * pinned by `fixtures/ui/phone_recording_view_cases.json`): the audio heard so far, the mic's
- * level over the last 100 ms (dBFS, `null` before the first reading and after the end), whether
- * the voice-activity indicator is on, and why the last recording ended by itself (fixed copy). */
+/** What the recording screen shows (earshot-android's `PhoneRecordingView`, T10.4h, T10.4; the
+ * shape pinned by `fixtures/ui/phone_recording_view_cases.json`): the audio heard so far, the
+ * mic's level over the last 100 ms (dBFS, `null` before the first reading and after the end),
+ * whether the voice-activity indicator is on, why the last recording ended by itself (fixed
+ * copy), and a note about a meeting outside its recording (fixed copy: a speech library
+ * replaced, a meeting's cleanup left or failed). */
 export type PhoneRecordingView = {
   state: PhoneRecordingState;
   elapsed_ms: number;
   level_dbfs: number | null;
   speaking: boolean;
   problem: string | null;
+  note: string | null;
 };
 
 /** The phone's recording commands (earshot-android's `start_phone_recording`,
- * `stop_phone_recording`, `phone_recording`, T10.4h). Nothing they record is kept. */
+ * `stop_phone_recording`, `phone_recording`, T10.4h): since T10.4 a start records an in-person
+ * meeting, kept on the phone. */
 export interface PhoneRecordingIpc {
   /** Starts recording; answers once it runs (after the person answered the microphone prompt). */
   startPhoneRecording(): Promise<PhoneRecordingView>;

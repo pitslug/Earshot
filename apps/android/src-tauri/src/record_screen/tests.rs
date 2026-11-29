@@ -1,12 +1,19 @@
-//! The recording screen against a fake capture (and once over the real recorder with a fake
-//! plugin): the meter's readings, the screen's states, and the fixed copy of every refusal.
+//! The recording screen against a fake capture and fake meetings (and once over the real
+//! recorder with a fake plugin): the screen's states, what it reads from a meeting, and the fixed
+//! copy of every refusal and note.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 
 use earshot_capture_android::{DEFAULT_RATE, Registry};
-use earshot_core::capture::{CaptureSession, EndReason, TrackInfo};
+use earshot_core::asr::MeetingTime;
+use earshot_core::audio::{Sample, SampleRate};
+use earshot_core::capture::{
+    CaptureSession, DeviceTime, Discontinuity, EndOfStream, EndReason, TrackInfo,
+};
+use earshot_core::pipeline::Levels;
+use earshot_runtime::live::RuntimeWarning;
 
 use super::*;
 use crate::recording::{Refusal, StartArgs, StopArgs};
@@ -20,82 +27,14 @@ fn rate() -> SampleRate {
     SampleRate::new(DEFAULT_RATE).unwrap()
 }
 
-/// `ms` of a 440 Hz sine of amplitude `amp` at 48 kHz, starting at sample `from`.
-fn sine(ms: u64, amp: f32, from: u64) -> Vec<f32> {
-    let n = ms * 48;
-    (from..from + n)
-        .map(|i| amp * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48_000.0).sin())
-        .collect()
+/// `ms` of a tone at `amp`.
+fn sine(ms: u64, amp: f32) -> Vec<f32> {
+    let n = rate().frames_for(Duration::from_millis(ms));
+    (0..n).map(|i| amp * (i as f32 * 0.05).sin()).collect()
 }
-
-/// The device time of 48 kHz frame `frame` of the session.
-fn at(frame: u64) -> DeviceTime {
-    ORIGIN.after_frames(frame, rate())
-}
-
-/// Feeds `ms` of `amp` sine to `meter` in 20 ms chunks from frame `from`; the frame after.
-fn feed(meter: &mut MicMeter, ms: u64, amp: f32, from: u64) -> u64 {
-    let mut frame = from;
-    for _ in 0..ms / 20 {
-        let chunk = sine(20, amp, frame);
-        meter.frames(TrackId::Mic, &chunk, at(frame));
-        frame += chunk.len() as u64;
-    }
-    frame
-}
-
-#[test]
-fn record_screen_meter_reads_the_level_and_voice_activity_of_the_mic() {
-    let mut meter = MicMeter::new(ORIGIN, rate()).unwrap();
-    assert_eq!(meter.reading(), Reading::default());
-    // Quiet first, so the energy VAD's floor is the room's.
-    let mut frame = feed(&mut meter, 1_200, 1e-4, 0);
-    let quiet = meter.reading();
-    assert!(!quiet.speaking);
-    assert!(quiet.level_dbfs.unwrap() < -70.0, "{quiet:?}");
-    // A loud tone: the level of a sine of amplitude 0.5 (-9 dBFS RMS), and voice activity on.
-    frame = feed(&mut meter, 1_000, 0.5, frame);
-    let loud = meter.reading();
-    assert!(loud.speaking, "{loud:?}");
-    assert!((loud.level_dbfs.unwrap() - -9.03).abs() < 0.5, "{loud:?}");
-    // A pause longer than the release (500 ms) switches it off.
-    frame = feed(&mut meter, 1_000, 1e-4, frame);
-    assert!(!meter.reading().speaking);
-    // The audio heard: 3.2 s from the origin.
-    assert_eq!(frame, 48 * 3_200);
-    assert_eq!(meter.reading().elapsed, Duration::from_millis(3_200));
-}
-
-#[test]
-fn record_screen_meter_counts_elapsed_time_from_the_origin_across_a_gap() {
-    let mut meter = MicMeter::new(ORIGIN, rate()).unwrap();
-    meter.frames(TrackId::Mic, &sine(20, 0.1, 0), at(0));
-    // A chunk two seconds later (frames lost between): the time is where the audio is.
-    meter.frames(TrackId::Mic, &sine(20, 0.1, 0), at(48 * 2_000));
-    assert_eq!(meter.reading().elapsed, Duration::from_millis(2_020));
-    // A chunk stamped earlier never moves it back; a reference track is not the mic.
-    meter.frames(TrackId::Mic, &sine(20, 0.1, 0), at(0));
-    meter.frames(TrackId::Reference, &sine(20, 0.1, 0), at(48 * 9_000));
-    assert_eq!(meter.reading().elapsed, Duration::from_millis(2_020));
-}
-
-#[test]
-fn record_screen_meter_switches_voice_activity_off_at_the_end() {
-    let mut meter = MicMeter::new(ORIGIN, rate()).unwrap();
-    let frame = feed(&mut meter, 1_200, 1e-4, 0);
-    let frame = feed(&mut meter, 600, 0.5, frame);
-    assert!(meter.reading().speaking);
-    meter.end(EndOfStream {
-        at: at(frame),
-        reason: EndReason::Stopped,
-    });
-    assert!(!meter.reading().speaking);
-}
-
-// ---- the screen ----
 
 enum Step {
-    Frames(Vec<f32>, DeviceTime),
+    Frames(Vec<f32>),
     Fail(CaptureError),
 }
 
@@ -106,6 +45,15 @@ struct SourceLog {
     dropped: AtomicBool,
     /// The next pump panics.
     panic: AtomicBool,
+}
+
+impl SourceLog {
+    fn push(&self, ms: u64) {
+        self.steps
+            .lock()
+            .unwrap()
+            .push_back(Step::Frames(sine(ms, 0.1)));
+    }
 }
 
 struct FakeSource {
@@ -147,8 +95,8 @@ impl AudioSource for FakeSource {
         loop {
             let step = self.log.steps.lock().unwrap().pop_front();
             match step {
-                Some(Step::Frames(samples, ts)) => {
-                    sink.frames(TrackId::Mic, &samples, ts);
+                Some(Step::Frames(samples)) => {
+                    sink.frames(TrackId::Mic, &samples, ORIGIN);
                     delivered = true;
                 }
                 Some(Step::Fail(e)) => {
@@ -232,37 +180,189 @@ impl Capture for FakeCapture {
     }
 }
 
-fn quick() -> Pause {
-    Arc::new(|| std::thread::sleep(Duration::from_millis(1)))
+/// Counts the mic frames a fake meeting pumped.
+struct Heard {
+    frames: u64,
+    end: Option<EndReason>,
 }
 
-fn screen(capture: FakeCapture) -> RecordScreen<FakeCapture> {
-    RecordScreen::with_seams(Arc::new(capture), crate::spawn_named, quick())
-}
-
-fn push_sine(log: &SourceLog, ms: u64, amp: f32, from: u64) -> u64 {
-    let mut frame = from;
-    let mut steps = log.steps.lock().unwrap();
-    for _ in 0..ms / 20 {
-        steps.push_back(Step::Frames(sine(20, amp, frame), at(frame)));
-        frame += 48 * 20;
+impl CaptureSink for Heard {
+    fn frames(&mut self, track: TrackId, frames: &[Sample], _: DeviceTime) {
+        if track == TrackId::Mic {
+            self.frames += frames.len() as u64;
+        }
     }
-    frame
+    fn discontinuity(&mut self, _: TrackId, _: Discontinuity) {}
+    fn end(&mut self, end: EndOfStream) {
+        self.end = Some(end.reason);
+    }
+}
+
+/// The level every fake reading reports.
+const LEVEL: f32 = -20.0;
+
+/// A meeting that pumps its source as a session does and says what the session would: a level
+/// reading per pump with audio, speaking while it hears audio, and the end through
+/// [`screen_update`] over its [`ProblemTap`].
+struct FakeMeeting<S: AudioSource<Error = CaptureError>> {
+    source: ProblemTap<S>,
+    note: Option<&'static str>,
+    cleanup: Option<CleanupEnd>,
+    /// The session ends in an error instead of an outcome.
+    session_error: bool,
+    cleanups: Arc<AtomicUsize>,
+}
+
+impl<S: AudioSource<Error = CaptureError> + Send> Meeting for FakeMeeting<S> {
+    fn note(&self) -> Option<&'static str> {
+        self.note
+    }
+
+    fn run(
+        mut self: Box<Self>,
+        stop: &dyn Fn() -> bool,
+        on: &mut dyn FnMut(ScreenUpdate),
+    ) -> Finished {
+        let problem = self.source.problem();
+        let mut heard = Heard {
+            frames: 0,
+            end: None,
+        };
+        let mut stopped = false;
+        let rate = self.source.session().mic.rate;
+        loop {
+            if !stopped && stop() {
+                self.source.stop();
+                stopped = true;
+            }
+            let before = heard.frames;
+            let status = self.source.pump(&mut heard);
+            if heard.frames > before {
+                on(ScreenUpdate::Level {
+                    elapsed: rate.duration_of(usize::try_from(heard.frames).unwrap()),
+                    dbfs: LEVEL,
+                });
+                on(ScreenUpdate::Speaking(true));
+            }
+            match status {
+                Ok(SourceStatus::Ended) => break,
+                Ok(SourceStatus::Idle) | Err(_) => std::thread::sleep(Duration::from_millis(1)),
+                Ok(SourceStatus::Delivered) => {}
+            }
+        }
+        if self.session_error {
+            return Finished {
+                problem: Some(RECORDING_NOT_FINISHED_COPY),
+                cleanup: None,
+            };
+        }
+        let saved = RuntimeEvent::RecordingSaved {
+            reason: heard.end.unwrap(),
+            problems: Vec::new(),
+        };
+        on(screen_update(&saved, problem.get()).unwrap());
+        let end = self.cleanup;
+        let cleanups = Arc::clone(&self.cleanups);
+        Finished {
+            problem: None,
+            cleanup: end.map(|end| -> CleanupFn {
+                Box::new(move || {
+                    cleanups.fetch_add(1, Ordering::SeqCst);
+                    end
+                })
+            }),
+        }
+    }
+}
+
+/// Meetings whose plans and starts answer as scripted.
+struct FakeMeetings<S> {
+    prepares: Mutex<VecDeque<Result<(), PhoneError>>>,
+    prepared: AtomicUsize,
+    starts: Mutex<VecDeque<Result<(), PhoneError>>>,
+    /// When set, a start waits for a message here before answering.
+    start_gate: Mutex<Option<mpsc::Receiver<()>>>,
+    /// Starts asked of the meetings (counted before the gate).
+    started: AtomicUsize,
+    note: Option<&'static str>,
+    cleanup: Mutex<Option<CleanupEnd>>,
+    session_error: AtomicBool,
+    cleanups: Arc<AtomicUsize>,
+    _source: std::marker::PhantomData<fn() -> S>,
+}
+
+impl<S> Default for FakeMeetings<S> {
+    fn default() -> Self {
+        Self {
+            prepares: Mutex::default(),
+            prepared: AtomicUsize::new(0),
+            starts: Mutex::default(),
+            start_gate: Mutex::default(),
+            started: AtomicUsize::new(0),
+            note: None,
+            cleanup: Mutex::new(Some(CleanupEnd::Done)),
+            session_error: AtomicBool::new(false),
+            cleanups: Arc::default(),
+            _source: std::marker::PhantomData,
+        }
+    }
+}
+
+impl<S: AudioSource<Error = CaptureError> + Send + 'static> Meetings for FakeMeetings<S> {
+    type Source = S;
+    type Ready = ();
+
+    fn prepare(&self) -> Result<(), PhoneError> {
+        self.prepared.fetch_add(1, Ordering::SeqCst);
+        self.prepares.lock().unwrap().pop_front().unwrap_or(Ok(()))
+    }
+
+    fn start(&self, (): (), source: S) -> Result<Box<dyn Meeting>, PhoneError> {
+        self.started.fetch_add(1, Ordering::SeqCst);
+        let gate = self.start_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.recv_timeout(GUARD).unwrap();
+        }
+        self.starts.lock().unwrap().pop_front().unwrap_or(Ok(()))?;
+        Ok(Box::new(FakeMeeting {
+            source: ProblemTap::new(source),
+            note: self.note,
+            cleanup: *self.cleanup.lock().unwrap(),
+            session_error: self.session_error.load(Ordering::SeqCst),
+            cleanups: Arc::clone(&self.cleanups),
+        }))
+    }
+}
+
+type Screen = RecordScreen<FakeCapture, FakeMeetings<FakeSource>>;
+
+fn screen_with(capture: FakeCapture, meetings: FakeMeetings<FakeSource>) -> Screen {
+    RecordScreen::with_spawn(Arc::new(capture), Arc::new(meetings), crate::spawn_named)
+}
+
+fn screen(capture: FakeCapture) -> Screen {
+    screen_with(capture, FakeMeetings::default())
+}
+
+/// Ends a recording through Stop and waits for the screen to read Ended.
+fn stop_and_end(s: &Screen) {
+    s.stop();
+    assert!(s.wait_until(GUARD, |v| v.state == ScreenState::Ended));
 }
 
 #[test]
-fn record_screen_starts_shows_the_meter_and_ends_on_stop() {
+fn record_screen_starts_shows_the_meetings_readings_and_ends_on_stop() {
     let log = Arc::new(SourceLog::default());
     let s = screen(FakeCapture::answering(vec![Ok(Arc::clone(&log))]));
     assert_eq!(s.view().state, ScreenState::Idle);
     let started = s.start().unwrap();
     assert_eq!(started.state, ScreenState::Recording);
-    assert_eq!(started.problem, None);
-    let frame = push_sine(&log, 1_200, 1e-4, 0);
-    push_sine(&log, 600, 0.5, frame);
+    assert_eq!((started.problem, started.note), (None, None));
+    log.push(1_200);
+    log.push(600);
     assert!(s.wait_until(GUARD, |v| v.speaking && v.elapsed_ms == 1_800));
     let v = s.view();
-    assert!((v.level_dbfs.unwrap() - -9.03).abs() < 0.5, "{v:?}");
+    assert_eq!(v.level_dbfs, Some(LEVEL));
     assert_eq!(v.state, ScreenState::Recording);
 
     let stopping = s.stop();
@@ -277,6 +377,7 @@ fn record_screen_starts_shows_the_meter_and_ends_on_stop() {
             level_dbfs: None,
             speaking: false,
             problem: None,
+            note: None,
         }
     );
     assert_eq!(log.stops.load(Ordering::SeqCst), 1);
@@ -285,17 +386,36 @@ fn record_screen_starts_shows_the_meter_and_ends_on_stop() {
 }
 
 #[test]
+fn record_screen_runs_the_meetings_cleanup_after_the_recording() {
+    let log = Arc::new(SourceLog::default());
+    let s = screen(FakeCapture::answering(vec![Ok(Arc::clone(&log))]));
+    s.start().unwrap();
+    stop_and_end(&s);
+    let asked = std::time::Instant::now();
+    while s.meetings.cleanups.load(Ordering::SeqCst) == 0 && asked.elapsed() < GUARD {
+        std::thread::yield_now();
+    }
+    assert_eq!(s.meetings.cleanups.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        s.view().note,
+        None,
+        "a cleanup that ran to its end says nothing"
+    );
+}
+
+#[test]
 fn record_screen_a_second_start_while_recording_answers_the_current_view() {
     let log = Arc::new(SourceLog::default());
     let capture = FakeCapture::answering(vec![Ok(Arc::clone(&log)), Ok(Arc::default())]);
     let s = screen(capture);
     s.start().unwrap();
-    push_sine(&log, 200, 0.1, 0);
+    log.push(200);
     assert!(s.wait_until(GUARD, |v| v.elapsed_ms == 200));
     let again = s.start().unwrap();
     assert_eq!(again.state, ScreenState::Recording);
     assert_eq!(again.elapsed_ms, 200);
     assert_eq!(s.capture.starts.load(Ordering::SeqCst), 1);
+    assert_eq!(s.meetings.prepared.load(Ordering::SeqCst), 1);
     // While stopping too.
     s.stop();
     let while_stopping = s.start().unwrap();
@@ -309,8 +429,7 @@ fn record_screen_a_second_start_while_recording_answers_the_current_view() {
     assert_eq!(next.state, ScreenState::Recording);
     assert_eq!(next.elapsed_ms, 0);
     assert_eq!(s.capture.starts.load(Ordering::SeqCst), 2);
-    s.stop();
-    assert!(s.wait_until(GUARD, |v| v.state == ScreenState::Ended));
+    stop_and_end(&s);
 }
 
 #[test]
@@ -350,6 +469,46 @@ fn record_screen_a_refused_start_is_fixed_copy_and_leaves_the_screen_idle() {
 }
 
 #[test]
+fn record_screen_missing_models_are_refused_before_the_microphone_is_asked_for() {
+    let log = Arc::new(SourceLog::default());
+    let meetings = FakeMeetings::default();
+    meetings
+        .prepares
+        .lock()
+        .unwrap()
+        .push_back(Err(models_missing()));
+    let s = screen_with(FakeCapture::answering(vec![Ok(Arc::clone(&log))]), meetings);
+    let e = s.start().unwrap_err();
+    assert_eq!(
+        e,
+        PhoneError::new("models_missing", MODELS_MISSING_COPY, false)
+    );
+    assert!(MODELS_MISSING_COPY.contains("Settings, under Models"));
+    assert_eq!(s.view().state, ScreenState::Idle);
+    assert_eq!(s.capture.starts.load(Ordering::SeqCst), 0, "no prompt");
+    // The next start plans again.
+    s.start().unwrap();
+    assert_eq!(s.meetings.prepared.load(Ordering::SeqCst), 2);
+    stop_and_end(&s);
+}
+
+#[test]
+fn record_screen_a_refused_meeting_start_drops_the_source_and_leaves_the_screen_idle() {
+    let log = Arc::new(SourceLog::default());
+    let meetings = FakeMeetings::default();
+    let refusal = PhoneError::new("internal", START_FAILED_COPY, false);
+    meetings
+        .starts
+        .lock()
+        .unwrap()
+        .push_back(Err(refusal.clone()));
+    let s = screen_with(FakeCapture::answering(vec![Ok(Arc::clone(&log))]), meetings);
+    assert_eq!(s.start().unwrap_err(), refusal);
+    assert_eq!(s.view().state, ScreenState::Idle);
+    assert!(log.dropped.load(Ordering::SeqCst), "the service is stopped");
+}
+
+#[test]
 fn record_screen_a_capture_failure_ends_the_recording_with_fixed_copy() {
     let cases = [
         (CaptureError::RecorderUnavailable, MIC_IN_USE_COPY),
@@ -365,7 +524,7 @@ fn record_screen_a_capture_failure_ends_the_recording_with_fixed_copy() {
         let log = Arc::new(SourceLog::default());
         let s = screen(FakeCapture::answering(vec![Ok(Arc::clone(&log))]));
         s.start().unwrap();
-        push_sine(&log, 100, 0.1, 0);
+        log.push(100);
         log.steps.lock().unwrap().push_back(Step::Fail(failure));
         assert!(s.wait_until(GUARD, |v| v.state == ScreenState::Ended));
         let v = s.view();
@@ -382,13 +541,26 @@ fn record_screen_a_capture_failure_ends_the_recording_with_fixed_copy() {
             .unwrap()
             .push_back(Ok(Arc::clone(&log2)));
         assert_eq!(s.start().unwrap().problem, None);
-        s.stop();
-        assert!(s.wait_until(GUARD, |v| v.state == ScreenState::Ended));
+        stop_and_end(&s);
     }
 }
 
+#[test]
+fn record_screen_a_session_that_ends_in_an_error_says_so() {
+    let log = Arc::new(SourceLog::default());
+    let meetings = FakeMeetings::default();
+    meetings.session_error.store(true, Ordering::SeqCst);
+    let s = screen_with(FakeCapture::answering(vec![Ok(Arc::clone(&log))]), meetings);
+    s.start().unwrap();
+    stop_and_end(&s);
+    assert_eq!(
+        s.view().problem.as_deref(),
+        Some(RECORDING_NOT_FINISHED_COPY)
+    );
+}
+
 /// A screen whose recorder's start waits for `open` (a prompt the person has not answered).
-fn waiting_start(log: &Arc<SourceLog>) -> (Arc<RecordScreen<FakeCapture>>, mpsc::Sender<()>) {
+fn waiting_start(log: &Arc<SourceLog>) -> (Arc<Screen>, mpsc::Sender<()>) {
     let capture = FakeCapture::answering(vec![Ok(Arc::clone(log))]);
     let (open, gate) = mpsc::channel();
     *capture.gate.lock().unwrap() = Some(gate);
@@ -410,14 +582,46 @@ fn record_screen_stop_while_starting_ends_at_once_and_drops_the_late_source() {
     let stopped = s.stop();
     assert_eq!(stopped.state, ScreenState::Ended);
     assert_eq!(stopped.problem, None);
-    assert_eq!(s.view().state, ScreenState::Ended);
     // The prompt answers late: its source is dropped (which stops the service's session) and
-    // the screen stays ended.
+    // the screen stays ended; no meeting starts.
     open.send(()).unwrap();
     assert_eq!(starter.join().unwrap().unwrap().state, ScreenState::Ended);
     assert!(log.dropped.load(Ordering::SeqCst));
     assert_eq!(s.view().state, ScreenState::Ended);
     assert_eq!(s.capture.starts.load(Ordering::SeqCst), 1);
+    assert_eq!(s.meetings.cleanups.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn record_screen_stop_while_the_meeting_starts_stops_it_and_still_finishes_it() {
+    let log = Arc::new(SourceLog::default());
+    let meetings = FakeMeetings::default();
+    let (open, gate) = mpsc::channel();
+    *meetings.start_gate.lock().unwrap() = Some(gate);
+    let s = Arc::new(screen_with(
+        FakeCapture::answering(vec![Ok(Arc::clone(&log))]),
+        meetings,
+    ));
+    let starter = {
+        let s = Arc::clone(&s);
+        std::thread::spawn(move || s.start())
+    };
+    // The recorder answered; the meeting's models load.
+    let asked = std::time::Instant::now();
+    while s.meetings.started.load(Ordering::SeqCst) == 0 && asked.elapsed() < GUARD {
+        std::thread::yield_now();
+    }
+    assert_eq!(s.stop().state, ScreenState::Ended);
+    open.send(()).unwrap();
+    assert_eq!(starter.join().unwrap().unwrap().state, ScreenState::Ended);
+    // The meeting was stopped at once and finished: its cleanup ran.
+    let asked = std::time::Instant::now();
+    while s.meetings.cleanups.load(Ordering::SeqCst) == 0 && asked.elapsed() < GUARD {
+        std::thread::yield_now();
+    }
+    assert_eq!(log.stops.load(Ordering::SeqCst), 1);
+    assert_eq!(s.meetings.cleanups.load(Ordering::SeqCst), 1);
+    assert_eq!(s.view().state, ScreenState::Ended);
 }
 
 #[test]
@@ -447,8 +651,7 @@ fn record_screen_record_again_while_an_abandoned_start_waits_takes_it_over() {
         ScreenState::Recording
     );
     assert!(!log.dropped.load(Ordering::SeqCst));
-    s.stop();
-    assert!(s.wait_until(GUARD, |v| v.state == ScreenState::Ended));
+    stop_and_end(&s);
     assert_eq!(log.stops.load(Ordering::SeqCst), 1);
 }
 
@@ -459,10 +662,10 @@ fn panicking_thread(_: &'static str, _: Box<dyn FnOnce() + Send>) -> std::io::Re
 #[test]
 fn record_screen_a_start_that_panics_after_the_recorder_answered_leaves_the_screen_idle() {
     let log = Arc::new(SourceLog::default());
-    let s = RecordScreen::with_seams(
+    let s = RecordScreen::with_spawn(
         Arc::new(FakeCapture::answering(vec![Ok(Arc::clone(&log))])),
+        Arc::new(FakeMeetings::default()),
         panicking_thread,
-        quick(),
     );
     assert_eq!(
         s.start().unwrap_err(),
@@ -498,25 +701,73 @@ fn record_screen_a_lost_start_leaves_the_screen_idle() {
     assert!(log.dropped.load(Ordering::SeqCst));
 }
 
-#[test]
-fn record_screen_level_is_cores_meter_over_whole_windows() {
-    // The same samples through core's meter functions and through the screen's windows.
-    let mut meter = MicMeter::new(ORIGIN, rate()).unwrap();
-    let frame = feed(&mut meter, 400, 0.3, 0);
-    let window = PIPELINE_RATE.frames_for(meter_interval());
-    assert_eq!(window, 1_600);
-    let mut resampler = Resampler::new(rate(), PIPELINE_RATE).unwrap();
-    let mut out = Vec::new();
-    let mut from = 0;
-    while from < frame {
-        resampler.process(&sine(20, 0.3, from), &mut out);
-        from += 48 * 20;
+/// The recording thread held back until a test runs it (one test uses it at a time).
+static HELD: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
+
+fn hold_thread(name: &'static str, body: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+    if name == "earshot-record-screen" {
+        *HELD.lock().unwrap() = Some(body);
+        Ok(())
+    } else {
+        crate::spawn_named(name, body)
     }
-    let last = out.len() / window * window;
-    let expected = pipeline::dbfs(pipeline::energy(&out[last - window..last]), window as u64);
-    // Only the order of the f64 sum differs (the window spans chunks).
-    let got = meter.reading().level_dbfs.unwrap();
-    assert!((got - expected).abs() < 1e-4, "{got} {expected}");
+}
+
+#[test]
+fn record_screen_a_lost_start_whose_thread_runs_late_stops_the_recording_at_once() {
+    // T10.4h's edge: the start answered Recording, its caller was lost before the thread ran.
+    let log = Arc::new(SourceLog::default());
+    let s = RecordScreen::with_spawn(
+        Arc::new(FakeCapture::answering(vec![Ok(Arc::clone(&log))])),
+        Arc::new(FakeMeetings::default()),
+        hold_thread,
+    );
+    assert_eq!(s.start().unwrap().state, ScreenState::Recording);
+    s.start_lost();
+    assert_eq!(s.view().state, ScreenState::Idle);
+    // The thread runs now: it stops the recording before anything else, under the idle screen.
+    let body = HELD.lock().unwrap().take().unwrap();
+    log.push(500);
+    body();
+    assert_eq!(log.stops.load(Ordering::SeqCst), 1);
+    let v = s.view();
+    assert_eq!(v.state, ScreenState::Idle);
+    assert_eq!(v.elapsed_ms, 0, "nothing of it reached the idle screen");
+}
+
+#[test]
+fn record_screen_updates_of_an_earlier_recording_never_change_a_newer_one() {
+    let s = screen(FakeCapture::default());
+    let first = {
+        let mut i = s.shared.lock();
+        i.generation = 1;
+        i.state = ScreenState::Recording;
+        i.generation
+    };
+    s.shared.lock().generation = 2;
+    s.shared.apply(
+        first,
+        ScreenUpdate::Level {
+            elapsed: Duration::from_secs(9),
+            dbfs: -3.0,
+        },
+    );
+    s.shared
+        .apply(first, ScreenUpdate::Saved(Some(MIC_IN_USE_COPY)));
+    let v = s.view();
+    assert_eq!(
+        (v.state, v.elapsed_ms, v.problem),
+        (ScreenState::Recording, 0, None)
+    );
+    // The current one's do.
+    s.shared.apply(
+        2,
+        ScreenUpdate::Level {
+            elapsed: Duration::from_secs(9),
+            dbfs: -3.0,
+        },
+    );
+    assert_eq!(s.view().elapsed_ms, 9_000);
 }
 
 fn no_thread(_: &'static str, _: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
@@ -524,24 +775,24 @@ fn no_thread(_: &'static str, _: Box<dyn FnOnce() + Send>) -> std::io::Result<()
 }
 
 #[test]
-fn record_screen_a_pump_thread_that_cannot_start_drops_the_source_and_refuses() {
+fn record_screen_a_recording_thread_that_cannot_start_drops_the_meeting_and_refuses() {
     let log = Arc::new(SourceLog::default());
-    let s = RecordScreen::with_seams(
+    let s = RecordScreen::with_spawn(
         Arc::new(FakeCapture::answering(vec![Ok(Arc::clone(&log))])),
+        Arc::new(FakeMeetings::default()),
         no_thread,
-        quick(),
     );
     assert_eq!(
         s.start().unwrap_err(),
         PhoneError::new("internal", START_FAILED_COPY, false)
     );
     assert_eq!(s.view().state, ScreenState::Idle);
-    // Dropping the source is what stops the service's session.
+    // Dropping the meeting drops its source, which stops the service's session.
     assert!(log.dropped.load(Ordering::SeqCst));
 }
 
 #[test]
-fn record_screen_a_pump_thread_that_panics_ends_the_recording() {
+fn record_screen_a_recording_thread_that_panics_ends_the_recording() {
     let log = Arc::new(SourceLog::default());
     let s = screen(FakeCapture::answering(vec![Ok(Arc::clone(&log))]));
     s.start().unwrap();
@@ -549,6 +800,168 @@ fn record_screen_a_pump_thread_that_panics_ends_the_recording() {
     assert!(s.wait_until(GUARD, |v| v.state == ScreenState::Ended));
     assert_eq!(s.view().problem.as_deref(), Some(CAPTURE_STOPPED_COPY));
     assert!(log.dropped.load(Ordering::SeqCst));
+}
+
+#[test]
+fn record_screen_shows_the_meetings_note_while_it_records() {
+    let log = Arc::new(SourceLog::default());
+    let meetings = FakeMeetings {
+        note: Some(LIBRARY_FALLBACK_COPY),
+        ..FakeMeetings::default()
+    };
+    let s = screen_with(FakeCapture::answering(vec![Ok(Arc::clone(&log))]), meetings);
+    assert_eq!(
+        s.start().unwrap().note.as_deref(),
+        Some(LIBRARY_FALLBACK_COPY)
+    );
+    stop_and_end(&s);
+    // The next start clears it.
+    s.capture
+        .answers
+        .lock()
+        .unwrap()
+        .push_back(Ok(Arc::default()));
+    let meetings_note = s.start().unwrap().note;
+    assert_eq!(meetings_note.as_deref(), Some(LIBRARY_FALLBACK_COPY));
+    stop_and_end(&s);
+}
+
+#[test]
+fn record_screen_a_left_or_failed_cleanup_leaves_its_note() {
+    assert_eq!(cleanup_note(CleanupEnd::Done), None);
+    assert_eq!(cleanup_note(CleanupEnd::Stopped), None);
+    assert_eq!(cleanup_note(CleanupEnd::Left), Some(CLEANUP_LEFT_COPY));
+    assert_eq!(cleanup_note(CleanupEnd::Failed), Some(CLEANUP_FAILED_COPY));
+    for (end, note) in [
+        (CleanupEnd::Left, CLEANUP_LEFT_COPY),
+        (CleanupEnd::Failed, CLEANUP_FAILED_COPY),
+    ] {
+        let log = Arc::new(SourceLog::default());
+        let meetings = FakeMeetings::default();
+        *meetings.cleanup.lock().unwrap() = Some(end);
+        let s = screen_with(FakeCapture::answering(vec![Ok(Arc::clone(&log))]), meetings);
+        s.start().unwrap();
+        s.stop();
+        assert!(
+            s.wait_until(GUARD, |v| v.note.as_deref() == Some(note)),
+            "{end:?}"
+        );
+        assert_eq!(s.view().state, ScreenState::Ended);
+    }
+}
+
+fn no_cleanup_thread(name: &'static str, body: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+    if name == "earshot-meeting-cleanup" {
+        Err(std::io::Error::other("no thread (test)"))
+    } else {
+        crate::spawn_named(name, body)
+    }
+}
+
+#[test]
+fn record_screen_a_cleanup_whose_thread_cannot_start_is_a_failed_one() {
+    let log = Arc::new(SourceLog::default());
+    let s = RecordScreen::with_spawn(
+        Arc::new(FakeCapture::answering(vec![Ok(Arc::clone(&log))])),
+        Arc::new(FakeMeetings::default()),
+        no_cleanup_thread,
+    );
+    s.start().unwrap();
+    s.stop();
+    assert!(s.wait_until(GUARD, |v| v.note.as_deref() == Some(CLEANUP_FAILED_COPY)));
+    assert_eq!(s.meetings.cleanups.load(Ordering::SeqCst), 0);
+}
+
+// ---- the session's events ----
+
+fn levels(end_ms: u64, mic: f32) -> RuntimeEvent {
+    RuntimeEvent::Levels(Levels {
+        end: MeetingTime::from_millis(end_ms),
+        mic_dbfs: mic,
+        cleaned_dbfs: mic - 1.0,
+        reference_dbfs: None,
+    })
+}
+
+#[test]
+fn record_screen_reads_levels_and_the_mics_voice_activity_from_the_session() {
+    assert_eq!(
+        screen_update(&levels(61_250, -23.5), None),
+        Some(ScreenUpdate::Level {
+            elapsed: Duration::from_millis(61_250),
+            dbfs: -23.5
+        })
+    );
+    let voice = |track, speaking| RuntimeEvent::VoiceActivity {
+        track,
+        speaking,
+        at: MeetingTime::from_millis(10),
+    };
+    assert_eq!(
+        screen_update(&voice(TrackId::Mic, true), None),
+        Some(ScreenUpdate::Speaking(true))
+    );
+    assert_eq!(
+        screen_update(&voice(TrackId::Mic, false), None),
+        Some(ScreenUpdate::Speaking(false))
+    );
+    assert_eq!(screen_update(&voice(TrackId::Reference, true), None), None);
+    // Nothing of the transcript reaches the screen.
+    let lag = RuntimeEvent::TranscriptLag {
+        track: TrackId::Mic,
+        behind: Duration::from_secs(1),
+    };
+    assert_eq!(screen_update(&lag, None), None);
+}
+
+#[test]
+fn record_screen_reads_the_end_of_the_recording_with_its_problem() {
+    let saved = |reason, problems| RuntimeEvent::RecordingSaved { reason, problems };
+    assert_eq!(
+        screen_update(&saved(EndReason::Stopped, Vec::new()), None),
+        Some(ScreenUpdate::Saved(None))
+    );
+    assert_eq!(
+        screen_update(
+            &saved(EndReason::Failed, Vec::new()),
+            Some(CaptureError::RecorderUnavailable)
+        ),
+        Some(ScreenUpdate::Saved(Some(MIC_IN_USE_COPY)))
+    );
+    assert_eq!(
+        screen_update(&saved(EndReason::Failed, Vec::new()), None),
+        Some(ScreenUpdate::Saved(Some(CAPTURE_STOPPED_COPY)))
+    );
+    assert_eq!(
+        screen_update(
+            &saved(EndReason::Stopped, vec![RuntimeWarning::LiveLoadStalled]),
+            None
+        ),
+        Some(ScreenUpdate::Saved(Some(SAVE_PROBLEM_COPY)))
+    );
+}
+
+#[test]
+fn record_screen_problem_tap_keeps_the_last_capture_error() {
+    let log = Arc::new(SourceLog::default());
+    let mut tap = ProblemTap::new(FakeSource::new(&log));
+    let problem = tap.problem();
+    let mut heard = Heard {
+        frames: 0,
+        end: None,
+    };
+    log.push(20);
+    assert_eq!(tap.pump(&mut heard).unwrap(), SourceStatus::Delivered);
+    assert_eq!(problem.get(), None);
+    log.steps
+        .lock()
+        .unwrap()
+        .push_back(Step::Fail(CaptureError::NoAudio));
+    assert!(tap.pump(&mut heard).is_err());
+    assert_eq!(problem.get(), Some(CaptureError::NoAudio));
+    tap.stop();
+    assert_eq!(log.stops.load(Ordering::SeqCst), 1);
+    assert_eq!(heard.frames, 960);
 }
 
 // ---- over the real recorder ----
@@ -581,11 +994,15 @@ impl Bridge for Plugin {
 }
 
 #[test]
-fn record_screen_over_the_recorder_reads_the_services_audio_and_stops_its_session() {
+fn record_screen_over_the_recorder_records_the_services_audio_and_stops_its_session() {
     let registry = Registry::new();
     let plugin = Plugin::default();
     let recorder = Recorder::new(plugin.clone(), registry.clone(), Arc::new(|| Some(ORIGIN)));
-    let s = RecordScreen::with_seams(Arc::new(recorder), crate::spawn_named, quick());
+    let s = RecordScreen::with_spawn(
+        Arc::new(recorder),
+        Arc::new(FakeMeetings::<AndroidSource>::default()),
+        crate::spawn_named,
+    );
     assert_eq!(s.start().unwrap().state, ScreenState::Recording);
     let session = match plugin.0.lock().unwrap().as_slice() {
         [p, start] if p == "permissions" => start.strip_prefix("start ").unwrap().parse().unwrap(),
@@ -594,14 +1011,13 @@ fn record_screen_over_the_recorder_reads_the_services_audio_and_stops_its_sessio
     let producer = registry
         .producer(earshot_capture_android::SessionId::from_raw(session))
         .unwrap();
-    // 300 ms of PCM16, stamped at the origin, as the service sends it (the resampler holds back
-    // its start-up delay, so the first 100 ms level reading needs more than 100 ms in).
-    let pcm: Vec<i16> = sine(300, 0.25, 0)
+    // 300 ms of PCM16, stamped at the origin, as the service sends it.
+    let pcm: Vec<i16> = sine(300, 0.25)
         .iter()
         .map(|&x| earshot_core::audio::f32_to_i16(x))
         .collect();
     let nanos = i64::try_from(ORIGIN.ticks() * 100).unwrap();
-    assert!(producer.chunk(&pcm, nanos, Some(at(48 * 1_000))));
+    assert!(producer.chunk(&pcm, nanos, None));
     assert!(s.wait_until(GUARD, |v| v.elapsed_ms == 300 && v.level_dbfs.is_some()));
     s.stop();
     assert!(s.wait_until(GUARD, |v| v.state == ScreenState::Ended));
@@ -627,6 +1043,7 @@ fn record_screen_view_serialises_as_the_shared_table_says() {
             level_dbfs: None,
             speaking: false,
             problem: None,
+            note: None,
         },
         PhoneRecordingView {
             state: ScreenState::Recording,
@@ -634,6 +1051,7 @@ fn record_screen_view_serialises_as_the_shared_table_says() {
             level_dbfs: Some(-23.5),
             speaking: true,
             problem: None,
+            note: Some(LIBRARY_FALLBACK_COPY.into()),
         },
         PhoneRecordingView {
             state: ScreenState::Ended,
@@ -641,6 +1059,7 @@ fn record_screen_view_serialises_as_the_shared_table_says() {
             level_dbfs: None,
             speaking: false,
             problem: Some(MIC_IN_USE_COPY.into()),
+            note: Some(CLEANUP_LEFT_COPY.into()),
         },
     ];
     let cases = table["cases"].as_array().unwrap();

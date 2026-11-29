@@ -29,6 +29,9 @@
 //! `catch_unwind`), and no Java exception is left pending, on the panic path too
 //! ([`ClearOnDrop`]).
 //!
+//! `library_dir` (T10.4) calls the static `nativeLibraryDir(context): String` the same way, in a
+//! local frame of its own, and reads the answer as a Rust string.
+//!
 //! `asset` (T10.6d) reads one of the APK's assets through the same kept context
 //! (`context.getAssets().open(name)`, then `InputStream.read` into one Java byte array until the
 //! end), in a local frame of its own, under `catch_unwind` and [`ClearOnDrop`] like every call
@@ -39,7 +42,7 @@ use std::ops::{Deref, DerefMut};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::OnceLock;
 
-use jni::objects::{GlobalRef, JClass, JObject, JValue};
+use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
 use jni::sys::{JNI_FALSE, JNI_TRUE, jboolean};
 use jni::{JNIEnv, JavaVM};
 
@@ -193,6 +196,40 @@ fn call(readings: &Readings, method: &str) -> Option<i32> {
         &[JValue::Object(readings.context.as_obj())],
     );
     answer.and_then(|v| v.i()).ok()
+}
+
+/// What the static `DeviceReadings.nativeLibraryDir(context): String` answers, called on this
+/// thread (`crate::native_library_dir`); `None` before `nativeInit` kept its references, when the
+/// call fails or the answer is empty.
+pub(crate) fn library_dir() -> Option<String> {
+    let readings = READINGS.get()?;
+    catch_unwind(AssertUnwindSafe(|| call_library_dir(readings)))
+        .ok()
+        .flatten()
+}
+
+fn call_library_dir(readings: &Readings) -> Option<String> {
+    // Detaches on drop only if this call attached the thread; the exception guard drops first.
+    let mut attached = readings.vm.attach_current_thread().ok()?;
+    let mut env = ClearOnDrop(&mut attached);
+    env.with_local_frame(4, |env| -> jni::errors::Result<Option<String>> {
+        let class: &JClass<'_> = readings.class.as_obj().into();
+        let answer = env
+            .call_static_method(
+                class,
+                crate::LIBRARY_DIR_METHOD,
+                crate::LIBRARY_DIR_SIGNATURE,
+                &[JValue::Object(readings.context.as_obj())],
+            )?
+            .l()?;
+        if answer.is_null() {
+            return Ok(None);
+        }
+        let text: String = env.get_string(&JString::from(answer))?.into();
+        Ok(Some(text).filter(|t| !t.is_empty()))
+    })
+    .ok()
+    .flatten()
 }
 
 /// How many bytes one `InputStream.read` of an asset asks for.

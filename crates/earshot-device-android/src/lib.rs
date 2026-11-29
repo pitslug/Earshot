@@ -1,8 +1,8 @@
 //! The phone's thermal state and power supply (T10.4e), behind the seams of the in-person
 //! policy (T10.4b, `earshot_runtime::in_person`): [`PhoneThermal`] is a
 //! [`ThermalSource`](earshot_runtime::thermal::ThermalSource) and [`PhonePower`] a
-//! [`PowerSource`](earshot_runtime::power::PowerSource). Nothing reads them yet: T10.4 wires
-//! them into a meeting.
+//! [`PowerSource`](earshot_runtime::power::PowerSource). A phone meeting's plan and cleanup read
+//! them (T10.4, earshot-android's `phone_meeting.rs`).
 //!
 //! The readings come from the Kotlin object `DeviceReadings` in the app's Gradle project
 //! (`gen/android/app/src/main/java/io/github/pitslug/earshot/DeviceReadings.kt`), over JNI
@@ -102,6 +102,10 @@ pub const THERMAL_METHOD: &str = "thermalStatus";
 pub const PLUGGED_METHOD: &str = "plugged";
 /// The JNI signature of both: `(context: Context): Int`.
 pub const READ_SIGNATURE: &str = "(Landroid/content/Context;)I";
+/// The static Kotlin function that reads the app's native library folder (T10.4).
+pub const LIBRARY_DIR_METHOD: &str = "nativeLibraryDir";
+/// Its JNI signature: `(context: Context): String`.
+pub const LIBRARY_DIR_SIGNATURE: &str = "(Landroid/content/Context;)Ljava/lang/String;";
 
 /// The APK's third-party notices, by their path below the APK's `assets` folder (T10.6d):
 /// `cargo xtask android build` writes them to `assets/<this>` (xtask's
@@ -180,6 +184,23 @@ pub fn power_from_plugged(plugged: Option<i32>) -> PowerSupply {
         Some(NO_BATTERY) => PowerSupply::NoBattery,
         Some(p) if p > 0 && p & !KNOWN_PLUGS == 0 => PowerSupply::Mains,
         _ => PowerSupply::Unknown,
+    }
+}
+
+/// The app's native library folder (`ApplicationInfo.nativeLibraryDir`, through
+/// `DeviceReadings.nativeLibraryDir` on the context `nativeInit` kept), where the APK's own ONNX
+/// Runtime is (T10.4: `earshot_runtime::backends::ANDROID_ONNX` is registered from it before a
+/// meeting's first ONNX load). `None` off Android, before `DeviceReadings.start` ran, or when the
+/// call fails or answers nothing. Attaches this thread for the call.
+#[must_use]
+pub fn native_library_dir() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "android")]
+    {
+        android::library_dir().map(std::path::PathBuf::from)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        None
     }
 }
 

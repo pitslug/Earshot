@@ -6,7 +6,8 @@
 //! ignore and stop ignoring, through the same shared views of the runtime's edits. Since
 //! T10.5bc it keeps the Obsidian vault folder chosen with Android's folder picker, and since
 //! T10.5c it exports a meeting there, or to the share sheet when no folder is chosen. Since
-//! T10.6d it reads the APK's third-party notices for Settings.
+//! T10.6d it reads the APK's third-party notices for Settings. Since T10.4 Record starts a real
+//! in-person meeting (`phone_meeting`), kept in the phone's store and listed with its meetings.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -24,10 +25,10 @@ use earshot_views::{DamageReport, DamageScope, MeetingListView, ViewError};
 use serde::Serialize;
 use tauri::{Manager, State};
 
-// The phone's thermal and power readings (T10.4e). Nothing calls them until T10.4, so the crate
-// is named here to link it: `DeviceReadings.nativeInit` must be in this library, or
-// `MainActivity` would find no native method (it logs and goes on without readings). Its asset
-// read (`app_asset`, T10.6d) gives Settings the third-party notices.
+// The phone's thermal and power readings (T10.4e), read by a meeting's plan and cleanup (T10.4).
+// The crate is named here so it is linked on every target: `DeviceReadings.nativeInit` must be in
+// this library, or `MainActivity` would find no native method (it logs and goes on without
+// readings). Its asset read (`app_asset`, T10.6d) gives Settings the third-party notices.
 extern crate earshot_device_android;
 
 /// The phone's real model files (T10.4g): the one network path of the phone.
@@ -39,7 +40,11 @@ pub mod models;
 pub mod navigation;
 /// Exporting one meeting to the vault folder or the share sheet (T10.5c).
 pub mod phone_export;
-/// The recording screen: Record, the mic level and voice activity, Stop (T10.4h).
+/// The phone's in-person meetings over the runtime's driver (T10.4).
+#[cfg(target_os = "android")]
+pub mod phone_meeting;
+/// The recording screen: Record starts an in-person meeting, the mic level and voice activity,
+/// Stop (T10.4h, T10.4).
 pub mod record_screen;
 /// The microphone foreground service's plugin (T10.3).
 #[cfg(target_os = "android")]
@@ -709,8 +714,14 @@ async fn export_phone_meeting(
 
 // ---- the recording screen (T10.4h) ----
 
-/// The recording screen over the recorder, registered by the recorder plugin on Android.
+/// The recording screen over the recorder and the phone's meetings, registered at start on
+/// Android.
 pub struct RecordHost(pub Arc<dyn record_screen::RecordControl>);
+
+/// The phone's in-person meetings, registered at start on Android (the app's exit stops their
+/// cleanups).
+#[cfg(target_os = "android")]
+pub struct MeetingsHost(pub Arc<phone_meeting::PhoneMeetings>);
 
 /// What a recording command answers on a build without the recorder plugin.
 pub const RECORD_NOT_HERE_COPY: &str = "Recording works only on the phone.";
@@ -741,7 +752,8 @@ async fn start_recording_on(
     }
 }
 
-/// Starts recording for the recording screen; answers once the recording runs (T10.4h).
+/// Starts an in-person meeting for the recording screen; answers once it records (T10.4h,
+/// T10.4).
 #[tauri::command]
 async fn start_phone_recording(
     app: tauri::AppHandle,
@@ -897,8 +909,22 @@ pub fn run() {
                 .map_err(|_| data_folder_error(None));
             #[cfg(target_os = "android")]
             if let Ok(root) = &root {
-                let files = android_models::PhoneModelFiles::new(models::models_dir(root));
+                let dir = models::models_dir(root);
+                let files = android_models::PhoneModelFiles::new(dir.clone());
                 let jobs = models::ModelJobs::new(Arc::new(files), spawn_named);
+                // The recording screen (T10.4h) over the recorder plugin's recorder and the
+                // phone's in-person meetings (T10.4), whose models it takes through the jobs.
+                if let Some(recorder) = recorder::recorder(app.handle()) {
+                    let meetings = Arc::new(phone_meeting::PhoneMeetings::new(
+                        Arc::clone(&slot),
+                        earshot_runtime::backends::ModelDir::new(dir),
+                        Arc::clone(&jobs),
+                    ));
+                    app.manage(MeetingsHost(Arc::clone(&meetings)));
+                    app.manage(RecordHost(Arc::new(record_screen::RecordScreen::new(
+                        recorder, meetings,
+                    ))));
+                }
                 // As the desktop does at start: put back what a crash left aside, before any
                 // download (every models command waits for it), off the main thread.
                 let preparing = Arc::clone(&jobs);
@@ -935,11 +961,22 @@ pub fn run() {
             remove_phone_model,
             third_party_notices
         ])
-        .run(tauri::generate_context!());
-    if let Err(e) = built {
-        // Nothing else can report it: the window never opened.
-        eprintln!("earshot-android: the app could not start: {e}");
-        std::process::exit(1);
+        .build(tauri::generate_context!());
+    match built {
+        Ok(app) => app.run(|_app, _event| {
+            // The app closing stops every meeting cleanup at once (T10.4).
+            #[cfg(target_os = "android")]
+            if let tauri::RunEvent::Exit = _event
+                && let Some(host) = _app.try_state::<MeetingsHost>()
+            {
+                host.0.stop_cleanups();
+            }
+        }),
+        Err(e) => {
+            // Nothing else can report it: the window never opened.
+            eprintln!("earshot-android: the app could not start: {e}");
+            std::process::exit(1);
+        }
     }
 }
 

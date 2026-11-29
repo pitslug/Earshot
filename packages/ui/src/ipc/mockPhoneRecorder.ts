@@ -13,6 +13,8 @@ export type MockPhoneRecorderOptions = {
   refuse?: IpcError;
   /** The recording ends by itself this long after it started, with this fixed copy. */
   failAfter?: { ms: number; problem: string };
+  /** The view's note (fixed copy) from the start of a recording on. */
+  note?: string;
 };
 
 /** The mock's level while it "speaks", and between. */
@@ -24,7 +26,14 @@ export function mockSpeaking(ms: number): boolean {
   return ms % 3_000 < 2_000;
 }
 
-const IDLE: PhoneRecordingView = { state: "idle", elapsed_ms: 0, level_dbfs: null, speaking: false, problem: null };
+const IDLE: PhoneRecordingView = {
+  state: "idle",
+  elapsed_ms: 0,
+  level_dbfs: null,
+  speaking: false,
+  problem: null,
+  note: null,
+};
 
 /** A recorder that records nothing. */
 export function createMockPhoneRecorder(options: MockPhoneRecorderOptions = {}): PhoneRecordingIpc {
@@ -38,6 +47,7 @@ export function createMockPhoneRecorder(options: MockPhoneRecorderOptions = {}):
     level_dbfs: null,
     speaking: false,
     problem,
+    note: options.note ?? null,
   });
   const current = (): PhoneRecordingView => {
     if (view.state !== "recording" && view.state !== "stopping") return { ...view };
@@ -68,7 +78,14 @@ export function createMockPhoneRecorder(options: MockPhoneRecorderOptions = {}):
       if (options.refuse !== undefined) throw new IpcFailure(options.refuse);
       startedAt = now();
       stopping = false;
-      view = { state: "recording", elapsed_ms: 0, level_dbfs: null, speaking: false, problem: null };
+      view = {
+        state: "recording",
+        elapsed_ms: 0,
+        level_dbfs: null,
+        speaking: false,
+        problem: null,
+        note: options.note ?? null,
+      };
       return { ...view };
     },
     stopPhoneRecording: async () => {

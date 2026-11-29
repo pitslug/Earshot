@@ -27,12 +27,13 @@
 }
 
 # Thermal and power readings (T10.4e): the JVM finds DeviceReadings.nativeInit by name, and
-# earshot-device-android's android.rs calls thermalStatus and plugged by name, so R8 keeps all
-# three and the class name.
+# earshot-device-android's android.rs calls thermalStatus, plugged and nativeLibraryDir (T10.4)
+# by name, so R8 keeps all four and the class name.
 -keep class io.github.pitslug.earshot.DeviceReadings {
     native <methods>;
     public static int thermalStatus(android.content.Context);
     public static int plugged(android.content.Context);
+    public static java.lang.String nativeLibraryDir(android.content.Context);
 }
 
 # The vault (T10.5bb): Rust calls SafDocuments' static functions by class and name over JNI, and

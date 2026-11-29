@@ -1104,3 +1104,134 @@ fn in_person_cleanup_cancels_the_running_step_when_the_driver_panics() {
     assert!(step.is_cancelled(), "cancelled on the unwind");
     release.send(()).unwrap();
 }
+
+#[test]
+fn in_person_start_meeting_reports_each_library_fallback_and_still_records() {
+    // The review of T10.4j: the libraries `init_onnx_for` replaced reach the caller in order,
+    // and the recording starts on the CPU library.
+    let dir = TempDir::new("in-person-fallbacks");
+    let (svc, _) = services(&dir);
+    let plan = plan_on(ThermalState::Cool, PowerSupply::Mains);
+    let mut init = |fallback: &mut dyn FnMut(Accelerator, &RuntimeError)| {
+        fallback(Accelerator::Cuda, &RuntimeError::Internal("refused"));
+        fallback(Accelerator::Qnn, &RuntimeError::Internal("refused"));
+        Ok(PathBuf::from("cpu-library"))
+    };
+    let started = start_meeting_on(room(1.0), &svc, &plan, replay_config(), &mut init, &|_| {
+        None
+    })
+    .unwrap();
+    assert_eq!(
+        started.library_fallbacks,
+        [Accelerator::Cuda, Accelerator::Qnn]
+    );
+    run_session(started.session, &|| false, &mut |_| {}).unwrap();
+    assert_eq!(svc.store().meetings().unwrap().len(), 1, "it recorded");
+}
+
+#[test]
+fn in_person_start_meeting_with_no_fallback_reports_none() {
+    let dir = TempDir::new("in-person-no-fallback");
+    let (svc, _) = services(&dir);
+    let plan = plan_on(ThermalState::Cool, PowerSupply::Mains);
+    let mut init = |_: &mut dyn FnMut(Accelerator, &RuntimeError)| Ok(PathBuf::from("cpu"));
+    let started = start_meeting_on(room(1.0), &svc, &plan, replay_config(), &mut init, &|_| {
+        None
+    })
+    .unwrap();
+    assert!(started.library_fallbacks.is_empty());
+    run_session(started.session, &|| false, &mut |_| {}).unwrap();
+}
+
+/// A step thread that cannot be started.
+fn no_thread(_: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+    Err(std::io::Error::other("no thread"))
+}
+
+#[test]
+fn in_person_cleanup_whose_final_pass_cannot_start_reports_not_started_and_frees_the_queue() {
+    // The review of T10.4j: a step thread that cannot start is `NoOutcome::NotStarted`, and the
+    // meeting's final-pass place ends, so the next meeting's final pass may go.
+    let dir = TempDir::new("in-person-not-started");
+    let (svc, _) = services(&dir);
+    let plan = plan_on(ThermalState::Cool, PowerSupply::Mains);
+    let outcome = recorded_in_room(&svc, &plan);
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let queue = MeetingQueue::new();
+    let (t1, t2) = (queue.enter(), queue.enter());
+    let report = cleanup(
+        &svc,
+        &outcome,
+        &plan,
+        work(&log, |_, _| panic!("no run")),
+        &CleanupContext {
+            readings: &*Fixed::cool(),
+            clocks: &CleanupClocks {
+                spawn: no_thread,
+                ..clocks()
+            },
+            ticket: &t1,
+            stop: &CancelToken::new(),
+        },
+    );
+    assert!(log.lock().unwrap().is_empty(), "nothing ran");
+    assert_eq!(report.speakers_missing, Some(NoOutcome::NotStarted));
+    assert_eq!(report.speakers.as_ref().map(|_| ()), None);
+    assert_eq!(report.outcome, Some(CleanupOutcome::SpeakersFailed));
+    assert!(!t2.behind_older_work(), "the next meeting is not held");
+}
+
+#[test]
+fn in_person_cleanup_whose_retranscription_cannot_start_is_a_failed_run() {
+    let dir = TempDir::new("in-person-run-not-started");
+    let (svc, _) = services(&dir);
+    let plan = plan_on(ThermalState::Hot, PowerSupply::Mains);
+    let outcome = recorded_in_room(&svc, &plan);
+    let log = Arc::new(Mutex::new(Vec::new()));
+    // The final pass gets a thread; every later step does not.
+    static SPAWNED: AtomicUsize = AtomicUsize::new(0);
+    fn first_only(body: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+        if SPAWNED.fetch_add(1, Ordering::SeqCst) == 0 {
+            std::thread::spawn(body);
+            Ok(())
+        } else {
+            Err(std::io::Error::other("no thread"))
+        }
+    }
+    let report = cleanup_now(
+        &svc,
+        &outcome,
+        &plan,
+        work(&log, |_, _| panic!("no run starts")),
+        &*Fixed::cool(),
+        &CleanupClocks {
+            spawn: first_only,
+            ..clocks()
+        },
+    );
+    assert_eq!(*log.lock().unwrap(), ["speakers"]);
+    assert!(report.speakers.is_some());
+    assert!(report.runs >= 1, "a run was due");
+    assert!(report.retranscription.is_none(), "none answered");
+}
+
+#[test]
+fn in_person_cleanup_work_runs_no_summary_writer() {
+    // The compile-level seam (T10.4): outside the runtime a `CleanupWork` is built only by
+    // `production_work`, whose final pass runs with no summary writer, no offload and no order.
+    let source = include_str!("in_person_meeting.rs");
+    let code = source.split("#[cfg(test)]").next().unwrap();
+    for field in ["summary: None,", "offload: None,", "order_run: None,"] {
+        assert_eq!(code.matches(field).count(), 1, "{field}");
+    }
+    for name in [
+        "SummaryService",
+        "summary_order::",
+        "offload::",
+        "Some(&summary",
+    ] {
+        assert!(!code.contains(name), "{name}");
+    }
+    assert!(code.contains("    pub(crate) speakers: AfterWork,"));
+    assert!(code.contains("    pub(crate) retranscribe: Box<dyn Fn() -> RunWork + Send>,"));
+}

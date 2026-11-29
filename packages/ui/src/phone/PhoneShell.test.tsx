@@ -32,7 +32,7 @@ import { createMockPhoneRecorder } from "../ipc/mockPhoneRecorder";
 import { createMockPhoneModels } from "../ipc/mockPhoneModels";
 import { MOCK_NOTICES, createMockPhoneAbout } from "../ipc/mockPhoneAbout";
 import { REEXPORT_COPY } from "../detail/reexportCopy";
-import { exportedText } from "../detail/detail";
+import { choiceName, exportedText } from "../detail/detail";
 import { TABSTER_HIDE_PASS_MS } from "../test/meetingDetail";
 import { ReadOnlySummary } from "../detail/MeetingDetailView";
 import { DAY_CHECK_MS } from "../meeting/hooks";
@@ -42,7 +42,7 @@ import { recordingIpc } from "../test/recordingIpc";
 import { EarshotThemeProvider } from "../theme/EarshotThemeProvider";
 import { type ManualTimer, createManualTimer } from "../time";
 import { SAMPLE_SPEAKERS, sampleDetail, samplePersons } from "../ipc/mockDetail";
-import { VOICE_SAMPLE_COPY } from "../detail/voiceSampleCopy";
+import { VOICE_SAMPLE_COPY, savedVoiceText } from "../detail/voiceSampleCopy";
 import { SPEAKERS_LOCKED_NOTE, ownNameHint } from "../detail/SpeakersPanel";
 import {
   type BackButton,
@@ -63,11 +63,10 @@ import {
   PhoneErrorBoundary,
   PhoneRoot,
   RECORD_AGAIN,
-  RECORD_NOT_KEPT,
+  RECORD_KEPT,
   RECORD_POLL_MS,
   RECORD_STARTING,
   RECORD_STOPPED,
-  SAVE_OFF_REASON,
   vaultFolderLine,
 } from "./PhoneShell";
 
@@ -238,7 +237,7 @@ async function inPolls(timer: ManualTimer, ms: number) {
 
 /** A recording view in `state` (`elapsed` ms heard). */
 function recView(state: PhoneRecordingState, elapsed = 0): PhoneRecordingView {
-  return { state, elapsed_ms: elapsed, level_dbfs: null, speaking: false, problem: null };
+  return { state, elapsed_ms: elapsed, level_dbfs: null, speaking: false, problem: null, note: null };
 }
 
 type Waiting = { method: "start" | "stop" | "poll"; answer(v: PhoneRecordingView): void };
@@ -336,7 +335,7 @@ describe("phone shell", () => {
     expect(within(nav()).getByRole("button", { name: "Record" })).toHaveAttribute("aria-current", "page");
     expect(await within(main()).findByText("Listening")).toBeInTheDocument();
     expect(within(main()).getByLabelText("Elapsed")).toHaveTextContent("0:00");
-    expect(within(main()).getByText(RECORD_NOT_KEPT)).toBeInTheDocument();
+    expect(within(main()).getByText(RECORD_KEPT)).toBeInTheDocument();
     // The mock speaks for 2 s, then is quiet for 1 s; the screen asks every RECORD_POLL_MS.
     await inPolls(timer, 1_000);
     await waitFor(() => expect(within(main()).getByLabelText("Elapsed")).toHaveTextContent("0:01"));
@@ -411,6 +410,22 @@ describe("phone shell", () => {
     expect(within(main()).getByText(RECORD_STOPPED)).toBeInTheDocument();
     expect(within(main()).getByLabelText("Elapsed")).toHaveTextContent("0:01");
     expect(within(main()).getByRole("button", { name: RECORD_AGAIN })).toBeInTheDocument();
+  });
+
+  it("phone shell: the recording's note shows while it records and after it ends", async () => {
+    const note = "An invented note about this meeting.";
+    const timer = createManualTimer(SAMPLE_NOW);
+    const { user } = renderPhone(undefined, timer, {
+      recorder: createMockPhoneRecorder({ now: timer.now, note }),
+    });
+    await listLoaded();
+    await user.click(within(nav()).getByRole("button", { name: "Record" }));
+    await within(main()).findByText("Listening");
+    expect(within(main()).getByText(note)).toBeInTheDocument();
+    await user.click(within(main()).getByRole("button", { name: "Stop" }));
+    await act(async () => timer.advance(RECORD_POLL_MS));
+    expect(await within(main()).findByText(RECORD_STOPPED)).toBeInTheDocument();
+    expect(within(main()).getByText(note)).toBeInTheDocument();
   });
 
   it("phone shell: while a start is unsettled an idle answer is not shown, and Stop is offered", async () => {
@@ -1028,7 +1043,7 @@ describe("phone shell", () => {
     expect(tabsBlock).toContain('paddingLeft: "env(safe-area-inset-left)"');
     expect(tabsBlock).toContain('paddingRight: "env(safe-area-inset-right)"');    await user.click(record);
     expect(record).toHaveAttribute("aria-current", "page");
-    expect(within(main()).getByText(RECORD_NOT_KEPT)).toBeInTheDocument();
+    expect(within(main()).getByText(RECORD_KEPT)).toBeInTheDocument();
   });
 
   it("phone shell: every scrolling page keeps the circle's rise of room at its end", async () => {
@@ -1112,22 +1127,25 @@ describe("phone shell", () => {
     expect(await within(row).findByText("Audio no longer kept")).toBeInTheDocument();
   });
 
-  it("phone speakers: Save is shown but off until the phone records, and Enter saves nothing", async () => {
-    const { user, spies } = await openSpeakers();
+  it("phone speakers: Save saves the voice, by button and by Enter, in the desktop's words", async () => {
+    const { user, spies, meeting } = await openSpeakers();
     const field = screen.getByRole("combobox", { name: "Name of Speaker 2" });
     await user.type(field, "Tom");
     await user.click(await screen.findByRole("option", { name: /^Tom Reid/ }));
     const save = screen.getByRole("button", { name: "Save Speaker 2" });
-    // Off, not hidden (the owner, 2026-11-29: until T10.4 runs a final pass on the phone).
-    expect(save).toHaveAttribute("aria-disabled", "true");
+    expect(save).toBeEnabled();
     await user.click(save);
-    await user.hover(save);
-    await waitFor(() => expect(save).toHaveAccessibleDescription(SAVE_OFF_REASON));
-    await user.type(screen.getByRole("combobox", { name: "Name of Speaker 3" }), "Dana Kowal{Enter}");
-    // A name already on the track never makes the voices one either: merging stays on the desktop.
-    await user.type(screen.getByRole("combobox", { name: "Name of Speaker 2" }), "{Control>}a{/Control}Priya Shah{Enter}");
+    await waitFor(() => expect(spies.saveVoice).toHaveBeenCalledTimes(1));
+    const [savedIn, savedVoice, choice] = spies.saveVoice.mock.calls[0];
+    expect([savedIn, savedVoice]).toEqual([meeting, SAMPLE_SPEAKERS.second]);
+    const result = await spies.saveVoice.mock.results[0].value;
+    expect(await screen.findByText(savedVoiceText(null, choiceName(choice, samplePersons()), result))).toBeInTheDocument();
+    // Enter saves too; a name already on the track never makes the voices one: merging stays on
+    // the desktop.
+    await user.type(screen.getByRole("combobox", { name: "Name of Speaker 3" }), "Priya Shah{Enter}");
+    await waitFor(() => expect(spies.saveVoice).toHaveBeenCalledTimes(2));
+    expect(spies.saveVoice.mock.calls[1][1]).toBe(SAMPLE_SPEAKERS.third);
     expect(screen.queryByText(/become one/)).toBeNull();
-    expect(spies.saveVoice).not.toHaveBeenCalled();
     expect(spies.linkSpeaker).not.toHaveBeenCalled();
   });
   it("phone speakers: the user's own name never points at This is me, which the phone does not offer", async () => {
