@@ -6,12 +6,14 @@
 use crate::recording::PLUGIN_PACKAGE;
 use crate::vault_folder::{
     CANCELLED, CHOOSE_FOLDER, FAILED, FILE_PROVIDER_SUFFIX, GRANT_HELD, GrantArgs, Held, IS_READY,
-    KeepArgs, NOT_KEPT, PLUGIN_CLASS, PLUGIN_NAME, PickRefusal, Picked, RELEASE_GRANT,
-    RELEASE_OTHERS, Ready, SHARE_NOTE, SHARE_NOTE_FILE, SHARED_NOTES_DIR, ShareArgs, ShareFileArgs,
+    KeepArgs, NOT_KEPT, NOT_WRITTEN, PLUGIN_CLASS, PLUGIN_NAME, PickRefusal, Picked, RELEASE_GRANT,
+    RELEASE_OTHERS, Ready, SHARE_NOTE, SHARE_NOTE_FILE, SHARED_NOTE_MAX_AGE_MS, SHARED_NOTES_DIR,
+    ShareArgs, ShareFileArgs,
 };
 
 use super::{
-    KOTLIN_DIR, commands, elements, kotlin_body, kotlin_consts, kotlin_fields, names_plugin, read,
+    KOTLIN_DIR, commands, elements, int, kotlin_body, kotlin_consts, kotlin_fields, names_plugin,
+    read,
 };
 
 fn vault_plugin() -> String {
@@ -33,12 +35,15 @@ fn pins_vault_plugin_names_codes_and_commands_match_vault_folder() {
         .expect("the plugin class");
     assert_eq!(lines[at - 1], "@TauriPlugin", "no permissions of its own");
     let c = kotlin_consts(&plugin);
-    assert_eq!(c.len(), 5, "{c:?}");
+    assert_eq!(c.len(), 7, "{c:?}");
     assert_eq!(c["CANCELLED"], CANCELLED);
     assert_eq!(c["NOT_KEPT"], NOT_KEPT);
     assert_eq!(c["FAILED"], FAILED);
     assert_eq!(c["SHARED_DIR"], SHARED_NOTES_DIR);
     assert_eq!(c["AUTHORITY_SUFFIX"], FILE_PROVIDER_SUFFIX);
+    assert_eq!(c["NOT_WRITTEN"], NOT_WRITTEN);
+    assert_eq!(int(&c, "SHARED_MAX_AGE_MS"), SHARED_NOTE_MAX_AGE_MS);
+    assert_eq!(SHARED_NOTE_MAX_AGE_MS, 24 * 60 * 60 * 1000, "a day");
     // Each code means what Rust reads it as.
     assert_eq!(
         PickRefusal::from_code(Some(CANCELLED)),
@@ -46,6 +51,10 @@ fn pins_vault_plugin_names_codes_and_commands_match_vault_folder() {
     );
     assert_eq!(PickRefusal::from_code(Some(NOT_KEPT)), PickRefusal::NotKept);
     assert_eq!(PickRefusal::from_code(Some(FAILED)), PickRefusal::Failed);
+    assert_eq!(
+        PickRefusal::from_code(Some(NOT_WRITTEN)),
+        PickRefusal::NotWritten
+    );
     // Every rejection with its code, so the copy each code maps to (vault_folder's tests) is
     // true on each path that raises it.
     let rejections: Vec<&str> = lines
@@ -60,7 +69,7 @@ fn pins_vault_plugin_names_codes_and_commands_match_vault_folder() {
             "invoke.reject(\"no folder was chosen\", CANCELLED)",
             "invoke.reject(\"the folder could not be kept\", NOT_KEPT)",
             "invoke.reject(\"the share sheet could not open\", FAILED)",
-            "invoke.reject(\"the note could not be written for sharing\", FAILED)",
+            "invoke.reject(\"the note could not be written for sharing\", NOT_WRITTEN)",
             "invoke.reject(\"the share sheet could not open the note\", FAILED)",
         ]
     );
@@ -140,7 +149,7 @@ fn pins_vault_plugin_bodies_line_by_line() {
         (
             "override fun load(webView: WebView) {",
             &[
-                "clearShared()",
+                "sweepShared()",
                 "ready = try {",
                 "SafDocuments.nativeInit(activity)",
                 "} catch (e: Throwable) {",
@@ -244,18 +253,18 @@ fn pins_vault_plugin_bodies_line_by_line() {
             "fun shareNoteFile(invoke: Invoke) {",
             &[
                 "val args = invoke.parseArgs(ShareFileArgs::class.java)",
-                "val dir = File(activity.cacheDir, SHARED_DIR)",
+                "val dir = File(File(activity.cacheDir, SHARED_DIR), UUID.randomUUID().toString())",
                 "val note = File(dir, args.fileName)",
                 "val uri: Uri",
                 "try {",
-                "clearShared()",
-                "if (note.parentFile != dir || note.name != args.fileName) throw IllegalArgumentException()",
+                "sweepShared()",
+                "if (note.parentFile != dir || note.name != args.fileName || args.fileName.startsWith(\".\")) throw IllegalArgumentException()",
                 "dir.mkdirs()",
                 "note.writeText(args.text)",
                 "uri = FileProvider.getUriForFile(activity, activity.packageName + AUTHORITY_SUFFIX, note)",
                 "} catch (e: Exception) {",
-                "clearShared()",
-                "invoke.reject(\"the note could not be written for sharing\", FAILED)",
+                "dir.deleteRecursively()",
+                "invoke.reject(\"the note could not be written for sharing\", NOT_WRITTEN)",
                 "return",
                 "}",
                 "val send = Intent(Intent.ACTION_SEND)",
@@ -267,7 +276,7 @@ fn pins_vault_plugin_bodies_line_by_line() {
                 "try {",
                 "activity.startActivity(Intent.createChooser(send, null))",
                 "} catch (e: Exception) {",
-                "clearShared()",
+                "dir.deleteRecursively()",
                 "invoke.reject(\"the share sheet could not open the note\", FAILED)",
                 "return",
                 "}",
@@ -275,10 +284,14 @@ fn pins_vault_plugin_bodies_line_by_line() {
             ],
         ),
         (
-            "private fun clearShared() {",
+            "private fun sweepShared() {",
             &[
                 "try {",
-                "File(activity.cacheDir, SHARED_DIR).listFiles()?.forEach { it.delete() }",
+                "val now = System.currentTimeMillis()",
+                "for (entry in File(activity.cacheDir, SHARED_DIR).listFiles() ?: emptyArray()) {",
+                "val age = now - entry.lastModified()",
+                "if (age > SHARED_MAX_AGE_MS || age < -SHARED_MAX_AGE_MS) entry.deleteRecursively()",
+                "}",
                 "} catch (e: Exception) {",
                 "}",
             ],
@@ -333,6 +346,8 @@ fn pins_vault_plugin_shares_a_long_note_only_through_its_own_file_provider() {
         "grantUriPermission",
         "getUriForFile",
         "EXTRA_STREAM",
+        "deleteRecursively",
+        "randomUUID",
     ] {
         let using: Vec<&str> = lines.iter().copied().filter(|l| l.contains(word)).collect();
         let allowed: &[&str] = match word {
@@ -345,6 +360,16 @@ fn pins_vault_plugin_shares_a_long_note_only_through_its_own_file_provider() {
                 "uri = FileProvider.getUriForFile(activity, activity.packageName + AUTHORITY_SUFFIX, note)",
             ],
             "EXTRA_STREAM" => &["send.putExtra(Intent.EXTRA_STREAM, uri)"],
+            // Deletes only this share's own subfolder, or a swept one past the age limit.
+            "deleteRecursively" => &[
+                "dir.deleteRecursively()",
+                "dir.deleteRecursively()",
+                "if (age > SHARED_MAX_AGE_MS || age < -SHARED_MAX_AGE_MS) entry.deleteRecursively()",
+            ],
+            // One random subfolder per share, from a secure source.
+            "randomUUID" => &[
+                "val dir = File(File(activity.cacheDir, SHARED_DIR), UUID.randomUUID().toString())",
+            ],
             _ => &[],
         };
         assert_eq!(using, allowed, "{word}");

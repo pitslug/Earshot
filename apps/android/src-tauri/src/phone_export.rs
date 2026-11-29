@@ -16,8 +16,10 @@
 //!   of UTF-8 goes as plain text ([`VaultBridge::share`]), so it pastes into any app; a longer
 //!   one goes as a file ([`VaultBridge::share_file`]: written to the app's private cache and
 //!   shared through a FileProvider, read permission granted only to the app chosen), because an
-//!   Intent's text travels in Android's binder buffer. The file lasts until the next file share
-//!   or the next start, which empty its folder.
+//!   Intent's text travels in Android's binder buffer. Each file share has a subfolder and URI
+//!   of its own, swept after a day ([`crate::vault_folder::SHARED_NOTES_DIR`]). A note that
+//!   could not be written is told apart from a share sheet that could not open
+//!   ([`SHARE_NOT_WRITTEN_COPY`]).
 //!
 //! Whether to ask the re-export question (T14.63) is the UI's: it asks with the shared copy of
 //! `fixtures/ui/reexport_copy_cases.json` when a folder is chosen and the meeting's detail says
@@ -38,7 +40,9 @@ use earshot_store::{ExportReport, StoreError, VaultFs};
 use serde::{Deserialize, Serialize};
 
 use crate::PhoneError;
-use crate::vault_folder::{Records, ShareArgs, ShareFileArgs, StoreFailed, VaultBridge};
+use crate::vault_folder::{
+    PickRefusal, Records, ShareArgs, ShareFileArgs, StoreFailed, VaultBridge,
+};
 
 /// The subfolder of the vault folder notes go into: the desktop's default
 /// ([`earshot_runtime::export_settings::DEFAULT_FOLDER`], `ExportOptions::default()`). The
@@ -120,6 +124,11 @@ pub fn share_file_name(path: &str) -> Option<String> {
 /// What the phone says when the share sheet could not open.
 pub const SHARE_FAILED_COPY: &str = "The share sheet could not open. Try again.";
 
+/// What the phone says when a long note could not be written for sharing (T10.5): the file it
+/// is shared as could not be prepared, most likely for want of space.
+pub const SHARE_NOT_WRITTEN_COPY: &str =
+    "Earshot could not prepare the note for sharing. Check that the phone has free space.";
+
 /// What the phone says when an export failed for any other reason.
 pub const EXPORT_FAILED_COPY: &str = "Earshot could not export this meeting. Try again.";
 
@@ -169,8 +178,8 @@ fn share_title(path: &str) -> String {
 ///
 /// # Errors
 /// Fixed copy: [`EXPORT_VAULT_COPY`] for a folder that cannot be written to now,
-/// [`SHARE_FAILED_COPY`] (the share sheet, or for a long note its file, failed), a busy
-/// meeting or store, [`EXPORT_FAILED_COPY`] otherwise.
+/// [`SHARE_FAILED_COPY`], [`SHARE_NOT_WRITTEN_COPY`] (a long note's file), a busy meeting or
+/// store, [`EXPORT_FAILED_COPY`] otherwise.
 pub fn export(
     services: &Services,
     meeting: EntityId,
@@ -203,7 +212,12 @@ pub fn export(
                 })
             }
         }
-        .map_err(|_| share_failed())?;
+        .map_err(|refusal| match refusal {
+            PickRefusal::NotWritten => {
+                PhoneError::new("share_not_written", SHARE_NOT_WRITTEN_COPY, false)
+            }
+            PickRefusal::Cancelled | PickRefusal::NotKept | PickRefusal::Failed => share_failed(),
+        })?;
         return Ok(PhoneExportDone { note_path: None });
     };
     let uri = kept.tree_uri();

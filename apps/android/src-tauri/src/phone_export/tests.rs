@@ -50,6 +50,8 @@ struct FakeBridge {
     ready: bool,
     held: bool,
     share_fails: bool,
+    /// What a failing file share answers.
+    file_refusal: PickRefusal,
     shared: Mutex<Vec<ShareArgs>>,
     shared_files: Mutex<Vec<ShareFileArgs>>,
 }
@@ -60,6 +62,7 @@ impl FakeBridge {
             ready: true,
             held: true,
             share_fails: false,
+            file_refusal: PickRefusal::Failed,
             shared: Mutex::new(Vec::new()),
             shared_files: Mutex::new(Vec::new()),
         }
@@ -100,7 +103,7 @@ impl VaultBridge for FakeBridge {
     fn share_file(&self, args: ShareFileArgs) -> Result<(), PickRefusal> {
         self.shared_files.lock().unwrap().push(args);
         if self.share_fails {
-            Err(PickRefusal::Failed)
+            Err(self.file_refusal)
         } else {
             Ok(())
         }
@@ -773,6 +776,55 @@ fn phone_export_a_file_share_that_does_not_open_is_fixed_copy() {
         "the file route was the one tried"
     );
     assert!(bridge.shared().is_empty());
+}
+
+#[test]
+fn phone_export_a_long_note_that_cannot_be_written_is_told_apart_from_the_share_sheet() {
+    let w = phone_world(TranscriptPass::Final, 900);
+    let bridge = FakeBridge {
+        share_fails: true,
+        file_refusal: PickRefusal::NotWritten,
+        ..FakeBridge::new()
+    };
+    let e = export(
+        &w.services,
+        w.meeting,
+        &FakeRecords::none(),
+        &bridge,
+        &TempTree::at(w.vault.clone()),
+        &mut os_seeded_rng(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        (e.kind.as_str(), e.message.as_str(), e.retryable),
+        ("share_not_written", SHARE_NOT_WRITTEN_COPY, false)
+    );
+    assert_eq!(
+        SHARE_NOT_WRITTEN_COPY,
+        "Earshot could not prepare the note for sharing. Check that the phone has free space."
+    );
+    // Every other refusal of a file share is the share sheet's copy.
+    for other in [
+        PickRefusal::Failed,
+        PickRefusal::Cancelled,
+        PickRefusal::NotKept,
+    ] {
+        let bridge = FakeBridge {
+            share_fails: true,
+            file_refusal: other,
+            ..FakeBridge::new()
+        };
+        let e = export(
+            &w.services,
+            w.meeting,
+            &FakeRecords::none(),
+            &bridge,
+            &TempTree::at(w.vault.clone()),
+            &mut os_seeded_rng(),
+        )
+        .unwrap_err();
+        assert_eq!(e.message, SHARE_FAILED_COPY, "{other:?}");
+    }
 }
 
 #[test]

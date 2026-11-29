@@ -53,11 +53,19 @@ pub const SHARE_NOTE: &str = "shareNote";
 /// See [`IS_READY`].
 pub const SHARE_NOTE_FILE: &str = "shareNoteFile";
 
-/// The folder of the app's private cache a long note is written to for the share sheet
+/// The folder of the app's private cache long notes are written to for the share sheet
 /// (`VaultPlugin.kt`'s `SHARED_DIR`, the FileProvider's one `cache-path` in `file_paths.xml`).
-/// It is emptied before each file share and when the plugin loads, so a shared note lasts at
-/// most until the next file share or the next start.
+/// Each file share writes its note into a subfolder of its own with a random name
+/// (`UUID.randomUUID()`), so each share has its own URI: a later share never deletes a file an
+/// app chosen earlier may still be reading, and an earlier grant never reads a newer note.
+/// Subfolders older than [`SHARED_NOTE_MAX_AGE_MS`] (either way round, for a clock moved) are
+/// swept when the plugin loads and before each file share; a share that fails deletes its own
+/// at once. Anything that later deletes a meeting on the phone must also sweep this folder
+/// (a shared copy of its note may still be there).
 pub const SHARED_NOTES_DIR: &str = "shared-notes";
+/// How long a shared note's subfolder is kept (`VaultPlugin.kt`'s `SHARED_MAX_AGE_MS`): 24 hours,
+/// a judgement long enough for an app that reads a shared file late (a mail draft).
+pub const SHARED_NOTE_MAX_AGE_MS: i64 = 24 * 60 * 60 * 1000;
 /// The FileProvider's authority after the application id (`AndroidManifest.xml`'s
 /// `${applicationId}.fileprovider`, `VaultPlugin.kt`'s `AUTHORITY_SUFFIX`).
 pub const FILE_PROVIDER_SUFFIX: &str = ".fileprovider";
@@ -72,6 +80,8 @@ pub const CANCELLED: &str = "cancelled";
 pub const NOT_KEPT: &str = "not_kept";
 /// The picker or the share sheet could not open.
 pub const FAILED: &str = "failed";
+/// A long note could not be written to [`SHARED_NOTES_DIR`] for sharing (`shareNoteFile`).
+pub const NOT_WRITTEN: &str = "not_written";
 
 /// The path that stands for the tree's root folder in the export's paths (any absolute path
 /// does: `SafVaultFs` maps it to the tree).
@@ -173,6 +183,8 @@ pub enum PickRefusal {
     NotKept,
     /// [`FAILED`], or anything else (an unknown code, a bridge failure).
     Failed,
+    /// [`NOT_WRITTEN`]: a long note's file could not be written (only a file share gives it).
+    NotWritten,
 }
 
 impl PickRefusal {
@@ -182,6 +194,7 @@ impl PickRefusal {
         match code {
             Some(CANCELLED) => Self::Cancelled,
             Some(NOT_KEPT) => Self::NotKept,
+            Some(NOT_WRITTEN) => Self::NotWritten,
             _ => Self::Failed,
         }
     }
@@ -220,7 +233,8 @@ pub trait VaultBridge: Send + Sync + 'static {
     /// permission granted only to the app chosen.
     ///
     /// # Errors
-    /// The note could not be written or the share sheet could not open.
+    /// [`PickRefusal::NotWritten`] when the note could not be written, else the share sheet
+    /// could not open.
     fn share_file(&self, args: ShareFileArgs) -> Result<(), PickRefusal>;
 }
 
@@ -398,7 +412,8 @@ pub fn choose(
         Ok(uri) => uri,
         Err(PickRefusal::Cancelled) => return Ok(None),
         Err(PickRefusal::NotKept) => return Err(refused()),
-        Err(PickRefusal::Failed) => {
+        // Only a file share gives `NotWritten`: from the picker it is just a failure.
+        Err(PickRefusal::Failed | PickRefusal::NotWritten) => {
             return Err(PhoneError::new("vault_picker", PICKER_FAILED_COPY, true));
         }
     };

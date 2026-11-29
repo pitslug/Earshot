@@ -15,6 +15,7 @@ import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import java.io.File
+import java.util.UUID
 
 /** What Rust names a grant with (earshot-android's `vault_folder::GrantArgs`). */
 @InvokeArg
@@ -55,10 +56,11 @@ class ShareFileArgs {
  * grant on the folder chosen. [grantHeld] and [releaseGrant] ask about and give back such a
  * grant; [releaseOthers] gives back every grant but one. [shareNote] opens the share sheet with
  * one note as text; no file is written for it. [shareNoteFile] (T10.5, a note Rust judged too
- * long for an Intent's text) writes the note to [SHARED_DIR] in the app's private cache and opens
- * the share sheet with it through the FileProvider (not exported; the read grant goes with the
- * Intent to the app chosen only). That folder is emptied before each file share and when the
- * plugin loads, so a shared note lasts until the next file share or the next start.
+ * long for an Intent's text) writes the note to a subfolder of its own, with a random name, of
+ * [SHARED_DIR] in the app's private cache and opens the share sheet with it through the
+ * FileProvider (not exported; the read grant goes with the Intent to the app chosen only), so
+ * each share has its own URI. Subfolders older than [SHARED_MAX_AGE_MS] are swept when the plugin
+ * loads and before each file share; a share that fails deletes its own at once.
  */
 @TauriPlugin
 class VaultPlugin(private val activity: Activity) : Plugin(activity) {
@@ -71,12 +73,16 @@ class VaultPlugin(private val activity: Activity) : Plugin(activity) {
     const val SHARED_DIR = "shared-notes"
     /** The FileProvider's authority after the package name (the manifest's provider). */
     const val AUTHORITY_SUFFIX = ".fileprovider"
+    /** How long a shared note's subfolder is kept (earshot-android's `SHARED_NOTE_MAX_AGE_MS`). */
+    const val SHARED_MAX_AGE_MS = 86400000L
+    /** A long note's file could not be written (earshot-android's `NOT_WRITTEN`). */
+    const val NOT_WRITTEN = "not_written"
   }
 
   private var ready = false
 
   override fun load(webView: WebView) {
-    clearShared()
+    sweepShared()
     ready = try {
       SafDocuments.nativeInit(activity)
     } catch (e: Throwable) {
@@ -174,18 +180,18 @@ class VaultPlugin(private val activity: Activity) : Plugin(activity) {
   @Command
   fun shareNoteFile(invoke: Invoke) {
     val args = invoke.parseArgs(ShareFileArgs::class.java)
-    val dir = File(activity.cacheDir, SHARED_DIR)
+    val dir = File(File(activity.cacheDir, SHARED_DIR), UUID.randomUUID().toString())
     val note = File(dir, args.fileName)
     val uri: Uri
     try {
-      clearShared()
-      if (note.parentFile != dir || note.name != args.fileName) throw IllegalArgumentException()
+      sweepShared()
+      if (note.parentFile != dir || note.name != args.fileName || args.fileName.startsWith(".")) throw IllegalArgumentException()
       dir.mkdirs()
       note.writeText(args.text)
       uri = FileProvider.getUriForFile(activity, activity.packageName + AUTHORITY_SUFFIX, note)
     } catch (e: Exception) {
-      clearShared()
-      invoke.reject("the note could not be written for sharing", FAILED)
+      dir.deleteRecursively()
+      invoke.reject("the note could not be written for sharing", NOT_WRITTEN)
       return
     }
     val send = Intent(Intent.ACTION_SEND)
@@ -197,16 +203,20 @@ class VaultPlugin(private val activity: Activity) : Plugin(activity) {
     try {
       activity.startActivity(Intent.createChooser(send, null))
     } catch (e: Exception) {
-      clearShared()
+      dir.deleteRecursively()
       invoke.reject("the share sheet could not open the note", FAILED)
       return
     }
     invoke.resolve()
   }
 
-  private fun clearShared() {
+  private fun sweepShared() {
     try {
-      File(activity.cacheDir, SHARED_DIR).listFiles()?.forEach { it.delete() }
+      val now = System.currentTimeMillis()
+      for (entry in File(activity.cacheDir, SHARED_DIR).listFiles() ?: emptyArray()) {
+        val age = now - entry.lastModified()
+        if (age > SHARED_MAX_AGE_MS || age < -SHARED_MAX_AGE_MS) entry.deleteRecursively()
+      }
     } catch (e: Exception) {
       // Unreadable now: the next file share or start tries again.
     }
