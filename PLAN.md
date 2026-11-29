@@ -3042,7 +3042,7 @@ Held from the review, with the reason (not done in this batch):
   - deps: T10.4f
   - do: decided by the coordinator under the owner's delegation, 2026-11-29: one supported route to lint the Android-only Rust: `cargo xtask android clippy` runs `cargo ndk -t arm64-v8a -P 26 clippy` over the Android crates with `build::apply_android_native_env`, in the Android target folder, with `-D warnings`; lanes use it in place of hand-set native variables.
   - accept: `cargo xtask android clippy` passes; `cargo test -p xtask android`
-- [ ] T10.4m Recover and finish phone meetings
+- [x] T10.4m Recover and finish phone meetings
   - deps: T10.4
   - do: found by T10.4's review: the phone runs no `recover_interrupted`, so a recording cut by process death (battery, a low-memory kill) leaves its `.part` unadopted, and a cleanup that was stopped, failed or left has no second chance (the phone has no re-transcribe or finish command), so that meeting stays a live draft with no speakers. Run `earshot_runtime::recover::recover_interrupted` at the phone's start (as the desktop's `recovery::spawn` does, before anything else touches audio), and offer a way to finish a meeting whose cleanup did not complete (the in-person cleanup again, under the same rules: queue, watch, readings, no summary), with fixed copy and host tests through seams.
   - accept: `cargo test -p earshot-android`; `cargo test -p earshot-runtime recover`; `cargo xtask android build`
