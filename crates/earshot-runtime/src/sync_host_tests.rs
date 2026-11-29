@@ -584,8 +584,13 @@ fn shipped_files(apps_only: bool) -> Vec<std::path::PathBuf> {
 /// Blanked `code` with every item guarded by an outer `#[cfg(test)]` blanked too (newlines
 /// kept): after the attribute and any further attributes, the item ends at the matching `}` of
 /// its first `{`, or at a `;` or `,` outside brackets before any `{` (a `mod x;`, a const, a
-/// struct field or a field initialiser), or before a `}` that closes the block around it.
-/// Literals and comments are blank already, so a brace inside one never counts.
+/// struct field or a field initialiser), or before a `}`, `)` or `]` that closes the block or
+/// list around it (the last element of a list with no trailing comma). Literals and comments
+/// are blank already, so a bracket inside one never counts. `<` and `>` are not counted
+/// (`->` and comparisons make them unreliable): a generic argument list inside the item holds
+/// no `;` or `{`, so its commas only end the item early (more code read, never less), and the
+/// one case left, `#[cfg(test)]` on the last generic parameter of an item's own `<..>` list,
+/// is not written in this workspace.
 fn without_test_items(code: &str) -> String {
     const ATTR: &str = "#[cfg(test)]";
     let b = code.as_bytes();
@@ -623,6 +628,12 @@ fn without_test_items(code: &str) -> String {
         while i < b.len() {
             match b[i] {
                 b'(' | b'[' => brackets += 1,
+                // The last element of a list with no trailing comma: its closing bracket ends
+                // the item, as `}` does below.
+                b')' | b']' if !opened && brackets == 0 => {
+                    end = i;
+                    break;
+                }
                 b')' | b']' => brackets -= 1,
                 b'{' => {
                     braces += 1;
@@ -774,6 +785,15 @@ fn sync_host_scan_pins_find_what_they_look_for() {
         "struct S {{\n    #[cfg(test)]\n    x: u8,\n    y: u8,\n}}\nfn new() -> S {{\n    S {{\n        #[cfg(test)]\n        x: 0,\n        y: 1,\n    }}\n}}\n#[cfg(test)]\nfn t() {{\n    {call}\n}}\nfn quit() {{\n    {call}\n}}\n"
     );
     assert_eq!(stop_and_wait_uses(&after_field), 1);
+    // A test-only last parameter or argument with no trailing comma ends at its list's closing
+    // bracket: the body and the next statement are shipped.
+    let last_param =
+        format!("fn f(a: u8, #[cfg(test)] hook: Hook) -> u8 {{\n    {call}\n    a\n}}\n");
+    assert_eq!(stop_and_wait_uses(&last_param), 1);
+    let last_arg = format!("fn q() {{\n    g(a, #[cfg(test)] b);\n    {call}\n}}\n");
+    assert_eq!(stop_and_wait_uses(&last_arg), 1);
+    let last_in_array = format!("fn q() {{\n    let v = [a, #[cfg(test)] b];\n    {call}\n}}\n");
+    assert_eq!(stop_and_wait_uses(&last_in_array), 1);
     // Comments, strings and the declaration are not uses; a function value is.
     assert_eq!(stop_and_wait_uses(&format!("// {call}\n")), 0);
     assert_eq!(stop_and_wait_uses(&format!("let s = \"{call}\";\n")), 0);
