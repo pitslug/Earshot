@@ -1601,8 +1601,7 @@ fn in_person_cleanup_whose_retranscription_cannot_start_is_a_failed_run() {
 fn in_person_cleanup_work_runs_no_summary_writer() {
     // The compile-level seam (T10.4): outside the runtime a `CleanupWork` is built only by
     // `production_work`, whose final pass runs with no summary writer, no offload and no order.
-    let source = include_str!("in_person_meeting.rs");
-    let code = source.split("#[cfg(test)]").next().unwrap();
+    let code = &crate::local::tests::without_test_items(include_str!("in_person_meeting.rs"));
     for field in ["summary: None,", "offload: None,", "order_run: None,"] {
         assert_eq!(code.matches(field).count(), 1, "{field}");
     }
@@ -1616,6 +1615,16 @@ fn in_person_cleanup_work_runs_no_summary_writer() {
     }
     assert!(code.contains("    pub(crate) speakers: AfterWork,"));
     assert!(code.contains("    pub(crate) retranscribe: Box<dyn Fn() -> RunWork + Send>,"));
+}
+
+/// The no-summary scan reads past test items: a field placed after each kind is counted once
+/// (T10.8i).
+#[test]
+fn in_person_cleanup_scan_reads_past_test_items() {
+    for planted in crate::local::tests::after_test_items("let w = W { summary: None, };") {
+        let code = crate::local::tests::without_test_items(&planted);
+        assert_eq!(code.matches("summary: None,").count(), 1, "{planted}");
+    }
 }
 
 #[test]

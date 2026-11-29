@@ -887,9 +887,37 @@ fn capture_loop_a_refused_keep_awake_is_kept_as_a_number() {
         Some("PowerSetRequest: error 0x80070005")
     );
     // Both capture paths keep what a refusal says instead of dropping it.
-    let source = include_str!("../wasapi.rs");
-    assert!(!source.contains("let _awake = KeepAwake::hold()"));
-    assert_eq!(source.matches("sleep_refusal(&awake)").count(), 2);
+    let (dropped, kept) = awake_refusals(&shipped_wasapi(include_str!("../wasapi.rs")));
+    assert_eq!(dropped, 0, "a refusal dropped");
+    assert_eq!(kept, 2, "both capture paths keep the refusal");
+}
+
+/// In shipped `code`: the power requests taken and dropped unread, and the refusals kept.
+fn awake_refusals(code: &str) -> (usize, usize) {
+    (
+        code.matches("let _awake = KeepAwake::hold()").count(),
+        code.matches("sleep_refusal(&awake)").count(),
+    )
+}
+
+/// The power-refusal scan, on what it reads of a file, sees a kept refusal and a dropped request
+/// placed after each kind of test-only item (T10.8i).
+#[test]
+fn capture_loop_awake_scan_finds_refusals_after_test_items() {
+    for planted in source_scan::after_test_items("let r = sleep_refusal(&awake);") {
+        assert_eq!(
+            awake_refusals(&shipped_wasapi(&planted)),
+            (0, 1),
+            "{planted}"
+        );
+    }
+    for planted in source_scan::after_test_items("let _awake = KeepAwake::hold();") {
+        assert_eq!(
+            awake_refusals(&shipped_wasapi(&planted)),
+            (1, 0),
+            "{planted}"
+        );
+    }
 }
 
 /// The places in `src` (shipped code of `wasapi.rs`) that may turn an error into text other
@@ -2657,17 +2685,47 @@ fn capture_start_keeps_the_power_request_where_a_given_up_start_lets_go_of_it() 
     // The capture thread's own wiring cannot run without a device: its power request is taken
     // first, before COM and any stream, and kept in the starter's `Held`, never in a local the
     // stuck thread alone could drop.
-    let source = include_str!("../wasapi.rs");
-    let from = source.find("\nfn capture_thread(").expect("the thread");
-    let body = &source[from..];
-    let body = &body[..body.find("\nstruct LiveRequest").expect("its end")];
-    let (hold, keep, com) = (
-        body.find("KeepAwake::hold()").expect("takes the request"),
-        body.find("held.keep(awake)").expect("keeps it in Held"),
-        body.find("ComApartment::init_mta()").expect("then COM"),
-    );
-    assert!(hold < keep && keep < com);
-    assert_eq!(body.matches("KeepAwake::hold()").count(), 1);
+    let order = power_request_order(&shipped_wasapi(include_str!("../wasapi.rs")));
+    assert_eq!(order, Ok(1), "taken once, kept in Held, then COM");
+}
+
+/// In shipped `code`, the capture thread (from `fn capture_thread(` to `struct LiveRequest`):
+/// the number of power requests it takes when the first is taken, then kept in `Held`, then
+/// COM starts; else what is missing or out of order.
+fn power_request_order(code: &str) -> Result<usize, &'static str> {
+    let from = code.find("\nfn capture_thread(").ok_or("the thread")?;
+    let body = &code[from..];
+    let body = &body[..body.find("\nstruct LiveRequest").ok_or("its end")?];
+    let hold = body.find("KeepAwake::hold()").ok_or("takes the request")?;
+    let keep = body.find("held.keep(awake)").ok_or("keeps it in Held")?;
+    let com = body.find("ComApartment::init_mta()").ok_or("then COM")?;
+    if hold < keep && keep < com {
+        Ok(body.matches("KeepAwake::hold()").count())
+    } else {
+        Err("out of order")
+    }
+}
+
+/// The power-request scan, on what it reads of a file, sees the thread's wiring after each
+/// kind of test-only item, and a test-only request inside the thread does not count (T10.8i).
+#[test]
+fn capture_start_power_request_scan_reads_shipped_code_only() {
+    let wiring = "let awake = KeepAwake::hold();\n    held.keep(awake);\n    \
+                  #[cfg(test)]\n    let extra = KeepAwake::hold();\n    \
+                  let com = ComApartment::init_mta();";
+    for planted in source_scan::after_test_items(wiring) {
+        // A leading newline, because the third planted source starts with the function and the
+        // scan looks for one before it.
+        let planted = format!(
+            "{}\nstruct LiveRequest;\n",
+            format!("\n{planted}").replace("\nfn shipped(", "\nfn capture_thread(")
+        );
+        assert_eq!(
+            power_request_order(&shipped_wasapi(&planted)),
+            Ok(1),
+            "{planted}"
+        );
+    }
 }
 
 #[test]
