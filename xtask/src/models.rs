@@ -166,7 +166,8 @@ mod tests {
                 "cuda-libraries",
                 "qnn-models",
                 "stream-eval",
-                "android"
+                "android",
+                "helpers-android"
             ]
         );
         // What the APK carries from here (T10.4f): only the Windows zip whose members are ONNX
@@ -204,10 +205,13 @@ mod tests {
         {
             assert_eq!(a.sets, ["cuda-libraries"], "{}", a.id);
         }
-        // What the app downloads as "Speech helpers" (T9.1f): no CUDA or QNN library.
+        // What the app downloads as "Speech helpers" (T9.1f): no CUDA or QNN library. The
+        // phone's (T10.4g) hold the models only: its ONNX Runtime comes in the APK (T10.4f),
+        // never a Windows library from here.
         for (set, library) in [
-            ("helpers-x64", "onnxruntime-win-x64"),
-            ("helpers-arm64", "onnxruntime-win-arm64"),
+            ("helpers-x64", Some("onnxruntime-win-x64")),
+            ("helpers-arm64", Some("onnxruntime-win-arm64")),
+            ("helpers-android", None),
         ] {
             let held: std::collections::BTreeSet<&str> = m
                 .artefacts
@@ -219,9 +223,9 @@ mod tests {
                 "silero-vad",
                 "pyannote-segmentation-3.0",
                 "campplus-en-voxceleb",
-                library,
             ]
             .into_iter()
+            .chain(library)
             .collect();
             assert_eq!(held, want, "{set}");
         }

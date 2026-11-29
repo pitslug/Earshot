@@ -30,6 +30,13 @@ use tauri::{Manager, State};
 // read (`app_asset`, T10.6d) gives Settings the third-party notices.
 extern crate earshot_device_android;
 
+/// The phone's real model files (T10.4g): the one network path of the phone.
+#[cfg(target_os = "android")]
+pub mod android_models;
+/// The phone's models page: the folder, downloads, progress and removal (T10.4g).
+pub mod models;
+/// The web view stays on the app's own pages (T10.4g).
+pub mod navigation;
 /// Exporting one meeting to the vault folder or the share sheet (T10.5c).
 pub mod phone_export;
 /// The recording screen: Record, the mic level and voice activity, Stop (T10.4h).
@@ -761,6 +768,63 @@ fn phone_recording(app: tauri::AppHandle) -> Result<record_screen::PhoneRecordin
         .ok_or_else(record_not_here)
 }
 
+// ---- the models page (T10.4g) ----
+
+/// The phone's downloads, registered at start on Android only.
+pub struct ModelsHost(pub Arc<models::ModelJobs>);
+
+/// Runs `step` on the phone's downloads off the main thread (it reads the models folder); fixed
+/// copy on a build without them.
+async fn with_models<T: Send + 'static>(
+    app: &tauri::AppHandle,
+    step: impl FnOnce(&Arc<models::ModelJobs>) -> Result<T, PhoneError> + Send + 'static,
+) -> Result<T, PhoneError> {
+    let Some(host) = app.try_state::<ModelsHost>() else {
+        return Err(PhoneError::new(
+            "not_on_phone",
+            models::MODELS_NOT_HERE_COPY,
+            false,
+        ));
+    };
+    let jobs = Arc::clone(&host.0);
+    tauri::async_runtime::spawn_blocking(move || step(&jobs))
+        .await
+        .map_err(|_| PhoneError::new("internal", models::DOWNLOAD_STOPPED_COPY, true))?
+}
+
+/// The models the phone needs, with sizes, what is downloaded and each download's progress.
+#[tauri::command]
+async fn phone_models(app: tauri::AppHandle) -> Result<models::PhoneModelsView, PhoneError> {
+    with_models(&app, |jobs| jobs.view()).await
+}
+
+/// Starts downloading `model` on a thread of its own; answers at once.
+#[tauri::command]
+async fn download_phone_model(
+    app: tauri::AppHandle,
+    model: String,
+) -> Result<models::PhoneModelsView, PhoneError> {
+    with_models(&app, move |jobs| jobs.start(&model)).await
+}
+
+/// Stops `model`'s download; what arrived is kept, so Download carries on from there.
+#[tauri::command]
+async fn stop_phone_model_download(
+    app: tauri::AppHandle,
+    model: String,
+) -> Result<models::PhoneModelsView, PhoneError> {
+    with_models(&app, move |jobs| jobs.stop(&model)).await
+}
+
+/// Removes `model`'s files from the phone.
+#[tauri::command]
+async fn remove_phone_model(
+    app: tauri::AppHandle,
+    model: String,
+) -> Result<models::PhoneModelsView, PhoneError> {
+    with_models(&app, move |jobs| jobs.remove(&model)).await
+}
+
 /// What the app is and where its data lives: the desktop's `AppInfo` (bindings.ts), field for
 /// field, so the shared `appInfo` binding reads it unchanged (T10.2d).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -816,6 +880,7 @@ async fn third_party_notices() -> Result<String, PhoneError> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default();
+    let builder = builder.plugin(navigation::plugin());
     #[cfg(target_os = "android")]
     let builder = builder.plugin(recorder::plugin());
     #[cfg(target_os = "android")]
@@ -830,6 +895,19 @@ pub fn run() {
                 .path()
                 .app_data_dir()
                 .map_err(|_| data_folder_error(None));
+            #[cfg(target_os = "android")]
+            if let Ok(root) = &root {
+                let files = android_models::PhoneModelFiles::new(models::models_dir(root));
+                let jobs = models::ModelJobs::new(Arc::new(files), spawn_named);
+                // As the desktop does at start: put back what a crash left aside, before any
+                // download (every models command waits for it), off the main thread.
+                let preparing = Arc::clone(&jobs);
+                let _ = spawn_named(
+                    "earshot-models-recover",
+                    Box::new(move || preparing.prepare()),
+                );
+                app.manage(ModelsHost(jobs));
+            }
             start_opening(&slot, root);
             Ok(())
         })
@@ -851,6 +929,10 @@ pub fn run() {
             start_phone_recording,
             stop_phone_recording,
             phone_recording,
+            phone_models,
+            download_phone_model,
+            stop_phone_model_download,
+            remove_phone_model,
             third_party_notices
         ])
         .run(tauri::generate_context!());
@@ -866,3 +948,6 @@ mod tests;
 
 #[cfg(test)]
 mod android_pins;
+
+#[cfg(test)]
+mod network_scan;

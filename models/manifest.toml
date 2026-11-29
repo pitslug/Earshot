@@ -33,7 +33,9 @@
 # earshot-runtime `catalogue`): Silero, segmentation, CAM++ and that architecture's CPU build
 # of ONNX Runtime, never a CUDA or QNN library (T8.4a, T8.4). The app extracts only the
 # `[[artefact.extract.member]]` files of an archive, so a file it must keep (a licence) is a
-# member. qnn-models = Earshot's own NPU conversions of the NPU ladder's Parakeet models (T8.4g),
+# member. helpers-android = the phone's "Speech helpers" (T10.4g, the Android app's in-app download,
+# D26): Silero, segmentation and CAM++ only, because the phone's ONNX Runtime comes in the APK
+# (T10.4f), never a Windows library from here. qnn-models = Earshot's own NPU conversions of the NPU ladder's Parakeet models (T8.4g),
 # which the ARM64 app offers as downloads on its Models page (never x64, never ci or desktop).
 # stream-eval = streaming transcription models for the live-preview evaluation (T12.23), under
 # licences agreed for evaluation only; never shipped, never in any other set.
@@ -50,7 +52,7 @@
 #   author's mirror (csukuangfj/...).
 # - ONNX Runtime: the sha256 digest GitHub publishes for the release asset.
 
-sets = ["ci", "desktop", "choice", "cuda", "eval", "arm64", "qnn", "qnn-x64", "llm-eval", "summary", "helpers-x64", "helpers-arm64", "cuda-libraries", "qnn-models", "stream-eval", "android"]
+sets = ["ci", "desktop", "choice", "cuda", "eval", "arm64", "qnn", "qnn-x64", "llm-eval", "summary", "helpers-x64", "helpers-arm64", "cuda-libraries", "qnn-models", "stream-eval", "android", "helpers-android"]
 
 hosts = [
     "huggingface.co",
@@ -149,7 +151,7 @@ attribution = "OpenAI Whisper large-v3-turbo, q5_0 quantised ggml by the whisper
 
 [[artefact]]
 id = "silero-vad"
-sets = ["ci", "desktop", "helpers-x64", "helpers-arm64"]
+sets = ["ci", "desktop", "helpers-x64", "helpers-arm64", "helpers-android"]
 location = "cache"
 url = "https://raw.githubusercontent.com/snakers4/silero-vad/v6.2.3/src/silero_vad/data/silero_vad.onnx"
 path = "silero/silero_vad.onnx"
@@ -164,7 +166,7 @@ attribution = "Silero VAD v6.2.3, Silero Team, https://github.com/snakers4/siler
 
 [[artefact]]
 id = "pyannote-segmentation-3.0"
-sets = ["ci", "desktop", "helpers-x64", "helpers-arm64"]
+sets = ["ci", "desktop", "helpers-x64", "helpers-arm64", "helpers-android"]
 location = "cache"
 url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2"
 path = "archives/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2"
@@ -194,7 +196,7 @@ size = 1061
 
 [[artefact]]
 id = "campplus-en-voxceleb"
-sets = ["ci", "desktop", "helpers-x64", "helpers-arm64"]
+sets = ["ci", "desktop", "helpers-x64", "helpers-arm64", "helpers-android"]
 location = "cache"
 url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx"
 path = "embedding/3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx"

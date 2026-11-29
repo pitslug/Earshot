@@ -719,6 +719,70 @@ fn catalogue_helpers_hold_what_a_meeting_loads_on_each_architecture() {
 }
 
 #[test]
+fn catalogue_helper_set_and_npu_versions_follow_the_platform() {
+    assert_eq!(helpers_set_for(false, false), HELPERS_SET_X64);
+    assert_eq!(helpers_set_for(false, true), HELPERS_SET_ARM64);
+    assert_eq!(helpers_set_for(true, true), HELPERS_SET_ANDROID);
+    assert_eq!(helpers_set_for(true, false), HELPERS_SET_ANDROID);
+    assert!(!npu_offered_for(false, false));
+    assert!(npu_offered_for(false, true));
+    // The phone's ONNX Runtime has no QNN: an ARM64 Android build lists no NPU version.
+    assert!(!npu_offered_for(true, true));
+    assert!(!npu_offered_for(true, false));
+    assert_eq!(
+        HELPERS_SET,
+        helpers_set_for(cfg!(target_os = "android"), cfg!(target_arch = "aarch64"))
+    );
+    assert_eq!(
+        NPU_OFFERED,
+        npu_offered_for(cfg!(target_os = "android"), cfg!(target_arch = "aarch64"))
+    );
+}
+
+#[test]
+fn catalogue_android_helpers_hold_the_models_and_no_library() {
+    let c = catalogue();
+    for rel in [SILERO, SEGMENTATION, CAMPPLUS] {
+        assert!(
+            helper_provides(c, HELPERS_SET_ANDROID, rel),
+            "the phone's helpers lack {rel}"
+        );
+    }
+    let files: Vec<&Artefact> = c
+        .artefacts()
+        .iter()
+        .filter(|a| a.sets.iter().any(|s| s == HELPERS_SET_ANDROID))
+        .collect();
+    assert_eq!(files.len(), 3);
+    // ONNX Runtime comes in the APK (T10.4f): no library of any system is downloaded.
+    for a in &files {
+        let mut names = vec![a.path.to_lowercase()];
+        if let Some(x) = &a.extract {
+            names.extend(x.members.iter().map(|m| m.path.to_lowercase()));
+        }
+        for name in names {
+            for ext in [".dll", ".so", ".dylib", ".exe"] {
+                assert!(!name.ends_with(ext), "{name} in {}", a.id);
+            }
+            assert!(!name.contains("onnxruntime"), "{name}");
+        }
+    }
+    // The catalogue an Android build parses: the helpers item holds exactly those files, and
+    // no NPU version is listed.
+    let phone = Catalogue::parse_for(MODELS_MANIFEST, false, HELPERS_SET_ANDROID).unwrap();
+    let mut held = phone.model(HELPERS_MODEL).unwrap().artefacts.clone();
+    held.sort();
+    let mut want: Vec<String> = files.iter().map(|a| a.id.clone()).collect();
+    want.sort();
+    assert_eq!(held, want);
+    assert_eq!(phone.models_of(ModelKind::NpuVersion).count(), 0);
+    assert_eq!(
+        phone.download_size(HELPERS_MODEL).unwrap(),
+        files.iter().map(|a| a.size).sum::<u64>()
+    );
+}
+
+#[test]
 fn catalogue_helpers_are_named_for_the_user_and_their_files_never_are() {
     assert_eq!(display_name(HELPERS_MODEL), "Speech helpers");
     assert_eq!(manifest_id_in("Speech helpers are ready"), None);

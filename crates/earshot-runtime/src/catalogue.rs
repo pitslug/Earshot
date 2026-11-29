@@ -4,8 +4,9 @@
 //! - **Catalogue** ([`Catalogue::embedded`]): every artefact (url, cache path, size,
 //!   SHA-256, archive extraction), every transcription model (`[[model]]`: engine,
 //!   artefacts, languages), summary model (the artefacts of set `summary`, one file
-//!   each) and the speech helpers ([`HELPERS_MODEL`]: the artefacts of this architecture's
-//!   helpers set), and the ladders (`[[ladder]]`). The manifest is parsed strictly (unknown fields
+//!   each) and the speech helpers ([`HELPERS_MODEL`]: the artefacts of this build's helpers
+//!   set, [`helpers_set_for`]: x64 or ARM64 Windows, or Android, whose set holds no ONNX Runtime
+//!   because the APK carries it, T10.4g), and the ladders (`[[ladder]]`). The manifest is parsed strictly (unknown fields
 //!   are refused, as xtask's parser does) and a manifest that does not parse or holds a
 //!   path outside the models directory is an error, never a partial catalogue. Tests pin
 //!   it to the runtime's own tables (`model_check::LADDERS` and `MODELS`,
@@ -30,8 +31,8 @@
 //!   listed as models; everything done with them is [`crate::cuda`].
 //! - **NPU versions** ([`ModelKind::NpuVersion`], set [`NPU_SET`], T8.4g): Earshot's own
 //!   conversions of the Parakeet TDT models for the Snapdragon NPU, one pinned zip each,
-//!   extracted into `parakeet-qnn/<model>`. Checked on every build, listed only on ARM64
-//!   ([`NPU_OFFERED`]); downloaded and extracted like the helpers, removed folder and all
+//!   extracted into `parakeet-qnn/<model>`. Checked on every build, listed only on Windows on
+//!   ARM64 ([`NPU_OFFERED`], [`npu_offered_for`]: never on the phone); downloaded and extracted like the helpers, removed folder and all
 //!   (put aside whole first), and kept while their model is protected (`host::protected_models`).
 
 use std::collections::BTreeSet;
@@ -69,13 +70,28 @@ pub const HELPERS_SET_X64: &str = "helpers-x64";
 /// The manifest set holding the speech helpers of the ARM64 build.
 pub const HELPERS_SET_ARM64: &str = "helpers-arm64";
 
-/// The manifest set of this build's speech helpers (its ONNX Runtime is that architecture's;
-/// `earshot_onnx::ORT_CPU_DYLIB` follows the same test).
-pub const HELPERS_SET: &str = if cfg!(target_arch = "aarch64") {
-    HELPERS_SET_ARM64
-} else {
-    HELPERS_SET_X64
-};
+/// The manifest set holding the speech helpers of the Android app (T10.4g): the models only,
+/// because ONNX Runtime comes in the APK (T10.4f), never a Windows library.
+pub const HELPERS_SET_ANDROID: &str = "helpers-android";
+
+/// The speech helpers' set of a build for Android (`android`) or another system on ARM64
+/// (`aarch64`) or x64: the one rule behind [`HELPERS_SET`], tested on every host.
+#[must_use]
+pub const fn helpers_set_for(android: bool, aarch64: bool) -> &'static str {
+    if android {
+        HELPERS_SET_ANDROID
+    } else if aarch64 {
+        HELPERS_SET_ARM64
+    } else {
+        HELPERS_SET_X64
+    }
+}
+
+/// The manifest set of this build's speech helpers (on Windows its ONNX Runtime is that
+/// architecture's; `earshot_onnx::ORT_CPU_DYLIB` follows the same test; on Android the models
+/// only).
+pub const HELPERS_SET: &str =
+    helpers_set_for(cfg!(target_os = "android"), cfg!(target_arch = "aarch64"));
 
 /// The manifest set of Earshot's own NPU conversions of Parakeet TDT models (T8.4g): one zip
 /// each, extracted into `parakeet-qnn/<model>` (`backends::ParakeetModel::qnn_dir`).
@@ -85,9 +101,17 @@ pub const NPU_SET: &str = "qnn-models";
 /// (`backends::ParakeetModel::qnn_dir` is `<NPU_DIR>/<model>`).
 const NPU_DIR: &str = "parakeet-qnn";
 
-/// Whether this build offers the NPU conversions on the Models page: ARM64 only (the Snapdragon
-/// NPU; an x64 build never lists them).
-pub const NPU_OFFERED: bool = cfg!(target_arch = "aarch64");
+/// Whether a build for Android (`android`) or another system on ARM64 (`aarch64`) offers the
+/// NPU conversions: Windows on ARM64 only (the Snapdragon NPU through QNN; never x64, never the
+/// phone, whose ONNX Runtime has no QNN). The one rule behind [`NPU_OFFERED`].
+#[must_use]
+pub const fn npu_offered_for(android: bool, aarch64: bool) -> bool {
+    aarch64 && !android
+}
+
+/// Whether this build offers the NPU conversions on the Models page ([`npu_offered_for`]).
+pub const NPU_OFFERED: bool =
+    npu_offered_for(cfg!(target_os = "android"), cfg!(target_arch = "aarch64"));
 
 /// The first catalogue model id that `text` names other than inside a display name
 /// (`"Whisper base.en"` names no id; `"base.en is too slow"` names `base.en`): the check
@@ -317,11 +341,11 @@ impl Artefact {
         jail_join(models.root(), &self.path)
     }
 
-    /// Whether it is one of the speech helpers of either architecture.
+    /// Whether it is one of the speech helpers of any build.
     fn is_helper(&self) -> bool {
         self.sets
             .iter()
-            .any(|s| s == HELPERS_SET_X64 || s == HELPERS_SET_ARM64)
+            .any(|s| s == HELPERS_SET_X64 || s == HELPERS_SET_ARM64 || s == HELPERS_SET_ANDROID)
     }
 }
 
@@ -597,6 +621,16 @@ impl Catalogue {
     /// As [`Catalogue::parse`]; an NPU version that is not a pinned zip extracted into
     /// `parakeet-qnn/<model>` of a Parakeet TDT model, or that is in another set too.
     pub fn parse_with(text: &str, offers_npu: bool) -> Result<Self, CatalogueError> {
+        Self::parse_for(text, offers_npu, HELPERS_SET)
+    }
+
+    /// [`Catalogue::parse_with`], with the speech helpers taken from manifest set `helpers` (one
+    /// of [`HELPERS_SET_X64`], [`HELPERS_SET_ARM64`], [`HELPERS_SET_ANDROID`]): the catalogue
+    /// another build parses, for what the phone lists on every host (`crate::phone_models`).
+    ///
+    /// # Errors
+    /// As [`Catalogue::parse_with`].
+    pub fn parse_for(text: &str, offers_npu: bool, helpers: &str) -> Result<Self, CatalogueError> {
         let raw: RawManifest = toml::from_str(text).map_err(|e| manifest_err(e.to_string()))?;
         let mut ids = BTreeSet::new();
         let mut artefacts = Vec::new();
@@ -719,7 +753,7 @@ impl Catalogue {
                 detects_language,
             });
         }
-        let helpers = Self::helpers_of(&artefacts, HELPERS_SET)?;
+        let helpers = Self::helpers_of(&artefacts, helpers)?;
         if !helpers.is_empty() {
             if !names.insert(HELPERS_MODEL.to_owned()) {
                 return Err(manifest_err(format!("model `{HELPERS_MODEL}` repeats")));

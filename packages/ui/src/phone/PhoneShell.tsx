@@ -51,6 +51,8 @@ import {
   type PersonItem,
   type PhoneAppIpc,
   type PhoneIpc,
+  type PhoneModelItem,
+  type PhoneModelsView,
   type PhoneRecordingState,
   type PhoneRecordingView,
   type PhoneVaultView,
@@ -69,6 +71,17 @@ import { displayTitle, groupByDay, secondaryLine } from "../shell/meetings";
 import { CrashScreen } from "../shell/RootErrorBoundary";
 import { type Timer, realTimer } from "../time";
 import { EarshotThemeProvider, type ThemeChoice, useThemeChoice } from "../theme/EarshotThemeProvider";
+import {
+  MODELS_POLL_MS,
+  PHONE_MODELS_HEADING,
+  toDownloadLine,
+  PHONE_MODELS_INTRO,
+  PHONE_MODEL_REMOVE,
+  PHONE_MODEL_STOP,
+  downloadLabel,
+  modelButtonName,
+  modelStateLine,
+} from "./models";
 
 /** What the recording screen says of what it records (T10.4h: nothing is stored until T10.4). */
 export const RECORD_NOT_KEPT =
@@ -291,6 +304,20 @@ const useStyles = makeStyles({
     display: "flex",
     flexWrap: "wrap",
     gap: tokens.spacingHorizontalS,
+  },
+  // The models section's list (T10.4g): one block per model, its buttons under its lines.
+  modelList: {
+    listStyleType: "none",
+    margin: 0,
+    padding: 0,
+    display: "flex",
+    flexDirection: "column",
+    gap: tokens.spacingVerticalM,
+  },
+  modelRow: {
+    display: "flex",
+    flexDirection: "column",
+    gap: tokens.spacingVerticalXS,
   },
   // The third-party notices (T10.6d): the file as it is, wrapped to the screen's width.
   noticesIntro: {
@@ -559,7 +586,7 @@ export function PhoneShell({
         ) : noticesOpen ? (
           <NoticesPage onBack={() => setNoticesOpen(false)} />
         ) : (
-          <SettingsPage onNotices={() => setNoticesOpen(true)} />
+          <SettingsPage timer={timer} onNotices={() => setNoticesOpen(true)} />
         )}
       </main>
       <nav aria-label="Sections" className={styles.tabs}>
@@ -1281,7 +1308,7 @@ function RecordPage({ recording }: { recording: PhoneRecording }) {
   );
 }
 
-function SettingsPage({ onNotices }: { onNotices(): void }) {
+function SettingsPage({ timer, onNotices }: { timer: Timer; onNotices(): void }) {
   const styles = useStyles();
   const ipc = usePhoneIpc();
   const { choice, setChoice } = useThemeChoice();
@@ -1315,6 +1342,7 @@ function SettingsPage({ onNotices }: { onNotices(): void }) {
         <Caption1 className={styles.muted}>{PHONE_THEME_SYSTEM}</Caption1>
       </section>
       <VaultSection />
+      <ModelsSection timer={timer} />
       <section className={styles.section} aria-label="About">
         <Subtitle2 as="h2" className={styles.heading}>
           About
@@ -1457,6 +1485,148 @@ function VaultSection() {
         </div>
       )}
     </section>
+  );
+}
+
+/** The models the phone needs (T10.4g): each with its size and state, Download (or Continue
+ * download), Stop while it downloads, Remove when Rust offers it, and why its last download failed.
+ * Progress is asked for every `MODELS_POLL_MS` while anything downloads; an answer older than one
+ * already shown is dropped. Nothing is shown until the list is read. */
+function ModelsSection({ timer }: { timer: Timer }) {
+  const styles = useStyles();
+  const ipc = usePhoneIpc();
+  const headingId = useId();
+  const [view, setView] = useState<PhoneModelsView | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const sent = useRef(0);
+  const applied = useRef(0);
+  const live = useRef(true);
+  const apply = useCallback((n: number, v: PhoneModelsView) => {
+    if (!live.current || n <= applied.current) return;
+    applied.current = n;
+    setView(v);
+  }, []);
+  const read = useCallback(
+    (first: boolean) => {
+      const n = ++sent.current;
+      ipc.phoneModels().then(
+        (v) => apply(n, v),
+        (e: unknown) => {
+          // A failed poll keeps the list shown; only the first read reports.
+          if (first && live.current) setError(errorText(e));
+        },
+      );
+    },
+    [ipc, apply],
+  );
+  useEffect(() => {
+    live.current = true;
+    read(true);
+    return () => {
+      live.current = false;
+    };
+  }, [read]);
+  const downloading = view?.models.some((m) => m.downloading) ?? false;
+  useEffect(() => {
+    if (!downloading) return;
+    return timer.setInterval(() => read(false), MODELS_POLL_MS);
+  }, [downloading, timer, read]);
+  const run = (step: () => Promise<PhoneModelsView>) => {
+    setError(null);
+    const n = ++sent.current;
+    step().then(
+      (v) => apply(n, v),
+      (e: unknown) => {
+        if (!live.current) return;
+        setError(errorText(e));
+        // What Rust holds after a refusal comes with the next answer.
+        read(false);
+      },
+    );
+  };
+  return (
+    <section className={styles.section} aria-labelledby={headingId}>
+      <Subtitle2 as="h2" id={headingId} className={styles.heading}>
+        {PHONE_MODELS_HEADING}
+      </Subtitle2>
+      <Caption1 className={styles.muted}>{PHONE_MODELS_INTRO}</Caption1>
+      {error !== null && (
+        <MessageBar intent="error" className={styles.note}>
+          <MessageBarBody>{error}</MessageBarBody>
+        </MessageBar>
+      )}
+      {view !== null && <Body1 className={styles.rowTitle}>{toDownloadLine(view)}</Body1>}
+      {view !== null && (
+        <ul aria-labelledby={headingId} className={styles.modelList}>
+          {view.models.map((m) => (
+            <PhoneModelRow
+              key={m.name}
+              model={m}
+              onDownload={() => run(() => ipc.downloadPhoneModel(m.name))}
+              onStop={() => run(() => ipc.stopPhoneModelDownload(m.name))}
+              onRemove={() => run(() => ipc.removePhoneModel(m.name))}
+            />
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+function PhoneModelRow({
+  model: m,
+  onDownload,
+  onStop,
+  onRemove,
+}: {
+  model: PhoneModelItem;
+  onDownload(): void;
+  onStop(): void;
+  onRemove(): void;
+}) {
+  const styles = useStyles();
+  const lineId = useId();
+  return (
+    <li className={styles.modelRow} aria-describedby={lineId}>
+      <Body1 className={styles.rowTitle}>{m.title}</Body1>
+      <Caption1 id={lineId} className={styles.muted}>
+        {modelStateLine(m)}
+      </Caption1>
+      {m.downloading && (
+        <ProgressBar
+          value={m.size > 0 ? Math.min(1, m.held / m.size) : 0}
+          aria-label={modelButtonName("Downloading", m)}
+        />
+      )}
+      {m.problem !== null && (
+        <MessageBar intent="error" className={styles.note}>
+          <MessageBarBody>{m.problem}</MessageBarBody>
+        </MessageBar>
+      )}
+      <div className={styles.buttons}>
+        {m.downloading ? (
+          <Button className={styles.touchButton} aria-label={modelButtonName(PHONE_MODEL_STOP, m)} onClick={onStop}>
+            {PHONE_MODEL_STOP}
+          </Button>
+        ) : (
+          m.installed !== "yes" && (
+            <Button
+              className={styles.touchButton}
+              appearance="primary"
+              aria-label={modelButtonName(downloadLabel(m), m)}
+              onClick={onDownload}
+            >
+              {downloadLabel(m)}
+            </Button>
+          )
+        )}
+        {m.removable && (
+          <Button className={styles.touchButton} aria-label={modelButtonName(PHONE_MODEL_REMOVE, m)} onClick={onRemove}>
+            {PHONE_MODEL_REMOVE}
+          </Button>
+        )}
+      </div>
+    </li>
   );
 }
 

@@ -20,6 +20,7 @@ import {
   NOT_ON_PHONE,
   PHONE_COMMANDS,
   type PhoneAboutIpc,
+  type PhoneModelsIpc,
   type PhoneRecordingIpc,
   type PhoneRecordingState,
   type PhoneRecordingView,
@@ -28,6 +29,7 @@ import {
 } from "../ipc/phone";
 import { MOCK_PICKED_FOLDER, createMockPhoneVault, mockNotePath } from "../ipc/mockPhoneVault";
 import { createMockPhoneRecorder } from "../ipc/mockPhoneRecorder";
+import { createMockPhoneModels } from "../ipc/mockPhoneModels";
 import { MOCK_NOTICES, createMockPhoneAbout } from "../ipc/mockPhoneAbout";
 import { REEXPORT_COPY } from "../detail/reexportCopy";
 import { exportedText } from "../detail/detail";
@@ -74,15 +76,22 @@ import {
 function renderPhone(
   base: Ipc = createMockIpc({ now: SAMPLE_NOW }),
   timer: ManualTimer = createManualTimer(SAMPLE_NOW),
-  props: { backButton?: BackButton; vault?: PhoneVaultIpc; recorder?: PhoneRecordingIpc; about?: PhoneAboutIpc } = {},
+  props: {
+    backButton?: BackButton;
+    vault?: PhoneVaultIpc;
+    recorder?: PhoneRecordingIpc;
+    about?: PhoneAboutIpc;
+    models?: PhoneModelsIpc;
+  } = {},
 ) {
   const {
     vault = createMockPhoneVault(),
     recorder = createMockPhoneRecorder({ now: timer.now }),
     about = createMockPhoneAbout(),
+    models = createMockPhoneModels({ now: timer.now }),
     ...rest
   } = props;
-  const { ipc, calls } = recordingIpc(phoneIpc(base, vault, recorder, about));
+  const { ipc, calls } = recordingIpc(phoneIpc(base, vault, recorder, { about, models }));
   const user = userEvent.setup();
   render(<PhoneRoot ipc={ipc} timer={timer} {...rest} />);
   return { calls, user, timer };
@@ -630,7 +639,10 @@ describe("phone shell", () => {
 
   it("phone shell: a tour of every screen calls only the commands the phone registers", async () => {
     // Its first meeting read is refused, so the tour walks a failed read and Try again too.
-    const { calls, user } = renderPhone(failingOnce(createMockIpc({ now: SAMPLE_NOW })));
+    const timer = createManualTimer(SAMPLE_NOW);
+    const { calls, user } = renderPhone(failingOnce(createMockIpc({ now: SAMPLE_NOW })), timer, {
+      models: createMockPhoneModels({ now: timer.now, held: { "parakeet-tdt-110m": 1_000_000 } }),
+    });
     await listLoaded();
     // The second sample meeting has a summary (the newest is still being processed).
     await user.click(within(main()).getAllByRole("button")[1]);
@@ -674,6 +686,11 @@ describe("phone shell", () => {
     await user.click(await within(main()).findByRole("button", { name: PHONE_VAULT_CHOOSE }));
     await user.click(await within(main()).findByRole("button", { name: PHONE_VAULT_CLEAR }));
     await within(main()).findByText(PHONE_VAULT_NONE);
+    // The models page (T10.4g, the tour's mock holds part of Parakeet 110M): remove, download,
+    // stop.
+    await user.click(await within(main()).findByRole("button", { name: "Remove Parakeet 110M" }));
+    await user.click(await within(main()).findByRole("button", { name: "Download Parakeet 110M" }));
+    await user.click(await within(main()).findByRole("button", { name: "Stop Parakeet 110M" }));
     // The third-party notices (T10.6d).
     await user.click(within(main()).getByRole("button", { name: PHONE_NOTICES }));
     await within(main()).findByRole("document", { name: PHONE_NOTICES });
