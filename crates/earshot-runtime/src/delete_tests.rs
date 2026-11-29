@@ -393,3 +393,139 @@ fn delete_meeting_export_skips_a_meeting_being_deleted() {
     assert!(all.is_empty(), "{all:?}");
     drop(claim);
 }
+
+/// T10.8t: the rule over the vault's list, clock-free (ages in the relay's seconds). Each case
+/// with its just-missed control: a device still registered is not removed; one last seen 6 days
+/// ago is not a week, one second short of the limit is not, the limit itself is; unknown is
+/// never a case; sync off is.
+#[test]
+fn delete_stuck_case_follows_the_rule_on_a_clock_free_seam() {
+    let origin = DeviceId::from_bytes([0x5a; 16]);
+    let other = DeviceId::from_bytes([0x11; 16]);
+    let day = 24 * 60 * 60;
+    let listed = |seen: u64| SyncFacts::Devices(vec![(other, 0), (origin, seen)]);
+    assert_eq!(STUCK_AFTER_S, 7 * day);
+    // Removed: not in a list that was read.
+    assert_eq!(
+        stuck_case(origin, &SyncFacts::Devices(vec![(other, 0)])),
+        Some(StuckCase::Removed)
+    );
+    assert_eq!(
+        stuck_case(origin, &listed(0)),
+        None,
+        "control: still registered"
+    );
+    // Not seen for a week.
+    assert_eq!(
+        stuck_case(origin, &listed(6 * day)),
+        None,
+        "control: 6 days"
+    );
+    assert_eq!(stuck_case(origin, &listed(STUCK_AFTER_S - 1)), None);
+    assert_eq!(
+        stuck_case(origin, &listed(STUCK_AFTER_S)),
+        Some(StuckCase::NotSeen)
+    );
+    assert_eq!(
+        stuck_case(origin, &listed(30 * day)),
+        Some(StuckCase::NotSeen)
+    );
+    // Sync off or not set up; unknown never.
+    assert_eq!(
+        stuck_case(origin, &SyncFacts::Off),
+        Some(StuckCase::SyncOff)
+    );
+    assert_eq!(stuck_case(origin, &SyncFacts::Unknown), None);
+}
+
+/// T10.8t: what sync says, from the store, the vault and the relay's list. Sync off or no
+/// secrets is Off without asking the relay; on and set up reads the list (each device and the
+/// seconds since it last called the relay); a list that cannot be read is Unknown.
+#[test]
+fn delete_sync_facts_read_the_switch_the_vault_and_the_list() {
+    use crate::sync::{MemoryVault, SyncDevice, SyncProblem, SyncVault};
+    let dir = TempDir::new("delete-sync-facts");
+    let (svc, _) = services(&dir);
+    let vault = MemoryVault::default();
+    let asked = std::cell::Cell::new(0);
+    let never = || -> Result<Vec<SyncDevice>, SyncProblem> {
+        asked.set(asked.get() + 1);
+        Err(SyncProblem::Vault)
+    };
+    assert_eq!(
+        sync_facts(&svc, &vault, never),
+        SyncFacts::Off,
+        "off by default"
+    );
+    crate::sync::set_sync_on(&svc, true).unwrap();
+    assert_eq!(
+        sync_facts(&svc, &vault, never),
+        SyncFacts::Off,
+        "on, not set up"
+    );
+    assert_eq!(asked.get(), 0, "the relay is not asked");
+    vault
+        .save(
+            &crate::sync::VaultKey::from_bytes([7; 32]),
+            &crate::sync::DeviceToken::new("invented-token".into()),
+        )
+        .unwrap();
+    assert!(vault.has().unwrap());
+    let origin = DeviceId::from_bytes([0x5a; 16]);
+    let device = SyncDevice {
+        device: origin,
+        this_device: false,
+        name: None,
+        online: false,
+        recording: false,
+        offers_summaries: false,
+        writer_kind: None,
+        model_place: None,
+        short_id: "5a5a5a5a".into(),
+        joined_unix_s: 0,
+        seen_s_ago: 99,
+    };
+    assert_eq!(
+        sync_facts(&svc, &vault, || Ok(vec![device])),
+        SyncFacts::Devices(vec![(origin, 99)])
+    );
+    assert_eq!(
+        sync_facts(&svc, &vault, || Err(SyncProblem::Unreachable)),
+        SyncFacts::Unknown
+    );
+    crate::sync::set_sync_on(&svc, false).unwrap();
+    assert_eq!(
+        sync_facts(&svc, &vault, never),
+        SyncFacts::Off,
+        "turned off"
+    );
+}
+
+/// T10.8t: only a meeting not finished on another device has a case, by its recording device;
+/// the facts are asked only for it.
+#[test]
+fn delete_stuck_deletion_asks_only_for_a_meeting_not_finished_elsewhere() {
+    let dir = TempDir::new("delete-stuck");
+    let (svc, _) = services(&dir);
+    let here = meeting(&svc, "Here", 1);
+    let asked = std::cell::Cell::new(0);
+    let off = || {
+        asked.set(asked.get() + 1);
+        SyncFacts::Off
+    };
+    assert_eq!(svc.stuck_deletion(here, &off).unwrap(), None);
+    assert_eq!(asked.get(), 0);
+    let away = meeting(&svc, "Away", 2);
+    crate::testutil::unfinished_elsewhere(&svc, away);
+    assert_eq!(
+        svc.stuck_deletion(away, &off).unwrap(),
+        Some(StuckCase::SyncOff)
+    );
+    let removed = || SyncFacts::Devices(vec![]);
+    assert_eq!(
+        svc.stuck_deletion(away, &removed).unwrap(),
+        Some(StuckCase::Removed)
+    );
+    let seen = || SyncFacts::Devices(vec![(crate::testutil::OTHER_DEVICE, 60)]);
+    assert_eq!(svc.stuck_deletion(away, &seen).unwrap(), None, "control");
+}

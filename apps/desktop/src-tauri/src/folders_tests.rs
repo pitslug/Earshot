@@ -177,7 +177,10 @@ fn folders_delete_keeping_meetings_unfiles_them() {
     let orchard = create(&svc, "Orchard").unwrap();
     meeting(&svc, "One", T0 + 1_000, Some(id(&orchard)), 7);
     meeting(&svc, "Two", T0, Some(id(&orchard)), 8);
-    let done = delete(&svc, &orchard, false).unwrap();
+    let done = delete(&svc, &orchard, false, &|| {
+        earshot_runtime::delete::SyncFacts::Unknown
+    })
+    .unwrap();
     assert_eq!(
         done,
         FolderDeleted {
@@ -206,7 +209,10 @@ fn folders_delete_with_meetings_counts_busy_ones_and_keeps_the_folder() {
         .lease_meeting_for(id(&busy), MeetingJob::Processing)
         .unwrap();
 
-    let done = delete(&svc, &orchard, true).unwrap();
+    let done = delete(&svc, &orchard, true, &|| {
+        earshot_runtime::delete::SyncFacts::Unknown
+    })
+    .unwrap();
     assert_eq!(
         done,
         FolderDeleted {
@@ -226,7 +232,10 @@ fn folders_delete_with_meetings_counts_busy_ones_and_keeps_the_folder() {
     );
 
     drop(lease);
-    let done = delete(&svc, &orchard, true).unwrap();
+    let done = delete(&svc, &orchard, true, &|| {
+        earshot_runtime::delete::SyncFacts::Unknown
+    })
+    .unwrap();
     assert!(done.folder_deleted);
     assert_eq!((done.meetings_deleted, done.meetings_left), (1, 0));
     assert_eq!(filed(&svc), [("Elsewhere".to_owned(), None)]);

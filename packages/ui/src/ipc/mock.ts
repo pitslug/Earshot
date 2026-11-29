@@ -231,6 +231,9 @@ export interface MockIpcData {
   onQuit?: () => void;
   /** Meetings whose summary is kept on this computer (T12.13), by id. */
   keptLocal?: string[];
+  /** T10.8t: the case the runtime would find for a meeting not finished on another device, by
+   * meeting id (absent: none, so the T10.8h refusal stays). */
+  stuck?: Record<string, "StuckRemoved" | "StuckNotSeen" | "StuckSyncOff">;
   /** Recordings start-up recovery saved (T9.18): returned by the first `recoveredRecordings`
    * only, as the app takes them. */
   recovered?: RecoveredRecording[];
@@ -770,7 +773,7 @@ export function createMockIpc(data: MockIpcData = {}): Ipc {
   const deletionAsk = (meeting: string): DeleteAsk => {
     if (live !== null && live.row.id === meeting) return "Recording";
     // T10.8h: a meeting not finished on another device is never deleted here.
-    if (unfinishedElsewhere(meeting)) return "UnfinishedElsewhere";
+    if (unfinishedElsewhere(meeting)) return data.stuck?.[meeting] ?? "UnfinishedElsewhere";
     const job = jobs.get(meeting);
     if (job !== undefined) return job;
     // Only a meeting this mock is finishing: a sample row's state may be older than its events.
@@ -810,7 +813,9 @@ export function createMockIpc(data: MockIpcData = {}): Ipc {
     // T10.8h: a meeting not finished on another device is locked and kept as a recording is.
     recording: (id) => live !== null && live.row.id === id,
     unfinishedElsewhere,
-    busy: (id) => jobs.has(id) || (live !== null && live.row.id === id) || unfinishedElsewhere(id),
+    // T10.8t: a stuck meeting with a case goes with its folder, as the runtime does.
+    busy: (id) =>
+      jobs.has(id) || (live !== null && live.row.id === id) || (unfinishedElsewhere(id) && data.stuck?.[id] === undefined),
     remove: (id) => {
       meetings.splice(
         meetings.findIndex((m) => m.id === id),

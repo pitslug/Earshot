@@ -62,8 +62,11 @@ pub async fn allow_summary_writer(
     let (driver, jobs) = (driver.inner().clone(), jobs.inner().clone());
     blocking(move || {
         let left_behind = |id: EntityId| {
-            crate::deletion::ask(&services, &driver, &jobs, id)
-                .is_ok_and(|a| a == crate::deletion::DeleteAsk::NeedsRestart)
+            // Only `NeedsRestart` is read, so no sync facts are needed (T10.8t).
+            crate::deletion::ask(&services, &driver, &jobs, id, &|| {
+                earshot_runtime::delete::SyncFacts::Unknown
+            })
+            .is_ok_and(|a| a == crate::deletion::DeleteAsk::NeedsRestart)
         };
         allow(&services, &meeting, &left_behind)
     })

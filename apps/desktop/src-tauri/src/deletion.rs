@@ -13,9 +13,11 @@
 //! [`JobRunner::cancel`], then the job's thread ends); without that agreement the deletion is
 //! refused naming the job ([`job_copy`]).
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use earshot_core::identity::EntityId;
+use earshot_runtime::delete::{StuckCase, SyncFacts};
 use earshot_runtime::{MeetingActivity, RuntimeError, Services};
 use serde::Serialize;
 use specta::Type;
@@ -25,6 +27,7 @@ use crate::detail::parse_id;
 use crate::ipc::{AppState, IpcError, blocking};
 use crate::jobs::{JobKind, JobRunner};
 use crate::meeting::MeetingDriver;
+use crate::sync_settings::SyncHost;
 
 /// What deleting a meeting means now, for the delete question.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
@@ -44,6 +47,13 @@ pub enum DeleteAsk {
     /// It has not finished on another device (T10.8h): not deletable here until its length
     /// arrives through sync; that device can delete it, and its deletion reaches here.
     UnfinishedElsewhere,
+    /// Not finished on another device, and that device was removed from sync (T10.8t): asked
+    /// with "Delete" and "Keep".
+    StuckRemoved,
+    /// Not finished on another device, which has not synced for a week (T10.8t): asked.
+    StuckNotSeen,
+    /// Not finished on another device, and sync is off or not set up here (T10.8t): asked.
+    StuckSyncOff,
 }
 
 /// The longest [`delete`] waits for a cancelled finishing to let go of the meeting. A judgement:
@@ -92,7 +102,9 @@ pub fn job_copy(job: JobKind) -> &'static str {
 }
 
 /// What deleting `meeting` means now. A deleted or unknown meeting is [`DeleteAsk::Free`]: the
-/// deletion itself says so.
+/// deletion itself says so. `facts` (production: [`sync_facts`]) is asked only for a meeting
+/// not finished on another device, whose case the runtime decides (T10.8t,
+/// `Services::stuck_deletion`).
 ///
 /// # Errors
 /// Store errors.
@@ -101,14 +113,21 @@ pub fn ask(
     driver: &MeetingDriver,
     jobs: &JobRunner,
     meeting: EntityId,
+    facts: &dyn Fn() -> SyncFacts,
 ) -> Result<DeleteAsk, IpcError> {
     let activity = svc.deletion_activity(meeting)?;
     if activity == Some(MeetingActivity::Recording) {
         return Ok(DeleteAsk::Recording);
     }
-    // Never deleted here while it has not finished there (T10.8h); no job can hold it.
+    // Not deleted here while it has not finished there (T10.8h), unless a T10.8t case applies;
+    // no job can hold it.
     if activity == Some(MeetingActivity::UnfinishedElsewhere) {
-        return Ok(DeleteAsk::UnfinishedElsewhere);
+        return Ok(match svc.stuck_deletion(meeting, facts)? {
+            None => DeleteAsk::UnfinishedElsewhere,
+            Some(StuckCase::Removed) => DeleteAsk::StuckRemoved,
+            Some(StuckCase::NotSeen) => DeleteAsk::StuckNotSeen,
+            Some(StuckCase::SyncOff) => DeleteAsk::StuckSyncOff,
+        });
     }
     if let Some(job) = jobs.running_job(meeting) {
         return Ok(match job {
@@ -160,9 +179,14 @@ pub fn delete(
     meeting: EntityId,
     stop_finishing: bool,
     wait: Duration,
+    facts: &dyn Fn() -> SyncFacts,
 ) -> Result<(), IpcError> {
-    match ask(svc, driver, jobs, meeting)? {
-        DeleteAsk::Free => {
+    match ask(svc, driver, jobs, meeting, facts)? {
+        // A T10.8t case, decided again now: the user answered its question with "Delete".
+        DeleteAsk::Free
+        | DeleteAsk::StuckRemoved
+        | DeleteAsk::StuckNotSeen
+        | DeleteAsk::StuckSyncOff => {
             svc.delete_meeting(meeting)?;
             Ok(())
         }
@@ -228,12 +252,19 @@ pub async fn meeting_deletion(
     state: State<'_, AppState>,
     driver: State<'_, MeetingDriver>,
     jobs: State<'_, JobRunner>,
+    sync: State<'_, Arc<SyncHost>>,
     meeting: String,
 ) -> Result<DeleteAsk, IpcError> {
     let services = state.services()?;
     let meeting = parse_id(&meeting)?;
     let (driver, jobs) = (driver.inner().clone(), jobs.inner().clone());
-    blocking(move || ask(&services, &driver, &jobs, meeting)).await
+    let host: Arc<SyncHost> = Arc::clone(&sync);
+    blocking(move || {
+        ask(&services, &driver, &jobs, meeting, &|| {
+            sync_facts(&services, &host)
+        })
+    })
+    .await
 }
 
 /// Deletes `meeting` with its audio, transcript and summaries. With `stop_finishing`, a final
@@ -247,12 +278,14 @@ pub async fn delete_meeting(
     state: State<'_, AppState>,
     driver: State<'_, MeetingDriver>,
     jobs: State<'_, JobRunner>,
+    sync: State<'_, Arc<SyncHost>>,
     meeting: String,
     stop_finishing: bool,
 ) -> Result<(), IpcError> {
     let services = state.services()?;
     let meeting = parse_id(&meeting)?;
     let (driver, jobs) = (driver.inner().clone(), jobs.inner().clone());
+    let host: Arc<SyncHost> = Arc::clone(&sync);
     blocking(move || {
         delete(
             &services,
@@ -261,14 +294,39 @@ pub async fn delete_meeting(
             meeting,
             stop_finishing,
             STOP_WAIT,
+            &|| sync_facts(&services, &host),
         )
     })
     .await
 }
 
+/// What sync says now for a T10.8t case (`earshot_runtime::delete::sync_facts`): the sync
+/// switch, this computer's vault and the server's device list through the host's page client.
+#[must_use]
+pub fn sync_facts(services: &Services, host: &SyncHost) -> SyncFacts {
+    earshot_runtime::delete::sync_facts(services, &*host.vault(), || host.list_devices(services))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The questions of T10.8t are shown by the UI from the shared table alone; Rust pins the
+    // owner's words to that table here.
+    /// The question for [`DeleteAsk::StuckRemoved`] (T10.8t, the owner's words of 2026-11-30).
+    const STUCK_REMOVED: &str = "The device that recorded this meeting was removed from sync, so \
+         it can't finish here. If you delete it here, it is also deleted on that device if it rejoins \
+         sync, recording included. Delete it?";
+
+    /// The question for [`DeleteAsk::StuckNotSeen`] (T10.8t, the owner's words).
+    const STUCK_NOT_SEEN: &str = "The device that recorded this meeting hasn't synced for over a \
+         week. If you delete it here, it is also deleted on that device the next time it syncs, \
+         recording included. Delete it?";
+
+    /// The question for [`DeleteAsk::StuckSyncOff`] (T10.8t, the owner's words).
+    const STUCK_SYNC_OFF: &str = "Sync is off, so this meeting can't finish here. If you delete \
+         it and turn sync on again, it is also deleted on the device that recorded it, recording \
+         included. Delete it?";
 
     #[test]
     fn delete_copy_matches_the_shared_table() {
@@ -280,6 +338,9 @@ mod tests {
         let copy = |key: &str| table[key].as_str().unwrap().to_owned();
         assert_eq!(copy("recording"), RECORDING);
         assert_eq!(copy("unfinished_elsewhere"), UNFINISHED_ELSEWHERE);
+        assert_eq!(copy("stuck_removed"), STUCK_REMOVED);
+        assert_eq!(copy("stuck_not_seen"), STUCK_NOT_SEEN);
+        assert_eq!(copy("stuck_sync_off"), STUCK_SYNC_OFF);
         assert_eq!(copy("finishing"), FINISHING);
         assert_eq!(copy("still_stopping"), STILL_STOPPING);
         assert_eq!(copy("needs_restart"), NEEDS_RESTART);

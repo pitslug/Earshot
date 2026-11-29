@@ -92,6 +92,108 @@ impl Services {
     }
 }
 
+/// How long the device that recorded a meeting may go without calling the relay before a meeting
+/// it has not finished can be deleted here (T10.8t, the owner, 2026-11-30): a judgement, chosen
+/// because a phone sends nothing while Earshot is not in front, even mid-recording. In seconds,
+/// the relay's clock.
+pub const STUCK_AFTER_S: u64 = 7 * 24 * 60 * 60;
+
+/// What this device knows of sync for [`stuck_case`] (T10.8t), read by [`sync_facts`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncFacts {
+    /// Sync is off here, or this device is not set up for sync.
+    Off,
+    /// The vault's registered devices (revoked ones are not listed), each with the seconds
+    /// since it last called the relay (the relay's clock: a presence beat, a push or a pull).
+    Devices(Vec<(earshot_core::identity::DeviceId, u64)>),
+    /// The list could not be read (the relay did not answer, a store or vault error): no case
+    /// applies, so the refusal stays.
+    Unknown,
+}
+
+/// Why a meeting not finished on another device can be deleted here after all (T10.8t); each is
+/// a question with "Delete" and "Keep". `None` from [`stuck_case`]: the refusal stays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StuckCase {
+    /// The device that recorded it was removed from sync (revoked).
+    Removed,
+    /// The device that recorded it has not called the relay for [`STUCK_AFTER_S`] or more.
+    NotSeen,
+    /// Sync is off here, or this device is not set up.
+    SyncOff,
+}
+
+/// The rule (T10.8t), clock-free: `origin` is the meeting's recording device. A device missing
+/// from a list that was read was revoked; one listed whose last call is at least
+/// [`STUCK_AFTER_S`] ago has not synced for a week; unknown is never either.
+#[must_use]
+pub fn stuck_case(
+    origin: earshot_core::identity::DeviceId,
+    facts: &SyncFacts,
+) -> Option<StuckCase> {
+    match facts {
+        SyncFacts::Off => Some(StuckCase::SyncOff),
+        SyncFacts::Unknown => None,
+        SyncFacts::Devices(devices) => match devices.iter().find(|(d, _)| *d == origin) {
+            None => Some(StuckCase::Removed),
+            Some((_, seen_s_ago)) if *seen_s_ago >= STUCK_AFTER_S => Some(StuckCase::NotSeen),
+            Some(_) => None,
+        },
+    }
+}
+
+/// What sync says now, for [`stuck_case`]: [`SyncFacts::Off`] when sync is off or `vault` holds
+/// no secrets, else the relay's device list from `devices` (the host's
+/// `SyncHost::list_devices`); any error is [`SyncFacts::Unknown`]. Takes the store lock briefly
+/// and holds none while `devices` asks the relay.
+pub fn sync_facts(
+    services: &Services,
+    vault: &dyn crate::sync::SyncVault,
+    devices: impl FnOnce() -> Result<Vec<crate::sync::SyncDevice>, crate::sync::SyncProblem>,
+) -> SyncFacts {
+    let on = {
+        let db = services.store();
+        crate::sync::sync_settings(&db).map(|s| s.on)
+    };
+    match (on, vault.has()) {
+        (Ok(false), _) | (Ok(true), Ok(false)) => SyncFacts::Off,
+        (Ok(true), Ok(true)) => match devices() {
+            Ok(list) => {
+                SyncFacts::Devices(list.into_iter().map(|d| (d.device, d.seen_s_ago)).collect())
+            }
+            Err(_) => SyncFacts::Unknown,
+        },
+        _ => SyncFacts::Unknown,
+    }
+}
+
+impl Services {
+    /// Whether `meeting` is not finished on another device yet may be deleted here (T10.8t), and
+    /// why: only for a meeting [`Services::deletion_activity`] reads as
+    /// [`crate::MeetingActivity::UnfinishedElsewhere`], by [`stuck_case`] over its recording
+    /// device and `facts` (asked only then, so no other deletion asks the relay).
+    ///
+    /// # Errors
+    /// Store errors.
+    pub fn stuck_deletion(
+        &self,
+        meeting: EntityId,
+        facts: &dyn Fn() -> SyncFacts,
+    ) -> Result<Option<StuckCase>, RuntimeError> {
+        if self.deletion_activity(meeting)? != Some(crate::MeetingActivity::UnfinishedElsewhere) {
+            return Ok(None);
+        }
+        let Some(origin) = self
+            .store()
+            .meeting(meeting)?
+            .map(|m| m.meta.origin_device_id)
+        else {
+            return Ok(None);
+        };
+        Ok(stuck_case(origin, &facts()))
+    }
+}
+
 #[cfg(test)]
 #[path = "delete_tests.rs"]
 mod tests;

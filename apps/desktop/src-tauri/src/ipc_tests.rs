@@ -536,7 +536,9 @@ fn list_meetings_damaged_rows_let_folders_be_named_but_not_deleted() {
         let other_id: EntityId = other.parse().unwrap();
         earshot_runtime::folders::move_meeting(&svc, filed, Some(other_id)).unwrap();
         for with_meetings in [false, true] {
-            let out = crate::folders::delete(&svc, &other, with_meetings);
+            let out = crate::folders::delete(&svc, &other, with_meetings, &|| {
+                earshot_runtime::delete::SyncFacts::Unknown
+            });
             if damaged {
                 let e = out.unwrap_err();
                 assert_eq!(e.kind, crate::damage::DAMAGED_KIND);

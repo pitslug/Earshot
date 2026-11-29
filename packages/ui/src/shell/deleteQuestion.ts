@@ -6,8 +6,9 @@
 import type { DeleteAsk } from "../ipc/ipc";
 import { DELETE_COPY } from "./deleteCopy";
 
-/** The question's text and its confirming button (`null`: nothing to confirm). */
-export type DeleteQuestion = { text: string; confirm: string | null };
+/** The question's text, its confirming button (`null`: nothing to confirm) and, when not
+ * "Cancel", the button that closes it without deleting. */
+export type DeleteQuestion = { text: string; confirm: string | null; cancel?: string };
 
 const PLAIN =
   "This deletes the recording, transcript, summary and speaker names of this meeting from this " +
@@ -49,6 +50,13 @@ export function deleteQuestion(ask: DeleteAsk): DeleteQuestion {
       return { text: DELETE_COPY.needs_restart, confirm: null };
     case "UnfinishedElsewhere":
       return { text: DELETE_COPY.unfinished_elsewhere, confirm: null };
+    // T10.8t: a meeting not finished on another device, in a case the runtime found.
+    case "StuckRemoved":
+      return { text: DELETE_COPY.stuck_removed, confirm: DELETE_COPY.stuck_delete, cancel: DELETE_COPY.stuck_keep };
+    case "StuckNotSeen":
+      return { text: DELETE_COPY.stuck_not_seen, confirm: DELETE_COPY.stuck_delete, cancel: DELETE_COPY.stuck_keep };
+    case "StuckSyncOff":
+      return { text: DELETE_COPY.stuck_sync_off, confirm: DELETE_COPY.stuck_delete, cancel: DELETE_COPY.stuck_keep };
   }
 }
 

@@ -1732,7 +1732,7 @@ export function AppShell({
                     {deleteAsked.confirm}
                   </Button>
                   <Button disabledFocusable={deletePending} onClick={() => setDeleting(null)}>
-                    Cancel
+                    {deleteAsked.cancel ?? "Cancel"}
                   </Button>
                 </>
               )}

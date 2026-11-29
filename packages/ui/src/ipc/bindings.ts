@@ -1101,7 +1101,16 @@ export type DeleteAsk =
  *  It has not finished on another device (T10.8h): not deletable here until its length
  *  arrives through sync; that device can delete it, and its deletion reaches here.
  */
-"UnfinishedElsewhere";
+"UnfinishedElsewhere" | 
+/**
+ *  Not finished on another device, and that device was removed from sync (T10.8t): asked
+ *  with "Delete" and "Keep".
+ */
+"StuckRemoved" | 
+/**  Not finished on another device, which has not synced for a week (T10.8t): asked. */
+"StuckNotSeen" | 
+/**  Not finished on another device, and sync is off or not set up here (T10.8t): asked. */
+"StuckSyncOff";
 
 /**  The meeting's header line. */
 export type DetailHeader = {
