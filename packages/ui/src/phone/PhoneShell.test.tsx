@@ -1116,6 +1116,31 @@ describe("phone shell", () => {
     await waitFor(() => expect(document.activeElement).toBe(main()));
   });
 
+  it("phone damage: Back after a Repair healed everything puts focus on the page", async () => {
+    const pressed: (() => void)[] = [];
+    const backButton: BackButton = (onBack) => {
+      pressed.push(onBack);
+      return () => {};
+    };
+    const timer = createManualTimer(SAMPLE_NOW);
+    const base = createMockIpc({ now: SAMPLE_NOW, timer, damaged: { counts: { meetings: 1 }, syncOn: true } });
+    const { user } = renderPhone(base, timer, { backButton });
+    await listLoaded();
+    await user.click(await within(main()).findByRole("button", { name: PHONE_DAMAGED_COPY.details_button }));
+    const dialog = await screen.findByRole("dialog");
+    await waitFor(() => expect(pressed).toHaveLength(1));
+    await user.click(await within(dialog).findByRole("button", { name: PHONE_DAMAGED_COPY.repair_button }));
+    act(() => timer.advance(MOCK_REPAIR_STEP_MS));
+    act(() => timer.advance(MOCK_REPAIR_STEP_MS));
+    await within(dialog).findByText(PHONE_DAMAGED_COPY.result_none);
+    await waitFor(() => expect(within(main()).queryByText(PHONE_DAMAGED_COPY.banner)).toBeNull());
+    // Back was registered when Details opened, before the banner went.
+    expect(pressed).toHaveLength(1);
+    act(() => pressed[0]());
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await waitFor(() => expect(document.activeElement).toBe(main()));
+  });
+
   it("phone damage: Details closed after a Repair healed everything puts focus on the page", async () => {
     const timer = createManualTimer(SAMPLE_NOW);
     const base = createMockIpc({ now: SAMPLE_NOW, timer, damaged: { counts: { meetings: 1 }, syncOn: true } });

@@ -599,9 +599,13 @@ export function PhoneShell({
   // open (a Repair healed everything), that target is gone, so focus goes to the page, as the
   // desktop's `closeDamageDetails` does.
   const [damageClosedBannerGone, setDamageClosedBannerGone] = useState(false);
+  // Read through a ref: the Android Back handler, registered once when Details opened (so Back
+  // stays registered exactly while it is open), would otherwise see that render's banner.
+  const damageShownRef = useRef(damageShown);
+  damageShownRef.current = damageShown;
   const closeDamageDetails = () => {
     setDamageDetails(false);
-    if (!damageShown) setDamageClosedBannerGone(true);
+    if (!damageShownRef.current) setDamageClosedBannerGone(true);
   };
   useEffect(() => {
     if (!damageClosedBannerGone) return;
