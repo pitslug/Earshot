@@ -3090,15 +3090,15 @@ Held from the review, with the reason (not done in this batch):
   - deps: T10.8b
   - do: a Kotlin plugin holds an AES key in Android Keystore that wraps the vault key, token and (for T10.10) API key in app-private files; a Rust `SyncVault` over a host-tested `Calls` seam, its JNI in its own file following T10.5bb's pattern (`android_pins`, `xtask::android::JNI_SOURCES`, R8 keep rule only where Rust names a class).
   - accept: host tests of the seam; `cargo test -p xtask android`; `cargo xtask android build`; checked on the phone at the owner's check. Reviewed.
-- [ ] T10.8d Pairing and the phone's Sync screen
+- [x] T10.8d Pairing and the phone's Sync screen
   - deps: T10.8c
   - do: join an existing vault with a code (setting up the first device stays on the desktop), remove this device, and the kinds switches (voiceprints, Dictionary) with the desktop's defaults through `SyncKinds` / `SyncSettings::kinds`; the relay is the phone's second network user, its allowlist exactly the paired relay address, `network_scan` pinning exactly the model downloader and the sync client; the desktop's `JoinWithCodeForm` and Sync parts reused; the shared Sync copy in `earshot-views::sync` says "this computer" today, so the phone's wording ("this phone" or a device-neutral form) is decided here with new copy listed for the owner; new commands join `PHONE_COMMANDS` and `generate_handler!` together. Copy approved (the owner, 2026-11-30, "Yes, approve"), with one name for the voice switch throughout, matching the desktop label "Sync voiceprints".
   - accept: `cargo test -p earshot-android`; the phone UI tests; `network_scan`; `cargo xtask android build`. Reviewed (network and privacy).
-- [ ] T10.8e Run sync on the phone while the app is open
+- [x] T10.8e Run sync on the phone while the app is open
   - deps: T10.8d
   - do: start on resume when sync is on, presence beats, gone on pause or background, stop on close (re-check the plugin main-thread rules); forward `SyncEvent` to list and detail reloads; a damage listener in place of `NoScans`; sweep `cacheDir/shared-notes/` when a pulled meeting deletion arrives (`SyncChanges.meetings`). The phone runs no summary offload here (T10.9). From T10.8d's review: the phone's two kind switches call no `nudge` today (no thread); restore it once the thread runs, editing `network_scan`'s `HOST_THREAD_CALLS` pin in the same reviewed change; and every call that takes the host's lifecycle lock (`start_if_on`, `stop_soon`) stays off Android's main thread, since a join or removal holds that lock across network requests.
   - accept: host lifecycle tests through `LocalRelay`, including a meeting pulled from another device reading `recorded_elsewhere` on the phone (T10.8f review); a sweep test; `cargo test -p earshot-android`; `cargo xtask android build`. Reviewed (network and privacy).
-- [ ] T10.8f Wording for meetings recorded on another device
+- [x] T10.8f Wording for meetings recorded on another device
   - deps: T10.8a
   - do: a meeting synced from another device has Track rows but no audio here (`AudioFile` rows never sync); add an explicit "recorded on another device" signal and change "Audio no longer kept" (`SpeakersPanel.tsx`, `samplePlayer.ts`, `detail.ts`) and the `NoStoredVoice` refusal (`earshot-views/src/speakers.rs`) to say the recording and its voice samples live on the device that recorded it; shared by the desktop and the phone; copy pinned in a fixture both suites read; new copy listed for the owner. Copy approved as drafted (the owner, 2026-11-30, "go with your recommendations"): "Recorded on another device" and "Saved {name}. This meeting was recorded on another device: save the voice there for later meetings to recognise it."
   - accept: `cargo test -p earshot-views`; `cargo test -p earshot-desktop --bin earshot detail`; `cmd /c pnpm -r test`. Reviewed.
@@ -3122,7 +3122,7 @@ Held from the review, with the reason (not done in this batch):
   - deps: T10.8i
   - do: found in T10.8i: scans in crates T10.8i did not touch still cut a file at a test module (safe today because the module is last) or read the whole file where test code could satisfy a presence or count: `earshot-onnx` `runtime_cuda_provider_is_built_only_from_its_options`; `earshot-store` `export_vault_work_names_no_std_file_call_outside_tests` and `guarded_every_sql_constant_has_one_owner`; `earshot-worker` `worker_runs_the_removal_repair_before_it_opens`; `earshot-llm-local` the step-name scan in `summarize.rs` and `ffi_calls_pass_the_gate`; `earshot-vault-android` the `android_calls` count; the phone's `navigation.rs` `on_navigation` count, `phone_commands_name_whether_they_read_or_change`, `vault_folder_changes_run_under_the_step_lock_and_reads_do_not`, the `phone_export` item scans and the `record_screen` absence checks; the desktop's `check_child_tests`, `cuda_settings_tests` and `sync_settings_tests` source scans; and unread file reads in xtask (`accept/m10.rs`, `android.rs`, `bundle/tests.rs`), `earshot-onnx/tests/shipped_scan.rs` and `earshot-llm-local/tests/prefix_reuse.rs`. Move each onto T10.8i's shared reader (`earshot-runtime/src/source_scan.rs`, by `#[path]` where a crate cannot depend on the runtime), each with an `after_test_items` control through its own matcher; an absence check that reads test code on purpose stays whole-file and says why.
   - accept: each crate's scan tests; `cargo xtask ci`. Reviewed.
-- [ ] T10.8l The desktop joins through the checked join
+- [x] T10.8l The desktop joins through the checked join
   - deps: T10.8d
   - do: found in T10.8d's review: the phone joins through `SyncHost::join_unless_set_up` (set-up check and join under the lifecycle lock, starting nothing), while the desktop's Sync page still calls `join_with_code` with no set-up check. Move the desktop's join onto `join_unless_set_up` followed by `start_if_on`, with its own already-paired refusal copy in the sync copy fixture (listed for the owner). Copy approved (the owner, 2026-11-30, "Yes, approve"), with one name for the voice switch throughout, matching the desktop label "Sync voiceprints".
   - accept: `cargo test -p earshot-desktop --bin earshot sync`; `cargo test -p earshot-runtime sync`; `cmd /c pnpm -r test`; `cargo xtask ci`. Reviewed.
@@ -3130,15 +3130,15 @@ Held from the review, with the reason (not done in this batch):
   - deps: none
   - do: `packages/ui/src/detail/MeetingDelete.test.tsx` "puts the job back as running when a Stop and delete is refused for another reason" failed twice under heavy load (a lane's `pnpm -r test` on 2026-11-29, batch19's ci on 2026-11-30: "Unable to find an accessible element with the role button and name Cancel the new summary") and passed 25 runs alone; also "phone recovery: a retry that fails too waits for the next list load" (`PhoneShell.test.tsx`), which failed once in 21 ms while cargo ran and passed alone. Find each race (a wait on a state the test does not witness, a dialog's tabster hide pass, a timer) and make the test wait on what it asserts, never a longer timeout (AGENTS: the UI tests' 5 s timeout is not raised for load).
   - accept: the test passes 50 runs alone and under a parallel `pnpm -r test` with other builds running; `cmd /c pnpm -r test`. Reviewed.
-- [ ] T10.8e2a Move the damage scan core into shared code
+- [x] T10.8e2a Move the damage scan core into shared code
   - deps: T10.8e
   - do: split from T10.8e2 (over 800 lines whole): move the desktop's `damage::Scans` gate, figures, scan job and the shared `details`/`repair`/`banner`/`dismiss` (`apps/desktop/src-tauri/src/damage.rs`) into `earshot_views::damage` as `Scans<E: From<DamageState>>` returning `DamageError`, which each app words; the desktop keeps its app-wide gate, copy, `DamageEvent` and commands. The gate's own tests move with it; its public test witnesses are `*_for_test`, pinned out of shipped code by a scan.
   - accept: `cargo test -p earshot-desktop --bin earshot damage` (no assertion changed); `cargo test -p earshot-views`; `cargo test -p earshot-runtime --lib damage_`; `bindings.ts` unchanged; `cargo xtask ci`. Reviewed.
-- [ ] T10.8e2b Damaged items on the phone
+- [x] T10.8e2b Damaged items on the phone
   - deps: T10.8e2a
   - do: the phone still answers damage with `NoScans`. Build the phone's `Scans` behind its store slot, report from the phone's views, set the phone's `set_damage_listener` before the first sync start, add the four damage commands under the desktop's names, and a phone banner and Details overlay with copy from `fixtures/ui/damaged_copy_cases.json` (new phone wording waits for the owner before merge). The numbering rule (`closing_after`) gets a test linux-check runs.
   - accept: `cargo test -p earshot-desktop --bin earshot damage`; `cargo test -p earshot-android`; `cargo test -p earshot-views`; `cmd /c pnpm -r test`; `cargo xtask android build`; `cargo xtask ci`. Reviewed.
-- [ ] T10.8e2c The damaged-items banner and Details on the phone
+- [x] T10.8e2c The damaged-items banner and Details on the phone
   - deps: T10.8e2b
   - do: split from T10.8e2b (over 800 lines): register the four damage commands and `damage-event` on the phone (`generate_handler!` and `PHONE_COMMANDS` together), make `useDamageBanner`/`DamagedDetails` take their IPC and copy as parameters, show the banner in PhoneShell with the touch rules and Details as a phone dialog closed first by Back, focus to the page when the banner goes, the tour reaching the commands, and a `?damaged=1` phone preview. Phone wording in `fixtures/ui/damaged_copy_cases.json` under `phone` waits for the owner before merge. Copy approved (the owner, 2026-11-30, "Yes, approve"), with one name for the voice switch throughout, matching the desktop label "Sync voiceprints".
   - accept: `cargo test -p earshot-android`; `cmd /c pnpm -r test`; `cargo xtask android build`; `cargo xtask ci`. Reviewed.
@@ -3150,11 +3150,11 @@ Held from the review, with the reason (not done in this batch):
   - deps: T10.8n
   - do: found in T10.8n: `packages/ui/src/detail/headerButtons.test.tsx` "shows every button as an icon with its accessible name" hits the 5 s test timeout under heavy load (4 of 50 loaded runs, before and after T10.8n), and not at the setup wait. Find what in the test body is slow (many tooltip hovers, a full render per button) and make it cheaper or split it, never raising the timeout.
   - accept: the test passes 50 runs under the T10.8m load script; `cmd /c pnpm -r test`. Reviewed.
-- [ ] T10.8r The phone tour test runs within its time under load
+- [x] T10.8r The phone tour test runs within its time under load
   - deps: T10.8o
   - do: found in batch 21's ci (2026-11-30): `packages/ui/src/phone/PhoneShell.test.tsx` "a tour of every screen calls only the commands the phone registers" timed out at 5 s under load and takes about 2.9 s alone (5 runs), before T10.8e2c adds a fifth part. Split it into one test per part, keeping the union check that every registered command and event is reached across the parts (T10.8o's pattern), never raising the timeout.
   - accept: the tour tests pass 50 runs under the T10.8m load script; `cmd /c pnpm -r test`. Reviewed.
-- [ ] T10.8s A kind switched on during a first pull is never skipped
+- [x] T10.8s A kind switched on during a first pull is never skipped
   - deps: none
   - do: found in T10.8p's spec review (read, not run): `advance_cursor` compares only `pull_seq`, so a voiceprint or Dictionary switch turned on (`restart_pull_tx`, which sets `pull_seq` 0) while the first page of a pull from 0 is in flight is not seen (0 to 0); the page is applied under the old switches and the cursor moves past its voiceprint or Dictionary rows (`crates/earshot-runtime/src/sync/mod.rs` 551-562, `engine.rs` 1528-1582). Reproduce it in a test first; then make the compare-and-set see the switch (for example a generation number in the `sync-cursor` record that every rewind bumps), keeping old records readable and the record's pinned bytes updated.
   - accept: the reproducing test fails before and passes after; `cargo test -p earshot-runtime sync`; `cargo xtask ci`. Reviewed (sync).
