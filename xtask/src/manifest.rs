@@ -49,7 +49,7 @@ pub struct Manifest {
 /// The parts of the app's opt-in CUDA download.
 pub const CUDA_PARTS: [&str; 2] = ["summaries", "transcription"];
 /// The archive formats the app extracts (earshot-runtime `archive::Format`).
-pub const CUDA_FORMATS: [&str; 2] = ["zip", "tar.bz2"];
+pub const CUDA_FORMATS: [&str; 1] = ["zip"];
 
 /// An archive that fills part of the app's opt-in CUDA folder.
 #[derive(Debug, Clone, Deserialize)]
@@ -180,7 +180,7 @@ pub struct Artefact {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Extract {
-    /// `tar.gz`, `tar.bz2` or `zip`.
+    /// `tar.gz` or `zip` (the app extracts only `zip`).
     pub format: String,
     /// Directory (relative to the cache) the archive is extracted into.
     pub into: String,
@@ -286,12 +286,52 @@ fn check_cache_overlaps(artefacts: &[Artefact]) -> Result<()> {
     Ok(())
 }
 
+/// The archive formats the app extracts from `models/manifest.toml` (earshot-runtime
+/// `archive::Format`; zip only since T10.4s).
+pub const APP_FORMATS: [&str; 1] = ["zip"];
+
+/// Whether `path` names a `models/manifest.toml`: the manifest the app embeds, which
+/// [`Manifest::load`] reads with [`Manifest::parse_models`].
+pub fn is_models_manifest(path: &Path) -> bool {
+    path.file_name().is_some_and(|n| n == "manifest.toml")
+        && path
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|n| n == "models")
+}
+
 impl Manifest {
-    /// Loads and validates a manifest file.
+    /// Loads and validates a manifest file; a `models/manifest.toml` ([`is_models_manifest`])
+    /// also by the app's rules ([`Self::parse_models`]), wherever it is read from.
     pub fn load(path: &Path) -> Result<Self> {
         let text =
             std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-        Self::parse(&text).with_context(|| format!("manifest {}", path.display()))
+        let parsed = if is_models_manifest(path) {
+            Self::parse_models(&text)
+        } else {
+            Self::parse(&text)
+        };
+        parsed.with_context(|| format!("manifest {}", path.display()))
+    }
+
+    /// Parses manifest text the app embeds (`models/manifest.toml`): [`Self::parse`], and every
+    /// archive is one the app extracts ([`APP_FORMATS`]), the rule of earshot-runtime's
+    /// `Catalogue::parse` (a rule change edits both). xtask itself still reads tar.gz, for
+    /// `fixtures/manifest.toml`.
+    pub fn parse_models(text: &str) -> Result<Self> {
+        let m = Self::parse(text)?;
+        for a in &m.artefacts {
+            if let Some(x) = &a.extract
+                && !APP_FORMATS.contains(&x.format.as_str())
+            {
+                bail!(
+                    "artefact `{}` is a `{}` archive; the app extracts only zip",
+                    a.id,
+                    x.format
+                );
+            }
+        }
+        Ok(m)
     }
 
     /// Parses and validates manifest text.
@@ -1047,6 +1087,67 @@ detects_language = false
         assert_eq!(std::fs::read(&file).unwrap(), b"alpha");
         let r = fetch_all(&arts, &dir, &dir, true, &policy).unwrap();
         assert_eq!(r[0].status, "present, verified");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_plain_file_where_an_extraction_put_it_reads_as_present_without_a_request() {
+        // T10.4s: an archive member became a plain artefact at the same path. A cache laid out
+        // the old way (the archive, the extraction marker and the member) holds the new file
+        // already: present with and without --verify, nothing downloaded, and the archive and
+        // marker left as they were.
+        use std::io::Write as _;
+        let dir = std::env::temp_dir().join(format!(
+            "earshot-xtask-mf-member-file-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("d")).unwrap();
+        let mut tb = tar::Builder::new(Vec::new());
+        let mut h = tar::Header::new_gnu();
+        h.set_size(5);
+        h.set_mode(0o644);
+        h.set_cksum();
+        tb.append_data(&mut h, "top/a.txt", &b"alpha"[..]).unwrap();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(&tb.into_inner().unwrap()).unwrap();
+        let bytes = gz.finish().unwrap();
+        let archive = dir.join("d").join("x.tar.gz");
+        std::fs::write(&archive, &bytes).unwrap();
+        let sha_of = |b: &[u8]| download::hex(&<sha2::Sha256 as sha2::Digest>::digest(b));
+        let old = Manifest::parse(&manifest(
+            &format!(
+                "{}\nextract = {{ format = \"tar.gz\", into = \"d/x\" }}",
+                good()
+            )
+            .replace(SHA, &sha_of(&bytes))
+            .replace("size = 10", &format!("size = {}", bytes.len())),
+        ))
+        .unwrap();
+        let old_arts: Vec<&Artefact> = old.artefacts.iter().collect();
+        let r = fetch_all(&old_arts, &dir, &dir, false, &old.policy()).unwrap();
+        assert_eq!(r[0].status, "extracted, verified");
+        let marker = dir.join("d").join("x").join(archive::MARKER);
+        let marker_bytes = std::fs::read(&marker).unwrap();
+
+        let new = Manifest::parse(&manifest(
+            &good()
+                .replace("d/x.tar.gz", "d/x/top/a.txt")
+                .replace(SHA, &sha_of(b"alpha"))
+                .replace("size = 10", "size = 5"),
+        ))
+        .unwrap();
+        let arts: Vec<&Artefact> = new.artefacts.iter().collect();
+        for (verify, status) in [(false, "present"), (true, "present, verified")] {
+            let r = fetch_all(&arts, &dir, &dir, verify, &new.policy()).unwrap();
+            assert_eq!(
+                (r[0].status, r[0].downloaded),
+                (status, 0),
+                "verify {verify}"
+            );
+        }
+        assert_eq!(std::fs::read(&archive).unwrap(), bytes);
+        assert_eq!(std::fs::read(&marker).unwrap(), marker_bytes);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

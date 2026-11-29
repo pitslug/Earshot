@@ -222,6 +222,7 @@ mod tests {
             let want: std::collections::BTreeSet<&str> = [
                 "silero-vad",
                 "pyannote-segmentation-3.0",
+                "pyannote-segmentation-3.0-licence",
                 "campplus-en-voxceleb",
             ]
             .into_iter()
@@ -239,6 +240,7 @@ mod tests {
             "whisper-large-v3-turbo-q5_0",
             "silero-vad",
             "pyannote-segmentation-3.0",
+            "pyannote-segmentation-3.0-licence",
             "campplus-en-voxceleb",
             "onnxruntime-win-x64",
             "onnxruntime-win-x64-gpu-cuda13",
@@ -267,6 +269,7 @@ mod tests {
             "whisper-base.en",
             "silero-vad",
             "pyannote-segmentation-3.0",
+            "pyannote-segmentation-3.0-licence",
             "campplus-en-voxceleb",
             "onnxruntime-win-x64",
         ]
@@ -731,11 +734,16 @@ mod tests {
         parse(&archive("summaries", "x", "zip", &good), "archives/x.zip").unwrap();
         // Later entries for another part, on a host already listed, need nothing else.
         let two = archive("summaries", "x", "zip", &good)
-            + &archive("transcription", "y", "tar.bz2", &file("b.dll", "bin/b.dll"));
+            + &archive("transcription", "y", "zip", &file("b.dll", "bin/b.dll"));
         parse(&two, "archives/x.zip").unwrap();
         let bad = [
             (archive("other", "x", "zip", &good), "unknown part"),
             (archive("summaries", "x", "7z", &good), "cannot extract"),
+            // The app extracts zips only since T10.4s.
+            (
+                archive("summaries", "x", "tar.bz2", &good),
+                "cannot extract",
+            ),
             (archive("summaries", "z", "zip", &good), "unknown artefact"),
             (archive("summaries", "x", "zip", ""), "names no file"),
             (
@@ -819,6 +827,108 @@ mod tests {
     }
 
     #[test]
+    fn models_segmentation_files_are_commit_pinned_at_their_former_extracted_paths() {
+        // T10.4s: the sherpa-onnx release archive was replaced by its two members, fetched
+        // from a fixed commit of the author's Hugging Face mirror and written where the
+        // extraction put them, so loaders, calibrations and existing installs are unchanged.
+        const COMMIT: &str = "9403a6902bb58e3d5ae8c7e77c3422de279db2e0";
+        const DIR: &str = "pyannote-segmentation-3.0/sherpa-onnx-pyannote-segmentation-3-0";
+        let m = load();
+        for (id, file, sha, size) in [
+            (
+                "pyannote-segmentation-3.0",
+                "model.onnx",
+                "220ad67ca923bef2fa91f2390c786097bf305bceb5e261d4af67b38e938e1079",
+                5_992_913,
+            ),
+            (
+                "pyannote-segmentation-3.0-licence",
+                "LICENSE",
+                "14d7016ad68e7394d6e6b78d96cc2ae431c905287b89674cfdf021e79e62b8ba",
+                1061,
+            ),
+        ] {
+            let a = m.artefacts.iter().find(|a| a.id == id).expect(id);
+            assert!(a.extract.is_none(), "{id}");
+            assert_eq!(a.path, format!("{DIR}/{file}"), "{id}");
+            assert_eq!(
+                a.url,
+                format!(
+                    "https://huggingface.co/csukuangfj/sherpa-onnx-pyannote-segmentation-3-0/resolve/{COMMIT}/{file}"
+                ),
+                "{id}"
+            );
+            assert_eq!((a.sha256.as_str(), a.size), (sha, size), "{id}");
+            assert_eq!(
+                a.sets,
+                [
+                    "ci",
+                    "desktop",
+                    "helpers-x64",
+                    "helpers-arm64",
+                    "helpers-android"
+                ],
+                "{id}"
+            );
+            assert_eq!(a.licence, "MIT", "{id}");
+        }
+        // Nothing fetches the archive any more.
+        assert!(
+            !m.artefacts
+                .iter()
+                .any(|a| a.url.contains("speaker-segmentation-models"))
+        );
+    }
+
+    #[test]
+    fn models_archives_are_zips_the_app_extracts() {
+        // earshot-runtime's `Catalogue::parse` refuses any other format in this manifest.
+        let m = load();
+        for a in &m.artefacts {
+            if let Some(x) = &a.extract {
+                assert_eq!(x.format, "zip", "{}", a.id);
+            }
+        }
+        // xtask refuses tar.bz2 at parse, as the app does (T10.4s).
+        let text = std::fs::read_to_string(manifest_path(&crate::repo_root())).unwrap();
+        let first = "format = \"zip\"";
+        assert!(text.contains(first));
+        let err = Manifest::parse(&text.replacen(first, "format = \"tar.bz2\"", 1)).unwrap_err();
+        assert!(format!("{err:#}").contains("tar.bz2"), "{err:#}");
+        // tar.gz is a format xtask reads (fixtures), but not one the app extracts: refused in
+        // this manifest with the runtime's words, both from text and through `Manifest::load`.
+        assert!(Manifest::parse_models(&text).is_ok());
+        let planted = text.replacen(first, "format = \"tar.gz\"", 1);
+        assert!(
+            Manifest::parse(&planted).is_ok(),
+            "a generic manifest may hold tar.gz"
+        );
+        let err = format!("{:#}", Manifest::parse_models(&planted).unwrap_err());
+        assert!(
+            err.contains("is a `tar.gz` archive; the app extracts only zip"),
+            "{err}"
+        );
+        let dir =
+            std::env::temp_dir().join(format!("earshot-xtask-models-targz-{}", std::process::id()));
+        let file = dir.join("models").join("manifest.toml");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, &planted).unwrap();
+        assert!(crate::manifest::is_models_manifest(&file));
+        let err = format!("{:#}", Manifest::load(&file).unwrap_err());
+        assert!(err.contains("the app extracts only zip"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+        // The control: the fixtures manifest still loads with its tar.gz archives.
+        let fixtures = crate::fixtures::manifest_path(&crate::repo_root());
+        assert!(!crate::manifest::is_models_manifest(&fixtures));
+        let f = Manifest::load(&fixtures).unwrap();
+        assert!(
+            f.artefacts
+                .iter()
+                .any(|a| a.extract.as_ref().is_some_and(|x| x.format == "tar.gz"))
+        );
+    }
+
+    #[test]
     fn models_archives_pin_their_onnx_member() {
         let m = load();
         for a in m.artefacts.iter().filter(|a| a.extract.is_some()) {
@@ -860,7 +970,7 @@ mod tests {
 
     /// Helper artefacts left on a mutable URL on purpose: (id, the exact URL allowed, reason).
     /// The URL is compared too, so moving an entry to another mutable URL fails.
-    const MUTABLE_URLS_ALLOWED: [(&str, &str, &str); 3] = [
+    const MUTABLE_URLS_ALLOWED: [(&str, &str, &str); 2] = [
         // ONNX Runtime 1.31.0's release URLs answer 404 today; the owner decided on
         // 2026-11-29 to leave these pins as they are for now.
         (
@@ -872,13 +982,6 @@ mod tests {
             "onnxruntime-win-arm64",
             "https://github.com/microsoft/onnxruntime/releases/download/v1.31.0/onnxruntime-win-arm64-1.31.0.zip",
             "ONNX Runtime release, left as is (the owner, 2026-11-29)",
-        ),
-        // T10.4q (2026-11-29): no commit-pinned host serves this archive's bytes; moving to
-        // the commit-pinned members changes the artefact's shape and waits for a decision.
-        (
-            "pyannote-segmentation-3.0",
-            "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2",
-            "sherpa-onnx release asset, no fixed copy of the archive (T10.4q, 2026-11-29)",
         ),
     ];
 
@@ -1021,25 +1124,34 @@ mod tests {
     #[test]
     fn models_mutable_helper_url_planted_in_the_manifest_is_found() {
         // Negative controls, through the same check the manifest test runs: CAM++ moved to a
-        // branch, Silero to its tag, and an allow-listed id (the segmentation archive) moved to
-        // another mutable URL are each refused; the real manifest refuses none of them.
+        // branch, Silero to its tag, the segmentation model and its licence to their mirror's
+        // main branch, and an allow-listed id (ONNX Runtime x64) moved to another mutable URL are each refused; the
+        // real manifest refuses none of them.
         let text = std::fs::read_to_string(manifest_path(&crate::repo_root())).unwrap();
         let cam = "resolve/0743f301363dec56491a490f6d6cbc9d67f9a3bf/3dspeaker";
         let silero = "silero-vad/5cd7945676eb32225748052e2e6a0580e4686a08/";
-        let seg = "releases/download/speaker-segmentation-models/sherpa-onnx-pyannote";
-        assert!(text.contains(cam) && text.contains(silero) && text.contains(seg));
+        let seg = "segmentation-3-0/resolve/9403a6902bb58e3d5ae8c7e77c3422de279db2e0/model.onnx";
+        let lic = "segmentation-3-0/resolve/9403a6902bb58e3d5ae8c7e77c3422de279db2e0/LICENSE";
+        let ort = "releases/download/v1.31.0/onnxruntime-win-x64-1.31.0.zip";
+        for planted_on in [cam, silero, seg, lic, ort] {
+            assert_eq!(text.matches(planted_on).count(), 1, "{planted_on}");
+        }
         let planted = text
             .replace(cam, "resolve/main/3dspeaker")
             .replace(silero, "silero-vad/v6.2.3/")
+            .replace(seg, "segmentation-3-0/resolve/main/model.onnx")
+            .replace(lic, "segmentation-3-0/resolve/main/LICENSE")
             .replace(
-                seg,
-                "releases/download/speaker-segmentation-models-v2/sherpa-onnx-pyannote",
+                ort,
+                "releases/download/v1.31.1/onnxruntime-win-x64-1.31.0.zip",
             );
         let refused = disallowed_helper_urls(&Manifest::parse(&planted).unwrap());
         for id in [
             "campplus-en-voxceleb",
             "silero-vad",
             "pyannote-segmentation-3.0",
+            "pyannote-segmentation-3.0-licence",
+            "onnxruntime-win-x64",
         ] {
             assert!(
                 refused.iter().any(|(f, _)| f == id),

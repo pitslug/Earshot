@@ -1,4 +1,5 @@
-//! Extraction of downloaded `.tar.gz` / `.tar.bz2` / `.zip` archives into the cache.
+//! Extraction of downloaded `.tar.gz` / `.zip` archives into the cache (tar.bz2 went with
+//! the segmentation archive, T10.4s: no manifest used it any more).
 //!
 //! Extraction goes to `<into>.tmp` and is renamed to `<into>` only when every entry was
 //! written, so an interrupted run never leaves a half-extracted directory that looks done.
@@ -24,22 +25,19 @@ pub const MARKER: &str = ".earshot-extracted";
 pub enum Format {
     /// gzip-compressed tar.
     TarGz,
-    /// bzip2-compressed tar.
-    TarBz2,
     /// zip with stored or deflated entries (zip64 extra fields of an entry read, a zip64
     /// end record refused; no encryption).
     Zip,
 }
 
 impl Format {
-    /// Parses the manifest spelling (`tar.gz`, `tar.bz2`, `zip`).
+    /// Parses the manifest spelling (`tar.gz`, `zip`).
     pub fn parse(s: &str) -> Result<Self> {
         match s {
             "tar.gz" => Ok(Self::TarGz),
-            "tar.bz2" => Ok(Self::TarBz2),
             "zip" => Ok(Self::Zip),
             other => {
-                bail!("unsupported archive format `{other}` (expected tar.gz, tar.bz2 or zip)")
+                bail!("unsupported archive format `{other}` (expected tar.gz or zip)")
             }
         }
     }
@@ -184,7 +182,6 @@ pub fn extract(archive: &Path, format: Format, into: &Path, archive_sha256: &str
     let file = File::open(archive).with_context(|| format!("open {}", archive.display()))?;
     let reader: Box<dyn Read> = match format {
         Format::TarGz => Box::new(flate2::read::GzDecoder::new(BufReader::new(file))),
-        Format::TarBz2 => Box::new(bzip2::read::BzDecoder::new(BufReader::new(file))),
         Format::Zip => {
             return extract_zip(BufReader::new(file), into, archive_sha256)
                 .with_context(|| format!("extract {}", archive.display()));
@@ -757,7 +754,7 @@ pub(crate) mod tests {
     #[test]
     fn format_parse() {
         assert_eq!(Format::parse("tar.gz").unwrap(), Format::TarGz);
-        assert_eq!(Format::parse("tar.bz2").unwrap(), Format::TarBz2);
+        assert!(Format::parse("tar.bz2").is_err());
         assert_eq!(Format::parse("zip").unwrap(), Format::Zip);
         assert!(Format::parse("rar").is_err());
     }
