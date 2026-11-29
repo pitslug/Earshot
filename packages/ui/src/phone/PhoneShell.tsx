@@ -6,8 +6,9 @@
 // phone's recorder and shows the recording screen (T10.4h: elapsed time, the mic level and voice
 // activity, Stop); since T10.4 it records an in-person meeting kept on the phone, and Save voice
 // works on the meetings it recorded. Since T10.4m a meeting whose cleanup did not complete offers
-// Finish on its page. Everything goes through `usePhoneIpc`, which offers only the commands
-// `earshot-android` registers.
+// Finish on its page, and since T10.4n the meeting list says once that a recording the app was
+// closed during was saved (the desktop's notice). Everything goes through `usePhoneIpc`, which
+// offers only the commands `earshot-android` registers.
 
 import {
   Body1,
@@ -17,6 +18,7 @@ import {
   MessageBar,
   MessageBarActions,
   MessageBarBody,
+  MessageBarTitle,
   Radio,
   RadioGroup,
   ProgressBar,
@@ -59,6 +61,7 @@ import {
   type PhoneRecordingState,
   type PhoneRecordingView,
   type PhoneVaultView,
+  type RecoveredRecording,
   errorText,
 } from "../ipc";
 import { ReadOnlySummary, ReadOnlyTranscript } from "../detail/MeetingDetailView";
@@ -70,7 +73,7 @@ import { linkedText, notThisPersonText, savedVoiceText } from "../detail/voiceSa
 import { scrollLineIntoView } from "../detail/scrollLine";
 import { useLocalDay } from "../meeting/hooks";
 import { clock, meterValue } from "../meeting/liveMeeting";
-import { clockTime, displayTitle, groupByDay, secondaryLine } from "../shell/meetings";
+import { RECOVERED_TITLE, clockTime, displayTitle, groupByDay, recoveredText, secondaryLine } from "../shell/meetings";
 import { CrashScreen } from "../shell/RootErrorBoundary";
 import { type Timer, realTimer } from "../time";
 import { EarshotThemeProvider, type ThemeChoice, useThemeChoice } from "../theme/EarshotThemeProvider";
@@ -579,6 +582,7 @@ export function PhoneShell({
     setSection(s);
   };
   const recording = usePhoneRecording(timer);
+  const recovered = usePhoneRecovered();
   const meetingShown = section === "meetings" && open !== null;
   const noticesShown = section === "settings" && noticesOpen;
   // What the Android Back closes now, if anything: registered only while there is one.
@@ -597,7 +601,7 @@ export function PhoneShell({
       <main className={styles.page}>
         {section === "meetings" ? (
           open === null ? (
-            <MeetingsPage timer={timer} now={now} onOpen={setOpen} />
+            <MeetingsPage timer={timer} now={now} onOpen={setOpen} recovered={recovered} />
           ) : (
             <PhoneMeeting
               item={open}
@@ -681,7 +685,104 @@ function CentreRecordButton({ selected, onPress }: { selected: boolean; onPress(
 
 type ListLoad = { status: "loading" } | { status: "failed"; error: string } | { status: "loaded"; meetings: MeetingListItem[] };
 
-function MeetingsPage({ timer, now, onOpen }: { timer: Timer; now: () => number; onOpen(m: MeetingListItem): void }) {
+/** The recordings start-up recovery saved whose notice still shows (T10.4n), for the shell's
+ * life: read once when the shell mounts, each shown on the meeting list until dismissed. Rust
+ * keeps a notice until `drawn` reports it (once per meeting), so one the screen never drew (the
+ * app closed or the page reloaded first) shows at the next start, and one it drew never again. */
+type PhoneRecovered = {
+  /** The notices still shown, the first on top. */
+  notices: RecoveredRecording[];
+  /** The list has drawn `meeting`'s notice. */
+  drawn(meeting: string): void;
+  /** The notice of `meeting` is closed (Dismiss, or Open meeting). */
+  dismiss(meeting: string): void;
+};
+
+function usePhoneRecovered(): PhoneRecovered {
+  const ipc = usePhoneIpc();
+  const [notices, setNotices] = useState<RecoveredRecording[]>([]);
+  const reported = useRef(new Set<string>());
+  useEffect(() => {
+    let live = true;
+    // A failed read shows nothing, as the desktop's: the notices stay for the next start.
+    ipc.phoneRecoveredRecordings().then(
+      (r) => {
+        if (live && r.length > 0) setNotices(r);
+      },
+      () => {},
+    );
+    return () => {
+      live = false;
+    };
+  }, [ipc]);
+  const drawn = useCallback(
+    (meeting: string) => {
+      if (reported.current.has(meeting)) return;
+      reported.current.add(meeting);
+      // A refused report leaves the notice stored: it shows again at the next start.
+      ipc.phoneRecoveredSeen(meeting).catch(() => {});
+    },
+    [ipc],
+  );
+  const dismiss = useCallback((meeting: string) => setNotices((all) => all.filter((n) => n.meeting !== meeting)), []);
+  return { notices, drawn, dismiss };
+}
+
+/** The recovery notice on the meeting list (T10.4n): the desktop's words and buttons. It tells
+ * Rust it was drawn once it is on the screen; Open meeting shows only while the list holds the
+ * meeting. */
+function RecoveredBar({
+  notice,
+  item,
+  onDrawn,
+  onOpen,
+  onDismiss,
+}: {
+  notice: RecoveredRecording;
+  item: MeetingListItem | undefined;
+  onDrawn(meeting: string): void;
+  onOpen(m: MeetingListItem): void;
+  onDismiss(meeting: string): void;
+}) {
+  const styles = useStyles();
+  useEffect(() => onDrawn(notice.meeting), [notice.meeting, onDrawn]);
+  return (
+    <MessageBar intent="info" layout="multiline" className={styles.note}>
+      <MessageBarBody>
+        <MessageBarTitle>{RECOVERED_TITLE}</MessageBarTitle>
+        {recoveredText(notice.saved_ms)}
+      </MessageBarBody>
+      <MessageBarActions>
+        {item !== undefined && (
+          <Button
+            className={styles.touch}
+            onClick={() => {
+              onDismiss(notice.meeting);
+              onOpen(item);
+            }}
+          >
+            Open meeting
+          </Button>
+        )}
+        <Button className={styles.touch} appearance="transparent" onClick={() => onDismiss(notice.meeting)}>
+          Dismiss
+        </Button>
+      </MessageBarActions>
+    </MessageBar>
+  );
+}
+
+function MeetingsPage({
+  timer,
+  now,
+  onOpen,
+  recovered,
+}: {
+  timer: Timer;
+  now: () => number;
+  onOpen(m: MeetingListItem): void;
+  recovered: PhoneRecovered;
+}) {
   const styles = useStyles();
   const ipc = usePhoneIpc();
   // The day the groups are relative to, moving at midnight while the list is open.
@@ -699,12 +800,22 @@ function MeetingsPage({ timer, now, onOpen }: { timer: Timer; now: () => number;
       live = false;
     };
   }, [ipc, attempt]);
+  const notice = recovered.notices[0];
 
   return (
     <>
       <h1 className={styles.heading}>
         <Title2>Meetings</Title2>
       </h1>
+      {notice !== undefined && (
+        <RecoveredBar
+          notice={notice}
+          item={load.status === "loaded" ? load.meetings.find((m) => m.id === notice.meeting) : undefined}
+          onDrawn={recovered.drawn}
+          onOpen={onOpen}
+          onDismiss={recovered.dismiss}
+        />
+      )}
       {load.status === "loading" && <Spinner label="Loading meetings" />}
       {load.status === "failed" && (
         <MessageBar intent="error" layout="multiline">

@@ -621,10 +621,16 @@ fn phone_commands_name_whether_they_read_or_change() {
         "not_this_person",
         "choose_phone_vault",
         "clear_phone_vault",
+        "phone_recovered_seen",
     ] {
         assert!(body(name).contains("Job::Change"), "{name}");
     }
-    for name in ["list_persons", "speaker_sample", "phone_vault"] {
+    for name in [
+        "list_persons",
+        "speaker_sample",
+        "phone_vault",
+        "phone_recovered_recordings",
+    ] {
         assert!(body(name).contains("Job::Read"), "{name}");
     }
 }
@@ -866,5 +872,108 @@ fn phone_finish_commands_answer_on_the_phone_only_and_read_the_id() {
             problem: None,
             note: None
         }
+    );
+}
+
+// ---- the recovery notice (T10.4n) ----
+
+/// A slot whose store holds the testkit's call meeting as a process killed while recording
+/// left it (no duration, each track's `.part` unfinished), opened through the production
+/// opener, so start-up recovery has run on it before any command gets the store.
+fn recovered_slot(dir: &TempDir, seed: u64) -> (Arc<StoreSlot>, EntityId) {
+    use earshot_core::model::MeetingRepo;
+    let root = dir.0.join("app-data");
+    let meeting = {
+        let services = open_services(&root).unwrap();
+        let f = earshot_views_testkit::call_meeting(&services, seed);
+        let mut db = services.store();
+        let mut m = db.meeting(f.meeting).unwrap().unwrap();
+        m.duration_ms = None;
+        let (store, _) = db.parts();
+        store.put_meeting(m).unwrap();
+        for track in store.tracks(f.meeting).unwrap() {
+            let mut w = services
+                .data
+                .track_writer(f.meeting, track.kind, 16_000)
+                .unwrap();
+            w.write(&vec![0.05; 16_000 * 2]).unwrap();
+            drop(w); // killed: never finished
+        }
+        f.meeting
+    };
+    let slot = Arc::new(StoreSlot::default());
+    start_opening(&slot, Ok(root));
+    (slot, meeting)
+}
+
+/// T10.4n: the phone hands the UI each recording start-up recovery saved, and keeps handing it
+/// until the UI says its screen drew it; then never again.
+#[test]
+fn phone_recovered_recordings_are_shown_until_the_screen_drew_them() {
+    let dir = TempDir::new("recovered");
+    let (slot, meeting) = recovered_slot(&dir, 41);
+    let wait = Duration::from_secs(600);
+    let notices = recovered_from(&slot, wait).unwrap();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].meeting, meeting.to_string());
+    // The shorter track's whole frames: about the 2 s written.
+    assert!(
+        (1_000..=2_000).contains(&notices[0].saved_ms),
+        "{}",
+        notices[0].saved_ms
+    );
+    // Asking again (a reload, a screen that never drew it) loses nothing.
+    assert_eq!(recovered_from(&slot, wait).unwrap(), notices);
+    // Drawn: gone, also after the next start.
+    recovered_seen_from(&slot, &meeting.to_string(), wait).unwrap();
+    assert_eq!(recovered_from(&slot, wait).unwrap(), []);
+    drop(slot);
+    let again = Arc::new(StoreSlot::default());
+    start_opening(&again, Ok(dir.0.join("app-data")));
+    assert_eq!(recovered_from(&again, wait).unwrap(), []);
+    // The meeting itself is there, with its saved audio.
+    let detail = detail_from(&again, &meeting.to_string(), wait).unwrap();
+    assert!(detail.audio_kept);
+}
+
+#[test]
+fn phone_recovered_seen_reads_the_id_and_the_shape_is_the_desktops() {
+    let dir = TempDir::new("recovered-id");
+    let slot = StoreSlot::default();
+    slot.fill(open_services(&dir.0.join("app-data")));
+    assert_eq!(recovered_from(&slot, Duration::ZERO).unwrap(), []);
+    assert_eq!(
+        recovered_seen_from(&slot, "not an id", Duration::ZERO)
+            .unwrap_err()
+            .kind,
+        INVALID_ID_KIND
+    );
+    // A meeting with no notice is nothing.
+    let id = EntityId::from_bytes([3; 16]);
+    recovered_seen_from(&slot, &id.to_string(), Duration::ZERO).unwrap();
+    // The desktop's `RecoveredRecording` fields, so the shared UI reads both the same.
+    let json = serde_json::to_value(RecoveredRecording {
+        meeting: id.to_string(),
+        saved_ms: 61_000,
+    })
+    .unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({ "meeting": id.to_string(), "saved_ms": 61_000 })
+    );
+}
+
+/// Both commands wait for the store, so they answer after start-up recovery, never before.
+#[test]
+fn phone_recovered_commands_before_the_store_has_opened_say_so() {
+    let slot = StoreSlot::default();
+    assert_eq!(recovered_from(&slot, Duration::ZERO), Err(opening_error()));
+    assert_eq!(
+        recovered_seen_from(
+            &slot,
+            &EntityId::from_bytes([3; 16]).to_string(),
+            Duration::ZERO
+        ),
+        Err(opening_error())
     );
 }

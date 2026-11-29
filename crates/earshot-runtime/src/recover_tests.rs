@@ -193,6 +193,66 @@ fn recover_drops_a_notice_whose_meeting_was_deleted() {
     );
 }
 
+/// T10.4n: the phone's way of showing a notice once: read without deleting, and deleted only
+/// when its screen has drawn it, so a notice the screen never drew is not lost.
+#[test]
+fn recover_notices_are_kept_until_marked_shown() {
+    let dir = TempDir::new("recover");
+    let (svc, _) = services(&dir);
+    let (first, second) = (quiet(4096 * 2), quiet(4096 * 3));
+    let a = crashed(&svc, &[(TrackId::Mic, &first)], 7);
+    let b = crashed(&svc, &[(TrackId::Mic, &second)], 8);
+    let report = recover_interrupted(&svc);
+    assert_eq!(report.recovered.len(), 2);
+    let mut expected: Vec<RecoveryNotice> = report
+        .recovered
+        .iter()
+        .map(|r| RecoveryNotice {
+            meeting: r.meeting,
+            saved_ms: r.saved_ms,
+        })
+        .collect();
+    expected.sort_by_key(|n| n.meeting);
+    // Reading changes nothing: asked twice, the same notices.
+    assert_eq!(pending_notices(&svc).unwrap(), expected);
+    assert_eq!(pending_notices(&svc).unwrap(), expected);
+    // Shown: that one is gone, the other stays.
+    notice_shown(&svc, a).unwrap();
+    let left: Vec<RecoveryNotice> = expected
+        .iter()
+        .copied()
+        .filter(|n| n.meeting == b)
+        .collect();
+    assert_eq!(pending_notices(&svc).unwrap(), left);
+    assert!(
+        svc.store()
+            .local_value(notice_key(a).as_str())
+            .unwrap()
+            .is_none()
+    );
+    // Marking again, or a meeting with no notice, is nothing.
+    notice_shown(&svc, a).unwrap();
+    notice_shown(&svc, EntityId::from_bytes([9; 16])).unwrap();
+    assert_eq!(pending_notices(&svc).unwrap(), left);
+    // The desktop's take still hands over what is left, once.
+    assert_eq!(take_notices(&svc).unwrap(), left);
+    assert!(pending_notices(&svc).unwrap().is_empty());
+}
+
+/// A notice whose meeting was deleted, or that this version cannot read, is never shown.
+#[test]
+fn recover_pending_notices_leave_out_deleted_meetings_and_unreadable_records() {
+    let dir = TempDir::new("recover");
+    let (svc, _) = services(&dir);
+    let mic = quiet(4096 * 2);
+    let m = crashed(&svc, &[(TrackId::Mic, &mic)], 9);
+    let kept = crashed(&svc, &[(TrackId::Mic, &mic)], 10);
+    assert_eq!(recover_interrupted(&svc).recovered.len(), 2);
+    svc.delete_meeting(m).unwrap();
+    crate::local::set(&mut svc.store(), &notice_key(kept), b"not a notice").unwrap();
+    assert!(pending_notices(&svc).unwrap().is_empty());
+}
+
 #[test]
 fn recover_then_retranscribe_gives_a_final_transcript() {
     let dir = TempDir::new("recover");

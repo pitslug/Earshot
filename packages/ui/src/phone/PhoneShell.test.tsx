@@ -26,6 +26,7 @@ import {
   type PhoneRecordingIpc,
   type PhoneRecordingState,
   type PhoneRecordingView,
+  type PhoneRecoveryIpc,
   type PhoneVaultIpc,
   phoneIpc,
 } from "../ipc/phone";
@@ -34,6 +35,7 @@ import { createMockPhoneRecorder } from "../ipc/mockPhoneRecorder";
 import { createMockPhoneModels } from "../ipc/mockPhoneModels";
 import { MOCK_NOTICES, createMockPhoneAbout } from "../ipc/mockPhoneAbout";
 import { MOCK_FINISH_MS, createMockPhoneFinish } from "../ipc/mockPhoneFinish";
+import { createMockPhoneRecovery } from "../ipc/mockPhoneRecovery";
 import { REEXPORT_COPY } from "../detail/reexportCopy";
 import { choiceName, exportedText } from "../detail/detail";
 import { TABSTER_HIDE_PASS_MS } from "../test/meetingDetail";
@@ -90,6 +92,7 @@ function renderPhone(
     about?: PhoneAboutIpc;
     models?: PhoneModelsIpc;
     finish?: PhoneFinishIpc;
+    recovery?: PhoneRecoveryIpc;
   } = {},
 ) {
   const {
@@ -98,9 +101,10 @@ function renderPhone(
     about = createMockPhoneAbout(),
     models = createMockPhoneModels({ now: timer.now }),
     finish = createMockPhoneFinish({ now: timer.now }),
+    recovery = createMockPhoneRecovery(),
     ...rest
   } = props;
-  const { ipc, calls } = recordingIpc(phoneIpc(base, vault, recorder, { about, models, finish }));
+  const { ipc, calls } = recordingIpc(phoneIpc(base, vault, recorder, { about, models, finish, recovery }));
   const user = userEvent.setup();
   render(<PhoneRoot ipc={ipc} timer={timer} {...rest} />);
   return { calls, user, timer };
@@ -736,8 +740,13 @@ describe("phone shell", () => {
     const { calls, user } = renderPhone(failingOnce(createMockIpc({ now: SAMPLE_NOW, meetings: tourMeetings })), timer, {
       models: createMockPhoneModels({ now: timer.now, held: { "parakeet-tdt-110m": 1_000_000 } }),
       recorder: createMockPhoneRecorder({ now: timer.now, cleanup: { ms: 0, note: tourNote } }),
+      recovery: createMockPhoneRecovery({ recovered: [{ meeting: tourMeetings[0].id, saved_ms: 90_000 }] }),
     });
     await listLoaded();
+    // The recovery notice (T10.4n): drawn, reported, dismissed.
+    await within(main()).findByText("Recording recovered");
+    await waitFor(() => expect(calls).toContain("phoneRecoveredSeen"));
+    await user.click(within(main()).getByRole("button", { name: "Dismiss" }));
     // The second sample meeting has a summary (the newest is still being processed).
     await user.click(within(main()).getAllByRole("button")[1]);
     await within(main()).findByText(BUSY.message);
@@ -1729,5 +1738,90 @@ describe("phone shell", () => {
 
   it("phone export: the touch rule for the question lives in the phone's shell, not the shared dialog", () => {
     expect(reexportQuestionSource).not.toMatch(/48px|minHeight/);
+  });
+
+  // ---- the recovery notice (T10.4n) ----
+
+  /** A recording start-up recovery saved: the second sample meeting, 2 min 5 s of it. */
+  const recoveredOf = () => ({ meeting: sampleMeetings(SAMPLE_NOW)[1].id, saved_ms: 125_000 });
+
+  it("phone recovery: the list says once, in the desktop's words, that a recording was saved", async () => {
+    const recovery = createMockPhoneRecovery({ recovered: [recoveredOf()] });
+    const { user, calls } = renderPhone(undefined, undefined, { recovery });
+    await listLoaded();
+    // The desktop's notice, word for word.
+    expect(await within(main()).findByText("Recording recovered")).toBeInTheDocument();
+    expect(within(main()).getByText("Earshot closed during this recording. 2 minutes were saved.")).toBeInTheDocument();
+    // Drawn: reported once, so Rust lets it go.
+    await waitFor(() => expect(calls.filter((c) => c === "phoneRecoveredSeen")).toHaveLength(1));
+    expect(await recovery.phoneRecoveredRecordings()).toEqual([]);
+    // Open meeting opens it and closes the notice.
+    await user.click(within(main()).getByRole("button", { name: "Open meeting" }));
+    await screen.findByRole("heading", { name: "TL;DR" });
+    await user.click(screen.getByRole("button", { name: "Back to meetings" }));
+    await listLoaded();
+    expect(within(main()).queryByText("Recording recovered")).toBeNull();
+    expect(calls.filter((c) => c === "phoneRecoveredSeen")).toHaveLength(1);
+    expect(calls.filter((c) => c === "phoneRecoveredRecordings")).toHaveLength(1);
+  });
+
+  it("phone recovery: Dismiss closes the notice, and a later start shows it no more", async () => {
+    const recovery = createMockPhoneRecovery({ recovered: [recoveredOf()] });
+    const { user } = renderPhone(undefined, undefined, { recovery });
+    await listLoaded();
+    await within(main()).findByText("Recording recovered");
+    await user.click(within(main()).getByRole("button", { name: "Dismiss" }));
+    expect(within(main()).queryByText("Recording recovered")).toBeNull();
+    cleanup();
+    // The app opened again over the same phone.
+    renderPhone(undefined, undefined, { recovery });
+    await listLoaded();
+    expect(within(main()).queryByText("Recording recovered")).toBeNull();
+  });
+
+  it("phone recovery: a notice the list never drew is not reported, and shows at the next start", async () => {
+    // The read answers only once the user has left the list.
+    let answer: (r: { meeting: string; saved_ms: number }[]) => void = () => {};
+    const held = createMockPhoneRecovery({ recovered: [recoveredOf()] });
+    const slow: PhoneRecoveryIpc = {
+      phoneRecoveredRecordings: () => new Promise((resolve) => (answer = resolve)),
+      phoneRecoveredSeen: (m) => held.phoneRecoveredSeen(m),
+    };
+    const { user, calls } = renderPhone(undefined, undefined, { recovery: slow });
+    await listLoaded();
+    await user.click(within(nav()).getByRole("button", { name: "Settings" }));
+    await act(async () => answer(await held.phoneRecoveredRecordings()));
+    expect(calls).not.toContain("phoneRecoveredSeen");
+    // Back on the list it is drawn, and only then reported.
+    await user.click(within(nav()).getByRole("button", { name: "Meetings" }));
+    expect(await within(main()).findByText("Recording recovered")).toBeInTheDocument();
+    await waitFor(() => expect(calls).toContain("phoneRecoveredSeen"));
+    expect(await held.phoneRecoveredRecordings()).toEqual([]);
+
+    // A start whose report was refused (the app closed first, say) shows it again next time.
+    cleanup();
+    const kept = createMockPhoneRecovery({ recovered: [recoveredOf()] });
+    const refusing: PhoneRecoveryIpc = {
+      phoneRecoveredRecordings: () => kept.phoneRecoveredRecordings(),
+      phoneRecoveredSeen: () => Promise.reject(new IpcFailure(BUSY)),
+    };
+    renderPhone(undefined, undefined, { recovery: refusing });
+    await within(main()).findByText("Recording recovered");
+    cleanup();
+    renderPhone(undefined, undefined, { recovery: kept });
+    expect(await within(main()).findByText("Recording recovered")).toBeInTheDocument();
+  });
+
+  it("phone recovery: a failed read shows nothing and nothing else breaks", async () => {
+    const recovery: PhoneRecoveryIpc = {
+      phoneRecoveredRecordings: () => Promise.reject(new IpcFailure(BUSY)),
+      phoneRecoveredSeen: () => Promise.resolve(),
+    };
+    renderPhone(undefined, undefined, { recovery });
+    await listLoaded();
+    // Positive control: the list itself is drawn.
+    expect(within(main()).getAllByRole("button").length).toBeGreaterThan(0);
+    expect(within(main()).queryByText("Recording recovered")).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 });

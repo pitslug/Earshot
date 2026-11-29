@@ -235,11 +235,13 @@ export {
   NOT_ON_PHONE,
   NO_PHONE_FINISH,
   NO_PHONE_MODELS,
+  NO_PHONE_RECOVERY,
   PHONE_COMMANDS,
   PHONE_FINISH_COMMANDS,
   PHONE_MODEL_COMMANDS,
   PHONE_ONLY_COMMANDS,
   PHONE_RECORDING_COMMANDS,
+  PHONE_RECOVERY_COMMANDS,
   phoneIpc,
 } from "./phone";
 export type {
@@ -256,6 +258,7 @@ export type {
   PhoneRecordingIpc,
   PhoneRecordingState,
   PhoneRecordingView,
+  PhoneRecoveryIpc,
   PhoneVaultIpc,
   PhoneVaultView,
 } from "./phone";

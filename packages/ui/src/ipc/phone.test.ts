@@ -23,12 +23,14 @@ import {
 } from "./mockPhoneModels";
 import { MOCK_NOTICES, createMockPhoneAbout } from "./mockPhoneAbout";
 import { MOCK_FINISH_MS, createMockPhoneFinish } from "./mockPhoneFinish";
+import { createMockPhoneRecovery } from "./mockPhoneRecovery";
 import {
   NO_ABOUT,
   NOT_ON_PHONE,
   NO_PHONE_FINISH,
   PHONE_COMMANDS,
   PHONE_FINISH_COMMANDS,
+  PHONE_RECOVERY_COMMANDS,
   PHONE_MODEL_COMMANDS,
   PHONE_ONLY_COMMANDS,
   PHONE_RECORDING_COMMANDS,
@@ -89,7 +91,8 @@ describe("phone ipc", () => {
     const { ipc: about, calls: aboutSeen } = recordingIpc(createMockPhoneAbout());
     const { ipc: models, calls: modelsSeen } = recordingIpc(createMockPhoneModels());
     const { ipc: finish, calls: finishSeen } = recordingIpc(createMockPhoneFinish());
-    const ipc = phoneIpc(base, vault, recorder, { about, models, finish });
+    const { ipc: recovery, calls: recoverySeen } = recordingIpc(createMockPhoneRecovery());
+    const ipc = phoneIpc(base, vault, recorder, { about, models, finish, recovery });
     const list = await ipc.listMeetings();
     expect(list.meetings.map((m) => m.id)).toEqual(sampleMeetings().map((m) => m.id));
     await ipc.getMeeting(list.meetings[0].id);
@@ -140,6 +143,11 @@ describe("phone ipc", () => {
     await ipc.phoneMeetingFinish(m);
     expect(finishSeen).toEqual(["finishPhoneMeeting", "phoneMeetingFinish"]);
     expect([...PHONE_FINISH_COMMANDS]).toEqual(finishSeen);
+    // The recovery notice (T10.4n) reaches the recovery part, not the base.
+    await ipc.phoneRecoveredRecordings();
+    await ipc.phoneRecoveredSeen(m);
+    expect(recoverySeen).toEqual(["phoneRecoveredRecordings", "phoneRecoveredSeen"]);
+    expect([...PHONE_RECOVERY_COMMANDS]).toEqual(recoverySeen);
     expect(seen).toEqual([
       "listMeetings",
       "getMeeting",
@@ -235,6 +243,8 @@ describe("phone ipc", () => {
     await ipc.removePhoneModel("base.en");
     await ipc.finishPhoneMeeting(m);
     await ipc.phoneMeetingFinish(m);
+    await ipc.phoneRecoveredRecordings();
+    await ipc.phoneRecoveredSeen(m);
     for (const name of others) await expect(call(ipc, name)).rejects.toMatchObject({ error: NOT_ON_PHONE });
     for (const name of EVENT_METHODS) (await (call(ipc, name) as Promise<() => void>))();
     expect(invoked.mock.calls.map((c) => c[0])).toEqual([
@@ -262,6 +272,8 @@ describe("phone ipc", () => {
       "remove_phone_model",
       "finish_phone_meeting",
       "phone_meeting_finish",
+      "phone_recovered_recordings",
+      "phone_recovered_seen",
     ]);
     // The vault folder's commands take no arguments; export names its meeting.
     for (const c of invoked.mock.calls.slice(10, 13)) expect(c).toHaveLength(1);
@@ -271,7 +283,10 @@ describe("phone ipc", () => {
     for (const c of invoked.mock.calls.slice(14, 19)) expect(c).toHaveLength(1);
     for (const c of invoked.mock.calls.slice(19, 22)) expect(c[1]).toEqual({ model: "base.en" });
     // The finish commands (T10.4m) name their meeting.
-    for (const c of invoked.mock.calls.slice(22)) expect(c[1]).toEqual({ meeting: m });
+    for (const c of invoked.mock.calls.slice(22, 24)) expect(c[1]).toEqual({ meeting: m });
+    // The recovery notice (T10.4n): the read takes no arguments, the seen names its meeting.
+    expect(invoked.mock.calls[24]).toHaveLength(1);
+    expect(invoked.mock.calls[25][1]).toEqual({ meeting: m });
     expect(invoked.mock.calls[1][1]).toEqual({ meeting: "0190f1a2-0000-7000-8000-000000000004" });
     expect(invoked.mock.calls[4][1]).toEqual({ meeting: m, speaker: s, choice: { kind: "New", name: "Dana Kowal" } });
     expect(invoked.mock.calls[9][1]).toEqual({ meeting: m, speaker: s });
@@ -528,6 +543,22 @@ describe("phone ipc", () => {
     now = MOCK_FINISH_MS;
     expect(await finish.phoneMeetingFinish("m")).toEqual(cases[2]);
     expect(await finish.phoneMeetingFinish("other")).toEqual(cases[0]);
+  });
+
+  it("phone ipc: the recovery mock keeps each notice until it is marked seen, as earshot-android does", async () => {
+    const a = { meeting: "0190f1a2-0000-7000-8000-000000000001", saved_ms: 125_000 };
+    const b = { meeting: "0190f1a2-0000-7000-8000-000000000002", saved_ms: 30_000 };
+    const recovery = createMockPhoneRecovery({ recovered: [a, b] });
+    expect(await recovery.phoneRecoveredRecordings()).toEqual([a, b]);
+    expect(await recovery.phoneRecoveredRecordings()).toEqual([a, b]);
+    await recovery.phoneRecoveredSeen(a.meeting);
+    expect(await recovery.phoneRecoveredRecordings()).toEqual([b]);
+    await recovery.phoneRecoveredSeen("not held");
+    expect(await recovery.phoneRecoveredRecordings()).toEqual([b]);
+    // Without a recovery part every call is refused, as an unregistered command.
+    const bare = phoneIpc(createMockIpc(), createMockPhoneVault(), createMockPhoneRecorder());
+    await expect(bare.phoneRecoveredRecordings()).rejects.toMatchObject({ error: NOT_ON_PHONE });
+    await expect(bare.phoneRecoveredSeen(a.meeting)).rejects.toMatchObject({ error: NOT_ON_PHONE });
   });
 
   it("phone ipc: a phone command's refusal is the phone's error, an Error as it is, else fixed copy", () => {

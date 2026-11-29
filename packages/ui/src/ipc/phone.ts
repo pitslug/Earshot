@@ -4,7 +4,7 @@
 // about an unknown command.
 
 import { commands } from "./bindings";
-import { EVENT_METHODS, type Ipc, type IpcError, IpcFailure, type LinkChoice } from "./ipc";
+import { EVENT_METHODS, type Ipc, type IpcError, IpcFailure, type LinkChoice, type RecoveredRecording } from "./ipc";
 
 /** The Obsidian vault folder on the phone (T10.5bc): its name, `null` when none is chosen, and
  * whether it can be written to now (false when none is chosen, or when the phone no longer holds
@@ -146,8 +146,24 @@ export interface PhoneFinishIpc {
 /** The finish commands, by their names in `PhoneFinishIpc`. */
 export const PHONE_FINISH_COMMANDS = ["finishPhoneMeeting", "phoneMeetingFinish"] as const;
 
+/** The recovery notice on the phone (earshot-android's `phone_recovered_recordings`,
+ * `phone_recovered_seen`, T10.4n): unlike the desktop's `recoveredRecordings`, which hands each
+ * notice over once as it is asked, the phone keeps a notice until the meeting list says it drew
+ * it, so one the screen never drew is not lost. */
+export interface PhoneRecoveryIpc {
+  /** The recordings start-up recovery saved whose notice the list has not drawn yet (the
+   * desktop's `RecoveredRecording` shape). */
+  phoneRecoveredRecordings(): Promise<RecoveredRecording[]>;
+  /** The meeting list has drawn `meeting`'s notice; nothing else marks it shown. */
+  phoneRecoveredSeen(meeting: string): Promise<void>;
+}
+
+/** The recovery commands, by their names in `PhoneRecoveryIpc`. */
+export const PHONE_RECOVERY_COMMANDS = ["phoneRecoveredRecordings", "phoneRecoveredSeen"] as const;
+
 /** The commands only the phone registers, by their names in `PhoneVaultIpc`,
- * `PhoneRecordingIpc`, `PhoneAboutIpc`, `PhoneModelsIpc` and `PhoneFinishIpc`. */
+ * `PhoneRecordingIpc`, `PhoneAboutIpc`, `PhoneModelsIpc`, `PhoneFinishIpc` and
+ * `PhoneRecoveryIpc`. */
 export const PHONE_ONLY_COMMANDS = [
   "phoneVault",
   "choosePhoneVault",
@@ -157,6 +173,7 @@ export const PHONE_ONLY_COMMANDS = [
   "thirdPartyNotices",
   ...PHONE_MODEL_COMMANDS,
   ...PHONE_FINISH_COMMANDS,
+  ...PHONE_RECOVERY_COMMANDS,
 ] as const;
 
 /** The commands `earshot-android` registers (`apps/android/src-tauri`), by their `Ipc` (or
@@ -188,11 +205,18 @@ export type PhoneIpc = Pick<Ipc, SharedCommand> &
   PhoneRecordingIpc &
   PhoneAboutIpc &
   PhoneModelsIpc &
-  PhoneFinishIpc;
+  PhoneFinishIpc &
+  PhoneRecoveryIpc;
 
 /** The whole `Ipc` the phone's app runs on: the desktop's, refused outside the phone's
  * commands, and the phone's own. */
-export type PhoneAppIpc = Ipc & PhoneVaultIpc & PhoneRecordingIpc & PhoneAboutIpc & PhoneModelsIpc & PhoneFinishIpc;
+export type PhoneAppIpc = Ipc &
+  PhoneVaultIpc &
+  PhoneRecordingIpc &
+  PhoneAboutIpc &
+  PhoneModelsIpc &
+  PhoneFinishIpc &
+  PhoneRecoveryIpc;
 
 /** Every other command's answer on the phone: fixed copy in the app's error shape. */
 export const NOT_ON_PHONE: IpcError = {
@@ -216,10 +240,22 @@ export const NO_PHONE_FINISH: PhoneFinishIpc = {
   phoneMeetingFinish: () => Promise.reject(new IpcFailure(NOT_ON_PHONE)),
 };
 
+/** The recovery commands where none were given to `phoneIpc`: each refused with `NOT_ON_PHONE`. */
+export const NO_PHONE_RECOVERY: PhoneRecoveryIpc = {
+  phoneRecoveredRecordings: () => Promise.reject(new IpcFailure(NOT_ON_PHONE)),
+  phoneRecoveredSeen: () => Promise.reject(new IpcFailure(NOT_ON_PHONE)),
+};
+
 /** The phone's own commands `phoneIpc` may be given besides the vault and the recorder: the
  * third-party notices (T10.6d, `NO_ABOUT` when not given), the models page (T10.4g,
- * `NO_PHONE_MODELS` when not given) and finishing a meeting (T10.4m, `NO_PHONE_FINISH`). */
-export type PhoneIpcExtras = { about?: PhoneAboutIpc; models?: PhoneModelsIpc; finish?: PhoneFinishIpc };
+ * `NO_PHONE_MODELS` when not given), finishing a meeting (T10.4m, `NO_PHONE_FINISH`) and the
+ * recovery notice (T10.4n, `NO_PHONE_RECOVERY`). */
+export type PhoneIpcExtras = {
+  about?: PhoneAboutIpc;
+  models?: PhoneModelsIpc;
+  finish?: PhoneFinishIpc;
+  recovery?: PhoneRecoveryIpc;
+};
 
 /** A whole `Ipc` that reaches `base` only for `PHONE_COMMANDS`, and `vault`, `recording` and
  * `extras` (`PhoneIpcExtras`) for the phone's own:
@@ -230,7 +266,12 @@ export function phoneIpc(
   base: Pick<Ipc, SharedCommand>,
   vault: PhoneVaultIpc,
   recording: PhoneRecordingIpc,
-  { about = NO_ABOUT, models = NO_PHONE_MODELS, finish = NO_PHONE_FINISH }: PhoneIpcExtras = {},
+  {
+    about = NO_ABOUT,
+    models = NO_PHONE_MODELS,
+    finish = NO_PHONE_FINISH,
+    recovery = NO_PHONE_RECOVERY,
+  }: PhoneIpcExtras = {},
 ): PhoneAppIpc {
   const ipc: Record<string, unknown> = {};
   for (const name of Object.keys(commands)) {
@@ -264,5 +305,7 @@ export function phoneIpc(
   ipc.removePhoneModel = (model: string) => models.removePhoneModel(model);
   ipc.finishPhoneMeeting = (meeting: string) => finish.finishPhoneMeeting(meeting);
   ipc.phoneMeetingFinish = (meeting: string) => finish.phoneMeetingFinish(meeting);
+  ipc.phoneRecoveredRecordings = () => recovery.phoneRecoveredRecordings();
+  ipc.phoneRecoveredSeen = (meeting: string) => recovery.phoneRecoveredSeen(meeting);
   return ipc as unknown as PhoneAppIpc;
 }
