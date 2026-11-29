@@ -9,9 +9,11 @@
 //!   summary writers' setup, sync setup, join and threads, updates), except exactly two network
 //!   users ([`network_requests_go_only_through_the_models_download_and_the_sync_relay`]): the
 //!   model download, the manifest's downloader in `android_models.rs` (the manifest's hosts on
-//!   hop 0, its redirect hosts after), and pairing in `phone_sync.rs` (the runtime's sync host,
-//!   join and removal, whose one client's allowlist is exactly the paired relay origin by the
-//!   desktop's address rule: `https://`, or `http://` to a loopback address only). The pairing
+//!   hop 0, its redirect hosts after), and pairing in `phone_sync.rs` (the runtime's sync host:
+//!   its join, device list and removal, whose one client's allowlist is exactly the paired
+//!   relay origin by the desktop's address rule: `https://`, or `http://` to a loopback address
+//!   only). `phone_sync.rs` makes none of the host's calls that start, wake or stop a sync
+//!   thread (T10.8e adds them), and its failed removal starts none. The pairing
 //!   tests (`phone_sync_tests.rs`, compiled only for tests) may also name the computer's side
 //!   of pairing, setting up the first device and offering a code, which the phone never does. It
 //!   is a scan of names: a runtime function that connects inside and is not on the list would
@@ -96,6 +98,7 @@ fn forbidden() -> Vec<String> {
         ("set_up_first_", "device"),
         ("offer_pairing_", "code"),
         ("join_with_", "code"),
+        ("join_unless_", "set_up"),
         ("remove_other_", "device"),
         ("remove_this_", "device"),
         ("Sync", "Thread"),
@@ -123,12 +126,39 @@ fn forbidden() -> Vec<String> {
 fn sync_words() -> Vec<String> {
     [
         ("Sync", "Host"),
-        ("join_with_", "code"),
+        ("join_unless_", "set_up"),
         ("remove_this_", "device"),
     ]
     .iter()
     .map(|(a, b)| format!("{a}{b}"))
     .collect()
+}
+
+/// The host's calls that start, wake or stop its sync thread (and its start-up steps), which
+/// pairing never makes: running sync on the phone is T10.8e's reviewed change.
+const HOST_THREAD_CALLS: &[&str] = &[
+    concat!(".start_", "if_on("),
+    concat!(".start_", "up("),
+    concat!(".sync_", "now("),
+    concat!(".tick_", "now("),
+    concat!(".nud", "ge("),
+    concat!(".stop_", "soon("),
+    concat!(".stop_thread_", "and_wait("),
+    concat!(".say_", "gone("),
+    concat!(".say_gone_", "within("),
+    concat!(".bac", "k("),
+    concat!(".repair_", "removals("),
+    concat!(".copy_ignores_", "without_vault("),
+];
+
+/// `text` without its comment lines (doc comments included), so a count is of code. Not the
+/// shipped-code reader the runtime's host scans use (not on this branch): T10.8k moves this scan
+/// onto it, which also leaves out `#[cfg(test)]` items.
+fn code_lines(text: &str) -> String {
+    text.lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .map(|l| format!("{l}\n"))
+        .collect()
 }
 
 /// The computer's side of pairing, which only the pairing tests name.
@@ -169,16 +199,30 @@ fn network_requests_go_only_through_the_models_download_and_the_sync_relay() {
         .find(|(p, _)| is(p, "phone_sync.rs"))
         .unwrap()
         .1;
-    for word in &sync {
-        assert!(lib.contains(word.as_str()), "phone_sync.rs names {word}");
+    let code = code_lines(lib);
+    // Each call once, in code (a doc comment naming it does not count).
+    for call in [
+        concat!(".join_unless_", "set_up("),
+        concat!(".remove_this_", "device("),
+        concat!(".list_", "devices("),
+    ] {
+        assert_eq!(
+            code.matches(call).count(),
+            1,
+            "phone_sync.rs calls {call} once"
+        );
     }
-    let join = concat!("sync::join_with_", "code(");
-    assert_eq!(lib.matches(join).count(), 1);
-    assert_eq!(lib.matches(concat!(".remove_this_", "device(")).count(), 1);
+    for call in HOST_THREAD_CALLS {
+        assert!(!code.contains(call), "phone_sync.rs calls {call}");
+    }
     assert!(lib.contains("#[cfg(test)]\n#[path = \"phone_sync_tests.rs\"]\nmod tests;"));
     for word in &computer_side {
         assert!(!lib.contains(word.as_str()), "the phone never {word}");
     }
+    // A control: the code reader drops a doc comment naming a call and keeps the call itself.
+    let call = HOST_THREAD_CALLS[0];
+    let sample = format!("/// see host{call})\nhost{call});\n");
+    assert_eq!(code_lines(&sample).matches(call).count(), 1);
     // The one network path: one downloader per download, over the manifest's hosts, in
     // `android_models.rs`, handed to `phone_models::download` and nowhere else.
     let entry = concat!("Downloader::", "for_manifest");

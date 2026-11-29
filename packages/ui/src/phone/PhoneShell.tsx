@@ -1879,6 +1879,9 @@ function SyncSection() {
       (e: unknown) => {
         setError(errorText(e));
         setBusy(false);
+        // What Rust holds after a refusal (a removal that failed may have changed what runs)
+        // comes with a fresh read; a failed read keeps what is shown.
+        ipc.syncView().then(setView, () => {});
       },
     );
   };

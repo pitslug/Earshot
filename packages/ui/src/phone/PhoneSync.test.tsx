@@ -47,7 +47,7 @@ async function joinWith(user: ReturnType<typeof userEvent.setup>, region: HTMLEl
 }
 
 describe("phone sync", () => {
-  it("phone sync: the phone's words are the owner's, pinned verbatim", () => {
+  it("phone sync: the phone's words, pinned verbatim", () => {
     expect(PHONE_SYNC.intro).toBe(
       "Sync keeps your meetings the same on this phone and your computers, through a sync server you run yourself. The server stores them encrypted and cannot read them.",
     );
@@ -138,5 +138,21 @@ describe("phone sync", () => {
     expect(phoneDeviceName(d)).toBe("Device abcd1234");
     expect(phoneDeviceName({ ...d, name: "Study" })).toBe("Study");
     expect(phoneDeviceName({ ...d, this_device: true, name: "Phone" })).toBe("This phone");
+  });
+});
+
+describe("phone sync refusals", () => {
+  it("phone sync: a refused change shows why and reads the section again", async () => {
+    const { user, calls } = renderSync({ setUp: true, running: false, refuse: { removeSyncDevice: "unreachable" } });
+    const region = await openSync(user);
+    await within(region).findByRole("button", { name: PHONE_SYNC.remove });
+    const reads = () => calls.filter((c) => c === "syncView").length;
+    expect(reads()).toBe(1);
+    await user.click(within(region).getByRole("button", { name: PHONE_SYNC.remove }));
+    await user.click(within(within(region).getByRole("group", { name: PHONE_SYNC.remove })).getByRole("button", { name: "Remove" }));
+    expect(await within(region).findByText(table.command_problems.unreachable)).toBeInTheDocument();
+    await waitFor(() => expect(reads()).toBe(2));
+    // Still paired, and still not syncing.
+    expect(within(region).getByText(PHONE_SYNC.not_running)).toBeInTheDocument();
   });
 });

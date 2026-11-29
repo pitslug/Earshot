@@ -123,6 +123,36 @@ fn sync_host_starts_only_when_on_and_set_up() {
     a.host.stop_thread_and_wait();
 }
 
+/// T10.8d review: a removal that fails carries on syncing only if it was syncing. A host whose
+/// thread ran starts it again; a host that never started one (the phone before T10.8e) starts
+/// none, though sync is on and the device is set up.
+#[test]
+fn sync_host_a_failed_removal_restarts_only_a_thread_that_was_running() {
+    let env = relay();
+    let url = env.relay.url();
+    let syncing = computer("sync-host-remove-fails-running");
+    set_up(&syncing.svc, &syncing.host, &url, SECRET).unwrap();
+    assert!(syncing.host.running());
+    // Its own relay: a relay holds one vault, and each sets one up as its first device.
+    let other = relay();
+    let idle = computer("sync-host-remove-fails-idle");
+    crate::sync::set_up_first_device(&idle.svc, &*idle.vault, &other.relay.url(), SECRET).unwrap();
+    assert!(crate::sync::sync_settings(&idle.svc.store()).unwrap().on);
+    assert!(!idle.host.running());
+    // The relay goes away: neither removal can tell it, so neither removes anything.
+    drop(env);
+    drop(other);
+    assert_eq!(
+        remove(&syncing.svc, &syncing.host),
+        Err(SyncProblem::Unreachable)
+    );
+    assert!(syncing.host.running(), "it was syncing: it carries on");
+    assert_eq!(remove(&idle.svc, &idle.host), Err(SyncProblem::Unreachable));
+    assert!(!idle.host.running(), "it was not syncing: nothing starts");
+    assert!(idle.vault.has().unwrap(), "still set up");
+    syncing.host.stop_thread_and_wait();
+}
+
 /// T14.45 review: a thread that was turned off may still be finishing; it is told it has been
 /// replaced only when a new thread really starts, which then owns what it had left to do.
 #[test]

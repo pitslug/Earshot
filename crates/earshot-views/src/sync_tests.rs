@@ -129,7 +129,13 @@ fn sync_remove_other_copy_matches_the_shared_table() {
 fn sync_phone_copy_matches_the_tables_phone_entries() {
     let table = table();
     let phone = &table["phone"];
-    let names_this_computer = |s: &str| s.to_lowercase().contains("this computer");
+    // Shared copy the phone shows unchanged names no computer at all; the phone's own copy may
+    // name the person's computers (where pairing starts) but never speaks as one.
+    let mentions_computer = |s: &str| s.to_lowercase().contains("computer");
+    let names_this_computer = |s: &str| {
+        let s = s.to_lowercase();
+        s.contains("this computer") || s.contains("other computers")
+    };
     for (key, shared, phone_copy) in [
         (
             "problems",
@@ -147,7 +153,7 @@ fn sync_phone_copy_matches_the_tables_phone_entries() {
                 None => {
                     assert_eq!(phone_copy(p), shared(p), "{key} {p:?}");
                     assert!(
-                        !names_this_computer(shared(p)),
+                        !mentions_computer(shared(p)),
                         "{key} {p:?} needs phone words"
                     );
                 }
@@ -175,6 +181,14 @@ fn sync_phone_copy_matches_the_tables_phone_entries() {
         Some(note["many"].as_str().unwrap().replace("{count}", "4"))
     );
     assert_eq!(refused_note_in(1, Wording::Computer), refused_note(1));
+    // The guard catches the desktop's notes (they say "this computer" and "your other
+    // computers"), and the phone's pass it.
+    for desktop in [REFUSED_NOTE_ONE, REFUSED_NOTE_MANY] {
+        assert!(mentions_computer(desktop) && names_this_computer(desktop));
+    }
+    for phone_note in [PHONE_REFUSED_NOTE_ONE, PHONE_REFUSED_NOTE_MANY] {
+        assert!(!mentions_computer(phone_note), "{phone_note}");
+    }
     use earshot_runtime::sync::AddressRefused;
     assert_eq!(
         Some(address_copy_in(AddressRefused::NotHttps, Wording::Phone)),
@@ -188,7 +202,7 @@ fn sync_phone_copy_matches_the_tables_phone_entries() {
         AddressRefused::NotTheRoot,
     ] {
         assert_eq!(address_copy_in(r, Wording::Phone), r.copy());
-        assert!(!names_this_computer(r.copy()));
+        assert!(!mentions_computer(r.copy()));
     }
     assert_eq!(
         address_copy_in(AddressRefused::NotHttps, Wording::Computer),
@@ -201,4 +215,36 @@ fn sync_phone_copy_matches_the_tables_phone_entries() {
             "{s}"
         );
     }
+}
+
+/// T10.8d review: the phone's view carries the phone's words for the problem and the refused
+/// note, the desktop's view the desktop's.
+#[test]
+fn sync_phone_view_uses_the_phone_problem_copy_and_refused_note() {
+    let dir = TempDir::new("sync-phone-view");
+    let svc = services(&dir);
+    let vault = MemoryVault::default();
+    let overview = || {
+        let mut o = earshot_runtime::sync::sync_overview(&svc, &vault).unwrap();
+        o.status.problem = Some(SyncProblem::Vault);
+        o.status.refused = 3;
+        o
+    };
+    let phone = view_of_in(overview(), false, Wording::Phone);
+    assert_eq!(
+        phone.problem.as_deref(),
+        Some(problem_copy_in(SyncProblem::Vault, Wording::Phone))
+    );
+    assert_ne!(
+        phone.problem.as_deref(),
+        Some(problem_copy(SyncProblem::Vault))
+    );
+    assert_eq!(phone.refused_note, refused_note_in(3, Wording::Phone));
+    assert!(phone.stopped);
+    let desktop = view_of(overview(), false);
+    assert_eq!(
+        desktop.problem.as_deref(),
+        Some(problem_copy(SyncProblem::Vault))
+    );
+    assert_eq!(desktop.refused_note, refused_note(3));
 }

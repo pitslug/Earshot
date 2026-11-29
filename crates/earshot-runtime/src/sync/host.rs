@@ -518,27 +518,57 @@ impl SyncHost {
 
     /// Removes this device from sync ([`super::remove_this_device`]): the thread is stopped and
     /// waited for first, under the lifecycle lock, so no start slips in between the stop and
-    /// the deletions. When the removal fails the device is still set up and the thread starts
-    /// again.
+    /// the deletions. When the removal fails the device is still set up, and it carries on
+    /// syncing only if it was syncing: the thread starts again only when one was in place before
+    /// the stop (T10.8d review: a host that never started one, the phone before T10.8e, starts
+    /// none).
     ///
     /// # Errors
     /// The removal's problem; nothing is deleted when the server cannot be told.
     pub fn remove_this_device(&self, services: &Services) -> Result<(), SyncProblem> {
         // No start may slip in between the stop and the deletions.
         let _lifecycle = self.lifecycle();
+        let was_syncing = self.slot().is_some();
         self.stop_and_wait_locked();
         // The pages' own client was made for the address this computer is leaving.
         self.drop_spare();
         let removed = super::remove_this_device(services, self.vault());
         if removed.is_err() {
-            // Still set up: carry on syncing.
-            self.start_locked(services);
+            // Still set up: carry on syncing, if it was.
+            if was_syncing {
+                self.start_locked(services);
+            }
         } else {
             // Again once the address is gone: an ask that began building during the removal
             // keeps nothing either.
             self.drop_spare();
         }
         removed
+    }
+
+    /// Joins the vault of the relay at `address` with a pairing code ([`super::join_with_code`])
+    /// unless this device is set up already, deciding and joining under the lifecycle lock, so
+    /// two joins at once never both pass the check (T10.8d review). Starts nothing: the host
+    /// starts its thread when it chooses ([`Self::start_if_on`]). The phone joins through it;
+    /// the desktop's page still calls [`super::join_with_code`] and checks nothing.
+    ///
+    /// # Errors
+    /// [`super::join_with_code`]'s problems; [`SyncProblem::Store`] when the vault cannot be
+    /// read.
+    pub fn join_unless_set_up(
+        &self,
+        services: &Services,
+        address: &str,
+        code: &str,
+    ) -> Result<Join, SyncProblem> {
+        let _lifecycle = self.lifecycle();
+        if self.vault.has()? {
+            return Ok(Join::AlreadySetUp);
+        }
+        super::join_with_code(services, &*self.vault, address, code)?;
+        // A page client made before the join was made for no address.
+        self.drop_spare();
+        Ok(Join::Joined)
     }
 
     /// Starts the thread if it should run and does not (it ended on a problem, or never
@@ -595,6 +625,15 @@ impl SyncHost {
             t.back();
         }
     }
+}
+
+/// What [`SyncHost::join_unless_set_up`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Join {
+    /// This device joined the vault.
+    Joined,
+    /// This device was set up already: nothing was sent.
+    AlreadySetUp,
 }
 
 /// Stops a thread for good on a thread of its own, telling the other devices it is gone.

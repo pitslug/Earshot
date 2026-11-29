@@ -809,24 +809,37 @@ async fn export_phone_meeting(
 // The desktop's Sync page commands the phone has, under their names and result types
 // (`phone_sync`).
 
-/// Runs `step` with the store once it has opened and the phone's sync host, off the main thread
-/// (every step reads the vault or the relay); fixed copy on a build without the vault.
-async fn with_sync<T: Send + 'static>(
-    app: &tauri::AppHandle,
-    state: &PhoneState,
-    kind: Job,
-    step: impl FnOnce(&Services, &phone_sync::PhoneSync) -> Result<T, PhoneError> + Send + 'static,
+/// Runs `step` with the store once it has opened (waiting at most `wait`) and the phone's sync
+/// host; fixed copy without the host (a build without the vault). Whatever `step` owns (a typed
+/// pairing code) is dropped unused when it does not run.
+fn sync_step<T>(
+    slot: &StoreSlot,
+    sync: Option<&phone_sync::PhoneSync>,
+    wait: Duration,
+    step: impl FnOnce(&Services, &phone_sync::PhoneSync) -> Result<T, PhoneError>,
 ) -> Result<T, PhoneError> {
-    let Some(sync) = app.try_state::<Arc<phone_sync::PhoneSync>>() else {
+    let Some(sync) = sync else {
         return Err(PhoneError::new(
             "not_on_phone",
             phone_sync::SYNC_NOT_HERE_COPY,
             false,
         ));
     };
-    let sync = Arc::clone(&sync);
+    step(&slot.services(wait)?, sync)
+}
+
+/// [`sync_step`] off the main thread (every step reads the vault or the relay).
+async fn with_sync<T: Send + 'static>(
+    app: &tauri::AppHandle,
+    state: &PhoneState,
+    kind: Job,
+    step: impl FnOnce(&Services, &phone_sync::PhoneSync) -> Result<T, PhoneError> + Send + 'static,
+) -> Result<T, PhoneError> {
+    let sync = app
+        .try_state::<Arc<phone_sync::PhoneSync>>()
+        .map(|s| Arc::clone(&s));
     off_main(state, kind, move |slot| {
-        step(&slot.services(OPEN_WAIT)?, &sync)
+        sync_step(slot, sync.as_deref(), OPEN_WAIT, step)
     })
     .await
 }
@@ -857,6 +870,8 @@ async fn join_sync(
     address: String,
     code: String,
 ) -> Result<earshot_views::sync::SyncView, PhoneError> {
+    // Held from here, so every way out (no host, the store not open, a lost thread) wipes it.
+    let code = phone_sync::TypedCode::new(code);
     with_sync(&app, &state, Job::Change, move |s, sync| {
         phone_sync::join(s, sync, &address, code)
     })

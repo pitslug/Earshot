@@ -6,11 +6,12 @@
 use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use earshot_keystore_android::{Calls, IV_LEN, KeystoreVault, Secrets, TAG_LEN};
 use earshot_runtime::sync::{MemoryVault, SyncProblem, SyncVault};
 use earshot_sync_server::{Config, LocalRelay, Relay};
-use earshot_views::sync::problem_copy;
+use earshot_views::sync::{SyncView, problem_copy};
 use zeroize::Zeroizing;
 
 use super::*;
@@ -153,6 +154,16 @@ fn phone() -> Phone {
         vault,
         _dir: dir,
     }
+}
+
+/// The phone's join with a code typed as text (the command holds it in a [`TypedCode`]).
+fn join(
+    svc: &Services,
+    sync: &PhoneSync,
+    address: &str,
+    code: String,
+) -> Result<SyncView, PhoneError> {
+    super::join(svc, sync, address, TypedCode::new(code))
 }
 
 fn assert_holds_no_secret(json: &str, secrets: &[&str]) {
@@ -333,4 +344,92 @@ fn sync_phone_kinds_switches_keep_the_desktops_defaults() {
     remove(&phone.svc, &phone.sync).unwrap();
     let rejoined = join(&phone.svc, &phone.sync, &url, computer.code()).unwrap();
     assert!(!rejoined.voiceprints, "{rejoined:?}");
+}
+
+/// T10.8d review: a removal that fails (the relay out of reach) starts no sync thread on the
+/// phone, which never ran one; the phone stays paired.
+#[test]
+fn sync_phone_a_failed_removal_starts_no_sync_thread() {
+    let env = relay();
+    let url = env.relay.url();
+    let computer = Computer::set_up(&url);
+    let phone = phone();
+    join(&phone.svc, &phone.sync, &url, computer.code()).unwrap();
+    drop(env);
+    let e = remove(&phone.svc, &phone.sync).unwrap_err();
+    assert_eq!(
+        e.message,
+        command_copy_in(SyncProblem::Unreachable, Wording::Phone)
+    );
+    assert!(!phone.sync.running(), "nothing starts the sync thread");
+    let still = view(&phone.svc, &phone.sync).unwrap();
+    assert!(still.set_up && !still.running, "{still:?}");
+}
+
+/// T10.8d review: two joins at once never both pass the set-up check: one joins, the other is
+/// refused as already paired, and the vault holds the one that joined.
+#[test]
+fn sync_phone_two_joins_at_once_pair_once() {
+    let env = relay();
+    let url = env.relay.url();
+    let computer = Computer::set_up(&url);
+    let phone = Arc::new(phone());
+    let codes = [computer.code(), computer.code()];
+    let start = Arc::new(std::sync::Barrier::new(2));
+    let joins: Vec<_> = codes
+        .into_iter()
+        .map(|code| {
+            let (phone, url, start) = (Arc::clone(&phone), url.clone(), Arc::clone(&start));
+            std::thread::spawn(move || {
+                start.wait();
+                join(&phone.svc, &phone.sync, &url, code).map(|v| v.set_up)
+            })
+        })
+        .collect();
+    let results: Vec<_> = joins.into_iter().map(|j| j.join().unwrap()).collect();
+    assert_eq!(
+        results.iter().filter(|r| r == &&Ok(true)).count(),
+        1,
+        "{results:?}"
+    );
+    let refused = results.iter().find_map(|r| r.as_ref().err()).unwrap();
+    assert_eq!(refused.kind, ALREADY_PAIRED_KIND);
+    assert!(phone.vault.load().unwrap().is_some());
+    assert_eq!(
+        computer.devices().len(),
+        2,
+        "the relay registered the phone once"
+    );
+}
+
+/// T10.8d review: the typed code is wiped on every path, here when the store did not open and
+/// the join never ran.
+#[test]
+fn sync_phone_code_is_wiped_when_the_store_is_not_open() {
+    let slot = crate::StoreSlot::default();
+    slot.fill(Err(crate::data_folder_error(None)));
+    let phone = phone();
+    let before = WIPES.with(std::cell::Cell::get);
+    let code = TypedCode::new("an-invented-code".into());
+    let ran = std::cell::Cell::new(false);
+    let e = crate::sync_step(&slot, Some(&phone.sync), Duration::ZERO, |s, sync| {
+        ran.set(true);
+        super::join(s, sync, "https://sync.example.com", code)
+    })
+    .unwrap_err();
+    assert_eq!(e.kind, crate::DATA_FOLDER_KIND);
+    assert!(!ran.get(), "the join did not run");
+    assert_eq!(
+        WIPES.with(std::cell::Cell::get),
+        before + 1,
+        "the code was wiped"
+    );
+    // And without the host (off the phone).
+    let code = TypedCode::new("another-invented-code".into());
+    let e = crate::sync_step(&slot, None, Duration::ZERO, |s, sync| {
+        super::join(s, sync, "https://sync.example.com", code)
+    })
+    .unwrap_err();
+    assert_eq!(e.message, SYNC_NOT_HERE_COPY);
+    assert_eq!(WIPES.with(std::cell::Cell::get), before + 2);
 }
