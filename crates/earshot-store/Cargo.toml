@@ -27,6 +27,11 @@ rand_core = { version = "0.10.1", default-features = false }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_SystemInformation"] }
 
+# The total memory on Android (T10.4k) is the hardware facts' own reading, so the two never
+# disagree; std only there, no dependency of its own.
+[target.'cfg(target_os = "android")'.dependencies]
+earshot-hardware = { path = "../earshot-hardware" }
+
 [dev-dependencies]
 rand_chacha = { version = "0.10.0", default-features = false }
 # Pins the applied migrations by hash (same version as xtask and earshot-onnx).

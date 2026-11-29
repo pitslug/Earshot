@@ -122,13 +122,25 @@ fn cores() -> Option<(usize, usize)> {
 
 /// `ullTotalPhys` (the same reading as `earshot_store::total_memory`).
 fn total_memory() -> Option<u64> {
+    let status = memory_status()?;
+    (status.ullTotalPhys > 0).then_some(status.ullTotalPhys)
+}
+
+/// `ullAvailPhys` ([`crate::available_memory`]).
+pub(crate) fn available_memory() -> Option<u64> {
+    let status = memory_status()?;
+    (status.ullAvailPhys > 0 && status.ullAvailPhys <= status.ullTotalPhys)
+        .then_some(status.ullAvailPhys)
+}
+
+fn memory_status() -> Option<MEMORYSTATUSEX> {
     let mut status = MEMORYSTATUSEX {
         dwLength: u32::try_from(size_of::<MEMORYSTATUSEX>()).ok()?,
         ..Default::default()
     };
     // SAFETY: `status` is a valid MEMORYSTATUSEX with `dwLength` set, as the call requires.
     unsafe { GlobalMemoryStatusEx(&raw mut status) }.ok()?;
-    (status.ullTotalPhys > 0).then_some(status.ullTotalPhys)
+    Some(status)
 }
 
 fn dxcore_factory() -> Option<IDXCoreAdapterFactory> {

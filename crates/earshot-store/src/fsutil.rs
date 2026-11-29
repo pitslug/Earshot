@@ -36,7 +36,8 @@ pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
 
 /// Total physical memory of the machine (bytes), `None` where it cannot be read.
 ///
-/// Windows: `GlobalMemoryStatusEx`. Elsewhere: not read yet (v2 Android, M10).
+/// Windows: `GlobalMemoryStatusEx` (the reading `earshot_hardware::read()` makes). Android:
+/// `earshot_hardware::read()`'s own `/proc/meminfo` reading. Elsewhere: not read.
 #[must_use]
 pub fn total_memory() -> Option<u64> {
     imp::total_memory()
@@ -144,8 +145,17 @@ mod imp {
         std::fs::File::open(dir)?.sync_all()
     }
 
+    /// Android: the hardware facts' own reading (T10.4k), so this and `earshot_hardware::read()`
+    /// never disagree. Every other platform (Linux, the summary worker): not read.
     pub(super) fn total_memory() -> Option<u64> {
-        None
+        #[cfg(target_os = "android")]
+        {
+            earshot_hardware::read().total_memory
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            None
+        }
     }
 }
 
@@ -161,11 +171,23 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(not(windows), ignore = "total memory is read on Windows only")]
+    #[cfg_attr(
+        not(any(windows, target_os = "android")),
+        ignore = "total memory is read on Windows and Android only"
+    )]
     fn system_total_memory_is_read() {
         let m = total_memory().expect("total memory");
         // More than 1 GB and less than 64 TB on any machine this runs on.
         assert!(m > 1 << 30 && m < 1 << 46, "{m}");
+    }
+
+    #[test]
+    #[cfg_attr(
+        any(windows, target_os = "android"),
+        ignore = "off Windows and Android only: there the total memory is read (test above)"
+    )]
+    fn system_total_memory_off_windows_and_android_is_unknown() {
+        assert_eq!(total_memory(), None);
     }
 
     #[test]

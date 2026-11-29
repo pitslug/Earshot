@@ -1520,6 +1520,7 @@ version = "0.9.2"
 dependencies = [
  "claxon",
  "earshot-core",
+ "earshot-hardware",
  "flacenc",
  "rand_chacha",
  "rand_core",
