@@ -21,9 +21,12 @@ export function renderApp(ipc: Ipc, props: AppShellProps = {}): RenderResult {
 }
 
 /** How many rounds `untilShown` gives the page. The mocks answer in promises and the tests' clocks
- * are manual timers, so what a test waits for takes a fixed number of rounds (the meeting page's
- * heading takes one, measured), never a span of time. */
-const ACT_ROUNDS = 100;
+ * are manual timers, so what a test waits for takes a fixed number of rounds, never a span of
+ * time: the meeting page's heading takes one (pinned by `test/waits.test.tsx`) and the list load
+ * at most one (measured over the whole suite). Ten leaves room for a page that adds a read or two
+ * before it shows, and is low enough that a page needing many more rounds than it should fails
+ * here rather than passing slowly. */
+const ACT_ROUNDS = 10;
 
 /** One round inside `act`: the promises already answered and one turn of the event loop (which
  * runs React's scheduled work, passive effects included) run inside it, and the renders and
@@ -32,32 +35,36 @@ export async function actRound(): Promise<void> {
   await act(() => new Promise<void>((resolve) => setTimeout(resolve, 0)));
 }
 
-/** Lets the page run a round at a time until `shown()` holds; says whether it did. A wait by
+/** Lets the page run a round at a time until `check` passes (it throws until then, as a `getBy`
+ * query or an `expect` does) and resolves with the rounds it took; at the cap it throws `check`'s
+ * own last error, so a page that never shows always fails and says what is there. A wait by
  * rounds, never by `findBy`/`waitFor`, whose wait ends after 1 s of wall-clock time and so gave
  * up on a loaded host before the page rendered (T10.8n). */
-export async function untilShown(shown: () => boolean): Promise<boolean> {
-  for (let round = 0; round < ACT_ROUNDS; round++) {
-    if (shown()) return true;
+export async function untilShown(check: () => unknown): Promise<number> {
+  for (let round = 0; ; round++) {
+    try {
+      check();
+      return round;
+    } catch (e) {
+      if (round >= ACT_ROUNDS) {
+        throw new Error(`not shown within ${ACT_ROUNDS} rounds inside act`, { cause: e });
+      }
+    }
     await actRound();
   }
-  return shown();
 }
 
-/** Waits until the home screen has the window's first meeting-list read (T14.49: that read waits
- * for the sync subscription, so right after a render the home screen shows only the "Loading
- * meetings" spinner), and the effects of the render that showed it have run (T10.8n: waiting only
- * for the spinner to go raced the list's passive effects). Call it before reading home or list
+/** Waits until the window's first meeting-list read has answered (T14.49: that read waits for the
+ * sync subscription, so right after a render the list shows only the "Loading meetings" spinner),
+ * and the effects of the render that showed it have run (T10.8n: waiting only for the spinner to
+ * go raced the list's passive effects). `scope` is where the spinner is looked for: the desktop's
+ * home screen by default, the whole page for the phone. Call it before reading home or list
  * content synchronously, and before asserting that something there is absent, which would
  * otherwise pass while still loading. */
-export async function listLoaded(): Promise<void> {
-  const loading = () => {
-    const main = screen.queryByRole("main");
-    return main === null || within(main).queryByRole("progressbar", { name: "Loading meetings" }) !== null;
-  };
-  if (!(await untilShown(() => !loading()))) {
-    const main = screen.getByRole("main");
-    expect(within(main).queryByRole("progressbar", { name: "Loading meetings" })).toBeNull();
-  }
+export async function listLoaded(scope: () => HTMLElement = () => screen.getByRole("main")): Promise<void> {
+  await untilShown(() =>
+    expect(within(scope()).queryByRole("progressbar", { name: "Loading meetings" })).toBeNull(),
+  );
   // The render that took the spinner away may have happened outside `act` (while a caller's own
   // `findBy` waited), leaving its effects scheduled: one more round runs them.
   await actRound();

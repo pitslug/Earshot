@@ -43,7 +43,7 @@ import { ReadOnlySummary } from "../detail/MeetingDetailView";
 import { DAY_CHECK_MS } from "../meeting/hooks";
 import { secondaryLine } from "../shell/meetings";
 import { CRASH_COPY } from "../shell/RootErrorBoundary";
-import { actRound, untilShown } from "../test/app";
+import { listLoaded as sharedListLoaded } from "../test/app";
 import { recordingIpc } from "../test/recordingIpc";
 import { EarshotThemeProvider } from "../theme/EarshotThemeProvider";
 import { setWindowWatched } from "../test/windowWatched";
@@ -218,17 +218,9 @@ const nav = () => screen.getByRole("navigation", { name: "Sections" });
 const main = () => screen.getByRole("main");
 
 /** Waits for the meeting list's read and for the effects of the render that showed it (the
- * list's effect tells the recovery notices the list has loaded): by rounds inside `act`, never a
- * `waitFor`, which saw the spinner go before that effect ran (T10.8n). */
-async function listLoaded() {
-  const loading = () => screen.queryByRole("progressbar", { name: "Loading meetings" }) !== null;
-  if (!(await untilShown(() => !loading()))) {
-    expect(screen.queryByRole("progressbar", { name: "Loading meetings" })).toBeNull();
-  }
-  // The render that took the spinner away may have happened outside `act` (while a test's own
-  // `findBy` waited), leaving its effects scheduled: one more round runs them.
-  await actRound();
-}
+ * list's effect tells the recovery notices the list has loaded; T10.8n). The phone's spinner is
+ * looked for over the whole page. */
+const listLoaded = () => sharedListLoaded(() => document.body);
 
 /** Noon on Tuesday 3 Nov 2026, local time: 2 Nov is Yesterday, 1 Nov is Last week. */
 const TUESDAY_NOON = at(10, 3, 12, 0);

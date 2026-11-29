@@ -26,11 +26,10 @@ export async function setup(data: MockIpcData = {}) {
   const user = userEvent.setup();
   renderApp(ipc, { timer });
   // By rounds inside `act`, never `findByRole`, whose 1 s wall-clock wait gave up on a loaded host
-  // before the page rendered (T10.8n: about 1 run in 140). The heading takes one round.
-  const heading = () => screen.queryByRole("heading", { level: 1, name: ITEM.title }) !== null;
-  // Not shown in that many rounds, no amount of waiting shows it: say what is there instead.
-  if (!(await untilShown(heading))) screen.getByRole("heading", { level: 1, name: ITEM.title });
-  return { calls, timer, ipc, user };
+  // before the page rendered (T10.8n: about 1 run in 140). `rounds` is pinned to one by
+  // `test/waits.test.tsx`.
+  const rounds = await untilShown(() => screen.getByRole("heading", { level: 1, name: ITEM.title }));
+  return { calls, timer, ipc, user, rounds };
 }
 
 export const panel = () => screen.getByRole("complementary", { name: "Speakers" });
