@@ -3042,6 +3042,10 @@ Held from the review, with the reason (not done in this batch):
   - deps: T10.4f
   - do: decided by the coordinator under the owner's delegation, 2026-11-29: one supported route to lint the Android-only Rust: `cargo xtask android clippy` runs `cargo ndk -t arm64-v8a -P 26 clippy` over the Android crates with `build::apply_android_native_env`, in the Android target folder, with `-D warnings`; lanes use it in place of hand-set native variables.
   - accept: `cargo xtask android clippy` passes; `cargo test -p xtask android`
+- [ ] T10.4m Recover and finish phone meetings
+  - deps: T10.4
+  - do: found by T10.4's review: the phone runs no `recover_interrupted`, so a recording cut by process death (battery, a low-memory kill) leaves its `.part` unadopted, and a cleanup that was stopped, failed or left has no second chance (the phone has no re-transcribe or finish command), so that meeting stays a live draft with no speakers. Run `earshot_runtime::recover::recover_interrupted` at the phone's start (as the desktop's `recovery::spawn` does, before anything else touches audio), and offer a way to finish a meeting whose cleanup did not complete (the in-person cleanup again, under the same rules: queue, watch, readings, no summary), with fixed copy and host tests through seams.
+  - accept: `cargo test -p earshot-android`; `cargo test -p earshot-runtime recover`; `cargo xtask android build`
 - [ ] T10.4a On-device summaries on the Pixel
   - deps: T10.4, T6.21b, T10.4d, T10.4g, T10.4k
   - do: D19. A spike first: Gemini Nano through AICore and the ML Kit GenAI APIs (Prompt API) on the Pixel's TPU from the Tauri Android app: availability on the Pixel 11, input limit, latency, battery; the existing split-and-combine planner sized to the input limit; output validated and repaired against `summary.v1`. Fallback when Gemini Nano is unavailable: the smallest T6.20 model that meets the thresholds, on the CPU via the T6.19 crate. Nothing leaves the phone unless the user opted in to a remote provider.
