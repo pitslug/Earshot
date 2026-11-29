@@ -1,11 +1,29 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Backup and device transfer from Android 12 (android:dataExtractionRules): the phone's wrapped
-     secrets (KeystoreSecrets.kt, filesDir/secrets) go to neither (T10.8c). -->
+<!-- Backup and device transfer from Android 12 (android:dataExtractionRules): nothing of the app's
+     data goes to either (T10.8j, PLAN 3.9). allowBackup="false" alone does not stop a
+     device-to-device transfer from Android 12, so every domain is excluded whole from both
+     sections; the wrapped secrets (KeystoreSecrets.kt, filesDir/secrets, T10.8c) with them. -->
 <data-extraction-rules>
     <cloud-backup>
-        <exclude domain="file" path="secrets" />
+        <exclude domain="root" path="." />
+        <exclude domain="file" path="." />
+        <exclude domain="database" path="." />
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="external" path="." />
+        <exclude domain="device_root" path="." />
+        <exclude domain="device_file" path="." />
+        <exclude domain="device_database" path="." />
+        <exclude domain="device_sharedpref" path="." />
     </cloud-backup>
     <device-transfer>
-        <exclude domain="file" path="secrets" />
+        <exclude domain="root" path="." />
+        <exclude domain="file" path="." />
+        <exclude domain="database" path="." />
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="external" path="." />
+        <exclude domain="device_root" path="." />
+        <exclude domain="device_file" path="." />
+        <exclude domain="device_database" path="." />
+        <exclude domain="device_sharedpref" path="." />
     </device-transfer>
 </data-extraction-rules>

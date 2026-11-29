@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+mod backup;
 mod keystore;
 mod saf;
 mod vault;

@@ -1537,6 +1537,138 @@ fn build_once(root: &Path, dir: &Path, profile: &Path) -> Result<()> {
     Ok(())
 }
 
+/// What the merged release manifest's application element must say about backup (T10.8j,
+/// PLAN 3.9): backup off, and both rule files the app ships (`fullBackupContent` up to Android
+/// 11, `dataExtractionRules` from 12, which exclude every domain; pinned in earshot-android's
+/// `android_pins::backup`).
+pub const BACKUP_ATTRIBUTES: [(&str, &str); 3] = [
+    ("android:allowBackup", "false"),
+    ("android:fullBackupContent", "@xml/backup_rules"),
+    ("android:dataExtractionRules", "@xml/data_extraction_rules"),
+];
+
+/// Application attributes that would bring backup back whatever [`BACKUP_ATTRIBUTES`] say.
+pub const BACKUP_REFUSED: [&str; 2] = ["android:backupAgent", "android:fullBackupOnly"];
+
+/// `xml` with every `<!-- -->` comment removed (an unterminated one removes the rest).
+fn without_comments(xml: &str) -> String {
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml;
+    while let Some(at) = rest.find("<!--") {
+        out.push_str(&rest[..at]);
+        rest = match rest[at + 4..].find("-->") {
+            Some(end) => &rest[at + 4 + end + 3..],
+            None => "",
+        };
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The attributes of every `<application` start tag of `manifest`, comments left out, each as
+/// (name, value) in order. An attribute without a quoted value or an unterminated tag is an
+/// error.
+fn application_tags(manifest: &str) -> Result<Vec<Vec<(String, String)>>, String> {
+    let text = without_comments(manifest);
+    let mut out = Vec::new();
+    let mut rest = text.as_str();
+    while let Some(at) = rest.find("<application") {
+        let after = &rest[at + "<application".len()..];
+        rest = after;
+        if !after.starts_with(|c: char| c.is_whitespace() || c == '>' || c == '/') {
+            continue;
+        }
+        let mut attrs = Vec::new();
+        let mut a = after;
+        loop {
+            a = a.trim_start();
+            if let Some(r) = a.strip_prefix("/>").or_else(|| a.strip_prefix('>')) {
+                rest = r;
+                break;
+            }
+            let eq = a
+                .find('=')
+                .ok_or("an <application> attribute without a value")?;
+            let key = a[..eq].trim();
+            if key.is_empty() || key.contains(|c: char| c.is_whitespace() || c == '>') {
+                return Err("a malformed <application> attribute".into());
+            }
+            let value = a[eq + 1..].trim_start();
+            let quote = value
+                .chars()
+                .next()
+                .filter(|c| *c == '"' || *c == '\'')
+                .ok_or_else(|| format!("{key} has no quoted value"))?;
+            let close = value[1..]
+                .find(quote)
+                .ok_or_else(|| format!("{key} has an unterminated value"))?;
+            attrs.push((key.to_owned(), value[1..=close].to_owned()));
+            a = &value[close + 2..];
+        }
+        out.push(attrs);
+    }
+    Ok(out)
+}
+
+/// What is wrong with a merged manifest's backup settings, empty when nothing (T10.8j): exactly
+/// one application element, each of [`BACKUP_ATTRIBUTES`] given once with its value, none of
+/// [`BACKUP_REFUSED`], and no `tools:` attribute left by a merger instruction such as
+/// `tools:replace`.
+#[must_use]
+pub fn backup_problems(manifest: &str) -> Vec<String> {
+    let apps = match application_tags(manifest) {
+        Ok(apps) => apps,
+        Err(e) => return vec![format!("the application element does not read: {e}")],
+    };
+    let [app] = apps.as_slice() else {
+        return vec![format!(
+            "{} application elements, expected exactly one",
+            apps.len()
+        )];
+    };
+    let mut problems = Vec::new();
+    for (name, want) in BACKUP_ATTRIBUTES {
+        let given: Vec<&str> = app
+            .iter()
+            .filter(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+            .collect();
+        match given.as_slice() {
+            [v] if *v == want => {}
+            [] => problems.push(format!("{name} is missing (expected \"{want}\")")),
+            _ => problems.push(format!("{name} is {given:?}, expected \"{want}\"")),
+        }
+    }
+    for name in BACKUP_REFUSED {
+        if app.iter().any(|(k, _)| k == name) {
+            problems.push(format!("{name} is set: the app has no backup agent"));
+        }
+    }
+    for (k, _) in app {
+        if k.starts_with("tools:") {
+            problems.push(format!("{k} is left on the application by the merger"));
+        }
+    }
+    problems
+}
+
+/// Reads the merged release manifest at `path` and fails unless [`backup_problems`] finds
+/// nothing.
+///
+/// # Errors
+/// An unreadable manifest, or any problem.
+pub fn check_backup_off(path: &Path) -> Result<()> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    let problems = backup_problems(&text);
+    ensure!(
+        problems.is_empty(),
+        "{} would let Android back up or transfer the app's data (PLAN 3.9, T10.8j):\n{}",
+        path.display(),
+        problems.join("\n")
+    );
+    Ok(())
+}
+
 /// Builds the release APK and returns its path.
 ///
 /// The APK carries ONNX Runtime, llama.cpp's `.so` set and the NDK's C++ runtime beside the
@@ -1547,7 +1679,8 @@ fn build_once(root: &Path, dir: &Path, profile: &Path) -> Result<()> {
 /// rebuilt), the files are placed again and the APK built once more (its Rust build is then up
 /// to date). The APK must end up holding under `lib/` and [`NOTICES_DIR`] exactly
 /// [`expected_entries`], each carried file with exactly its bytes ([`apk_carried_problems`]),
-/// the merged manifest must extract native libraries at install ([`extracts_native_libs`]), the
+/// the merged manifest must extract native libraries at install ([`extracts_native_libs`]) and
+/// turn backup off ([`check_backup_off`], T10.8j), the
 /// app's library must export every JNI entry point ([`check_jni_exports`]), and no library may
 /// hold a second libc++ or a stray ggml export ([`check_symbols`]), and nothing in it may name
 /// the build machine ([`check_apk_paths`], T10.6f). An APK that fails any check after Gradle
@@ -1690,6 +1823,11 @@ fn build_checked(root: &Path, ndk: &Path, apk: &Path) -> Result<()> {
          (the third-party notices this checkout assembles included) with the expected bytes, \
          and extracts native libraries at install",
         expected_entries().join(", ")
+    );
+    check_backup_off(&merged_release_manifest(root))?;
+    eprintln!(
+        "xtask android: the merged manifest turns backup off (allowBackup=\"false\", both rule \
+         files that exclude every domain, no backup agent, no merger override)"
     );
     let checked = check_jni_exports(root, ndk, apk)?;
     eprintln!("xtask android: the library exports all {checked} JNI entry points");
@@ -2989,6 +3127,126 @@ Symbol table '.dynsym' contains 7 entries:
         assert!(
             merged_release_manifest(Path::new(r"C:\repo"))
                 .ends_with(r"universalRelease\processUniversalReleaseManifest\AndroidManifest.xml")
+        );
+    }
+
+    /// The application element of a merged release manifest as Gradle writes it (T10.8j: the
+    /// build's own merged manifest, its activity, service and provider left out).
+    const MERGED_MANIFEST: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="io.github.pitslug.earshot"
+    android:versionCode="1000"
+    android:versionName="0.1.0" >
+
+    <uses-sdk
+        android:minSdkVersion="26"
+        android:targetSdkVersion="36" />
+
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <application
+        android:allowBackup="false"
+        android:appComponentFactory="androidx.core.app.CoreComponentFactory"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:extractNativeLibs="true"
+        android:fullBackupContent="@xml/backup_rules"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:theme="@style/Theme.earshot_android"
+        android:usesCleartextTraffic="false" >
+        <activity
+            android:name="io.github.pitslug.earshot.MainActivity"
+            android:exported="true" />
+    </application>
+
+</manifest>"#;
+
+    #[test]
+    fn android_merged_manifest_must_turn_backup_off() {
+        assert_eq!(backup_problems(MERGED_MANIFEST), Vec::<String>::new());
+        // Each change is a failure that names what is wrong.
+        let planted = [
+            (
+                "android:allowBackup=\"false\"",
+                "android:allowBackup=\"true\"",
+                "allowBackup",
+            ),
+            (
+                "android:dataExtractionRules=\"@xml/data_extraction_rules\"",
+                "",
+                "dataExtractionRules",
+            ),
+            (
+                "android:fullBackupContent=\"@xml/backup_rules\"",
+                "",
+                "fullBackupContent",
+            ),
+            (
+                "android:fullBackupContent=\"@xml/backup_rules\"",
+                "android:fullBackupContent=\"@xml/library_rules\"",
+                "fullBackupContent",
+            ),
+            ("android:allowBackup=\"false\"", "", "allowBackup"),
+            (
+                "android:icon=",
+                "android:backupAgent=\"androidx.work.BackupAgent\"\n        android:icon=",
+                "backupAgent",
+            ),
+            (
+                "android:icon=",
+                "android:fullBackupOnly=\"true\"\n        android:icon=",
+                "fullBackupOnly",
+            ),
+            (
+                "android:icon=",
+                "tools:replace=\"android:allowBackup\"\n        android:icon=",
+                "tools:replace",
+            ),
+        ];
+        for (from, to, named) in planted {
+            assert!(MERGED_MANIFEST.contains(from));
+            let manifest = MERGED_MANIFEST.replacen(from, to, 1);
+            let problems = backup_problems(&manifest);
+            assert!(
+                problems.iter().any(|p| p.contains(named)),
+                "{from} -> {to}: {problems:?}"
+            );
+        }
+        // A second application element (a library's, left by a broken merge) or a value in a
+        // comment that hides the real one.
+        let two = MERGED_MANIFEST.replacen(
+            "</manifest>",
+            "<application android:allowBackup=\"true\" /></manifest>",
+            1,
+        );
+        assert!(!backup_problems(&two).is_empty());
+        let commented = MERGED_MANIFEST.replacen(
+            "android:allowBackup=\"false\"",
+            "<!-- android:allowBackup=\"false\" -->",
+            1,
+        );
+        assert!(!backup_problems(&commented).is_empty());
+        let twice = MERGED_MANIFEST.replacen(
+            "android:icon=",
+            "android:allowBackup=\"true\"\n        android:icon=",
+            1,
+        );
+        assert!(!backup_problems(&twice).is_empty());
+        // A comment that only mentions the attributes changes nothing.
+        let mentioned = MERGED_MANIFEST.replacen(
+            "<uses-permission",
+            "<!-- android:backupAgent android:allowBackup=\"true\" --><uses-permission",
+            1,
+        );
+        assert_eq!(backup_problems(&mentioned), Vec::<String>::new());
+    }
+
+    #[test]
+    fn android_apk_build_checks_the_merged_manifest_turns_backup_off() {
+        let checked = function_body("fn build_checked(");
+        assert!(
+            checked.contains("check_backup_off(&merged_release_manifest(root))?"),
+            "{checked}"
         );
     }
 
