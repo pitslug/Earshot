@@ -204,6 +204,56 @@ fn sync_set_up_join_and_remove_through_the_page_carry_no_secret() {
     assert!(!b.vault.has().unwrap());
 }
 
+/// T10.8l: the page's join goes through the checked join. A computer that is set up is refused
+/// with the table's `already_set_up` before anything is sent (the code it was given still works
+/// on another computer), keeps its own vault and starts no thread; a computer that is not set
+/// up joins and starts syncing.
+#[test]
+fn sync_a_join_on_a_computer_that_is_set_up_is_refused_and_sends_nothing() {
+    let table = table();
+    assert_eq!(Some(ALREADY_SET_UP_COPY), table["already_set_up"].as_str());
+    let env = relay();
+    let a = computer("sync-rejoin-a");
+    let b = computer("sync-rejoin-b");
+    let c = computer("sync-rejoin-c");
+    let url = env.relay.url();
+    set_up(&a.svc, &a.host, &url, SECRET).unwrap();
+    let joined = join(
+        &b.svc,
+        &b.host,
+        &url,
+        &offer_code(&a.svc, &a.host).unwrap().code,
+    )
+    .unwrap();
+    assert!(joined.set_up && joined.running, "{joined:?}");
+    // With its thread stopped, so a thread the refusal started would show.
+    b.host.stop_thread_and_wait();
+    assert!(!b.host.running());
+    let token = b.vault.load().unwrap().unwrap().token.as_str().to_owned();
+
+    let fresh = offer_code(&a.svc, &a.host).unwrap().code;
+    let again = join(&b.svc, &b.host, &url, &fresh).unwrap_err();
+    assert_eq!(
+        (again.kind.as_str(), again.message.as_str()),
+        (ALREADY_SET_UP_KIND, ALREADY_SET_UP_COPY)
+    );
+    assert!(!b.host.running(), "a refused join starts no thread");
+    assert_eq!(
+        b.vault.load().unwrap().unwrap().token.as_str(),
+        token,
+        "the vault is the one it joined with"
+    );
+    let json = serde_json::to_string(&again).unwrap();
+    assert_holds_no_secret(&json, &[&fresh, &url, &token]);
+
+    // Nothing was sent: the relay still holds the code for another computer.
+    let other = join(&c.svc, &c.host, &url, &fresh).unwrap();
+    assert!(other.set_up && other.running, "{other:?}");
+    assert_eq!(devices(&a.svc, &a.host).unwrap().len(), 3);
+    a.host.stop_thread_and_wait();
+    c.host.stop_thread_and_wait();
+}
+
 #[test]
 fn sync_removing_another_computer_from_its_row() {
     let env = relay();

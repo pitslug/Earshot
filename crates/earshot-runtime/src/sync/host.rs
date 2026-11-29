@@ -549,8 +549,8 @@ impl SyncHost {
     /// Joins the vault of the relay at `address` with a pairing code ([`super::join_with_code`])
     /// unless this device is set up already, deciding and joining under the lifecycle lock, so
     /// two joins at once never both pass the check (T10.8d review). Starts nothing: the host
-    /// starts its thread when it chooses ([`Self::start_if_on`]). The phone joins through it;
-    /// the desktop's page still calls [`super::join_with_code`] and checks nothing.
+    /// starts its thread when it chooses ([`Self::start_if_on`]). The phone and the desktop's
+    /// Sync page (T10.8l) both join through it.
     ///
     /// # Errors
     /// [`super::join_with_code`]'s problems; [`SyncProblem::Store`] when the vault cannot be

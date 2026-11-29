@@ -147,6 +147,17 @@ describe("the Sync page", () => {
     expect(within(list).getByText(seenText(7_200))).toBeInTheDocument();
   });
 
+  it("shows a join refused because this computer is set up under the join form (T10.8l)", async () => {
+    const { user, calls } = await setup({ setUpMeanwhile: true });
+    await screen.findByRole("form", { name: "Join with a pairing code" });
+    await fill(user, joinForm(), "https://sync.example.com", MOCK_SYNC_CODE);
+    await user.click(within(joinForm()).getByRole("button", { name: "Join" }));
+    expect(await within(joinForm()).findByText(table.already_set_up)).toBeInTheDocument();
+    expect(within(joinForm()).getByLabelText("Pairing code")).toHaveValue("");
+    expect(within(setUpForm()).queryByText(table.already_set_up)).toBeNull();
+    expect(calls).toContain("joinSync");
+  });
+
   it("syncs Dictionary words by default and turns that off and on at once (T11.3e)", async () => {
     const { user, calls } = await setup({ setUp: true });
     const dictionary = await screen.findByRole("switch", { name: "Sync Dictionary words" });

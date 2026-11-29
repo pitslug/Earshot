@@ -55,6 +55,10 @@ export const SYNC_COMMAND_PROBLEMS: Record<SyncProblemWord, string> = table.comm
 /** What the app says when the setup secret is left empty. */
 export const SECRET_MISSING = table.secret_missing;
 
+/** What the app says to a join on a computer that is set up (T10.8l,
+ * `sync_settings::ALREADY_SET_UP_COPY`). */
+export const ALREADY_SET_UP = table.already_set_up;
+
 /** What the app says when the last sync left `count` queued items unsent because they cannot be
  * sealed (too large, or holding an audio file's signature; T14.43, `sync_settings::refused_note`):
  * null for none. */
@@ -140,6 +144,9 @@ export interface SyncMockData {
   /** The phone's Sync section (T10.8d): its words (the table's `phone` entries), a join that does
    * not start sync, and a join on a paired phone refused. */
   phone?: boolean;
+  /** This computer was set up after the page read it (another window, the first-run wizard):
+   * the page still offers the join, and a join is refused as set up (T10.8l). */
+  setUpMeanwhile?: boolean;
 }
 
 const DEFAULT_DEVICES: SyncDeviceView[] = [
@@ -359,8 +366,11 @@ export function createSyncMock(data: SyncMockData = {}): SyncCommands {
     joinSync: async (input, code) => {
       call("joinSync");
       const at = storedAddress(input);
-      if (data.phone && setUp) {
-        throw new IpcFailure({ kind: "already_paired", message: table.phone.already_paired, retryable: false });
+      if (setUp || data.setUpMeanwhile === true) {
+        if (data.phone) {
+          throw new IpcFailure({ kind: "already_paired", message: table.phone.already_paired, retryable: false });
+        }
+        throw new IpcFailure({ kind: "already_set_up", message: ALREADY_SET_UP, retryable: false });
       }
       const given = canonicalCode(code);
       if (given === null) commandFailure("bad_code", data.phone);

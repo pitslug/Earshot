@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use earshot_runtime::Services;
 use earshot_runtime::sync::{
-    AddressRefused, SyncChanges, SyncProblem, SyncTiming, SyncVault, check_address,
+    AddressRefused, Join, SyncChanges, SyncProblem, SyncTiming, SyncVault, check_address,
 };
 use earshot_views::sync::device_view;
 pub use earshot_views::sync::{
@@ -188,10 +188,21 @@ pub fn offer_code(services: &Services, host: &SyncHost) -> Result<SyncCodeView, 
     })
 }
 
-/// Joins the vault with a pairing code.
+/// The IPC error kind of a join on a computer that is set up (T10.8l).
+pub const ALREADY_SET_UP_KIND: &str = "already_set_up";
+
+/// What a join on a computer that is set up is told (`already_set_up` in
+/// `fixtures/ui/sync_copy_cases.json`; the phone's is `phone.already_paired`).
+pub const ALREADY_SET_UP_COPY: &str =
+    "This computer is already set up for sync. Remove it from sync first, then join again.";
+
+/// Joins the vault with a pairing code, unless this computer is set up already: the set-up
+/// check and the join run under the host's lifecycle lock
+/// ([`earshot_runtime::sync::SyncHost::join_unless_set_up`], T10.8l), then the thread starts.
 ///
 /// # Errors
-/// [`IpcError::invalid`] for an address the rule refuses; fixed copy of the problem.
+/// [`IpcError::invalid`] for an address the rule refuses; kind [`ALREADY_SET_UP_KIND`] on a
+/// computer that is set up (nothing is sent either way); fixed copy of the problem.
 pub fn join(
     services: &Services,
     host: &SyncHost,
@@ -199,10 +210,16 @@ pub fn join(
     code: &str,
 ) -> Result<SyncView, IpcError> {
     check_address(address).map_err(address_error)?;
-    earshot_runtime::sync::join_with_code(services, &*host.vault(), address, code)
-        .map_err(sync_error)?;
-    host.start_if_on(services);
-    view(services, host)
+    match host
+        .join_unless_set_up(services, address, code)
+        .map_err(sync_error)?
+    {
+        Join::Joined => {
+            host.start_if_on(services);
+            view(services, host)
+        }
+        Join::AlreadySetUp => Err(IpcError::new(ALREADY_SET_UP_KIND, ALREADY_SET_UP_COPY)),
+    }
 }
 
 /// Turns sync on or off. Off stops the thread and keeps every row, the key and the token.
