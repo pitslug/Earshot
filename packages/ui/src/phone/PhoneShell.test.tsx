@@ -1925,10 +1925,33 @@ describe("phone shell", () => {
   it("phone recovery: a retry that fails too waits for the next list load", async () => {
     const held = createMockPhoneRecovery({ recovered: [recoveredOf()] });
     const { recovery, pending } = heldReads(held);
-    const { user } = renderPhone(undefined, undefined, { recovery });
+    // The list's first read is answered by the test, inside `act`, so the list's effect that
+    // tells the notices the list has loaded has run before the first notices read fails. Waiting
+    // only for the spinner to go raced that effect: a read failing before it counts as failing
+    // before the list loaded, the list load then reads again, and that read gets the one retry.
+    const base = createMockIpc({ now: SAMPLE_NOW });
+    const view = await base.listMeetings();
+    let answerList = () => {};
+    let holdList = true;
+    const heldList: Ipc = {
+      ...base,
+      listMeetings: () => {
+        if (!holdList) return base.listMeetings();
+        holdList = false;
+        return new Promise((resolve) => {
+          answerList = () => resolve(view);
+        });
+      },
+    };
+    const { user } = renderPhone(heldList, undefined, { recovery });
+    expect(pending).toHaveLength(1);
+    await act(async () => answerList());
     await listLoaded();
+    expect(pending).toHaveLength(1);
     await act(async () => pending[0].reject(new IpcFailure(BUSY)));
-    await waitFor(() => expect(pending).toHaveLength(2));
+    // The one retry is asked within one flush (the positive case for the check below).
+    await act(async () => {});
+    expect(pending).toHaveLength(2);
     await act(async () => pending[1].reject(new IpcFailure(BUSY)));
     // No loop: nothing more is asked until the list loads again.
     await act(async () => {});
