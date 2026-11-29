@@ -668,3 +668,85 @@ fn sync_wire_this_build_reads_a_0_4_2_builds_rows_calls() {
     assert_eq!(epoch.text(), "+//+");
     assert_eq!(serde_json::to_string(&epoch).unwrap(), "\"+//+\"");
 }
+
+// ---- T10.8p: the rows a device's own pushes of one tick were numbered with ----
+
+#[test]
+fn sync_own_ranges_are_sorted_and_merged_only_when_exactly_adjacent() {
+    let mut r = wire::OwnRanges::new();
+    assert!(r.is_empty() && r.query_value().is_none());
+    r.add(61, 70);
+    r.add(50, 59);
+    // Another device's row 60 sits between: never merged across the gap.
+    assert_eq!(r.ranges(), &[(50, 59), (61, 70)]);
+    assert_eq!(r.query_value().as_deref(), Some("50-59,61-70"));
+    // Exactly adjacent on both sides: one range.
+    r.add(60, 60);
+    assert_eq!(r.ranges(), &[(50, 70)]);
+    r.add(71, 71);
+    r.add(40, 49);
+    assert_eq!(r.ranges(), &[(40, 71)]);
+}
+
+#[test]
+fn sync_own_ranges_ignore_reversed_overlapping_and_out_of_range_input() {
+    let mut r = wire::OwnRanges::new();
+    r.add(10, 20);
+    r.add(5, 4);
+    r.add(15, 25);
+    r.add(1, 10);
+    r.add(1, u64::MAX);
+    assert_eq!(r.ranges(), &[(10, 20)]);
+}
+
+#[test]
+fn sync_own_ranges_past_the_cap_drop_the_oldest() {
+    let mut r = wire::OwnRanges::new();
+    for k in 0..=wire::MAX_OWN_RANGES as u64 {
+        r.add(k * 10, k * 10 + 5);
+    }
+    assert_eq!(r.ranges().len(), wire::MAX_OWN_RANGES);
+    assert_eq!(r.ranges()[0], (10, 15), "the lowest-numbered went");
+    let last = wire::MAX_OWN_RANGES as u64 * 10;
+    assert_eq!(r.ranges().last(), Some(&(last, last + 5)));
+}
+
+#[test]
+fn sync_own_ranges_round_trip_and_unusable_values_read_as_none() {
+    let mut r = wire::OwnRanges::new();
+    r.add(3, 3);
+    r.add(7, 9);
+    let text = r.query_value().unwrap();
+    assert_eq!(wire::OwnRanges::parse(&text), Some(r));
+    assert_eq!(
+        wire::OwnRanges::parse("1-2,3-4").unwrap().ranges(),
+        &[(1, 2), (3, 4)],
+        "adjacent but not merged is still usable"
+    );
+    let too_many: Vec<String> = (0..=wire::MAX_OWN_RANGES)
+        .map(|k| format!("{0}-{0}", k * 2))
+        .collect();
+    let past = format!("1-{}", u64::try_from(i64::MAX).unwrap() + 1);
+    for bad in [
+        "",
+        "1",
+        "1-",
+        "-2",
+        "a-2",
+        "+1-2",
+        " 1-2",
+        "1-2,",
+        "3-2",
+        "1-5,5-6",
+        "5-6,1-2",
+        "1-2;3-4",
+        too_many.join(",").as_str(),
+        past.as_str(),
+    ] {
+        assert_eq!(wire::OwnRanges::parse(bad), None, "{bad:?}");
+    }
+    let at_cap: Vec<String> = (0..wire::MAX_OWN_RANGES)
+        .map(|k| format!("{0}-{0}", k * 2))
+        .collect();
+    assert!(wire::OwnRanges::parse(&at_cap.join(",")).is_some());
+}

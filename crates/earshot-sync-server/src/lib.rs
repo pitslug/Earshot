@@ -10,6 +10,10 @@
 
 mod db;
 mod limiter;
+// The workspace's one source-scan reader (T10.8i), compiled into this crate's tests by path.
+#[cfg(test)]
+#[path = "../../earshot-runtime/src/source_scan.rs"]
+mod source_scan;
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -24,9 +28,10 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use earshot_sync::wire::{
     B64, EPOCH_LEN, ErrorBody, ErrorWord, FORMAT_HEADER, HealthResponse, MAX_PRESENCE, MAX_REQUEST,
-    MAX_ROW_BODY, MAX_STAMP_AHEAD_MS, PULL_DEFAULT, PULL_MAX, PairingRequest, PairingResponse,
-    PresenceRequest, PresenceResponse, PullResponse, PushRequest, PushResponse, RegisterRequest,
-    RegisterResponse, RevokeRequest, SLOT_TTL_S, TakeRequest, TakeResponse, VaultResponse,
+    MAX_ROW_BODY, MAX_STAMP_AHEAD_MS, OwnRanges, PULL_DEFAULT, PULL_MAX, PairingRequest,
+    PairingResponse, PresenceRequest, PresenceResponse, PullResponse, PushRequest, PushResponse,
+    RegisterRequest, RegisterResponse, RevokeRequest, SLOT_TTL_S, TakeRequest, TakeResponse,
+    VaultResponse,
 };
 use earshot_sync::{KEY_CHECK_LEN, ROW_KEY_LEN, SLOT_LEN};
 use serde::Deserialize;
@@ -170,6 +175,9 @@ struct Inner {
     secret: String,
     clock: Clock,
     limiter: Mutex<limiter::Limiter>,
+    /// Test support ([`Relay::ignore_own_ranges`]): answer a pull's `mine` as a relay from
+    /// before T10.8p does, by ignoring it.
+    answers_as_released: std::sync::atomic::AtomicBool,
 }
 
 impl Relay {
@@ -193,7 +201,17 @@ impl Relay {
             secret: config.setup_secret.trim().to_owned(),
             clock,
             limiter: Mutex::new(limiter::Limiter::default()),
+            answers_as_released: std::sync::atomic::AtomicBool::new(false),
         })))
+    }
+
+    /// Test support: from now on this relay ignores a pull's `mine`, as every relay released
+    /// before T10.8p does (their query types take no such field and refuse no unknown one), so
+    /// clients can be tested against an older relay. The binary never calls it.
+    pub fn ignore_own_ranges(&self) {
+        self.0
+            .answers_as_released
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     fn now(&self) -> u64 {
@@ -706,11 +724,21 @@ struct PullQuery {
     epoch: Option<B64>,
 }
 
+/// `GET /v1/rows`'s `mine` (T10.8p, [`OwnRanges`]): the rows the caller's own pushes of this
+/// tick were numbered with. Read apart from [`PullQuery`] and as text, so nothing in it can
+/// make the pull fail: a value that cannot be used, or a query this cannot read (`mine` given
+/// twice), is ignored, as a relay from before it ignores it (docs/sync-spec.md 19.3).
+#[derive(Debug, Deserialize)]
+struct MineQuery {
+    mine: Option<String>,
+}
+
 async fn pull(
     State(relay): State<Relay>,
-    Extension(Caller(_)): Extension<Caller>,
+    Extension(Caller(device)): Extension<Caller>,
     headers: HeaderMap,
     query: Result<Query<PullQuery>, QueryRejection>,
+    mine: Result<Query<MineQuery>, QueryRejection>,
 ) -> Answer<PullResponse> {
     let format = format_header(&headers)?;
     let Query(q) = query.map_err(|_| ErrorWord::BadRequest)?;
@@ -719,12 +747,29 @@ async fn pull(
     // belongs to (`hear_claim`): a client from before T14.45 sends the cursor alone.
     let mut claim = claim_of(&relay, q.seen, q.epoch.as_ref())?;
     claim.seen = Some(claim.seen.map_or(q.after, |s| s.max(q.after)));
+    // Only the caller's own rows, by the token's device id, are ever left out.
+    let own = if relay
+        .0
+        .answers_as_released
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        None
+    } else {
+        mine.ok()
+            .and_then(|Query(m)| m.mine)
+            .as_deref()
+            .and_then(OwnRanges::parse)
+    };
     // The format is checked in the same read as the rows (T12.77b8): a push that raises the
     // vault's format commits with its rows, so a device below it never receives one of them.
-    match relay
-        .db()
-        .pull(format, q.after, limit, MAX_REQUEST, &claim)?
-    {
+    match relay.db().pull(
+        format,
+        q.after,
+        limit,
+        MAX_REQUEST,
+        &claim,
+        own.as_ref().map(|r| (&device, r)),
+    )? {
         Some(page) => Ok(Json(page)),
         None => Err(ErrorWord::UpdateNeeded.into()),
     }
@@ -761,4 +806,59 @@ async fn vault(
 ) -> Answer<VaultResponse> {
     let now = relay.now();
     Ok(Json(relay.db().vault(now)?))
+}
+
+/// T10.8p: [`Relay::ignore_own_ranges`] is test support on a public type of shipped code. No
+/// workspace member reaches this crate through a normal or build edge (ci `net`), so only this
+/// crate's own sources could call it from shipped code; they never do.
+#[cfg(test)]
+mod scan_tests {
+    /// This crate's source files, each one read as shipped code.
+    const SOURCES: [(&str, &str); 4] = [
+        ("db.rs", include_str!("db.rs")),
+        ("lib.rs", include_str!("lib.rs")),
+        ("limiter.rs", include_str!("limiter.rs")),
+        ("main.rs", include_str!("main.rs")),
+    ];
+
+    const NAME: &str = "ignore_own_ranges";
+
+    fn shipped(source: &str) -> String {
+        crate::source_scan::without_test_items(&crate::source_scan::blank(source))
+    }
+
+    /// Every use of the name in `text` that is not its definition.
+    fn calls(text: &str) -> usize {
+        text.match_indices(NAME)
+            .filter(|(i, _)| !text[..*i].ends_with("fn "))
+            .count()
+    }
+
+    #[test]
+    fn relay_ignore_own_ranges_is_called_by_no_shipped_code() {
+        let mut listed: Vec<&str> = SOURCES.iter().map(|(n, _)| *n).collect();
+        listed.sort_unstable();
+        let mut found: Vec<String> = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".rs"))
+            .collect();
+        found.sort_unstable();
+        assert_eq!(listed, found, "every source file is scanned");
+        for (name, source) in SOURCES {
+            assert_eq!(calls(&shipped(source)), 0, "{name} calls {NAME}");
+        }
+        // The definition is read, so the scan is not of an empty text.
+        let lib = shipped(SOURCES[1].1);
+        assert_eq!(lib.matches(&format!("fn {NAME}")).count(), 1);
+    }
+
+    /// The scan, through its own matcher on what it reads, sees a call placed after each kind
+    /// of test-only item exactly once.
+    #[test]
+    fn relay_ignore_own_ranges_scan_finds_shipped_code_after_test_items() {
+        for planted in crate::source_scan::after_test_items("relay.ignore_own_ranges();") {
+            assert_eq!(calls(&shipped(&planted)), 1, "{planted}");
+        }
+    }
 }

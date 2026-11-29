@@ -19,6 +19,105 @@ pub const MAX_ROW_BODY: usize = 256 * 1024;
 /// The largest request body the relay accepts.
 pub const MAX_REQUEST: usize = 4 * 1024 * 1024;
 
+/// The most row-number ranges a pull names in `mine` (T10.8p, docs/sync-spec.md section 19;
+/// 16, a judgement: a tick's pushes are a few requests). Past it the oldest ranges go and their
+/// rows come back as before, never left out.
+pub const MAX_OWN_RANGES: usize = 16;
+
+/// The rows a device's own pushes of one tick were numbered with (T10.8p, docs/sync-spec.md
+/// section 19): the `mine` parameter of a pull, which asks the relay to leave out those rows
+/// while the copy it holds is still the caller's. Held in memory for one tick only, never
+/// stored: a range names only rows the store read and sent in this tick.
+///
+/// Always normalised: ascending, `lo <= hi`, no two ranges overlapping or exactly adjacent
+/// (adjacent ones are one range), at most [`MAX_OWN_RANGES`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OwnRanges(Vec<(u64, u64)>);
+
+impl OwnRanges {
+    /// No ranges.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds the rows numbered `lo..=hi`. Ignored when `lo > hi`, when `hi` is past what the
+    /// relay numbers (`i64::MAX`) or when it overlaps a range held (a push of this tick never
+    /// gets a number twice). Merged only with a range it is exactly adjacent to, never across a
+    /// gap (another device's row may sit in it). Past [`MAX_OWN_RANGES`] the lowest-numbered,
+    /// the oldest, goes.
+    pub fn add(&mut self, lo: u64, hi: u64) {
+        if lo > hi || hi > MAX_SEQ || self.0.iter().any(|&(a, b)| lo <= b && a <= hi) {
+            return;
+        }
+        let at = self.0.partition_point(|&(a, _)| a < lo);
+        self.0.insert(at, (lo, hi));
+        // Merge with the next range, then with the previous, when exactly adjacent.
+        if at + 1 < self.0.len() && self.0[at].1 + 1 == self.0[at + 1].0 {
+            self.0[at].1 = self.0[at + 1].1;
+            self.0.remove(at + 1);
+        }
+        if at > 0 && self.0[at - 1].1 + 1 == self.0[at].0 {
+            self.0[at - 1].1 = self.0[at].1;
+            self.0.remove(at);
+        }
+        while self.0.len() > MAX_OWN_RANGES {
+            self.0.remove(0);
+        }
+    }
+
+    /// The ranges, ascending.
+    #[must_use]
+    pub fn ranges(&self) -> &[(u64, u64)] {
+        &self.0
+    }
+
+    /// Whether there are none.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The `mine` query value (`<lo>-<hi>[,<lo>-<hi>...]`); `None` when there are no ranges.
+    #[must_use]
+    pub fn query_value(&self) -> Option<String> {
+        if self.0.is_empty() {
+            return None;
+        }
+        let parts: Vec<String> = self.0.iter().map(|(a, b)| format!("{a}-{b}")).collect();
+        Some(parts.join(","))
+    }
+
+    /// Reads a `mine` value; `None` when it cannot be used (empty, not decimal digits, a range
+    /// with `lo > hi`, ranges out of order or overlapping, more than [`MAX_OWN_RANGES`], or a
+    /// number past `i64::MAX`). The relay treats `None` as no `mine` at all: it fails open.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        let number = |s: &str| -> Option<u64> {
+            if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            s.parse().ok().filter(|n| *n <= MAX_SEQ)
+        };
+        let mut out: Vec<(u64, u64)> = Vec::new();
+        for part in text.split(',') {
+            let (lo, hi) = part.split_once('-')?;
+            let (lo, hi) = (number(lo)?, number(hi)?);
+            if lo > hi || out.last().is_some_and(|&(_, prev)| lo <= prev) {
+                return None;
+            }
+            out.push((lo, hi));
+            if out.len() > MAX_OWN_RANGES {
+                return None;
+            }
+        }
+        Some(Self(out))
+    }
+}
+
+/// The highest row number a relay gives out (its sequence column is SQLite's signed 64 bits).
+const MAX_SEQ: u64 = i64::MAX.unsigned_abs();
+
 /// The largest decoded presence blob the relay accepts.
 pub const MAX_PRESENCE: usize = 16 * 1024;
 

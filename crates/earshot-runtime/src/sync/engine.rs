@@ -15,7 +15,7 @@ use earshot_net::{AuditLog, Url};
 use earshot_store::{
     ApplyRules, HoldReason, Incoming, MAX_CLOCK_AHEAD_MS, StoreError, SyncKinds, SyncedRow,
 };
-use earshot_sync::wire::{B64, PullResponse, PulledRow, PushRequest, WireRow};
+use earshot_sync::wire::{B64, OwnRanges, PullResponse, PulledRow, PushRequest, WireRow};
 use earshot_sync::{
     ENVELOPE_FORMAT, Keys, Opened, ROW_KEY_LEN, RowKey, SealError, SealedRow, open_row, seal_row,
 };
@@ -412,6 +412,11 @@ pub struct SyncClient {
     /// ([`Store::apply_remote_every_repair`]): its first page, so each start of sync goes over
     /// the whole store once; later pages run only the repairs their own rows call for (T14.50).
     repaired_all: AtomicBool,
+    /// The rows this tick's own pushes were numbered with (T10.8p, docs/sync-spec.md section
+    /// 19): named in the tick's pulls so the relay leaves them out. Emptied at the start of
+    /// every tick and never stored, so it names only rows this tick read from the store and
+    /// sent.
+    own: std::sync::Mutex<OwnRanges>,
     /// Pull pages per tick and rows per page: `MAX_PULL_PAGES` and `PULL_DEFAULT`, smaller only
     /// in tests (a tick that ends with `more == true`).
     pull_pages: usize,
@@ -422,6 +427,12 @@ pub struct SyncClient {
     /// Test only: called inside a tick after its pages, just before C1 decides on its extra push.
     #[cfg(test)]
     before_extra_push: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Test only: called after each push request's answer has been taken in.
+    #[cfg(test)]
+    after_send: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Test only: called after a pull page is applied, just before the cursor moves.
+    #[cfg(test)]
+    before_cursor_move: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Test only: called after each pull page has come back and before it is applied.
     #[cfg(test)]
     after_pull: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -617,6 +628,39 @@ pub(super) fn open(
     })
 }
 
+/// The rows a push answer says this push was given, when it can be trusted to (T10.8p,
+/// docs/sync-spec.md 19.3): `accepted > 0` rows numbered `[seq - accepted + 1, seq]`, every one
+/// above the vault's highest before the request when the answer names it. `None` otherwise.
+/// The caller records it only for an answer judged the same history.
+pub(super) fn accepted_range(resp: &earshot_sync::wire::PushResponse) -> Option<(u64, u64)> {
+    let n = u64::from(resp.accepted);
+    if n == 0 || resp.seq < n {
+        return None;
+    }
+    let first_less_one = resp.seq - n;
+    if resp.max_seq.is_some_and(|m| first_less_one < m) {
+        return None;
+    }
+    Some((first_less_one + 1, resp.seq))
+}
+
+/// Where a pull page moves the cursor (docs/sync-spec.md 19.3): to its last row, and on the
+/// last page (`more` false) of a pull that named its own rows to the highest of that and the
+/// vault's highest before the request (`max_seq`, read in the page's own transaction, so every
+/// row at or below it was sent or left out as this device's own). Never above `max_seq` when it
+/// moves past the last row, never past it while `more` is true. `None`: no move.
+pub(super) fn cursor_target(
+    last: Option<u64>,
+    more: bool,
+    named: bool,
+    max_seq: Option<u64>,
+) -> Option<u64> {
+    match (more, named, max_seq) {
+        (false, true, Some(m)) => Some(last.map_or(m, |l| l.max(m))),
+        _ => last,
+    }
+}
+
 fn stamp_of(row: &PulledRow) -> Option<HlcTimestamp> {
     let node: [u8; 16] = row.node.0.as_slice().try_into().ok()?;
     Some(HlcTimestamp {
@@ -669,12 +713,17 @@ impl SyncClient {
             presence: None,
             damage: None,
             repaired_all: AtomicBool::new(false),
+            own: std::sync::Mutex::new(OwnRanges::new()),
             pull_pages: MAX_PULL_PAGES,
             pull_limit: earshot_sync::wire::PULL_DEFAULT,
             #[cfg(test)]
             in_tick: None,
             #[cfg(test)]
             before_extra_push: None,
+            #[cfg(test)]
+            after_send: None,
+            #[cfg(test)]
+            before_cursor_move: None,
             #[cfg(test)]
             after_pull: None,
         })
@@ -693,6 +742,28 @@ impl SyncClient {
     pub(crate) fn with_before_extra_push(mut self, hook: Arc<dyn Fn() + Send + Sync>) -> Self {
         self.before_extra_push = Some(hook);
         self
+    }
+
+    /// Test only: `hook` runs after each push request of this client, once its answer has been
+    /// taken in (to have another device push between two requests of one tick).
+    #[cfg(test)]
+    pub(crate) fn with_after_send(mut self, hook: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.after_send = Some(hook);
+        self
+    }
+
+    /// Test only: `hook` runs after each pull page is applied, just before the cursor moves (to
+    /// rewind the cursor while the page is on the way).
+    #[cfg(test)]
+    pub(crate) fn with_before_cursor_move(mut self, hook: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.before_cursor_move = Some(hook);
+        self
+    }
+
+    /// Test only: the rows this client's pushes of its last tick were numbered with.
+    #[cfg(test)]
+    pub(crate) fn own_ranges_for_test(&self) -> OwnRanges {
+        self.own_ranges().clone()
     }
 
     /// Test only: `hook` runs after each pull page has come back, before it is applied and the
@@ -1090,6 +1161,8 @@ impl SyncClient {
     }
 
     fn tick_into(&self, report: &mut TickReport) -> Result<(), SyncProblem> {
+        // A tick names only rows its own pushes were given (docs/sync-spec.md 19.3).
+        *self.own_ranges() = OwnRanges::new();
         let secrets = self.vault.load()?.ok_or(SyncProblem::Vault)?;
         let keys = secrets.key.keys();
         let kinds = {
@@ -1417,8 +1490,22 @@ impl SyncClient {
             .guarded_write(|w| observe_vault(w, seen, now_ms))?
         {
             report.vault_reset = true;
+        } else if let Some((lo, hi)) = accepted_range(&resp) {
+            // The same history: the rows this push was given are this tick's own
+            // (docs/sync-spec.md 19.3).
+            self.own_ranges().add(lo, hi);
+        }
+        #[cfg(test)]
+        if let Some(hook) = &self.after_send {
+            hook();
         }
         Ok(())
+    }
+
+    fn own_ranges(&self) -> std::sync::MutexGuard<'_, OwnRanges> {
+        self.own
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Opens held rows again and applies them as one page, at most [`MAX_RETRY`] a tick, going
@@ -1545,13 +1632,17 @@ impl SyncClient {
                 (cursor_of(&read)?, sync_settings_of(&read)?.kinds())
             };
             let after = cursor.pull_seq;
+            let own = self.own_ranges().clone();
+            let named = !own.is_empty();
             let PullResponse {
                 rows,
                 more,
                 vault_format,
                 epoch,
                 max_seq,
-            } = self.relay.pull(token, after, self.pull_limit, &cursor)?;
+            } = self
+                .relay
+                .pull(token, after, self.pull_limit, &cursor, Some(&own))?;
             #[cfg(test)]
             if let Some(hook) = &self.after_pull {
                 hook();
@@ -1588,13 +1679,19 @@ impl SyncClient {
                 }
             }
             *parents += self.apply(&page, kinds, report)?;
-            // The cursor moves, or a page that moves nothing finds it still where the page was
-            // pulled from; otherwise it was rewound meanwhile (a switch turned on, a Repair):
-            // read from there next tick, and the pull is not complete (T10.8s).
-            let current = match last {
-                Some(last) if last > after => self
+            // The cursor moves (to the page's last row, or on the last page of a pull that named
+            // this tick's own rows to `max_seq`, T10.8p), or a page that moves nothing finds it
+            // still where the page was pulled from; otherwise it was rewound meanwhile (a switch
+            // turned on, a Repair): read from there next tick, and the pull is not complete
+            // (T10.8s).
+            #[cfg(test)]
+            if let Some(hook) = &self.before_cursor_move {
+                hook();
+            }
+            let current = match cursor_target(last, more, named, max_seq) {
+                Some(to) if to > after => self
                     .services
-                    .guarded_write(|w| advance_cursor(w, &cursor, last))?,
+                    .guarded_write(|w| advance_cursor(w, &cursor, to))?,
                 _ => {
                     let r = self.services.guarded_read();
                     let g = r.read();
