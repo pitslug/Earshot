@@ -4,6 +4,7 @@
 // containment are what is checked; the look is checked in the preview.
 
 import { render, screen, waitFor, within } from "@testing-library/react";
+import type { UserEvent } from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
 
 import { ORDER_COPY, createMockIpc, fillCopy, sampleDetail } from "../ipc";
@@ -32,6 +33,20 @@ const ROW_BUTTONS = [
   "Re-summarise",
   "Re-summarise: choose who writes it",
 ];
+
+/** Hovers `b`: its tooltip shows, is not empty and leads with its name (or its name leads with
+ * the tooltip); then it unhovers and waits for the tooltip to go. */
+async function hoverShowsLabel(user: UserEvent, b: HTMLElement, accessibleName: string) {
+  expect(b).toHaveAccessibleName(accessibleName);
+  const name = b.getAttribute("aria-label") ?? b.textContent ?? "";
+  await user.hover(b);
+  const tip = await screen.findByRole("tooltip");
+  const text = tip.textContent ?? "";
+  expect(text).not.toBe("");
+  expect(name.startsWith(text) || text.startsWith(name)).toBe(true);
+  await user.unhover(b);
+  await waitFor(() => expect(screen.queryByRole("tooltip")).toBeNull());
+}
 
 /** Whether `a` comes before `b` in the page. */
 const before = (a: Element, b: Element) =>
@@ -84,16 +99,20 @@ describe("the meeting header", () => {
       await screen.findByText(/TL;DR/);
       const all = within(row()).getAllByRole("button");
       expect(all).toHaveLength(ROW_BUTTONS.length);
-      const b = all[i];
-      expect(b).toHaveAccessibleName(accessibleName);
-      const name = b.getAttribute("aria-label") ?? b.textContent ?? "";
-      await user.hover(b);
-      const tip = await screen.findByRole("tooltip");
-      expect(name.startsWith(tip.textContent ?? "-") || (tip.textContent ?? "").startsWith(name)).toBe(true);
-      await user.unhover(b);
-      await waitFor(() => expect(screen.queryByRole("tooltip")).toBeNull());
+      await hoverShowsLabel(user, all[i], accessibleName);
     },
   );
+
+  // A second tooltip still appears after the first has gone, without a new render.
+  it("shows a second button's label after the first one's has gone", async () => {
+    const { user } = await setup();
+    await screen.findByText(/TL;DR/);
+    const all = within(row()).getAllByRole("button");
+    expect(all).toHaveLength(ROW_BUTTONS.length);
+    const last = ROW_BUTTONS.length - 1;
+    await hoverShowsLabel(user, all[0], ROW_BUTTONS[0]);
+    await hoverShowsLabel(user, all[last], ROW_BUTTONS[last]);
+  });
 
   it("keeps the title out of the button row, so it wraps across the full width", async () => {
     const long = { ...ITEM, title: LONG_TITLE };
