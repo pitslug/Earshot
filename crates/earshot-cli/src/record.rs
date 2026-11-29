@@ -17,7 +17,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use clap::Args;
-use earshot_capture_wasapi::{CaptureMode, LoopbackRequest, MicRole};
+#[cfg(windows)]
+use earshot_capture_wasapi::MicRole;
+use earshot_capture_wasapi::{CaptureMode, LoopbackRequest};
 use earshot_core::identity::EntityId;
 
 use crate::MicRoleArg;
@@ -54,6 +56,8 @@ pub struct RecordArgs {
     pub meeting: MeetingOptions,
 }
 
+// Off Windows `run` only refuses, so this and `StopRule` are unused there.
+#[cfg_attr(not(windows), allow(dead_code))]
 impl RecordArgs {
     /// What to capture: the mic alone with `--in-room`, else the mic and the loopback.
     #[must_use]
@@ -69,11 +73,13 @@ impl RecordArgs {
 /// When a recording stops: after `limit` measured from the first check (the session has
 /// started by then), or once `stop_requested` is true.
 #[derive(Debug)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub struct StopRule {
     limit: Option<Duration>,
     started: Option<Instant>,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 impl StopRule {
     /// A rule for `--seconds` (`None`: only on request).
     ///

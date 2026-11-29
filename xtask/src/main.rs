@@ -438,6 +438,12 @@ enum AndroidCmd {
     /// Lint the Android-only crates for aarch64-linux-android through cargo-ndk, warnings
     /// denied (T10.4l).
     Clippy,
+    /// Scan any APK file (a signed one included) for the build user's name and home folder,
+    /// as the build scans its unsigned APK; fails on any finding (T10.6h).
+    Scan {
+        /// The APK file to scan.
+        apk: std::path::PathBuf,
+    },
 }
 
 /// `cargo xtask t613` subcommands.
@@ -555,6 +561,9 @@ fn main() -> ExitCode {
         Cmd::Android {
             what: AndroidCmd::Clippy,
         } => xtask::android::clippy(&root).map(|()| true),
+        Cmd::Android {
+            what: AndroidCmd::Scan { apk },
+        } => xtask::android::scan_command(&apk).map(|()| true),
         Cmd::CleanBuild { name } => xtask::build::clean_build(&name),
         Cmd::Doctor { json } => xtask::doctor::run_doctor(json),
         Cmd::Accept { milestone, backend } => {
@@ -1100,6 +1109,6 @@ mod tests {
             .get_subcommands()
             .map(|c| c.get_name().to_string())
             .collect();
-        assert_eq!(android, ["build", "clippy"]);
+        assert_eq!(android, ["build", "clippy", "scan"]);
     }
 }

@@ -213,7 +213,7 @@ impl fmt::Display for Finding {
 
 /// `path`, or a short hash and its extension when the path itself holds a list entry, so no
 /// name reaches a log. The extension goes too if it is the part that matches.
-fn safe_label(path: &str, list: &[Entry]) -> String {
+pub fn safe_label(path: &str, list: &[Entry]) -> String {
     if hits(path, list).is_empty() {
         return path.to_owned();
     }
@@ -365,8 +365,12 @@ pub fn parse_list(text: &str) -> Vec<Entry> {
 }
 
 /// The entries, or the reason there are none. A list that exists but cannot be read as UTF-8
-/// is an error whatever the mode, because it was meant to be used.
-fn read_list(path: Option<&Path>) -> Result<std::result::Result<Vec<Entry>, String>> {
+/// is an error whatever the mode, because it was meant to be used. Also read by `cargo xtask
+/// android scan` (T10.6h).
+///
+/// # Errors
+/// A list that exists but cannot be read, or is not UTF-8 text.
+pub fn read_list(path: Option<&Path>) -> Result<std::result::Result<Vec<Entry>, String>> {
     let place = format!("%USERPROFILE%\\{} or {LIST_ENV}", LIST_IN_HOME.join("\\"));
     let Some(path) = path else {
         return Ok(Err(format!("no home folder, so no names list ({place})")));

@@ -627,6 +627,7 @@ mod tests {
     const GRANDCHILD_PID_FILE: &str = "EARSHOT_XTASK_PROC_GRANDCHILD_PID_FILE";
 
     /// The helper's own name, as libtest's `--exact` wants it.
+    #[cfg(windows)]
     const HELPER: &str = "proc::tests::proc_job_helper_starts_a_grandchild_with_no_console";
 
     /// Run by the job tests as the direct child of a timed-out command (the test binary run
