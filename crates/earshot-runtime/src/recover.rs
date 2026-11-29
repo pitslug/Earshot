@@ -15,7 +15,10 @@
 //! meetings with live Track rows that either have no duration or have a live track with
 //! something left on disk: no `AudioFile` row and a `.part` or finished file at its layout
 //! path, or a row and a `.part` beside its file. A meeting a job of this process holds (a live
-//! session of this process first of all) is never touched. For each it:
+//! session of this process first of all) is never touched, nor a meeting another device
+//! recorded ([`crate::recorded_elsewhere`], T10.8h: it reads
+//! [`MeetingActivity::RecordingElsewhere`](crate::MeetingActivity::RecordingElsewhere) until its
+//! duration syncs, and its audio is that device's). For each it:
 //! - finishes each track's file with the whole frames it holds
 //!   ([`earshot_store::recover_track_file`], no store lock held) and writes its `AudioFile`
 //!   row ([`earshot_store::Store::adopt_track_audio`]);
@@ -145,7 +148,9 @@ fn interrupted_meetings(services: &Services) -> Result<Vec<(EntityId, Vec<Track>
                 .into_iter()
                 .filter(|t| !t.meta.deleted)
                 .collect();
-            if tracks.is_empty() {
+            // A meeting another device recorded is that device's to recover (T10.8h): its
+            // audio never syncs here, and its duration arrives through sync.
+            if tracks.is_empty() || crate::recorded_elsewhere(&**db, db.device(), m.id)? {
                 continue;
             }
             let rows = db.audio_files(m.id)?;

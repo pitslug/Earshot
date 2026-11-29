@@ -271,6 +271,12 @@ pub enum MeetingActivity {
     Processing,
     /// Recorded; its final pass and summary wait for an older meeting's ([`crate::meeting_queue`]).
     Waiting,
+    /// Another device is recording it (T10.8h): it has no duration yet and another device
+    /// created its Meeting row ([`recorded_elsewhere`]). Its rows synced in while that device
+    /// records; its duration arrives through sync when the recording ends, and from then it
+    /// reads as any other meeting. Never [`MeetingActivity::Interrupted`] here: the recording is
+    /// not this device's, so nothing here stopped during it.
+    RecordingElsewhere,
     /// Nothing works on it and its recording never finished: the meeting has no duration,
     /// which a live session sets only at its end, so the process (or the machine) stopped
     /// during the meeting. The live transcript up to then is stored; the audio may be in
@@ -314,13 +320,41 @@ fn job_activity(jobs: Option<&BTreeSet<MeetingJob>>) -> Option<MeetingActivity> 
 }
 
 /// What the rows of `store` say of the live meeting `m` when no job holds it.
+/// Whether another device recorded `meeting` (T10.8f): its live Meeting row was created by a
+/// device other than `here` (`SyncMeta::origin_device_id`). The one production creation path
+/// (`crate::live`'s session start) creates the Meeting row and its Track rows in one
+/// transaction on the recording device; every later write re-reads the row and only `touch`es
+/// it (`updated_at`), which keeps the origin, and sync stores the origin it receives. The
+/// Meeting row is read rather than the tracks because sync can hold a child row back (a later
+/// pull page, `parent`), while the meeting row is there whenever the detail is. An unknown or
+/// deleted meeting is not recorded elsewhere. The one rule: the meeting detail
+/// (`earshot_views::detail`), [`Services::meeting_activity`] (T10.8h), start-up recovery and the
+/// phone's finish all ask it.
+///
+/// # Errors
+/// Store errors.
+pub fn recorded_elsewhere(
+    repo: &dyn earshot_core::model::MeetingRepo,
+    here: DeviceId,
+    meeting: EntityId,
+) -> Result<bool, RuntimeError> {
+    let row = repo.meeting(meeting).map_err(RuntimeError::from)?;
+    Ok(row.is_some_and(|m| !m.meta.deleted && m.meta.origin_device_id != here))
+}
+
 fn rows_activity(
-    store: &Store,
+    store: &Db,
     m: &earshot_core::model::Meeting,
 ) -> Result<MeetingActivity, RuntimeError> {
     use earshot_core::model::{MeetingRepo, TranscriptPass};
     Ok(if m.duration_ms.is_none() {
-        MeetingActivity::Interrupted
+        // No duration: this device stopped during its recording, unless the recording is
+        // another device's and its duration has not synced yet (T10.8h).
+        if recorded_elsewhere(&**store, store.device(), m.id)? {
+            MeetingActivity::RecordingElsewhere
+        } else {
+            MeetingActivity::Interrupted
+        }
     } else if store.has_live_segment(m.id, TranscriptPass::Final)?
         // A pass backend this build cannot read still says the final pass ran (T12.56).
         || crate::pass_backend::pass_backend_record(store, m.id, TranscriptPass::Final, None)?
@@ -861,6 +895,137 @@ mod tests {
         let id = m.id;
         store.put_meeting(m).unwrap();
         id
+    }
+
+    /// The device a track from elsewhere names as its origin (sync keeps it).
+    const OTHER_DEVICE: DeviceId = DeviceId::from_bytes([0x5a; 16]);
+
+    /// A Track row of `meeting` of `kind`, created by `origin` (this device, or another device
+    /// whose row sync brought here).
+    fn track_row(
+        svc: &Services,
+        meeting: EntityId,
+        kind: earshot_core::capture::TrackId,
+        origin: Option<DeviceId>,
+        seed: u64,
+    ) {
+        use earshot_core::model::{ClockDomain, MeetingRepo, Stamp, Track};
+        let clock = Arc::clone(&svc.clock);
+        let mut rng = ChaCha20Rng::seed_from_u64(seed);
+        let mut db = svc.store();
+        let (store, hlc) = db.parts();
+        let mut stamp = Stamp {
+            clock: &*clock,
+            hlc,
+            rng: &mut rng,
+        };
+        let mut t = Track::new(meeting, kind, None, ClockDomain::Replay, &mut stamp);
+        if let Some(origin) = origin {
+            t.meta.origin_device_id = origin;
+        }
+        store.put_track(t).unwrap();
+    }
+
+    /// Makes `meeting`'s row read as created by another device, as sync stores it.
+    fn from_another_device(svc: &Services, meeting: EntityId) {
+        use earshot_core::model::MeetingRepo;
+        let mut db = svc.store();
+        let (store, _) = db.parts();
+        let mut m = store.meeting(meeting).unwrap().unwrap();
+        m.meta.origin_device_id = OTHER_DEVICE;
+        store.put_meeting(m).unwrap();
+    }
+
+    fn set_duration(svc: &Services, meeting: EntityId, duration: Option<u64>) {
+        use earshot_core::model::MeetingRepo;
+        let mut db = svc.store();
+        let (store, _) = db.parts();
+        let mut m = store.meeting(meeting).unwrap().unwrap();
+        m.duration_ms = duration;
+        store.put_meeting(m).unwrap();
+    }
+
+    /// T10.8h: a meeting another device is still recording (its rows synced in, its duration
+    /// not yet) is never Interrupted here: it reads as recording elsewhere, in the list and on its
+    /// own. Once its duration arrives it reads as any other meeting, Unprocessed then Ready.
+    #[test]
+    fn runtime_activity_of_a_meeting_another_device_still_records_is_recording_elsewhere() {
+        use earshot_core::capture::TrackId;
+        let svc = services_in_memory();
+        let away = meeting_row(&svc, 1, None);
+        from_another_device(&svc, away);
+        track_row(&svc, away, TrackId::Mic, Some(OTHER_DEVICE), 11);
+        track_row(&svc, away, TrackId::Reference, Some(OTHER_DEVICE), 12);
+        assert_eq!(
+            svc.meeting_activity(away).unwrap(),
+            Some(MeetingActivity::RecordingElsewhere)
+        );
+        assert_eq!(listed(&svc)[&away], MeetingActivity::RecordingElsewhere);
+        // A job of this process still says what it does (none ever holds such a meeting, but
+        // the order is the documented one).
+        let lease = svc.lease_meeting_for(away, MeetingJob::Processing).unwrap();
+        assert_eq!(
+            svc.meeting_activity(away).unwrap(),
+            Some(MeetingActivity::Processing)
+        );
+        drop(lease);
+        // Its duration arrives through sync: read as today.
+        set_duration(&svc, away, Some(60_000));
+        assert_eq!(
+            svc.meeting_activity(away).unwrap(),
+            Some(MeetingActivity::Unprocessed)
+        );
+        assert_eq!(listed(&svc)[&away], MeetingActivity::Unprocessed);
+        crate::pass_backend::record_pass_backend(
+            &mut svc.store(),
+            away,
+            earshot_core::model::TranscriptPass::Final,
+            None,
+            &earshot_core::asr::BackendInfo {
+                kind: earshot_core::asr::BackendKind::Cpu,
+                device: "cpu".into(),
+                model: "invented-model".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            svc.meeting_activity(away).unwrap(),
+            Some(MeetingActivity::Ready)
+        );
+    }
+
+    /// T10.8h: a meeting recorded here (its row created here) with no duration is still
+    /// Interrupted, whatever device its track rows name. Positive control: a meeting whose row
+    /// another device created reads as recording elsewhere, even before its tracks sync in.
+    #[test]
+    fn runtime_activity_of_a_meeting_recorded_here_without_duration_is_still_interrupted() {
+        use earshot_core::capture::TrackId;
+        let svc = services_in_memory();
+        let here = meeting_row(&svc, 1, None);
+        track_row(&svc, here, TrackId::Mic, None, 11);
+        assert_eq!(
+            svc.meeting_activity(here).unwrap(),
+            Some(MeetingActivity::Interrupted)
+        );
+        // Track rows naming another device do not make it another device's meeting.
+        let odd = meeting_row(&svc, 2, None);
+        track_row(&svc, odd, TrackId::Mic, Some(OTHER_DEVICE), 21);
+        assert_eq!(
+            svc.meeting_activity(odd).unwrap(),
+            Some(MeetingActivity::Interrupted)
+        );
+        let bare = meeting_row(&svc, 3, None);
+        assert_eq!(
+            svc.meeting_activity(bare).unwrap(),
+            Some(MeetingActivity::Interrupted)
+        );
+        // Control: the row from elsewhere, its tracks not synced yet.
+        let away = meeting_row(&svc, 4, None);
+        from_another_device(&svc, away);
+        assert_eq!(
+            svc.meeting_activity(away).unwrap(),
+            Some(MeetingActivity::RecordingElsewhere)
+        );
     }
 
     fn listed(svc: &Services) -> BTreeMap<EntityId, MeetingActivity> {

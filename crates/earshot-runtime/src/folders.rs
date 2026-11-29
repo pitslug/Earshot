@@ -283,7 +283,15 @@ pub fn move_meeting(
         Some(MeetingActivity::Recording) => {
             return Err(EditError::MeetingRecording(meeting).into());
         }
-        Some(_) => {}
+        // A meeting another device records moves here as any other (folders sync).
+        Some(
+            MeetingActivity::Processing
+            | MeetingActivity::Waiting
+            | MeetingActivity::RecordingElsewhere
+            | MeetingActivity::Interrupted
+            | MeetingActivity::Unprocessed
+            | MeetingActivity::Ready,
+        ) => {}
     }
     write(services, |tx, stamp| {
         let mut m = live_meeting(&*tx, meeting)?;

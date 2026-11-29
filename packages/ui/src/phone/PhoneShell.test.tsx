@@ -43,6 +43,7 @@ import { TABSTER_HIDE_PASS_MS } from "../test/meetingDetail";
 import { ReadOnlySummary } from "../detail/MeetingDetailView";
 import { DAY_CHECK_MS } from "../meeting/hooks";
 import { secondaryLine } from "../shell/meetings";
+import { RECORDING_ELSEWHERE_COPY } from "../shell/recordingElsewhereCopy";
 import { CRASH_COPY } from "../shell/RootErrorBoundary";
 import { recordingIpc } from "../test/recordingIpc";
 import { EarshotThemeProvider } from "../theme/EarshotThemeProvider";
@@ -77,6 +78,7 @@ import {
   RECORD_POLL_MS,
   FINISHING_POLL_MS,
   noteMeetingLine,
+  phoneLine,
   RECORD_STARTING,
   RECORD_STOPPED,
   vaultFolderLine,
@@ -331,6 +333,26 @@ describe("phone shell", () => {
       .getAllByRole("button")
       .map((b) => b.lastElementChild?.textContent);
     expect(lines).toEqual(cases.map(([, line]) => line));
+  });
+
+  it("phone shell: a meeting another device still records says so, from synced rows", async () => {
+    const [a, b] = sampleMeetings(SAMPLE_NOW);
+    const away = {
+      ...b,
+      started_at_ms: at(10, 2, 8, 0),
+      duration_ms: null,
+      state: "RecordingElsewhere" as const,
+      new_summary: false,
+      summary_elsewhere: false,
+    };
+    // The desktop's line and the phone's agree on it; the phone still hides this process's own states.
+    expect(phoneLine(away, true)).toBe(`08:00 · ${RECORDING_ELSEWHERE_COPY.list}`);
+    expect(secondaryLine(away, undefined, true)).toBe(phoneLine(away, true));
+    expect(phoneLine({ ...away, state: "Interrupted" }, true)).toBe("08:00");
+    renderPhone(createMockIpc({ now: SAMPLE_NOW, meetings: [a, away] }), createManualTimer(TUESDAY_NOON));
+    await listLoaded();
+    expect(within(main()).getByText(`08:00 · ${RECORDING_ELSEWHERE_COPY.list}`)).toBeInTheDocument();
+    expect(main().textContent).not.toContain("Interrupted");
   });
 
   it("phone shell: a meeting opens read-only, its citation leads to the transcript, Back returns", async () => {
@@ -888,6 +910,20 @@ describe("phone shell", () => {
     await screen.findByRole("heading", { name: "TL;DR" });
     expect(screen.queryByRole("button", { name: PHONE_FINISH })).toBeNull();
     await user.click(screen.getByRole("button", { name: "Back to meetings" }));
+    await listLoaded();
+    await user.click(within(main()).getAllByRole("button")[2]);
+    await screen.findByRole("heading", { level: 1, name: away.title });
+    await screen.findByRole("tab", { name: "Summary" });
+    expect(screen.queryByText(PHONE_FINISH_INTRO)).toBeNull();
+    expect(screen.queryByRole("button", { name: PHONE_FINISH })).toBeNull();
+  });
+
+  it("phone finish: a meeting another device recorded offers no Finish, even with audio read as kept", async () => {
+    const samples = sampleMeetings(SAMPLE_NOW);
+    const away = { ...samples[2], state: "Unprocessed" as const };
+    const meetings = samples.map((m, i) => (i === 2 ? away : m));
+    const details = { [away.id]: { ...sampleDetail(away), audio_kept: true, recorded_elsewhere: true } };
+    const { user } = renderPhone(createMockIpc({ now: SAMPLE_NOW, meetings, details }));
     await listLoaded();
     await user.click(within(main()).getAllByRole("button")[2]);
     await screen.findByRole("heading", { level: 1, name: away.title });

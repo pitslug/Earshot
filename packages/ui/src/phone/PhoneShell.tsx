@@ -163,9 +163,12 @@ export const NO_MEETINGS = "No meetings on this phone yet.";
  * this process's activity and this device's records, so for a meeting synced from another device
  * they would mislead (Interrupted while it records elsewhere, Unprocessed when its final pass
  * found no speech). The phone neither records nor syncs yet, so it shows the desktop's line for
- * a settled meeting and nothing more. */
+ * a settled meeting and nothing more, except a meeting another device still records (T10.8h):
+ * that comes from the synced rows alone (no duration yet, the meeting made by another device),
+ * so it is said as on the desktop. */
 export function phoneLine(m: MeetingListItem, timeOnly = false): string {
-  return secondaryLine({ ...m, state: "Ready", new_summary: false, summary_elsewhere: false }, undefined, timeOnly);
+  const state = m.state === "RecordingElsewhere" ? m.state : "Ready";
+  return secondaryLine({ ...m, state, new_summary: false, summary_elsewhere: false }, undefined, timeOnly);
 }
 
 /** The groups whose heading already says the day, so their rows show only the time (T10.2d). */
@@ -1032,7 +1035,8 @@ function PhoneMeeting({
         {detail !== null && detail.state !== "Recording" && (
           <PhoneFinish
             meeting={item.id}
-            offered={detail.state === "Unprocessed" && detail.audio_kept}
+            // Never another device's meeting: its recording is that device's (T10.8h).
+            offered={detail.state === "Unprocessed" && detail.audio_kept && !detail.recorded_elsewhere}
             timer={timer}
             onFinished={finished}
           />

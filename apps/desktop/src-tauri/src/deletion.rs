@@ -110,7 +110,15 @@ pub fn ask(
     Ok(match activity {
         // No meeting thread and no job, yet something works on it: a thread left behind.
         Some(MeetingActivity::Processing | MeetingActivity::Waiting) => DeleteAsk::NeedsRestart,
-        _ => DeleteAsk::Free,
+        // Recording was answered above; a meeting another device records holds nothing here.
+        None
+        | Some(
+            MeetingActivity::Recording
+            | MeetingActivity::RecordingElsewhere
+            | MeetingActivity::Interrupted
+            | MeetingActivity::Unprocessed
+            | MeetingActivity::Ready,
+        ) => DeleteAsk::Free,
     })
 }
 

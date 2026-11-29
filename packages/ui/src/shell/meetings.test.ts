@@ -12,6 +12,7 @@ import {
   secondaryLine,
   workOfStep,
 } from "./meetings";
+import recordingElsewhere from "../../../../fixtures/ui/recording_elsewhere_copy_cases.json";
 
 // Local times, so the tests hold in any time zone.
 const at = (day: number, hour: number, minute = 0) =>
@@ -126,6 +127,25 @@ describe("secondaryLine", () => {
     );
     expect(secondaryLine({ ...m, state: "Unprocessed" })).toBe("2 Nov 2026 07:00 · 47 min · Draft transcript");
     expect(secondaryLine({ ...m, state: "Ready" })).toBe("2 Nov 2026 07:00 · 47 min");
+  });
+
+  // T10.8h: the recording-elsewhere table, whose states earshot-views' tests build through the
+  // real list and detail builders (a meeting with no length only while it records elsewhere or
+  // was interrupted here; the table's "ended" meeting is 1 min long).
+  for (const c of recordingElsewhere.cases) {
+    it(`words a meeting by the device that records it: ${c.setup}`, () => {
+      const state = c.state as MeetingListItem["state"];
+      const duration = c.setup === "elsewhere_ended" ? 60_000 : null;
+      const m = { ...meeting("a", at(2, 7, 0), duration), state };
+      expect(secondaryLine(m)).toBe(`2 Nov 2026 07:00 · ${c.line}`);
+      expect(rowDot(m)).toBeNull();
+    });
+  }
+
+  it("never says a meeting another device records was interrupted", () => {
+    const m = { ...meeting("a", at(2, 7, 0), null), state: "RecordingElsewhere" as const };
+    expect(secondaryLine(m)).toBe(`2 Nov 2026 07:00 · ${recordingElsewhere.copy.list}`);
+    expect(secondaryLine(m)).not.toContain("Interrupted");
   });
 
   it("says truthfully what the work after the meeting does (T12.76)", () => {

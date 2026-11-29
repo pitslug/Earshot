@@ -570,3 +570,54 @@ fn detail_recorded_elsewhere_is_false_for_an_unknown_or_deleted_meeting() {
     set_meeting_row(&svc, f.meeting, earshot_views_testkit::OTHER_DEVICE, false);
     assert!(elsewhere(&svc, f.meeting));
 }
+
+/// The recording-elsewhere table (`fixtures/ui/recording_elsewhere_copy_cases.json`, T10.8h),
+/// read by the UI's tests too.
+fn recording_elsewhere_cases() -> serde_json::Value {
+    serde_json::from_str(include_str!(
+        "../../../fixtures/ui/recording_elsewhere_copy_cases.json"
+    ))
+    .unwrap()
+}
+
+/// Each case of the table through the real list and detail builders: a meeting another device
+/// still records reads as recording elsewhere, never Interrupted; once its duration arrives it
+/// reads as today; a meeting recorded here with no duration is still Interrupted.
+#[test]
+fn detail_and_list_say_a_meeting_another_device_still_records_is_recording_elsewhere() {
+    let table = recording_elsewhere_cases();
+    let cases = table["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 3);
+    for (i, case) in cases.iter().enumerate() {
+        let setup = case["setup"].as_str().unwrap();
+        let dir = TempDir::new("detail-recording-elsewhere");
+        let svc = services(&dir);
+        let f = call_meeting(&svc, 800 + 10 * i as u64);
+        let (elsewhere, ended) = match setup {
+            "elsewhere" => (true, false),
+            "elsewhere_ended" => (true, true),
+            "here" => (false, false),
+            other => panic!("unknown setup {other}"),
+        };
+        if elsewhere {
+            recorded_on_another_device(&svc, f.meeting);
+        }
+        if !ended {
+            let mut db = svc.store();
+            let (store, _) = db.parts();
+            let mut m = store.meeting(f.meeting).unwrap().unwrap();
+            m.duration_ms = None;
+            store.put_meeting(m).unwrap();
+        }
+        let want = &case["state"];
+        let d = meeting_detail(&svc, f.meeting).unwrap();
+        assert_eq!(serde_json::to_value(d.state).unwrap(), *want, "{setup}");
+        let list = crate::list::meeting_list(&svc, &Heard::default()).unwrap();
+        let row = list
+            .meetings
+            .iter()
+            .find(|m| m.id == f.meeting.to_string())
+            .unwrap();
+        assert_eq!(serde_json::to_value(row.state).unwrap(), *want, "{setup}");
+    }
+}

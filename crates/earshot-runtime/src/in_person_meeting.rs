@@ -616,11 +616,16 @@ pub enum FinishCheck {
     NotInPerson,
     /// None of its recording is on this device.
     NoAudio,
+    /// Another device recorded it ([`crate::recorded_elsewhere`], T10.8h): its recording is that
+    /// device's (audio never syncs), whether it still records there or its cleanup did not
+    /// complete there.
+    RecordedElsewhere,
 }
 
 /// The stored meeting a finish cleans up (T10.4m: a recording the app stopped during, whose
 /// audio start-up recovery adopted, or a meeting whose cleanup was stopped, failed or left).
-/// Only a meeting that reads [`MeetingActivity::Unprocessed`](crate::MeetingActivity::Unprocessed)
+/// Only a meeting that this device recorded (never one [`crate::recorded_elsewhere`] says another
+/// device did, T10.8h), reads [`MeetingActivity::Unprocessed`](crate::MeetingActivity::Unprocessed)
 /// (never while a job of this process holds it), is an in-person meeting (its live Track rows are
 /// the mic alone) and has a recording on this device is unfinished.
 ///
@@ -642,14 +647,29 @@ pub fn unfinished_outcome(
     services: &Services,
     meeting: earshot_core::identity::EntityId,
 ) -> Result<FinishCheck, RuntimeError> {
+    use crate::MeetingActivity as A;
     use earshot_core::asr::{DecodingStrategy, MeetingTime, TranscribeOptions};
     use earshot_core::capture::TrackId;
     use earshot_core::model::{AudioFileRepo, MeetingRepo};
     use earshot_core::pipeline::{FinalPassRequest, FinalPassTrack};
-    match services.meeting_activity(meeting)? {
-        None => return Err(crate::edit::EditError::MeetingNotFound(meeting).into()),
-        Some(crate::MeetingActivity::Unprocessed) => {}
-        Some(_) => return Ok(FinishCheck::NotUnfinished),
+    let Some(activity) = services.meeting_activity(meeting)? else {
+        return Err(crate::edit::EditError::MeetingNotFound(meeting).into());
+    };
+    // Another device's recording is not here, whatever its state (T10.8h).
+    {
+        let db = services.store();
+        if crate::recorded_elsewhere(&**db, db.device(), meeting)? {
+            return Ok(FinishCheck::RecordedElsewhere);
+        }
+    }
+    match activity {
+        A::Unprocessed => {}
+        A::Recording
+        | A::Processing
+        | A::Waiting
+        | A::RecordingElsewhere
+        | A::Interrupted
+        | A::Ready => return Ok(FinishCheck::NotUnfinished),
     }
     let db = services.store();
     let Some(m) = db.meeting(meeting)?.filter(|m| !m.meta.deleted) else {

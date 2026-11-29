@@ -1779,6 +1779,11 @@ export type MeetingState =
 /**  Recorded; the work after the meeting waits for an older meeting's to end. */
 "Waiting" | 
 /**
+ *  Another device is recording it (T10.8h): its rows synced in, its length not yet. It
+ *  reads as any other meeting once its length arrives through sync.
+ */
+"RecordingElsewhere" | 
+/**
  *  The recording never finished (the app or the computer stopped during the meeting);
  *  the live transcript up to then is kept.
  */

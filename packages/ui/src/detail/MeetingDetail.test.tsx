@@ -28,6 +28,7 @@ import { COPIED_MS, handoverLine, savedText, summaryMarkdown } from "./detail";
 import { type JobView, MeetingDetailView } from "./MeetingDetailView";
 import { ITEM, OTHER, setup, panel, speakerRow, openNamed } from "../test/meetingDetail";
 import elsewhereTable from "../../../../fixtures/ui/recorded_elsewhere_copy_cases.json";
+import recordingElsewhere from "../../../../fixtures/ui/recording_elsewhere_copy_cases.json";
 
 describe("MeetingDetailView", () => {
   it("shows the header, summary and the Speakers panel open on the voices that need names", async () => {
@@ -697,6 +698,32 @@ describe("MeetingDetailView", () => {
     expect(item).toHaveAttribute("aria-disabled", "true");
     expect(item).toHaveAccessibleDescription("Recording not available");
     await user.click(item);
+    expect(calls.some((c) => c[0] === "retranscribe")).toBe(false);
+  });
+
+  it("says a meeting another device still records is being recorded there, never interrupted", async () => {
+    const { calls } = await setup({
+      meetings: [{ ...ITEM, state: "RecordingElsewhere", duration_ms: null }, OTHER],
+      details: {
+        [ITEM.id]: {
+          ...sampleDetail(ITEM),
+          header: { ...sampleDetail(ITEM).header, duration_ms: null },
+          summary: null,
+          audio_kept: false,
+          recorded_elsewhere: true,
+          state: "RecordingElsewhere",
+        },
+      },
+    });
+    expect(await screen.findByText(recordingElsewhere.copy.page)).toBeInTheDocument();
+    // The header names it, before the meeting's kind (no length yet).
+    expect(screen.getByText(new RegExp(` · ${recordingElsewhere.copy.list} · (Call|In the room) · `))).toBeInTheDocument();
+    expect(screen.queryByText(/Interrupted/)).toBeNull();
+    expect(screen.queryByText("This meeting has no summary yet.")).toBeNull();
+    // Its recording is not here: nothing to re-transcribe.
+    const item = screen.getByRole("button", { name: /Re-transcribe/ });
+    expect(item).toHaveAttribute("aria-disabled", "true");
+    expect(item).toHaveAccessibleDescription("Recording not available");
     expect(calls.some((c) => c[0] === "retranscribe")).toBe(false);
   });
 

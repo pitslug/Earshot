@@ -2001,6 +2001,56 @@ fn in_person_unfinished_outcome_refuses_a_call_and_a_meeting_without_its_recordi
     assert!(svc.store().meeting(away.meeting).unwrap().is_some());
 }
 
+/// T10.8h: a meeting another device recorded is never offered to finish here (its recording is
+/// that device's), whether it still records there (no duration) or its cleanup did not complete
+/// there (Unprocessed), and even with a recording at its layout path. Positive control: the same
+/// meeting recorded here is unfinished.
+#[test]
+fn in_person_unfinished_outcome_refuses_a_meeting_another_device_recorded() {
+    use earshot_core::model::MeetingRepo;
+    let dir = TempDir::new("in-person-unfinished-elsewhere");
+    let (svc, _) = services(&dir);
+    let plan = plan_on(ThermalState::Cool, PowerSupply::Mains);
+    let recorded = recorded_in_room(&svc, &plan);
+    unfinished(&svc, recorded.meeting);
+    {
+        let mut db = svc.store();
+        let (store, _) = db.parts();
+        let other = earshot_core::identity::DeviceId::from_bytes([0x5a; 16]);
+        let mut m = store.meeting(recorded.meeting).unwrap().unwrap();
+        m.meta.origin_device_id = other;
+        store.put_meeting(m).unwrap();
+        for mut t in store.tracks(recorded.meeting).unwrap() {
+            t.meta.origin_device_id = other;
+            store.put_track(t).unwrap();
+        }
+    }
+    assert_eq!(
+        svc.meeting_activity(recorded.meeting).unwrap(),
+        Some(crate::MeetingActivity::Unprocessed)
+    );
+    assert_eq!(
+        unfinished_outcome(&svc, recorded.meeting).unwrap(),
+        FinishCheck::RecordedElsewhere
+    );
+    // Still recording there: no duration yet.
+    {
+        let mut db = svc.store();
+        let (store, _) = db.parts();
+        let mut m = store.meeting(recorded.meeting).unwrap().unwrap();
+        m.duration_ms = None;
+        store.put_meeting(m).unwrap();
+    }
+    assert_eq!(
+        svc.meeting_activity(recorded.meeting).unwrap(),
+        Some(crate::MeetingActivity::RecordingElsewhere)
+    );
+    assert_eq!(
+        unfinished_outcome(&svc, recorded.meeting).unwrap(),
+        FinishCheck::RecordedElsewhere
+    );
+}
+
 #[test]
 fn in_person_unfinished_outcome_of_an_unknown_meeting_is_not_found() {
     let dir = TempDir::new("in-person-unfinished-unknown");

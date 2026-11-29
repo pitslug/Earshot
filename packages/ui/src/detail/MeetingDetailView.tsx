@@ -96,6 +96,7 @@ import {
 } from "./DictionaryWords";
 import { dictionaryWord, inDictionary, tokensOf } from "./dictionaryWord";
 import { useWindowWatched } from "../shell/windowWatched";
+import { RECORDING_ELSEWHERE_COPY } from "../shell/recordingElsewhereCopy";
 import { LineText, WORD_ATTRIBUTE, type WordActions } from "./WordMarks";
 import {
   FindButton,
@@ -2112,7 +2113,9 @@ function SummaryTab({
             ? "The summary is being written."
             : detail.state === "Waiting"
               ? "The summary will be written when the previous meeting has finished."
-              : "This meeting has no summary yet."}
+              : detail.state === "RecordingElsewhere"
+                ? RECORDING_ELSEWHERE_COPY.page
+                : "This meeting has no summary yet."}
         </Body1>
       ) : (
         <SummaryBody
