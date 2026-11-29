@@ -8,8 +8,43 @@
 use std::collections::BTreeMap;
 
 use earshot_core::identity::DeviceId;
+use earshot_runtime::offload::WriterKind;
+use earshot_runtime::sync::ModelPlace;
 
 use crate::summary_order::Named;
+
+/// What the page calls each writer kind (the table's `writers`).
+#[must_use]
+pub const fn writer_label(kind: WriterKind) -> &'static str {
+    match kind {
+        WriterKind::Local => "local model",
+        WriterKind::Anthropic => "Claude with an API key",
+        WriterKind::OpenaiCompatible => "own server",
+        WriterKind::ClaudeCode => "Claude Code",
+        WriterKind::Codex => "Codex",
+    }
+}
+
+/// What the page calls a summary worker's own local model by where it runs (the table's
+/// `local_model_places`, T11.6a).
+#[must_use]
+pub const fn local_model_place_label(place: ModelPlace) -> &'static str {
+    match place {
+        ModelPlace::Processor => "local model, processor",
+        ModelPlace::GraphicsCard => "local model, graphics card",
+    }
+}
+
+/// The label of another computer's writer: its writer kind ([`writer_label`]), or for a summary
+/// worker's own local model with a known place, that place ([`local_model_place_label`]).
+/// The place is used only with [`WriterKind::Local`].
+#[must_use]
+pub const fn computer_writer_label(kind: WriterKind, place: Option<ModelPlace>) -> &'static str {
+    match (kind, place) {
+        (WriterKind::Local, Some(p)) => local_model_place_label(p),
+        _ => writer_label(kind),
+    }
+}
 
 /// `{device}` inside a sentence when the name is not known (the table's `unnamed_inline`).
 pub const UNNAMED_INLINE: &str = "your other computer";
@@ -102,6 +137,44 @@ pub fn waiting_device_name_of(names: &BTreeMap<DeviceId, Named>, device: DeviceI
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// T11.3db, T11.6a (moved from the desktop's offload copy test with the labels in T10.8b):
+    /// the writer labels are the shared table's.
+    #[test]
+    fn offload_writer_labels_are_the_shared_tables() {
+        let t: serde_json::Value =
+            serde_json::from_str(include_str!("../../../fixtures/ui/offload_copy_cases.json"))
+                .unwrap();
+        let writers = t["writers"].as_object().unwrap();
+        assert_eq!(writers.len(), WriterKind::ALL.len());
+        for k in WriterKind::ALL {
+            assert_eq!(writers[k.word()].as_str(), Some(writer_label(k)), "{k:?}");
+        }
+        // T11.6a: a summary worker's own local model by where it runs, keyed by the presence word.
+        let places = t["local_model_places"].as_object().unwrap();
+        assert_eq!(places.len(), ModelPlace::ALL.len());
+        for p in ModelPlace::ALL {
+            assert_eq!(
+                places[&p.word().replace('-', "_")].as_str(),
+                Some(local_model_place_label(p)),
+                "{p:?}"
+            );
+            assert_eq!(
+                computer_writer_label(WriterKind::Local, Some(p)),
+                local_model_place_label(p)
+            );
+            // A place never labels another writer kind.
+            for k in WriterKind::ALL
+                .into_iter()
+                .filter(|k| *k != WriterKind::Local)
+            {
+                assert_eq!(computer_writer_label(k, Some(p)), writer_label(k), "{k:?}");
+            }
+        }
+        for k in WriterKind::ALL {
+            assert_eq!(computer_writer_label(k, None), writer_label(k), "{k:?}");
+        }
+    }
 
     /// T10.2b1b: the moved waiting copy is the shared table's (`fixtures/ui/offload_copy_cases.json`,
     /// which the desktop's tests and the UI mock read too), here so a build without the desktop

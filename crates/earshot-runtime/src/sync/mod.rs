@@ -26,6 +26,7 @@
 
 mod client;
 mod engine;
+pub mod host;
 mod presence;
 mod removal;
 pub mod repair;
@@ -56,6 +57,7 @@ pub use engine::{
 pub fn push_guard() -> earshot_store::PushGuard {
     earshot_store::PushGuard::new(engine::sealable)
 }
+pub use host::SyncHost;
 pub use presence::{
     Beats, KIND_APP, KIND_SERVER, MAX_DEVICE_NAME, ModelPlace, ONLINE_WITHIN_S, PRESENCE_EVERY,
     Presence, clean_name, computer_name, online,
