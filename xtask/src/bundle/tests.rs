@@ -1361,6 +1361,8 @@ fn bundle_check_the_cuda_pins_hold_the_provider_and_the_runtime_preloads_what_sh
             .any(|p| p.name == "onnxruntime_providers_cuda.dll")
     );
     // The runtime preloads from beside the exe exactly the files the x64 install holds for it.
+    // Read whole (T10.8k): only a line starting at column 0 counts, which no item inside a test
+    // module is, and a second top-level constant of that name would not compile.
     let cuda = std::fs::read_to_string(root.join("crates/earshot-runtime/src/cuda.rs")).unwrap();
     let line = cuda
         .lines()
