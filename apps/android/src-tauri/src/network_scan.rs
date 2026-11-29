@@ -139,12 +139,15 @@ fn sync_words() -> Vec<String> {
 /// The host's thread calls the phone makes (T10.8e), each exactly once in `phone_sync.rs`'s
 /// code: the screen lifecycle's start when the screen is in front, its gone and pause when the
 /// screen leaves (never stop_soon, sync turned off, which hands back what this phone asked),
-/// and the kind switches' tick.
+/// and the kind switches' tick. Since T10.8g also the one bounded pass after a meeting's cleanup
+/// (the owner, 2026-11-30): the paired relay only, through the same host and client, on the
+/// cleanup's thread (not a screen step), stopped at `AFTER_MEETING_LIMIT`.
 const HOST_THREAD_CALLS: &[&str] = &[
     concat!(".start_", "if_on("),
     concat!(".say_gone_", "within("),
     concat!(".pau", "se("),
     concat!(".nud", "ge("),
+    concat!(".pass_", "within("),
 ];
 
 /// The host's calls that start, wake or stop its sync thread (and its start-up steps) that the

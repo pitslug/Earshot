@@ -12,13 +12,21 @@
 //! quitting calls [`SyncHost::say_gone_within`] and [`SyncHost::back`] itself (the desktop's
 //! power notifications). Who hears what a tick changed, damaged rows and other devices'
 //! presence is set by the host before the first start.
+//!
+//! A host with no thread running can also ask for one bounded pass ([`SyncHost::pass_within`],
+//! T10.8g: the phone, once a meeting's cleanup ends): one tick on a client of its own, stopped
+//! at a limit on the awake clock, never a standing thread. The wire is bounded too, not only the
+//! wait: each request is given at most the time left, nothing is sent once the pass is told to
+//! stop, and a pulled page that arrives after the stop is not applied. A request still on the
+//! wire at the limit may finish: the worst case is the limit plus that request's further
+//! redirect hops, each given at most the time that was left when the request was sent.
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use super::{
-    ChangeListener, DamageListener, PresenceListener, RemovalRepaired, Superseder, SyncClient,
-    SyncDevice, SyncProblem, SyncThread, SyncTiming, SyncVault,
+    ChangeListener, DamageListener, PresenceListener, RemovalRepaired, Superseder, SyncChanges,
+    SyncClient, SyncDevice, SyncProblem, SyncThread, SyncTiming, SyncVault,
 };
 use crate::Services;
 use crate::offload::OffloadHost;
@@ -81,6 +89,12 @@ pub struct SyncHost {
     /// removal). An ask notes it before building a client and keeps the client only when it has
     /// not moved, so a client built across a removal is never kept for the address being left.
     spare_generation: std::sync::atomic::AtomicU64,
+    /// The bounded pass on its way, if any ([`Self::pass_within`]). Taken alone, never with
+    /// the slot or the store.
+    pass: Mutex<Option<RunningPass>>,
+    /// Tests: what runs inside a pass's tick, with the tick lock held.
+    #[cfg(test)]
+    pass_in_tick: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Tests: while set, the threads that join a paused or stopped thread wait before joining.
     #[cfg(test)]
     stop_hold: StopHold,
@@ -130,6 +144,9 @@ impl SyncHost {
             retired: Mutex::new(Vec::new()),
             spare: Mutex::new(None),
             spare_generation: std::sync::atomic::AtomicU64::new(0),
+            pass: Mutex::new(None),
+            #[cfg(test)]
+            pass_in_tick: Mutex::new(None),
             #[cfg(test)]
             stop_hold: StopHold::default(),
             #[cfg(test)]
@@ -404,21 +421,9 @@ impl SyncHost {
         retired.push(thread.superseder());
     }
 
-    fn start_locked(&self, services: &Services) {
-        // Whatever follows, the pages' own client is made anew when next needed: the address
-        // may be another (this runs after setting up and joining), and a thread about to start
-        // brings its own.
-        self.drop_spare();
-        let on = {
-            let db = services.store();
-            super::sync_settings(&db).is_ok_and(|s| s.on)
-        };
-        let ready = on && self.vault.has().unwrap_or(false);
-        let offload = self
-            .offload
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+    /// `client` telling the host's listeners what its ticks change, what they say of damaged
+    /// rows and the presence they read.
+    fn listened(&self, client: SyncClient) -> SyncClient {
         let changes = self
             .changes
             .lock()
@@ -431,6 +436,38 @@ impl SyncHost {
             .clone();
         let presence = self
             .presence
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let client = match changes {
+            Some(l) => client.with_changes(l),
+            None => client,
+        };
+        let client = match damage {
+            Some(l) => client.with_damage(l),
+            None => client,
+        };
+        // The names the other computers give themselves, whenever the thread reads presence
+        // for its own work (T14.50): a meeting waiting for another computer names it after a
+        // restart without anyone opening the Sync page.
+        match presence {
+            Some(l) => client.with_presence(l),
+            None => client,
+        }
+    }
+
+    fn start_locked(&self, services: &Services) {
+        // Whatever follows, the pages' own client is made anew when next needed: the address
+        // may be another (this runs after setting up and joining), and a thread about to start
+        // brings its own.
+        self.drop_spare();
+        let on = {
+            let db = services.store();
+            super::sync_settings(&db).is_ok_and(|s| s.on)
+        };
+        let ready = on && self.vault.has().unwrap_or(false);
+        let offload = self
+            .offload
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
@@ -449,23 +486,11 @@ impl SyncHost {
                 self.remember_retired(t);
             }
             retire(old);
+            // Nothing is to run: a bounded pass stops too.
+            self.stop_pass();
             return;
         };
-        let client = match changes {
-            Some(l) => client.with_changes(l),
-            None => client,
-        };
-        let client = match damage {
-            Some(l) => client.with_damage(l),
-            None => client,
-        };
-        // The names the other computers give themselves, whenever the thread reads presence
-        // for its own work (T14.50): a meeting waiting for another computer names it after a
-        // restart without anyone opening the Sync page.
-        let client = match presence {
-            Some(l) => client.with_presence(l),
-            None => client,
-        };
+        let client = self.listened(client);
         let Some(new) = self.spawn_held(client, offload) else {
             // No thread could be started. Nothing was told and nothing was stopped, so
             // whatever runs keeps what it owns: the running thread stays in the slot and goes
@@ -486,6 +511,10 @@ impl SyncHost {
         for earlier in self.retired().drain(..) {
             earlier.supersede();
         }
+        // A bounded pass gives way to the thread too: told to stop, it ends at its next page,
+        // and the new thread's first tick waits for its tick to end (ticks on one store are
+        // exclusive).
+        self.stop_pass();
         new.begin();
         retire(old);
         *self.slot() = Some(new);
@@ -495,6 +524,7 @@ impl SyncHost {
     /// starts no further tick from now on (T10.8e review), and joined on a thread of its own.
     pub fn stop_soon(&self) {
         let _lifecycle = self.lifecycle();
+        self.stop_pass();
         let old = self.slot().take();
         if let Some(t) = &old {
             t.request_stop(true);
@@ -599,6 +629,13 @@ impl SyncHost {
         let _lifecycle = self.lifecycle();
         let was_syncing = self.slot().is_some();
         self.stop_and_wait_locked();
+        // A bounded pass too: stopped and waited for, so none of its writes follows the
+        // deletions.
+        let pass = self.pass().take();
+        if let Some(pass) = pass {
+            pass.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = pass.join.join();
+        }
         // The pages' own client was made for the address this computer is leaving.
         self.drop_spare();
         let removed = super::remove_this_device(services, self.vault());
@@ -643,6 +680,142 @@ impl SyncHost {
         // A page client made before the join was made for no address.
         self.drop_spare();
         Ok(Join::Joined)
+    }
+
+    fn pass(&self) -> std::sync::MutexGuard<'_, Option<RunningPass>> {
+        self.pass.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Tells a bounded pass on its way to stop (it ends at its next page), without waiting.
+    fn stop_pass(&self) {
+        if let Some(pass) = self.pass().as_ref() {
+            pass.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Whether a bounded pass is still on its way (its tick has not ended).
+    #[must_use]
+    pub fn passing(&self) -> bool {
+        self.pass()
+            .as_ref()
+            .is_some_and(|p| !p.ended.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// Sets what runs inside the next passes' ticks, with the tick lock held (tests).
+    #[cfg(test)]
+    pub fn in_pass_tick_for_test(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        *self
+            .pass_in_tick
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(hook);
+    }
+
+    /// One bounded pass (T10.8g): when sync is on, this device is set up and no thread runs,
+    /// one tick (push, then pull) on a client of its own, on a thread of its own, waited for at
+    /// most `limit` of time awake on `clock`. Past the limit the pass is told to stop and this
+    /// returns at once: its tick ends at its next page (a request already sent ends by itself
+    /// or at its timeout), every page it applied stays applied, and what it did not send stays
+    /// queued for the next tick. Each request is given at most the time left, nothing is sent
+    /// after the stop and a page pulled after it is not applied (module docs: the bound on the
+    /// wire). A tick cut short records no success. What the tick changed reaches the change
+    /// listener, as a thread's tick does. A thread running is asked for a tick now instead
+    /// ([`Self::nudge`]): it does the work, and no second client ticks beside it. A thread
+    /// started meanwhile ([`Self::start_if_on`]) or sync turned off ([`Self::stop_soon`]) tells
+    /// the pass to stop, and a removal waits for it as well. A pause leaves it running (it says
+    /// no presence and hands nothing back). Ticks on one store never run at once, whoever runs
+    /// them ([`SyncClient::tick_reporting`]). The pass runs no offload step.
+    ///
+    /// Decided under the lifecycle lock, so no join, removal or start slips in between the
+    /// decision and the pass's registration; never held while the pass runs.
+    pub fn pass_within(
+        &self,
+        services: &Services,
+        limit: Duration,
+        clock: &earshot_proc::AwakeClock,
+    ) -> PassOutcome {
+        let begun = clock.now();
+        let (stop, done) = {
+            let _lifecycle = self.lifecycle();
+            if self.running() {
+                self.nudge();
+                return PassOutcome::ThreadRunning;
+            }
+            if self.passing() {
+                return PassOutcome::AlreadyPassing;
+            }
+            let on = {
+                let db = services.store();
+                super::sync_settings(&db).is_ok_and(|s| s.on)
+            };
+            if !on || !self.vault.has().unwrap_or(false) {
+                return PassOutcome::Off;
+            }
+            let Ok(client) = SyncClient::new(services.clone(), self.vault()) else {
+                return PassOutcome::NotStarted;
+            };
+            let left_clock = clock.clone();
+            let left: super::client::TimeLeft =
+                Arc::new(move || limit.saturating_sub(left_clock.since(begun)));
+            let client = self.listened(client).with_request_limit(left);
+            #[cfg(test)]
+            let client = {
+                let hook = self
+                    .pass_in_tick
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                match hook {
+                    Some(hook) => client.with_in_tick(hook),
+                    None => client,
+                }
+            };
+            let stop = client.stop_flag();
+            let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let ended_here = Arc::clone(&ended);
+            let (tx, done) = std::sync::mpsc::channel();
+            let spawned = std::thread::Builder::new()
+                .name("earshot-sync-pass".into())
+                .spawn(move || {
+                    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let (report, outcome) = client.tick_reporting();
+                        // What the tick changed here reaches the host's listener, as a thread's
+                        // tick does (a pulled meeting deletion sweeps the phone's shared notes).
+                        if let Some(changes) = SyncChanges::after(Some(&report), None) {
+                            client.tell_changes(&changes);
+                        }
+                        outcome
+                    }));
+                    ended_here.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let _ = tx.send(ran.unwrap_or(Err(SyncProblem::Internal)));
+                });
+            let Ok(join) = spawned else {
+                return PassOutcome::NotStarted;
+            };
+            *self.pass() = Some(RunningPass {
+                stop: Arc::clone(&stop),
+                ended,
+                join,
+            });
+            (stop, done)
+        };
+        loop {
+            let left = limit.saturating_sub(clock.since(begun));
+            if left.is_zero() {
+                // A tick that ended as the limit came counts as ended.
+                if let Ok(outcome) = done.try_recv() {
+                    return finished(&stop, outcome);
+                }
+                stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                return PassOutcome::LimitReached;
+            }
+            match done.recv_timeout(left.min(PASS_LOOK)) {
+                Ok(outcome) => return finished(&stop, outcome),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return PassOutcome::Done(Err(SyncProblem::Internal));
+                }
+            }
+        }
     }
 
     /// Sets this device up as the vault's first device with the relay's setup secret
@@ -736,6 +909,45 @@ pub enum Join {
     Joined,
     /// This device was set up already: nothing was sent.
     AlreadySetUp,
+}
+
+/// How often a bounded pass's wait looks at its clock, at most.
+const PASS_LOOK: Duration = Duration::from_millis(20);
+
+/// A bounded pass on its way: what tells it to stop, whether its tick has ended, and its thread.
+struct RunningPass {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    ended: Arc<std::sync::atomic::AtomicBool>,
+    join: std::thread::JoinHandle<()>,
+}
+
+/// What a pass's ended tick means: a pass told to stop by anyone else was taken over.
+fn finished(stop: &std::sync::atomic::AtomicBool, outcome: Result<(), SyncProblem>) -> PassOutcome {
+    if stop.load(std::sync::atomic::Ordering::SeqCst) {
+        PassOutcome::TakenOver
+    } else {
+        PassOutcome::Done(outcome)
+    }
+}
+
+/// What [`SyncHost::pass_within`] did (T10.8g).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PassOutcome {
+    /// Sync is off, or this device is not set up: nothing was sent.
+    Off,
+    /// A sync thread runs: it was asked for a tick now.
+    ThreadRunning,
+    /// A pass is still on its way: no second one started.
+    AlreadyPassing,
+    /// The pass's tick ended within the limit: its outcome.
+    Done(Result<(), SyncProblem>),
+    /// The limit came first: the pass was told to stop at its next page.
+    LimitReached,
+    /// A thread started, sync was turned off or this device was removed while the pass ran: it
+    /// was told to stop.
+    TakenOver,
+    /// Its client or its thread could not be made: nothing was sent.
+    NotStarted,
 }
 
 /// What a stop thread waits on while a test holds it ([`SyncHost::hold_stops_for_test`]);

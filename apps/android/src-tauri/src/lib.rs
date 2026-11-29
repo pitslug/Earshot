@@ -1390,46 +1390,12 @@ pub fn run() {
                 .path()
                 .app_data_dir()
                 .map_err(|_| data_folder_error(None));
-            #[cfg(target_os = "android")]
-            if let Ok(root) = &root {
-                let dir = models::models_dir(root);
-                let files = android_models::PhoneModelFiles::new(dir.clone());
-                let jobs = models::ModelJobs::new(Arc::new(files), spawn_named);
-                // The recording screen (T10.4h) over the recorder plugin's recorder and the
-                // phone's in-person meetings (T10.4), whose models it takes through the jobs.
-                if let Some(recorder) = recorder::recorder(app.handle()) {
-                    // The meetings a cleanup runs on, a recording's or a finish's (T10.4m).
-                    let cleaning = Arc::new(finish_meeting::Cleaning::default());
-                    let meetings = Arc::new(phone_meeting::PhoneMeetings::new(
-                        Arc::clone(&slot),
-                        earshot_runtime::backends::ModelDir::new(dir),
-                        Arc::clone(&jobs),
-                        Arc::clone(&cleaning),
-                    ));
-                    app.manage(MeetingsHost(Arc::clone(&meetings)));
-                    app.manage(FinishHost {
-                        jobs: Arc::new(finish_meeting::FinishJobs::new(cleaning, spawn_named)),
-                        finisher: Arc::clone(&meetings) as Arc<dyn finish_meeting::Finisher>,
-                    });
-                    app.manage(RecordHost(Arc::new(record_screen::RecordScreen::new(
-                        recorder, meetings,
-                    ))));
-                }
-                // As the desktop does at start: put back what a crash left aside, before any
-                // download (every models command waits for it), off the main thread.
-                let preparing = Arc::clone(&jobs);
-                let _ = spawn_named(
-                    "earshot-models-recover",
-                    Box::new(move || preparing.prepare()),
-                );
-                app.manage(ModelsHost(jobs));
-            }
             // The phone's sync host over its Android Keystore vault (T10.8d), run while the screen
             // is in front (T10.8e): what a tick brought goes to this app's own web view as ids
             // only, a pulled meeting deletion sweeps the shared notes, and the lifecycle's own
             // thread starts sync once the store has opened.
             #[cfg(target_os = "android")]
-            {
+            let sync = {
                 let sync = Arc::new(phone_sync::PhoneSync::on_phone());
                 let handle = app.handle().clone();
                 let shared_notes = app
@@ -1451,7 +1417,52 @@ pub fn run() {
                 sync.hear_damage(damage_listener(Arc::clone(&slot)));
                 let open = Arc::clone(&slot);
                 sync.run_with_screen(Box::new(move || store_ready(&open)), spawn_named);
-                app.manage(sync);
+                app.manage(Arc::clone(&sync));
+                sync
+            };
+            #[cfg(target_os = "android")]
+            if let Ok(root) = &root {
+                let dir = models::models_dir(root);
+                let files = android_models::PhoneModelFiles::new(dir.clone());
+                let jobs = models::ModelJobs::new(Arc::new(files), spawn_named);
+                // The recording screen (T10.4h) over the recorder plugin's recorder and the
+                // phone's in-person meetings (T10.4), whose models it takes through the jobs.
+                if let Some(recorder) = recorder::recorder(app.handle()) {
+                    // The meetings a cleanup runs on, a recording's or a finish's (T10.4m).
+                    let cleaning = Arc::new(finish_meeting::Cleaning::default());
+                    let meetings = Arc::new(phone_meeting::PhoneMeetings::new(
+                        Arc::clone(&slot),
+                        earshot_runtime::backends::ModelDir::new(dir),
+                        Arc::clone(&jobs),
+                        Arc::clone(&cleaning),
+                    ));
+                    app.manage(MeetingsHost(Arc::clone(&meetings)));
+                    app.manage(FinishHost {
+                        jobs: Arc::new(finish_meeting::FinishJobs::new(cleaning, spawn_named)),
+                        finisher: Arc::clone(&meetings) as Arc<dyn finish_meeting::Finisher>,
+                    });
+                    // Once a meeting's cleanup ends, one bounded sync pass on its thread
+                    // (T10.8g), once the store is open.
+                    let after_sync = Arc::clone(&sync);
+                    let after_slot = Arc::clone(&slot);
+                    let after: record_screen::AfterCleanup = Arc::new(move || {
+                        if let Ok(services) = after_slot.services(Duration::ZERO) {
+                            let _ = after_sync.pass_after_cleanup(&services);
+                        }
+                    });
+                    app.manage(RecordHost(Arc::new(
+                        record_screen::RecordScreen::new(recorder, meetings)
+                            .with_after_cleanup(after),
+                    )));
+                }
+                // As the desktop does at start: put back what a crash left aside, before any
+                // download (every models command waits for it), off the main thread.
+                let preparing = Arc::clone(&jobs);
+                let _ = spawn_named(
+                    "earshot-models-recover",
+                    Box::new(move || preparing.prepare()),
+                );
+                app.manage(ModelsHost(jobs));
             }
             start_opening(&slot, root);
             start_damage_scan(&slot, spawn_named);
