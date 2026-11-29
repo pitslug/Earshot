@@ -147,7 +147,7 @@ mod worker;
 use echo::{LiveEchoFilter, Released};
 pub use hold::{
     CAUGHT_UP_BACKLOG, HOLD_LOAD_STALL, HeldSpeakerFactory, HoldGates, HoldNotes, HoldReason,
-    LiveHold, LiveTranscriptState, SPEAKER_HANDOVER_MARGIN,
+    LiveHold, LiveTranscriptState, ONNX_LIBRARY_NOTE, SPEAKER_HANDOVER_MARGIN,
 };
 use hold::{HoldState, held_entry};
 use preview::PreviewState;

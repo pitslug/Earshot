@@ -308,7 +308,7 @@ impl MeetingModels {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(crate::live::RuntimeWarning::HostNote {
-                    key: "onnx".to_owned(),
+                    key: crate::live::ONNX_LIBRARY_NOTE.to_owned(),
                     message: (self.library_note)(library, e),
                 });
         })?;

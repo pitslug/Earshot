@@ -8,16 +8,20 @@
 //!    over the backend's installed ladder, with the core count from
 //!    [`std::thread::available_parallelism`]. A model the plan needs and does not find is a typed
 //!    refusal ([`is_models_refusal`]); nothing records.
-//! 2. **The recording** ([`start_meeting`], [`run_session`]): ONNX Runtime loaded for the plan's
-//!    model ([`crate::host::init_onnx_for`], as every host does before a session), then
-//!    `start_live` on a mic-only source (the room: no reference track, so no canceller) with the
-//!    plan's live model and threads in the live factory ([`live_factory_for`]), no provisional
-//!    words (the owner, 2026-11-28: no live words while recording on the phone), then the host
+//! 2. **The recording** ([`start_meeting`], [`run_session`]): `start_live` on a mic-only source
+//!    (the room: no reference track, so no canceller) with a hold over the meeting's queue ticket
+//!    (T9.1l, T10.4o: the owner, 2026-11-29): the source, the meeting's rows and the FLAC writer
+//!    first, the audio kept from frame 0, and on the session's hold thread ONNX Runtime for the
+//!    plan's model ([`crate::host::init_onnx_for`]), the speaker models ([`speaker_factory_for`])
+//!    and the plan's live model and threads ([`live_factory_for`], speakers off). No provisional
+//!    words (the owner, 2026-11-28: no live words while recording on the phone). Then the host
 //!    loop to `Ended`.
 //! 3. **The cleanup** ([`cleanup`]): T10.4b's [`CleanupScheduler`] over the device's
 //!    [`Capacity`], each step on a thread of its own under T10.4i's watch
 //!    ([`run_after_watched`]):
-//!    - Speakers first: the final pass through [`crate::host::after_meeting`] with no summary
+//!    - Speakers first: ONNX Runtime for the plan's model (the hold may never have loaded it: a
+//!      meeting stopped while it waited), then the final pass through
+//!      [`crate::host::after_meeting`] with no summary
 //!      (summaries on the phone are T10.4a), in the meeting's turn of the queue (T9.1l: it waits
 //!      for older meetings' tickets, and marks its final pass done for newer ones).
 //!    - Then, out of the queue (the meeting's place ends after the final pass), a
@@ -59,8 +63,11 @@ use crate::in_person::{
     Capacity, CleanupAction, CleanupOutcome, CleanupScheduler, CleanupStep, DeadlineClock,
     InPersonChoice, InPersonInputs, RunReport, choose_in_person,
 };
-use crate::live::{LiveAsrFactory, LiveConfig, LiveOutcome, LiveSession, RuntimeEvent, start_live};
-use crate::meeting_queue::QueueTicket;
+use crate::live::{
+    HOLD_LOAD_STALL, HeldSpeakerFactory, LiveAsrFactory, LiveConfig, LiveHold, LiveOutcome,
+    LiveSession, ONNX_LIBRARY_NOTE, RuntimeEvent, start_live,
+};
+use crate::meeting_queue::{MeetingHold, QueueTicket};
 use crate::power::{PowerSource, PowerSupply};
 use crate::thermal::{ThermalSource, ThermalState};
 use crate::{RuntimeError, Services, os_seeded_rng};
@@ -314,7 +321,8 @@ pub fn is_models_refusal(error: &RuntimeError) -> bool {
 }
 
 /// The live factory of `plan` (module docs, step 2): its live model with its threads on every
-/// track, and the speaker windows computed during the meeting.
+/// track, without speaker models: under the meeting's hold its speaker work comes only from
+/// [`speaker_factory_for`] (a track that brought its own would be a failed load).
 pub fn live_factory_for(
     services: &Services,
     models: &ModelDir,
@@ -336,45 +344,66 @@ pub(crate) fn live_factory_for_on<L: WhisperLoader + Send + Sync + 'static>(
         &plan.live.model,
         &plan.order,
         Arc::clone(&services.clock),
-        true,
+        false,
         Some(plan.live.threads),
     )
+}
+
+/// The speaker work of an in-person meeting's hold (module docs, step 2): the speaker windows
+/// computed during the meeting with the final pass's window settings, as the desktop's
+/// [`host::MeetingModels::speaker_factory`].
+#[must_use]
+pub fn speaker_factory_for(models: &ModelDir) -> HeldSpeakerFactory {
+    let models = models.clone();
+    Arc::new(move |_track| {
+        Ok(Some(crate::backends::live_speakers(
+            models.clone(),
+            host::ONNX_ACCELERATOR,
+            crate::post::PostConfig::default().diarization,
+        )))
+    })
 }
 
 /// Makes the live factory of a plan ([`start_in_person`]'s seam).
 pub type FactoryFn<'a> = &'a dyn Fn(&InPersonPlan) -> Option<LiveAsrFactory>;
 
-/// A recording started by [`start_meeting`].
-#[derive(Debug)]
-pub struct StartedMeeting {
-    /// The session.
-    pub session: LiveSession,
-    /// ONNX Runtime libraries that did not load and were replaced by the CPU library (the phone
-    /// has only the CPU library, so normally empty): the host says so in its own copy.
-    pub library_fallbacks: Vec<Accelerator>,
-}
+/// The message of the hold's note when ONNX Runtime replaced a library with the processor's
+/// (key [`ONNX_LIBRARY_NOTE`]). The phone shows its own fixed copy for the key; this text is
+/// what a host that shows notes as they are would show.
+pub const LIBRARY_FALLBACK_NOTE: &str =
+    "A speech library did not load, so the processor's library is used.";
 
 /// Starts the recording of an in-person meeting on the production paths (module docs, step 2):
-/// ONNX Runtime for the plan's model first, then [`start_in_person`] with [`live_factory_for`].
-/// The meeting stores this device's UTC offset at its start ([`crate::live::UtcOffset::ThisComputer`]),
-/// whatever `config` says: this is a recording funnel, as `backends::start_wasapi_session_on`.
+/// [`start_in_person`] with a hold over `ticket` ([`MeetingHold`], T9.1l), so the source, the
+/// meeting's rows and the FLAC writer come first and the audio is kept from frame 0, while ONNX
+/// Runtime for the plan's model, the speaker models ([`speaker_factory_for`]) and the live model
+/// ([`live_factory_for`]) load on the session's hold thread. Nothing about models can cost the
+/// meeting its recording: a load that fails is a warning (the final pass does the work whole), a
+/// library replaced by the processor's is a note keyed [`ONNX_LIBRARY_NOTE`], and a load that
+/// never returns is left at the end ([`RuntimeWarning::LiveLoadStalled`]: the meeting is saved
+/// and left unprocessed). The meeting stores this device's UTC offset at its start
+/// ([`crate::live::UtcOffset::ThisComputer`]), whatever `config` says: this is a recording
+/// funnel, as `backends::start_wasapi_session_on`.
+///
+/// [`RuntimeWarning::LiveLoadStalled`]: crate::live::RuntimeWarning::LiveLoadStalled
 ///
 /// # Errors
-/// ONNX Runtime cannot be loaded (nothing records); as [`start_in_person`].
+/// As [`start_in_person`].
 pub fn start_meeting<S>(
     source: S,
     services: &Services,
     models: &ModelDir,
     plan: &InPersonPlan,
     config: LiveConfig,
-) -> Result<StartedMeeting, RuntimeError>
+    ticket: &Arc<QueueTicket>,
+) -> Result<LiveSession, RuntimeError>
 where
     S: AudioSource + Send + 'static,
     S::Error: std::fmt::Debug,
 {
-    let mut init = |on_fallback: &mut dyn FnMut(Accelerator, &RuntimeError)| {
-        host::init_onnx_for(models, &plan.live.model, &plan.order, on_fallback)
-    };
+    let (m, model, order) = (models.clone(), plan.live.model.clone(), plan.order.clone());
+    let init: InitFn =
+        Arc::new(move |on_fallback| host::init_onnx_for(&m, &model, &order, on_fallback).map(drop));
     // A recording on a real microphone: the meeting stores this device's UTC offset at its start
     // (T14.67, docs/sync-spec.md 18.4; the phone's in-person start, the owner 2026-11-29). Tests
     // start through `start_meeting_on`, which keeps the config's explicit offset.
@@ -382,38 +411,94 @@ where
         utc_offset: crate::live::UtcOffset::ThisComputer,
         ..config
     };
-    start_meeting_on(source, services, plan, config, &mut init, &|p| {
+    let loads = HeldLoads {
+        init,
+        speakers: Some(speaker_factory_for(models)),
+        load_stall: HOLD_LOAD_STALL,
+    };
+    start_meeting_on(source, services, plan, config, ticket, loads, &|p| {
         Some(live_factory_for(services, models, p))
     })
 }
 
 /// Loads ONNX Runtime, telling the caller of each library it replaced ([`start_meeting_on`]'s
-/// seam: production is [`host::init_onnx_for`]).
-pub(crate) type InitFn<'a> = &'a mut dyn FnMut(
-    &mut dyn FnMut(Accelerator, &RuntimeError),
-) -> Result<std::path::PathBuf, RuntimeError>;
+/// seam: production is [`host::init_onnx_for`]). Runs on the hold thread, before each load.
+pub(crate) type InitFn = Arc<
+    dyn Fn(&mut dyn FnMut(Accelerator, &RuntimeError)) -> Result<(), RuntimeError> + Send + Sync,
+>;
 
-/// [`start_meeting`] with ONNX Runtime loaded by `init` and the live factory from `factory`
-/// (tests hear the fallbacks without a library).
+/// What the hold of [`start_meeting_on`] loads, and its bound at the end.
+pub(crate) struct HeldLoads {
+    /// ONNX Runtime, before the speaker models and before the live model.
+    pub(crate) init: InitFn,
+    /// The speaker work (`None`: the final pass diarises the track whole).
+    pub(crate) speakers: Option<HeldSpeakerFactory>,
+    /// [`LiveHold::load_stall`].
+    pub(crate) load_stall: Duration,
+}
+
+/// [`start_meeting`] with the hold's loads from `loads` and the live factory from `factory`
+/// (tests gate the loads and hear the fallbacks without a library).
 pub(crate) fn start_meeting_on<S>(
     source: S,
     services: &Services,
     plan: &InPersonPlan,
     config: LiveConfig,
-    init: InitFn<'_>,
+    ticket: &Arc<QueueTicket>,
+    loads: HeldLoads,
     factory: FactoryFn<'_>,
-) -> Result<StartedMeeting, RuntimeError>
+) -> Result<LiveSession, RuntimeError>
 where
     S: AudioSource + Send + 'static,
     S::Error: std::fmt::Debug,
 {
-    let mut library_fallbacks = Vec::new();
-    init(&mut |accel, _| library_fallbacks.push(accel))?;
-    let session = start_in_person(source, services, plan, config, factory)?;
-    Ok(StartedMeeting {
-        session,
-        library_fallbacks,
-    })
+    let HeldLoads {
+        init,
+        speakers,
+        load_stall,
+    } = loads;
+    let notes = crate::live::HoldNotes::default();
+    // ONNX Runtime first on the hold thread, with each replaced library said once.
+    let load_onnx = {
+        let notes = Arc::clone(&notes);
+        let said = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        move || {
+            init(&mut |_, _| {
+                if !said.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    notes.lock().unwrap_or_else(PoisonError::into_inner).push(
+                        crate::live::RuntimeWarning::HostNote {
+                            key: ONNX_LIBRARY_NOTE.to_owned(),
+                            message: LIBRARY_FALLBACK_NOTE.to_owned(),
+                        },
+                    );
+                }
+            })
+        }
+    };
+    let load_onnx = Arc::new(load_onnx);
+    let mut hold = LiveHold::new(Arc::new(MeetingHold::new(Arc::clone(ticket))));
+    hold.notes = notes;
+    hold.load_stall = load_stall;
+    hold.speakers = speakers.map(|inner| -> HeldSpeakerFactory {
+        let load_onnx = Arc::clone(&load_onnx);
+        Arc::new(move |track| {
+            load_onnx()?;
+            inner(track)
+        })
+    });
+    let held = move |plan: &InPersonPlan| -> Option<LiveAsrFactory> {
+        let mut inner = factory(plan)?;
+        let load_onnx = Arc::clone(&load_onnx);
+        Some(Box::new(move |track, entity| {
+            load_onnx()?;
+            inner(track, entity)
+        }))
+    };
+    let config = LiveConfig {
+        hold: Some(hold),
+        ..config
+    };
+    start_in_person(source, services, plan, config, &held)
 }
 
 /// Starts the recording of an in-person meeting with the live factory from `factory`: `source`
@@ -598,7 +683,7 @@ pub fn unfinished_outcome(
     })
 }
 
-/// Loads ONNX Runtime for `plan`'s model, as [`start_meeting`] does before a recording, for a
+/// Loads ONNX Runtime for `plan`'s model, as [`start_meeting`]'s hold does, for a
 /// cleanup with no recording before it in this process (T10.4m: finishing a stored meeting after
 /// the app started again). Returns the libraries it replaced with the processor's.
 ///
@@ -641,12 +726,16 @@ pub struct CleanupWork {
     pub(crate) retranscribe: Box<dyn Fn() -> RunWork + Send>,
 }
 
-/// The production work of `plan`'s cleanup: the final pass with the live model and no summary,
-/// a re-transcription with the plan's re-transcription model.
+/// The production work of `plan`'s cleanup: ONNX Runtime for the live model, then the final pass
+/// with it and no summary; a re-transcription with the plan's re-transcription model.
 #[must_use]
 pub fn production_work(models: &ModelDir, plan: &InPersonPlan) -> CleanupWork {
     let (m, live, order) = (models.clone(), plan.live.model.clone(), plan.order.clone());
     let speakers: AfterWork = Box::new(move |svc, outcome, cancel, progress| {
+        // Loaded by the meeting's hold when its work started; not when it was stopped first.
+        if let Err(e) = host::init_onnx_for(&m, &live, &order, &mut |_, _| {}) {
+            return HostOutcome::not_started(e);
+        }
         host::after_meeting(
             svc,
             outcome,
@@ -812,17 +901,24 @@ pub enum CleanupVerdict {
     /// A step was left by the watch, or the meeting's live work had stalled: its work holds the
     /// meeting until the app starts again (T9.22's restart copy).
     Left,
+    /// The meeting was left before any step because its live models never finished loading
+    /// ([`LeftUnprocessed::LiveLoadStalled`], T10.4o): the recording is saved and unprocessed,
+    /// and the load still holds its thread until the app starts again.
+    LoadStalled,
     /// The final pass could not start, panicked or failed, or the driver panicked.
     Failed,
 }
 
 impl CleanupReport {
     /// How this cleanup ended for its user: a left step first (whatever else happened, its
-    /// thread still holds the meeting), then a stop, then a failure.
+    /// thread still holds the meeting; a stalled model load named apart), then a stop, then a
+    /// failure.
     #[must_use]
     pub fn verdict(&self) -> CleanupVerdict {
         let left = Some(NoOutcome::Left);
-        if self.left_before.is_some()
+        if self.left_before == Some(LeftUnprocessed::LiveLoadStalled) {
+            CleanupVerdict::LoadStalled
+        } else if self.left_before.is_some()
             || self.speakers_missing == left
             || self.retranscription_missing == left
         {

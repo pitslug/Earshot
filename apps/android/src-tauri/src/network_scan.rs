@@ -214,8 +214,11 @@ fn in_person_names(text: &str) -> Vec<String> {
 /// the types they take or give; since T10.4m the stored meeting a finish cleans up
 /// (`unfinished_outcome` and its `FinishCheck`, reading the store only), its plan
 /// (`plan_for_finish` and its `FinishPlan`: the plan's rule over the recorded model) and ONNX
-/// Runtime loaded for it (`load_onnx_for`, the start's own load); `Readings` is the trait the
-/// plan takes. A new entry point joins this list only through a reviewed change.
+/// Runtime loaded for it (`load_onnx_for`, the hold's own load); `Readings` is the trait the
+/// plan takes. Since T10.4o the start takes the meeting's queue ticket and returns the session
+/// itself (`StartedMeeting` is gone): its models, ONNX Runtime included, load on the session's
+/// hold thread, which connects nowhere. A new entry point joins this list only through a reviewed
+/// change.
 const REVIEWED_IN_PERSON: &[&str] = &[
     "CleanupClocks",
     "CleanupContext",
@@ -226,7 +229,6 @@ const REVIEWED_IN_PERSON: &[&str] = &[
     "InPersonPlan",
     "Readings",
     "Retranscription",
-    "StartedMeeting",
     "cleanup",
     "load_onnx_for",
     "plan_for_finish",

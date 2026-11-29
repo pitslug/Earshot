@@ -122,6 +122,10 @@ pub type HeldSpeakerFactory =
 /// Warnings from a hold's loads ([`LiveHold::notes`]).
 pub type HoldNotes = Arc<Mutex<Vec<RuntimeWarning>>>;
 
+/// The key of a hold's [`RuntimeWarning::HostNote`] saying ONNX Runtime replaced a library with
+/// the processor's (the desktop's `MeetingModels`, the phone's in-person start).
+pub const ONNX_LIBRARY_NOTE: &str = "onnx";
+
 /// How a session starts its live work after capture (module docs).
 #[derive(Clone)]
 pub struct LiveHold {

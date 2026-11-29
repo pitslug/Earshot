@@ -206,7 +206,8 @@ const LEVEL: f32 = -20.0;
 /// [`screen_update`] over its [`ProblemTap`].
 struct FakeMeeting<S: AudioSource<Error = CaptureError>> {
     source: ProblemTap<S>,
-    note: Option<&'static str>,
+    /// What the session says before its first pump (a hold's note, a held transcript).
+    first: Vec<ScreenUpdate>,
     cleanup: Option<CleanupEnd>,
     cleanup_gate: Arc<Mutex<Option<mpsc::Receiver<()>>>>,
     /// The session ends in an error instead of an outcome.
@@ -215,15 +216,14 @@ struct FakeMeeting<S: AudioSource<Error = CaptureError>> {
 }
 
 impl<S: AudioSource<Error = CaptureError> + Send> Meeting for FakeMeeting<S> {
-    fn note(&self) -> Option<&'static str> {
-        self.note
-    }
-
     fn run(
         mut self: Box<Self>,
         stop: &dyn Fn() -> bool,
         on: &mut dyn FnMut(ScreenUpdate),
     ) -> Finished {
+        for update in std::mem::take(&mut self.first) {
+            on(update);
+        }
         let problem = self.source.problem();
         let mut heard = Heard {
             frames: 0,
@@ -298,7 +298,7 @@ struct FakeMeetings<S> {
     cleanup_gate: Arc<Mutex<Option<mpsc::Receiver<()>>>>,
     /// Starts asked of the meetings (counted before the gate).
     started: AtomicUsize,
-    note: Option<&'static str>,
+    first: Vec<ScreenUpdate>,
     cleanup: Mutex<Option<CleanupEnd>>,
     session_error: AtomicBool,
     cleanups: Arc<AtomicUsize>,
@@ -317,7 +317,7 @@ impl<S> Default for FakeMeetings<S> {
             start_panics: AtomicBool::new(false),
             cleanup_gate: Arc::default(),
             started: AtomicUsize::new(0),
-            note: None,
+            first: Vec::new(),
             cleanup: Mutex::new(Some(CleanupEnd::Done)),
             session_error: AtomicBool::new(false),
             cleanups: Arc::default(),
@@ -356,7 +356,7 @@ impl<S: AudioSource<Error = CaptureError> + Send + 'static> Meetings for FakeMee
         self.starts.lock().unwrap().pop_front().unwrap_or(Ok(()))?;
         Ok(Box::new(FakeMeeting {
             source: ProblemTap::new(source),
-            note: self.note,
+            first: self.first.clone(),
             cleanup: *self.cleanup.lock().unwrap(),
             cleanup_gate: Arc::clone(&self.cleanup_gate),
             session_error: self.session_error.load(Ordering::SeqCst),
@@ -884,26 +884,63 @@ fn record_screen_a_recording_thread_that_panics_ends_the_recording() {
 
 #[test]
 fn record_screen_shows_the_meetings_note_while_it_records() {
+    // T10.4o: the note comes from the session while it records (its hold loads the models after
+    // the start), and stays on the ended screen as the last recording's own.
     let log = Arc::new(SourceLog::default());
     let meetings = FakeMeetings {
-        note: Some(LIBRARY_FALLBACK_COPY),
+        first: vec![ScreenUpdate::Note(LIBRARY_FALLBACK_COPY)],
         ..FakeMeetings::default()
     };
     let s = screen_with(FakeCapture::answering(vec![Ok(Arc::clone(&log))]), meetings);
-    assert_eq!(
-        s.start().unwrap().note.as_deref(),
-        Some(LIBRARY_FALLBACK_COPY)
-    );
+    s.start().unwrap();
+    assert!(s.wait_until(GUARD, |v| v.note.as_deref() == Some(LIBRARY_FALLBACK_COPY)));
     stop_and_end(&s);
-    // The next start clears it.
+    assert_eq!(s.view().note.as_deref(), Some(LIBRARY_FALLBACK_COPY));
+    // The next start clears it until its own session says it again.
     s.capture
         .answers
         .lock()
         .unwrap()
         .push_back(Ok(Arc::default()));
-    let meetings_note = s.start().unwrap().note;
-    assert_eq!(meetings_note.as_deref(), Some(LIBRARY_FALLBACK_COPY));
+    assert_eq!(s.start().unwrap().note, None);
+    assert!(s.wait_until(GUARD, |v| v.note.as_deref() == Some(LIBRARY_FALLBACK_COPY)));
     stop_and_end(&s);
+}
+
+#[test]
+fn record_screen_shows_a_held_transcript_only_while_it_records_and_below_its_own_note() {
+    // T10.4o: the live transcript held for an older meeting is the recording's note while it
+    // records; a library note wins over it; neither a later "no longer held" nor the end leaves
+    // it on screen.
+    let started = |first: Vec<ScreenUpdate>| {
+        let meetings = FakeMeetings {
+            first,
+            ..FakeMeetings::default()
+        };
+        let log = Arc::new(SourceLog::default());
+        let s = screen_with(FakeCapture::answering(vec![Ok(Arc::clone(&log))]), meetings);
+        s.start().unwrap();
+        log.push(100);
+        // Levels follow the session's first updates: after one, every first update is in.
+        assert!(s.wait_until(GUARD, |v| v.elapsed_ms > 0));
+        s
+    };
+    let held = started(vec![ScreenUpdate::Held(Some(HELD_PREVIOUS_COPY))]);
+    assert_eq!(held.view().note.as_deref(), Some(HELD_PREVIOUS_COPY));
+    stop_and_end(&held);
+    assert_eq!(held.view().note, None, "not after the recording");
+    let both = started(vec![
+        ScreenUpdate::Held(Some(HELD_PREVIOUS_COPY)),
+        ScreenUpdate::Note(LIBRARY_FALLBACK_COPY),
+    ]);
+    assert_eq!(both.view().note.as_deref(), Some(LIBRARY_FALLBACK_COPY));
+    stop_and_end(&both);
+    let gone = started(vec![
+        ScreenUpdate::Held(Some(HELD_PREVIOUS_COPY)),
+        ScreenUpdate::Held(None),
+    ]);
+    assert_eq!(gone.view().note, None);
+    stop_and_end(&gone);
 }
 
 #[test]
@@ -912,9 +949,14 @@ fn record_screen_a_left_or_failed_cleanup_leaves_its_note() {
     assert_eq!(cleanup_note(CleanupEnd::Stopped), None);
     assert_eq!(cleanup_note(CleanupEnd::Left), Some(CLEANUP_LEFT_COPY));
     assert_eq!(cleanup_note(CleanupEnd::Failed), Some(CLEANUP_FAILED_COPY));
+    assert_eq!(
+        cleanup_note(CleanupEnd::LoadStalled),
+        Some(LOAD_STALLED_COPY)
+    );
     for (end, note) in [
         (CleanupEnd::Left, CLEANUP_LEFT_COPY),
         (CleanupEnd::Failed, CLEANUP_FAILED_COPY),
+        (CleanupEnd::LoadStalled, LOAD_STALLED_COPY),
     ] {
         let log = Arc::new(SourceLog::default());
         let meetings = FakeMeetings::default();
@@ -992,6 +1034,56 @@ fn record_screen_reads_levels_and_the_mics_voice_activity_from_the_session() {
         behind: Duration::from_secs(1),
     };
     assert_eq!(screen_update(&lag, None), None);
+}
+
+#[test]
+fn record_screen_reads_the_holds_notes_and_the_held_transcript_from_the_session() {
+    use earshot_runtime::live::{HoldReason, LiveTranscriptState, ONNX_LIBRARY_NOTE};
+    let note = |key: &str| {
+        RuntimeEvent::Warning(RuntimeWarning::HostNote {
+            key: key.to_owned(),
+            message: "invented text the phone never shows".to_owned(),
+        })
+    };
+    assert_eq!(
+        screen_update(&note(ONNX_LIBRARY_NOTE), None),
+        Some(ScreenUpdate::Note(LIBRARY_FALLBACK_COPY))
+    );
+    assert_eq!(screen_update(&note("another-key"), None), None);
+    let state = |s| RuntimeEvent::LiveTranscript(s);
+    assert_eq!(
+        screen_update(
+            &state(LiveTranscriptState::Held(HoldReason::PreviousMeeting)),
+            None
+        ),
+        Some(ScreenUpdate::Held(Some(HELD_PREVIOUS_COPY)))
+    );
+    assert_eq!(
+        screen_update(
+            &state(LiveTranscriptState::Held(HoldReason::Starting)),
+            None
+        ),
+        Some(ScreenUpdate::Held(Some(HELD_STARTING_COPY)))
+    );
+    for s in [
+        LiveTranscriptState::CatchingUp,
+        LiveTranscriptState::UpToDate,
+        LiveTranscriptState::Stopped,
+    ] {
+        assert_eq!(
+            screen_update(&state(s), None),
+            Some(ScreenUpdate::Held(None)),
+            "{s:?}"
+        );
+    }
+    // A load left at the end comes after the recording ended: the cleanup's note says it.
+    assert_eq!(
+        screen_update(
+            &RuntimeEvent::Warning(RuntimeWarning::LiveLoadStalled),
+            None
+        ),
+        None
+    );
 }
 
 #[test]
@@ -1883,68 +1975,50 @@ fn record_screen_stopped_while_its_meeting_starts_then_a_panic_leaves_the_screen
 }
 
 #[test]
-fn record_screen_a_meeting_start_that_never_returns_is_left_after_the_limit() {
-    let log = Arc::new(SourceLog::default());
-    let (s, open) = meeting_start_held(&log, crate::spawn_named);
-    let hand = earshot_proc::HandClock::default();
-    let s = Arc::new(
-        Arc::try_unwrap(s)
-            .ok()
-            .unwrap()
-            .with_start_watch(StartWatch {
-                awake: hand.awake(),
-                limit: MEETING_START_LIMIT,
-                poll: Duration::from_millis(1),
-            }),
-    );
-    let starter = {
-        let s = Arc::clone(&s);
-        std::thread::spawn(move || s.start())
-    };
-    until(|| s.meetings.started.load(Ordering::SeqCst) == 1);
-    assert_eq!(s.stop().state, ScreenState::Stopping);
-    // Time asleep is not time loading: the screen still waits.
-    hand.sleep(MEETING_START_LIMIT * 2);
-    hand.read_twice_more();
-    assert_eq!(s.view().state, ScreenState::Stopping);
-    // Awake just short of the limit: still waiting.
-    hand.advance(MEETING_START_LIMIT - Duration::from_secs(1));
-    hand.read_twice_more();
-    assert_eq!(s.view().state, ScreenState::Stopping);
-    // Past it: the meeting is left and the screen ends with fixed copy.
-    hand.advance(Duration::from_secs(1));
-    assert!(s.wait_until(GUARD, |v| v.state == ScreenState::Ended));
-    assert_eq!(s.view().problem.as_deref(), Some(START_LEFT_COPY));
-    // Record starts afresh while the left start still hangs.
-    s.capture
-        .answers
-        .lock()
-        .unwrap()
-        .push_back(Ok(Arc::default()));
-    let next = Arc::clone(&s);
-    let restarter = std::thread::spawn(move || next.start());
-    until(|| s.capture.starts.load(Ordering::SeqCst) == 2);
-    // The left start returns at last: its meeting is stopped at once and finished, and the
-    // newer start is untouched.
-    open.send(()).unwrap();
-    starter.join().unwrap().unwrap();
-    until(|| log.stops.load(Ordering::SeqCst) == 1);
-    let v = restarter.join().unwrap().unwrap();
-    assert!(
-        matches!(v.state, ScreenState::Recording | ScreenState::Starting),
-        "{v:?}"
-    );
-    assert!(s.wait_until(GUARD, |v| v.state == ScreenState::Recording));
-    stop_and_end(&s);
+fn record_screen_the_model_load_stop_and_its_copy_are_gone() {
+    // T10.4o (4): the screen no longer stops a recording whose models are slow to load (the
+    // hold loads them after the recording began; a load that never returns is left at the end
+    // and said by the cleanup's note). Names written split so this file does not hold them.
+    let source = include_str!("../record_screen.rs");
+    let glue = include_str!("../phone_meeting.rs");
+    for gone in [
+        concat!("MEETING_START_", "LIMIT"),
+        concat!("START_LEFT_", "COPY"),
+        concat!("START_WATCH_", "POLL"),
+        concat!("Start", "Watch"),
+        concat!("watch_", "start"),
+        concat!("earshot-start-", "watch"),
+        concat!("so the recording was ", "stopped"),
+    ] {
+        assert!(
+            !source.contains(gone),
+            "{gone} is still in record_screen.rs"
+        );
+        assert!(!glue.contains(gone), "{gone} is still in phone_meeting.rs");
+    }
 }
 
 #[test]
-fn record_screen_start_left_copy_is_pinned() {
-    assert_eq!(
-        START_LEFT_COPY,
-        "Earshot's speech models did not finish loading, so the recording was stopped. Close Earshot and open it again."
-    );
-    assert_eq!(MEETING_START_LIMIT, Duration::from_secs(600));
+fn record_screen_load_and_held_copy_is_pinned() {
+    // New with T10.4o; the held lines are the desktop's banner, the stalled line is the
+    // desktop's T9.22b note in the phone's words (awaiting the owner's word).
+    let pinned = [
+        (
+            LOAD_STALLED_COPY,
+            "The recording is saved, but Earshot's speech models did not finish loading, so Earshot left this meeting unprocessed. Close Earshot and open it again.",
+        ),
+        (
+            HELD_PREVIOUS_COPY,
+            "Audio is recording. Processing your previous meeting. Transcription will begin soon.",
+        ),
+        (
+            HELD_STARTING_COPY,
+            "Audio is recording. Transcription will begin soon.",
+        ),
+    ];
+    for (copy, words) in pinned {
+        assert_eq!(copy, words);
+    }
 }
 
 #[test]
