@@ -1276,6 +1276,7 @@ dependencies = [
  "earshot-capture-android",
  "earshot-core",
  "earshot-device-android",
+ "earshot-proc",
  "earshot-runtime",
  "earshot-store",
  "earshot-vault-android",

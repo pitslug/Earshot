@@ -26,6 +26,11 @@
 //!   live source: Stop then shows Stopping until that source is gone (the meeting is stopped at
 //!   once and still finished, its recording kept and its cleanup run), and Record meanwhile
 //!   answers the Stopping view.
+//! - A meeting's start does store work only (its lease, rows and file; its models load on the
+//!   session's hold thread), and it is watched on the awake clock for [`MEETING_START_LIMIT`]: past
+//!   it the screen stops the microphone ([`MicSource`]) and ends with [`START_FAILED_COPY`] under a
+//!   new generation, so neither Starting nor Stopping lasts for ever; the start, if it ever
+//!   returns, owns nothing and its meeting is stopped at once and finished.
 //! - A start that panics, or whose thread is lost ([`RecordControl::start_lost`]), leaves the
 //!   screen idle, never stuck starting, and asks any recording it had begun to stop, so no idle
 //!   screen sits over a live microphone.
@@ -102,9 +107,6 @@ pub const LOAD_STALLED_COPY: &str = "The recording is saved, but Earshot's speec
 /// processing (T10.4o, the desktop's banner for a held transcript).
 pub const HELD_PREVIOUS_COPY: &str =
     "Audio is recording. Processing your previous meeting. Transcription will begin soon.";
-/// The note while a meeting records and its live transcript waits for the app's start (the
-/// desktop's banner; not expected on the phone, which has no such start).
-pub const HELD_STARTING_COPY: &str = "Audio is recording. Transcription will begin soon.";
 /// The note when a meeting's cleanup could not run or failed (T10.4).
 pub const CLEANUP_FAILED_COPY: &str = "The recording is saved, but Earshot could not finish the \
      transcript or find the speakers.";
@@ -164,6 +166,8 @@ pub enum CleanupEnd {
     Left,
     /// The meeting's speech models never finished loading, so it was left before any step.
     LoadStalled,
+    /// It ran to its end, but a speech library did not load and the processor's was used.
+    LibraryReplaced,
     /// The final pass could not start, panicked or failed.
     Failed,
 }
@@ -176,6 +180,7 @@ pub fn cleanup_note(end: CleanupEnd) -> Option<&'static str> {
         CleanupEnd::Done | CleanupEnd::Stopped => None,
         CleanupEnd::Left => Some(CLEANUP_LEFT_COPY),
         CleanupEnd::LoadStalled => Some(LOAD_STALLED_COPY),
+        CleanupEnd::LibraryReplaced => Some(LIBRARY_FALLBACK_COPY),
         CleanupEnd::Failed => Some(CLEANUP_FAILED_COPY),
     }
 }
@@ -228,8 +233,10 @@ pub fn screen_update(event: &RuntimeEvent, capture: Option<CaptureError>) -> Opt
         }
         RuntimeEvent::LiveTranscript(state) => Some(ScreenUpdate::Held(match state {
             LiveTranscriptState::Held(HoldReason::PreviousMeeting) => Some(HELD_PREVIOUS_COPY),
-            LiveTranscriptState::Held(HoldReason::Starting) => Some(HELD_STARTING_COPY),
-            LiveTranscriptState::CatchingUp
+            // Held for the CUDA start (`cuda::hold_onnx`), which only the desktop takes: the
+            // phone never holds for it, and has nothing to say if it ever did.
+            LiveTranscriptState::Held(HoldReason::Starting)
+            | LiveTranscriptState::CatchingUp
             | LiveTranscriptState::UpToDate
             | LiveTranscriptState::Stopped => None,
         })),
@@ -464,7 +471,7 @@ struct Inner {
     /// The current recording's own note (fixed copy).
     live_note: Option<&'static str>,
     /// Why the current recording's live transcript waits (fixed copy), shown only while it
-    /// records and only without its own note.
+    /// records (not while it stops) and only without its own note.
     held: Option<&'static str>,
     /// Notes meetings' cleanups left, oldest first; a fresh Record drops only the ones the Record
     /// screen acknowledged.
@@ -499,7 +506,8 @@ impl Inner {
         let (note, note_id, note_recorded_ms) = match cleanup {
             Some(n) => (Some(n.text), Some(n.id), n.recorded_ms),
             None => (
-                self.live_note.or_else(|| self.held.filter(|_| recording)),
+                self.live_note
+                    .or_else(|| self.held.filter(|_| self.state == ScreenState::Recording)),
                 None,
                 None,
             ),
@@ -632,6 +640,95 @@ impl Shared {
 /// How the screen's threads are started (a seam: tests make it fail), as `lib.rs`'s `Spawn`.
 pub type Spawn = fn(&'static str, Box<dyn FnOnce() + Send>) -> std::io::Result<()>;
 
+/// How long a meeting's start may take before the screen leaves it (T10.4o review): the start does
+/// store work only (a lease, the FLAC writer, the rows), so a judgement well above any of those on
+/// a phone, on the awake clock.
+pub const MEETING_START_LIMIT: Duration = Duration::from_secs(30);
+
+/// How often the start's watch looks again.
+pub const START_WATCH_POLL: Duration = Duration::from_millis(250);
+
+/// The watch of a meeting's start: the clock, the limit and how often it looks (a seam).
+#[derive(Clone, Debug)]
+pub struct StartWatch {
+    /// Time awake.
+    pub awake: earshot_proc::AwakeClock,
+    /// How long the start may take.
+    pub limit: Duration,
+    /// How often the watch looks.
+    pub poll: Duration,
+}
+
+impl Default for StartWatch {
+    fn default() -> Self {
+        Self {
+            awake: earshot_proc::AwakeClock::system(),
+            limit: MEETING_START_LIMIT,
+            poll: START_WATCH_POLL,
+        }
+    }
+}
+
+/// Tells the start's watch the meeting's start returned (or unwound), when dropped.
+struct StartReturned(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for StartReturned {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+/// The recorder's source as a meeting's start receives it: the source behind a lock, so the
+/// screen can stop the microphone while a start that never returns still holds it.
+pub struct MicSource<S> {
+    session: earshot_core::capture::CaptureSession,
+    inner: Arc<Mutex<S>>,
+}
+
+impl<S: AudioSource> MicSource<S> {
+    /// `source`, and the handle that stops it from outside.
+    fn new(source: S) -> (Self, MicStop<S>) {
+        let session = source.session().clone();
+        let inner = Arc::new(Mutex::new(source));
+        let stop = MicStop(Arc::downgrade(&inner));
+        (Self { session, inner }, stop)
+    }
+}
+
+impl<S: AudioSource> AudioSource for MicSource<S> {
+    type Error = S::Error;
+
+    fn session(&self) -> &earshot_core::capture::CaptureSession {
+        &self.session
+    }
+
+    fn pump(&mut self, sink: &mut dyn CaptureSink) -> Result<SourceStatus, S::Error> {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pump(sink)
+    }
+
+    fn stop(&mut self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .stop();
+    }
+}
+
+/// Stops a [`MicSource`] from the start's watch. It holds the source weakly: a start that drops
+/// its source (a refusal) still stops the service at once.
+struct MicStop<S>(std::sync::Weak<Mutex<S>>);
+
+impl<S: AudioSource> MicStop<S> {
+    fn stop(&self) {
+        if let Some(source) = self.0.upgrade() {
+            source.lock().unwrap_or_else(PoisonError::into_inner).stop();
+        }
+    }
+}
+
 /// Reads the wall clock (Unix ms; a seam: tests pass a fixed time).
 pub type WallClock = fn() -> Option<u64>;
 
@@ -645,15 +742,16 @@ pub fn system_ms() -> Option<u64> {
 }
 
 /// The recording screen over a [`Capture`] and [`Meetings`] (module docs).
-pub struct RecordScreen<C: Capture, M: Meetings<Source = C::Source>> {
+pub struct RecordScreen<C: Capture, M: Meetings<Source = MicSource<C::Source>>> {
     capture: Arc<C>,
     meetings: Arc<M>,
     shared: Arc<Shared>,
     spawn: Spawn,
     clock: WallClock,
+    watch: StartWatch,
 }
 
-impl<C: Capture, M: Meetings<Source = C::Source>> RecordScreen<C, M> {
+impl<C: Capture, M: Meetings<Source = MicSource<C::Source>>> RecordScreen<C, M> {
     /// A screen starting `capture` and `meetings`, its threads named threads.
     pub fn new(capture: Arc<C>, meetings: Arc<M>) -> Self {
         Self::with_spawn(capture, meetings, crate::spawn_named)
@@ -689,7 +787,54 @@ impl<C: Capture, M: Meetings<Source = C::Source>> RecordScreen<C, M> {
             }),
             spawn,
             clock,
+            watch: StartWatch::default(),
         }
+    }
+
+    /// The same screen watching its meetings' starts with `watch`.
+    #[must_use]
+    pub fn with_start_watch(mut self, watch: StartWatch) -> Self {
+        self.watch = watch;
+        self
+    }
+
+    /// Watches `generation`'s meeting start: past the limit with no return, the microphone is
+    /// stopped through `mic` and the screen leaves the start (ends with [`START_FAILED_COPY`]
+    /// under a new generation, its stop requested), so neither Starting nor Stopping lasts for
+    /// ever. A watch that cannot start leaves no bound.
+    fn watch_start(&self, generation: u64, mic: MicStop<C::Source>) -> StartReturned {
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (shared, watch, seen) = (
+            Arc::clone(&self.shared),
+            self.watch.clone(),
+            Arc::clone(&done),
+        );
+        let body = Box::new(move || {
+            let begun = watch.awake.now();
+            loop {
+                if seen.load(Ordering::Acquire) {
+                    return;
+                }
+                if watch.awake.since(begun) >= watch.limit {
+                    // The start still holds the source: the microphone stops here.
+                    mic.stop();
+                    shared.update(|i| {
+                        let waiting =
+                            matches!(i.state, ScreenState::Starting | ScreenState::Stopping);
+                        if i.generation == generation && waiting && !i.running {
+                            end(i, Some(START_FAILED_COPY.to_owned()));
+                            i.stop = true;
+                            i.pending = Pending::None;
+                            i.generation += 1;
+                        }
+                    });
+                    return;
+                }
+                std::thread::sleep(watch.poll);
+            }
+        });
+        let _ = (self.spawn)("earshot-start-watch", body);
+        StartReturned(done)
     }
 
     /// What the screen shows now.
@@ -834,7 +979,11 @@ impl<C: Capture, M: Meetings<Source = C::Source>> RecordScreen<C, M> {
             Ok(source) => source,
             Err(e) => return self.refused(owned, start_error(e)),
         };
-        let meeting = match self.meetings.start(ready, source) {
+        let (source, mic) = MicSource::new(source);
+        let returned = self.watch_start(generation, mic);
+        let meeting = self.meetings.start(ready, source);
+        drop(returned);
+        let meeting = match meeting {
             Ok(meeting) => meeting,
             Err(e) => return self.refused(owned, e),
         };
@@ -1025,7 +1174,7 @@ pub trait RecordControl: Send + Sync + 'static {
     fn note_seen(&self, id: u64);
 }
 
-impl<C: Capture, M: Meetings<Source = C::Source>> RecordControl for RecordScreen<C, M> {
+impl<C: Capture, M: Meetings<Source = MicSource<C::Source>>> RecordControl for RecordScreen<C, M> {
     fn start(&self, claimed: &AtomicU64) -> Result<PhoneRecordingView, PhoneError> {
         RecordScreen::start_claiming(self, claimed)
     }

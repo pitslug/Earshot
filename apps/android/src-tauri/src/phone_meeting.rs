@@ -50,7 +50,7 @@ use earshot_runtime::in_person_meeting::{
     production_work, run_session, start_meeting, unfinished_outcome,
 };
 use earshot_runtime::live::{LiveConfig, LiveOutcome, LiveSession, RuntimeEvent};
-use earshot_runtime::meeting_queue::{MeetingQueue, QueueTicket};
+use earshot_runtime::meeting_queue::{MeetingQueue, TicketEnd};
 use earshot_runtime::model_names::HELPERS_MODEL;
 use earshot_runtime::{RuntimeError, Services};
 
@@ -61,8 +61,8 @@ use crate::finish_meeting::{
 use crate::models::ModelJobs;
 use crate::record_screen::{
     BacklogSlot, Backlogs, CleanupEnd, CleanupFn, Finished, LIBRARY_FALLBACK_COPY, LastProblem,
-    Meeting, Meetings, ProblemTap, RECORDING_NOT_FINISHED_COPY, START_FAILED_COPY, ScreenUpdate,
-    meeting_refusal, screen_update,
+    Meeting, Meetings, MicSource, ProblemTap, RECORDING_NOT_FINISHED_COPY, START_FAILED_COPY,
+    ScreenUpdate, meeting_refusal, screen_update,
 };
 use crate::{OPEN_WAIT, PhoneError, StoreSlot};
 
@@ -104,9 +104,11 @@ fn readings(backlogs: &Arc<Backlogs>) -> DeviceReadings<PhoneThermal, PhonePower
     )
 }
 
-/// How a cleanup's verdict reads to the screen.
-fn end_of(verdict: CleanupVerdict) -> CleanupEnd {
+/// How a cleanup's verdict reads to the screen; `replaced`: the final pass's load replaced a
+/// speech library with the processor's (said only when nothing worse is).
+fn end_of(verdict: CleanupVerdict, replaced: bool) -> CleanupEnd {
     match verdict {
+        CleanupVerdict::Done if replaced => CleanupEnd::LibraryReplaced,
         CleanupVerdict::Done => CleanupEnd::Done,
         CleanupVerdict::Stopped => CleanupEnd::Stopped,
         CleanupVerdict::Left => CleanupEnd::Left,
@@ -221,12 +223,13 @@ struct CleanupParts {
 
 impl CleanupParts {
     /// The cleanup of `outcome` with `ready`'s plan, in `ticket`'s turn, stopped by the app's
-    /// exit (module docs); `claim` ends with it.
+    /// exit (module docs); `claim` ends with it. The cleanup owns `ticket`: run or dropped unrun,
+    /// it ends the meeting's place (T9.22, whatever a hold thread still holds).
     fn cleanup(
         self,
         ready: Ready,
         outcome: LiveOutcome,
-        ticket: Arc<QueueTicket>,
+        ticket: TicketEnd,
         claim: Option<CleaningClaim>,
     ) -> CleanupFn {
         let Self {
@@ -251,14 +254,15 @@ impl CleanupParts {
                 &CleanupContext {
                     readings: &readings,
                     clocks: &clocks,
-                    ticket: &ticket,
+                    ticket: ticket.ticket(),
                     stop: &stop,
                 },
             );
             stops.remove(id);
             drop(uses);
             drop(claim);
-            end_of(report.verdict())
+            drop(ticket);
+            end_of(report.verdict(), !report.library_fallbacks.is_empty())
         })
     }
 }
@@ -271,7 +275,7 @@ pub struct Ready {
 }
 
 impl Meetings for PhoneMeetings {
-    type Source = AndroidSource;
+    type Source = MicSource<AndroidSource>;
     type Ready = Ready;
 
     fn prepare(&self) -> Result<Ready, PhoneError> {
@@ -284,8 +288,13 @@ impl Meetings for PhoneMeetings {
         })
     }
 
-    fn start(&self, ready: Ready, source: AndroidSource) -> Result<Box<dyn Meeting>, PhoneError> {
-        let ticket = Arc::new(self.queue.enter());
+    fn start(
+        &self,
+        ready: Ready,
+        source: MicSource<AndroidSource>,
+    ) -> Result<Box<dyn Meeting>, PhoneError> {
+        // Owned by the meeting, then its cleanup: whichever way it goes, its place ends.
+        let ticket = TicketEnd::new(Arc::new(self.queue.enter()));
         let source = ProblemTap::new(source);
         let problem = source.problem();
         let config = LiveConfig {
@@ -298,7 +307,7 @@ impl Meetings for PhoneMeetings {
             &self.models,
             &ready.plan,
             config,
-            &ticket,
+            ticket.ticket(),
         )
         .map_err(|e| meeting_refusal(&e))?;
         // A new meeting: nothing else holds it, so the claim is always given.
@@ -342,9 +351,12 @@ impl Finisher for PhoneMeetings {
         let replaced = load_onnx_for(&self.models, &ready.plan).map_err(|e| finish_refusal(&e))?;
         // The claim is the caller's (`FinishJobs::start`), held until the cleanup ends.
         Ok(Prepared {
-            cleanup: self
-                .parts()
-                .cleanup(ready, outcome, Arc::new(self.queue.enter()), None),
+            cleanup: self.parts().cleanup(
+                ready,
+                outcome,
+                TicketEnd::new(Arc::new(self.queue.enter())),
+                None,
+            ),
             note: (!replaced.is_empty()).then_some(LIBRARY_FALLBACK_COPY),
         })
     }
@@ -356,7 +368,9 @@ struct PhoneMeeting {
     /// The meeting's place in [`Cleaning`], to the end of its cleanup.
     claim: Option<CleaningClaim>,
     ready: Ready,
-    ticket: Arc<QueueTicket>,
+    /// The meeting's place in the queue, ended when this meeting is given up (a session that
+    /// ended in an error, or a body dropped unrun) or passed to its cleanup.
+    ticket: TicketEnd,
     problem: LastProblem,
     /// This meeting's own lag, removed when its run ends.
     backlog: BacklogSlot,

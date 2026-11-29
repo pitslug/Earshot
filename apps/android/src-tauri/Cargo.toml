@@ -33,6 +33,8 @@ tauri = { version = "=2.12.4", features = [] }
 earshot-views = { path = "../../../crates/earshot-views" }
 # Meeting ids (`get_meeting`).
 earshot-core = { path = "../../../crates/earshot-core" }
+# The awake clock the recording screen's start watch reads (T10.4, T10.4o); std only.
+earshot-proc = { path = "../../../crates/earshot-proc" }
 earshot-runtime = { path = "../../../crates/earshot-runtime", default-features = false }
 earshot-store = { path = "../../../crates/earshot-store" }
 serde = { version = "1.0.229", features = ["derive"] }

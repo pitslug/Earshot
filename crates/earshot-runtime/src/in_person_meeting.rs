@@ -724,19 +724,54 @@ pub struct CleanupWork {
     pub(crate) speakers: AfterWork,
     /// A re-transcription run, made for each run.
     pub(crate) retranscribe: Box<dyn Fn() -> RunWork + Send>,
+    /// ONNX Runtime libraries the final pass's load replaced with the processor's, read into
+    /// [`CleanupReport::library_fallbacks`] once the final pass answered.
+    pub(crate) fallbacks: Arc<Mutex<Vec<Accelerator>>>,
 }
 
-/// The production work of `plan`'s cleanup: ONNX Runtime for the live model, then the final pass
-/// with it and no summary; a re-transcription with the plan's re-transcription model.
+/// Loads ONNX Runtime ([`host::init_onnx_for`]'s shape; [`production_work_on`]'s seam).
+pub(crate) type InitOnnx = fn(
+    &ModelDir,
+    &str,
+    &[Accelerator],
+    &mut dyn FnMut(Accelerator, &RuntimeError),
+) -> Result<std::path::PathBuf, RuntimeError>;
+
+/// Runs the final pass ([`host::after_meeting`]'s shape; [`production_work_on`]'s seam).
+pub(crate) type RunAfter =
+    fn(&Services, &LiveOutcome, &AfterMeeting<'_>, &mut dyn FnMut(HostStep<'_>)) -> HostOutcome;
+
+/// The production work of `plan`'s cleanup: ONNX Runtime for the live model (each library it
+/// replaces kept for [`CleanupReport::library_fallbacks`]), then the final pass with it and no
+/// summary; a re-transcription with the plan's re-transcription model.
 #[must_use]
 pub fn production_work(models: &ModelDir, plan: &InPersonPlan) -> CleanupWork {
+    production_work_on(models, plan, host::init_onnx_for, host::after_meeting)
+}
+
+/// [`production_work`] with ONNX Runtime loaded by `init` and the final pass run by `after`
+/// (tests record their order and the replaced libraries).
+pub(crate) fn production_work_on(
+    models: &ModelDir,
+    plan: &InPersonPlan,
+    init: InitOnnx,
+    after: RunAfter,
+) -> CleanupWork {
     let (m, live, order) = (models.clone(), plan.live.model.clone(), plan.order.clone());
+    let fallbacks: Arc<Mutex<Vec<Accelerator>>> = Arc::default();
+    let replaced = Arc::clone(&fallbacks);
     let speakers: AfterWork = Box::new(move |svc, outcome, cancel, progress| {
         // Loaded by the meeting's hold when its work started; not when it was stopped first.
-        if let Err(e) = host::init_onnx_for(&m, &live, &order, &mut |_, _| {}) {
+        let loaded = init(&m, &live, &order, &mut |library, _| {
+            replaced
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(library);
+        });
+        if let Err(e) = loaded {
             return HostOutcome::not_started(e);
         }
-        host::after_meeting(
+        after(
             svc,
             outcome,
             &AfterMeeting {
@@ -780,6 +815,7 @@ pub fn production_work(models: &ModelDir, plan: &InPersonPlan) -> CleanupWork {
     CleanupWork {
         speakers,
         retranscribe,
+        fallbacks,
     }
 }
 
@@ -872,6 +908,9 @@ pub struct CleanupReport {
     pub stopped: bool,
     /// The driver itself panicked: nothing more ran.
     pub panicked: bool,
+    /// ONNX Runtime libraries the final pass's load replaced with the processor's (the phone has
+    /// only the processor's, so normally empty): the host says so in its own copy.
+    pub library_fallbacks: Vec<Accelerator>,
 }
 
 impl CleanupReport {
@@ -887,6 +926,7 @@ impl CleanupReport {
             retranscription: None,
             stopped: false,
             panicked: false,
+            library_fallbacks: Vec::new(),
         }
     }
 }
@@ -1085,6 +1125,7 @@ fn drive(
     let CleanupWork {
         speakers,
         retranscribe,
+        fallbacks,
     } = work;
     let mut speakers = Some(speakers);
     let mut scheduler = CleanupScheduler::new(clocks.deadline.clone(), skipped.is_none());
@@ -1166,6 +1207,9 @@ fn drive(
                         scheduler.finished(CleanupStep::Speakers, finished);
                         report.speakers = host;
                         report.speakers_missing = missing;
+                        report.library_fallbacks = std::mem::take(
+                            &mut *fallbacks.lock().unwrap_or_else(PoisonError::into_inner),
+                        );
                         // Newer meetings' final passes may go; a re-transcription is a job and
                         // runs out of the queue.
                         ticket.final_pass_done();

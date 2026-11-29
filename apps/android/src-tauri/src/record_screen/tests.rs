@@ -365,9 +365,9 @@ impl<S: AudioSource<Error = CaptureError> + Send + 'static> Meetings for FakeMee
     }
 }
 
-type Screen = RecordScreen<FakeCapture, FakeMeetings<FakeSource>>;
+type Screen = RecordScreen<FakeCapture, FakeMeetings<MicSource<FakeSource>>>;
 
-fn screen_with(capture: FakeCapture, meetings: FakeMeetings<FakeSource>) -> Screen {
+fn screen_with(capture: FakeCapture, meetings: FakeMeetings<MicSource<FakeSource>>) -> Screen {
     RecordScreen::with_spawn(Arc::new(capture), Arc::new(meetings), crate::spawn_named)
 }
 
@@ -950,6 +950,10 @@ fn record_screen_a_left_or_failed_cleanup_leaves_its_note() {
     assert_eq!(cleanup_note(CleanupEnd::Left), Some(CLEANUP_LEFT_COPY));
     assert_eq!(cleanup_note(CleanupEnd::Failed), Some(CLEANUP_FAILED_COPY));
     assert_eq!(
+        cleanup_note(CleanupEnd::LibraryReplaced),
+        Some(LIBRARY_FALLBACK_COPY)
+    );
+    assert_eq!(
         cleanup_note(CleanupEnd::LoadStalled),
         Some(LOAD_STALLED_COPY)
     );
@@ -1063,7 +1067,8 @@ fn record_screen_reads_the_holds_notes_and_the_held_transcript_from_the_session(
             &state(LiveTranscriptState::Held(HoldReason::Starting)),
             None
         ),
-        Some(ScreenUpdate::Held(Some(HELD_STARTING_COPY)))
+        Some(ScreenUpdate::Held(None)),
+        "the CUDA start is the desktop's: nothing to say on the phone"
     );
     for s in [
         LiveTranscriptState::CatchingUp,
@@ -1172,7 +1177,7 @@ fn record_screen_over_the_recorder_records_the_services_audio_and_stops_its_sess
     let recorder = Recorder::new(plugin.clone(), registry.clone(), Arc::new(|| Some(ORIGIN)));
     let s = RecordScreen::with_spawn(
         Arc::new(recorder),
-        Arc::new(FakeMeetings::<AndroidSource>::default()),
+        Arc::new(FakeMeetings::<MicSource<AndroidSource>>::default()),
         crate::spawn_named,
     );
     assert_eq!(s.start().unwrap().state, ScreenState::Recording);
@@ -1981,14 +1986,11 @@ fn record_screen_the_model_load_stop_and_its_copy_are_gone() {
     // and said by the cleanup's note). Names written split so this file does not hold them.
     let source = include_str!("../record_screen.rs");
     let glue = include_str!("../phone_meeting.rs");
+    // The short start watch (T10.4o review) bounds the start's store work, never a model load.
     for gone in [
-        concat!("MEETING_START_", "LIMIT"),
         concat!("START_LEFT_", "COPY"),
-        concat!("START_WATCH_", "POLL"),
-        concat!("Start", "Watch"),
-        concat!("watch_", "start"),
-        concat!("earshot-start-", "watch"),
         concat!("so the recording was ", "stopped"),
+        concat!("models did not finish loading, so the ", "recording"),
     ] {
         assert!(
             !source.contains(gone),
@@ -1998,10 +2000,104 @@ fn record_screen_the_model_load_stop_and_its_copy_are_gone() {
     }
 }
 
+/// Bounds a failing case of the start watch tests only (a passing one never waits this long).
+const LEAVE_GUARD: Duration = Duration::from_secs(60);
+
+/// A screen whose meeting start never returns until `open` sends, watched on `hand`'s clock.
+fn never_returning_start(
+    log: &Arc<SourceLog>,
+    hand: &earshot_proc::HandClock,
+) -> (Arc<Screen>, mpsc::Sender<()>) {
+    let (s, open) = meeting_start_held(log, crate::spawn_named);
+    let s = Arc::new(
+        Arc::try_unwrap(s)
+            .ok()
+            .unwrap()
+            .with_start_watch(StartWatch {
+                awake: hand.awake(),
+                limit: MEETING_START_LIMIT,
+                poll: Duration::from_millis(1),
+            }),
+    );
+    (s, open)
+}
+
+#[test]
+fn record_screen_a_meeting_start_that_never_returns_stops_the_mic_and_is_left_after_the_limit() {
+    // T10.4o review: neither Starting nor Stopping lasts for ever while a meeting's start (its
+    // store work) never returns; the microphone is stopped when the start is left.
+    for press_stop in [false, true] {
+        let log = Arc::new(SourceLog::default());
+        let hand = earshot_proc::HandClock::default();
+        let (s, open) = never_returning_start(&log, &hand);
+        let starter = {
+            let s = Arc::clone(&s);
+            std::thread::spawn(move || s.start())
+        };
+        until(|| s.meetings.started.load(Ordering::SeqCst) == 1);
+        let waiting = if press_stop {
+            assert_eq!(s.stop().state, ScreenState::Stopping);
+            ScreenState::Stopping
+        } else {
+            ScreenState::Starting
+        };
+        // Time asleep is not time starting: the screen still waits.
+        hand.sleep(MEETING_START_LIMIT * 2);
+        hand.read_twice_more();
+        assert_eq!(s.view().state, waiting, "stop pressed: {press_stop}");
+        // Awake just short of the limit: still waiting, the microphone still on.
+        hand.advance(MEETING_START_LIMIT - Duration::from_secs(1));
+        hand.read_twice_more();
+        assert_eq!(s.view().state, waiting, "stop pressed: {press_stop}");
+        assert_eq!(log.stops.load(Ordering::SeqCst), 0);
+        // Past it: the start is left with fixed copy and the microphone stopped.
+        hand.advance(Duration::from_secs(1));
+        assert!(
+            s.wait_until(LEAVE_GUARD, |v| v.state == ScreenState::Ended),
+            "stop pressed: {press_stop}"
+        );
+        assert_eq!(s.view().problem.as_deref(), Some(START_FAILED_COPY));
+        until(|| log.stops.load(Ordering::SeqCst) == 1);
+        // The left start returns at last: its meeting is stopped and finished, changing nothing.
+        open.send(()).unwrap();
+        starter.join().unwrap().unwrap();
+        assert_eq!(s.view().state, ScreenState::Ended);
+    }
+}
+
+#[test]
+fn record_screen_held_note_shows_only_while_recording() {
+    let shared = RecordScreen::with_spawn(
+        Arc::new(FakeCapture::answering(Vec::new())),
+        Arc::new(FakeMeetings::<MicSource<FakeSource>>::default()),
+        crate::spawn_named,
+    )
+    .shared;
+    let note_in = |state| {
+        let mut i = shared.lock();
+        i.state = state;
+        i.held = Some(HELD_PREVIOUS_COPY);
+        i.view().note
+    };
+    assert_eq!(
+        note_in(ScreenState::Recording).as_deref(),
+        Some(HELD_PREVIOUS_COPY)
+    );
+    for state in [
+        ScreenState::Starting,
+        ScreenState::Stopping,
+        ScreenState::Ended,
+        ScreenState::Idle,
+    ] {
+        assert_eq!(note_in(state), None, "{state:?}");
+    }
+}
+
 #[test]
 fn record_screen_load_and_held_copy_is_pinned() {
     // New with T10.4o; the held lines are the desktop's banner, the stalled line is the
     // desktop's T9.22b note in the phone's words (awaiting the owner's word).
+    assert_eq!(MEETING_START_LIMIT, Duration::from_secs(30));
     let pinned = [
         (
             LOAD_STALLED_COPY,
@@ -2010,10 +2106,6 @@ fn record_screen_load_and_held_copy_is_pinned() {
         (
             HELD_PREVIOUS_COPY,
             "Audio is recording. Processing your previous meeting. Transcription will begin soon.",
-        ),
-        (
-            HELD_STARTING_COPY,
-            "Audio is recording. Transcription will begin soon.",
         ),
     ];
     for (copy, words) in pinned {

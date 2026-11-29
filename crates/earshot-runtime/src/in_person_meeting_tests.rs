@@ -18,7 +18,7 @@ use earshot_proc::HandClock;
 use super::*;
 use crate::in_person::DropReason;
 use crate::live::RuntimeWarning;
-use crate::meeting_queue::MeetingQueue;
+use crate::meeting_queue::{MeetingQueue, TicketEnd};
 use crate::model_check::{LADDERS, Scope};
 use crate::testutil::{TempDir, services};
 
@@ -509,6 +509,7 @@ fn work(
                 run(k, cancel)
             })
         }),
+        fallbacks: Arc::default(),
     }
 }
 
@@ -832,6 +833,7 @@ fn in_person_cleanup_never_blocks_the_next_meeting_when_its_final_pass_hangs() {
             done(HostPost::NothingToProcess)
         }),
         retranscribe: Box::new(|| -> RunWork { Box::new(|_, _, _, _| unreachable!()) }),
+        fallbacks: Arc::default(),
     };
     let awake = HandClock::default();
     let watch = CleanupClocks {
@@ -984,6 +986,7 @@ fn in_person_cleanup_stop_cancels_a_running_step_without_waiting_for_it() {
             done(HostPost::NothingToProcess)
         }),
         retranscribe: Box::new(|| -> RunWork { Box::new(|_, _, _, _| unreachable!()) }),
+        fallbacks: Arc::default(),
     };
     let queue = MeetingQueue::new();
     let ticket = queue.enter();
@@ -1023,6 +1026,7 @@ fn in_person_cleanup_counts_a_panicking_final_pass_as_failed() {
     let panicking = CleanupWork {
         speakers: Box::new(|_, _, _, _| panic!("a final pass that panics")),
         retranscribe: Box::new(|| -> RunWork { Box::new(|_, _, _, _| unreachable!()) }),
+        fallbacks: Arc::default(),
     };
     let report = cleanup_now(&svc, &outcome, &plan, panicking, &*Fixed::cool(), &clocks());
     assert_eq!(report.outcome, Some(CleanupOutcome::SpeakersFailed));
@@ -1102,6 +1106,7 @@ fn in_person_cleanup_cancels_the_running_step_when_the_driver_panics() {
             done(HostPost::NothingToProcess)
         }),
         retranscribe: Box::new(|| -> RunWork { Box::new(|_, _, _, _| unreachable!()) }),
+        fallbacks: Arc::default(),
     };
     let queue = MeetingQueue::new();
     let ticket = queue.enter();
@@ -1169,7 +1174,28 @@ fn in_person_start_meeting_says_a_replaced_library_once_and_still_records() {
         fallback(Accelerator::Qnn, &RuntimeError::Internal("refused"));
         Ok(())
     };
-    let speakers: crate::live::HeldSpeakerFactory = Arc::new(|_| Ok(None));
+    // What each load found: how many times ONNX Runtime had been loaded when it began.
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (by_speakers, by_live) = (
+        (Arc::clone(&inits), Arc::clone(&seen)),
+        (Arc::clone(&inits), Arc::clone(&seen)),
+    );
+    let speakers: crate::live::HeldSpeakerFactory = Arc::new(move |_| {
+        let (inits, seen) = &by_speakers;
+        seen.lock()
+            .unwrap()
+            .push(("speakers", inits.load(Ordering::SeqCst)));
+        Ok(None)
+    });
+    let live = move |_: &InPersonPlan| -> Option<LiveAsrFactory> {
+        let (inits, seen) = (Arc::clone(&by_live.0), Arc::clone(&by_live.1));
+        Some(Box::new(move |_, _| {
+            seen.lock()
+                .unwrap()
+                .push(("live", inits.load(Ordering::SeqCst)));
+            Ok(None)
+        }))
+    };
     let loads = loads_with(init, Some(speakers), HOLD_LOAD_STALL);
     let session = start_meeting_on(
         room(1.0),
@@ -1178,7 +1204,7 @@ fn in_person_start_meeting_says_a_replaced_library_once_and_still_records() {
         replay_config(),
         &ticket,
         loads,
-        &loads_nothing,
+        &live,
     )
     .unwrap();
     let (warnings, _) = warnings_of(session);
@@ -1187,6 +1213,8 @@ fn in_person_start_meeting_says_a_replaced_library_once_and_still_records() {
         2,
         "before the speaker models and before the live model"
     );
+    // ONNX Runtime was loaded before each load began (T10.4o review).
+    assert_eq!(*seen.lock().unwrap(), [("speakers", 1), ("live", 2)]);
     let notes: Vec<&RuntimeWarning> = warnings
         .iter()
         .filter(|w| matches!(w, RuntimeWarning::HostNote { .. }))
@@ -1324,7 +1352,8 @@ fn wait_for(flag: &AtomicBool) {
 }
 
 /// A live factory whose track load says it is loading and then waits for `release` (dropped:
-/// it returns a failure), polling nothing, as a stuck model load.
+/// it returns a failure), polling nothing, as a stuck model load. A gate nobody opens or drops
+/// within [`WAIT`] panics, so a lost hold fails a test instead of hanging it.
 fn gated_load(
     loading: &Arc<AtomicBool>,
     release: mpsc::Receiver<()>,
@@ -1336,9 +1365,12 @@ fn gated_load(
         let loading = Arc::clone(&loading);
         Some(Box::new(move |_, _| {
             loading.store(true, Ordering::SeqCst);
-            match release.recv() {
+            match release.recv_timeout(WAIT) {
                 Ok(()) => Ok(None),
-                Err(_) => Err(RuntimeError::Internal("never loaded (test)")),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    Err(RuntimeError::Internal("never loaded (test)"))
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => panic!("the load's gate was never opened"),
             }
         }))
     }
@@ -2082,6 +2114,7 @@ fn in_person_cleanup_of_a_stored_meeting_hands_its_final_pass_the_stored_tracks(
             done(HostPost::NothingToProcess)
         }),
         retranscribe: Box::new(|| -> RunWork { Box::new(|_, _, _, _| panic!("no run")) }),
+        fallbacks: Arc::default(),
     };
     let report = cleanup_now(&svc, &stored, &plan, work, &*Fixed::cool(), &clocks());
     assert_eq!(report.verdict(), CleanupVerdict::Done);
@@ -2106,4 +2139,170 @@ fn in_person_load_onnx_for_a_cleanup_asks_for_onnx_runtimes_library() {
             if path.file_name() == Some(library.as_os_str())),
         "the start's library: {e:?}"
     );
+}
+
+// ---- the review of T10.4o ----
+
+#[test]
+fn in_person_a_meeting_given_up_with_its_load_stuck_never_holds_the_next_meetings_turn() {
+    // T9.22's rule on the phone: a hold left in a load keeps a handle on the meeting's ticket, so
+    // the place must end when the host gives the meeting up (its session ended in an error, its
+    // body or cleanup dropped unrun), never only when the last handle goes.
+    let dir = TempDir::new("in-person-ticket-end");
+    let (svc, _) = services(&dir);
+    let plan = plan_on(ThermalState::Cool, PowerSupply::Mains);
+    let queue = MeetingQueue::new();
+    let first = TicketEnd::new(Arc::new(queue.enter()));
+    let (source, mic) = microphone(room(2.0));
+    let loading = Arc::new(AtomicBool::new(false));
+    let (release, released) = mpsc::channel::<()>();
+    let mut session = start_meeting_on(
+        source,
+        &svc,
+        &plan,
+        replay_config(),
+        first.ticket(),
+        loads_with(|_| Ok(()), None, Duration::from_millis(200)),
+        &gated_load(&loading, released),
+    )
+    .unwrap();
+    let _events = session.take_events().unwrap();
+    wait_for(&mic.delivered);
+    wait_for(&loading);
+    session.request_stop();
+    let outcome = session.wait().unwrap();
+    assert_eq!(outcome.problems, [RuntimeWarning::LiveLoadStalled]);
+    assert!(
+        Arc::strong_count(first.ticket()) > 1,
+        "the hold thread left in its load still holds the ticket"
+    );
+    // The host gives the meeting up with no cleanup: its owning handle goes.
+    drop(first);
+    let next = queue.enter();
+    assert!(!next.behind_older_work(), "the old place ended");
+    // The next meeting's cleanup takes its turn at once.
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let next_outcome = recorded_in_room(&svc, &plan);
+    let report = cleanup(
+        &svc,
+        &next_outcome,
+        &plan,
+        work(&log, |_, _| panic!("no re-transcription")),
+        &CleanupContext {
+            readings: &*Fixed::cool(),
+            clocks: &clocks(),
+            ticket: &next,
+            stop: &CancelToken::new(),
+        },
+    );
+    assert_eq!(*log.lock().unwrap(), ["speakers"]);
+    assert_eq!(report.verdict(), CleanupVerdict::Done);
+    drop(release);
+}
+
+#[test]
+fn in_person_live_load_waits_for_the_older_meeting_to_end() {
+    // The hold over the queue ticket (T10.4o): speaker work may start once older final passes
+    // are over, the live model only once every older ticket has ended.
+    let dir = TempDir::new("in-person-behind");
+    let (svc, _) = services(&dir);
+    let plan = plan_on(ThermalState::Cool, PowerSupply::Mains);
+    let queue = MeetingQueue::new();
+    let older = queue.enter();
+    older.final_pass_done();
+    let ticket = Arc::new(queue.enter());
+    let (spoke, speakers_loaded) = mpsc::channel::<()>();
+    let spoke = Mutex::new(spoke);
+    let speakers: crate::live::HeldSpeakerFactory = Arc::new(move |_| {
+        let _ = spoke.lock().unwrap().send(());
+        Ok(None)
+    });
+    // Whether an older ticket was still open when the live load began.
+    let older_open_at_load = Arc::new(Mutex::new(None));
+    let (slot, watched) = (Arc::clone(&older_open_at_load), Arc::clone(&ticket));
+    let live = move |_: &InPersonPlan| -> Option<LiveAsrFactory> {
+        let (slot, watched) = (Arc::clone(&slot), Arc::clone(&watched));
+        Some(Box::new(move |_, _| {
+            *slot.lock().unwrap() = Some(watched.behind_older_work());
+            Ok(None)
+        }))
+    };
+    let (source, mic) = microphone(room(2.0));
+    let mut session = start_meeting_on(
+        source,
+        &svc,
+        &plan,
+        replay_config(),
+        &ticket,
+        loads_with(|_| Ok(()), Some(speakers), HOLD_LOAD_STALL),
+        &live,
+    )
+    .unwrap();
+    let _events = session.take_events().unwrap();
+    speakers_loaded
+        .recv_timeout(WAIT)
+        .expect("speaker work started behind an older final pass that is over");
+    wait_for(&mic.delivered);
+    drop(older);
+    let limit = std::time::Instant::now() + WAIT;
+    while older_open_at_load.lock().unwrap().is_none() {
+        assert!(
+            std::time::Instant::now() < limit,
+            "the live load never began"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(
+        *older_open_at_load.lock().unwrap(),
+        Some(false),
+        "the live load began only once the older ticket ended"
+    );
+    session.request_stop();
+    session.wait().unwrap();
+}
+
+static STEPS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+fn init_replacing_cuda(
+    _: &ModelDir,
+    _: &str,
+    _: &[Accelerator],
+    fallback: &mut dyn FnMut(Accelerator, &RuntimeError),
+) -> Result<PathBuf, RuntimeError> {
+    STEPS.lock().unwrap().push("init");
+    fallback(Accelerator::Cuda, &RuntimeError::Internal("refused"));
+    Ok(PathBuf::from("cpu-library"))
+}
+
+fn after_recording_order(
+    _: &Services,
+    _: &LiveOutcome,
+    run: &AfterMeeting<'_>,
+    _: &mut dyn FnMut(HostStep<'_>),
+) -> HostOutcome {
+    STEPS.lock().unwrap().push("after");
+    assert!(run.summary.is_none(), "no summary writer");
+    done(HostPost::NothingToProcess)
+}
+
+#[test]
+fn in_person_production_work_loads_onnx_before_the_final_pass_and_says_what_it_replaced() {
+    // T10.4o review: the final pass loads ONNX Runtime first (the hold may never have), and a
+    // library it replaced reaches the report, never swallowed.
+    let dir = TempDir::new("in-person-work-order");
+    let (svc, _) = services(&dir);
+    let plan = plan_on(ThermalState::Cool, PowerSupply::Mains);
+    let models = ModelDir::new(dir.0.join("models"));
+    let outcome = recorded_in_room(&svc, &plan);
+    let report = cleanup_now(
+        &svc,
+        &outcome,
+        &plan,
+        production_work_on(&models, &plan, init_replacing_cuda, after_recording_order),
+        &*Fixed::cool(),
+        &clocks(),
+    );
+    assert_eq!(*STEPS.lock().unwrap(), ["init", "after"]);
+    assert_eq!(report.library_fallbacks, [Accelerator::Cuda]);
+    assert_eq!(report.verdict(), CleanupVerdict::Done);
 }

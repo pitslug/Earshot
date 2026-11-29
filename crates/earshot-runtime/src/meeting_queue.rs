@@ -416,6 +416,34 @@ impl Drop for QueueTicket {
     }
 }
 
+/// The owning handle of a meeting's shared ticket: dropping it ends the place
+/// ([`QueueTicket::end`]) whoever else still holds the ticket, a hold thread left in a load
+/// included (T9.22's rule, T10.4o: a place is ended on every way out, never only by dropping the
+/// last handle). Move it to whatever takes the meeting over (its cleanup); there is one per
+/// meeting.
+#[derive(Debug)]
+pub struct TicketEnd(Arc<QueueTicket>);
+
+impl TicketEnd {
+    /// The owning handle of `ticket`.
+    #[must_use]
+    pub fn new(ticket: Arc<QueueTicket>) -> Self {
+        Self(ticket)
+    }
+
+    /// The ticket.
+    #[must_use]
+    pub fn ticket(&self) -> &Arc<QueueTicket> {
+        &self.0
+    }
+}
+
+impl Drop for TicketEnd {
+    fn drop(&mut self) {
+        self.0.end();
+    }
+}
+
 /// What a meeting's live work needs, once known: `None` while it cannot be told without waiting
 /// (the CUDA start has not decided) or could not be read, which waits as before T12.39.
 #[cfg(feature = "engines")]
