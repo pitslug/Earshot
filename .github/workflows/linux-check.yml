@@ -268,6 +268,24 @@ jobs:
         working-directory: src
         run: cargo clippy --locked -p earshot-device-android --all-targets -- -D warnings
 
+      # The phone's secrets in Android Keystore (T10.8c), over the runtime without its engines:
+      # its JNI file is Android only, so this builds and tests the rules over a fake Keystore.
+      - name: Build earshot-keystore-android
+        id: build_keystore
+        continue-on-error: true
+        working-directory: src
+        run: cargo build --locked -p earshot-keystore-android
+      - name: Test earshot-keystore-android
+        id: test_keystore
+        continue-on-error: true
+        working-directory: src
+        run: cargo test --locked -p earshot-keystore-android
+      - name: Clippy earshot-keystore-android
+        id: clippy_keystore
+        continue-on-error: true
+        working-directory: src
+        run: cargo clippy --locked -p earshot-keystore-android --all-targets -- -D warnings
+
       # The hardware facts (T10.4k): off Windows and Android they are all unknown, and this is
       # where that test runs; the Android parsing is pure and tested on the host.
       - name: Build earshot-hardware
@@ -332,6 +350,9 @@ jobs:
           echo "build earshot-device-android: ${{ steps.build_device.outcome }}"
           echo "test earshot-device-android: ${{ steps.test_device.outcome }}"
           echo "clippy earshot-device-android: ${{ steps.clippy_device.outcome }}"
+          echo "build earshot-keystore-android: ${{ steps.build_keystore.outcome }}"
+          echo "test earshot-keystore-android: ${{ steps.test_keystore.outcome }}"
+          echo "clippy earshot-keystore-android: ${{ steps.clippy_keystore.outcome }}"
           echo "build earshot-hardware: ${{ steps.build_hardware.outcome }}"
           echo "test earshot-hardware: ${{ steps.test_hardware.outcome }}"
           echo "clippy earshot-hardware: ${{ steps.clippy_hardware.outcome }}"
@@ -362,6 +383,8 @@ jobs:
             "${{ steps.clippy_vault_android.outcome }}" \
             "${{ steps.build_device.outcome }}" "${{ steps.test_device.outcome }}" \
             "${{ steps.clippy_device.outcome }}" \
+            "${{ steps.build_keystore.outcome }}" "${{ steps.test_keystore.outcome }}" \
+            "${{ steps.clippy_keystore.outcome }}" \
             "${{ steps.build_hardware.outcome }}" "${{ steps.test_hardware.outcome }}" \
             "${{ steps.clippy_hardware.outcome }}"; do
             if [ "${outcome}" != "success" ]; then failed=1; fi

@@ -47,6 +47,10 @@ earshot-device-android = { path = "../../../crates/earshot-device-android" }
 # The Obsidian vault (T10.5b): the export's VaultFs over the Storage Access Framework. Its JNI
 # native init (SafDocuments.nativeInit, T10.5bb) is compiled into this cdylib on Android only.
 earshot-vault-android = { path = "../../../crates/earshot-vault-android" }
+# The phone's secrets (T10.8c): the vault key, the device token and the API key wrapped by an
+# Android Keystore key. Its JNI native init (KeystoreSecrets.nativeInit) is compiled into this
+# cdylib on Android only; nothing calls it from a command yet (T10.8d, T10.10).
+earshot-keystore-android = { path = "../../../crates/earshot-keystore-android" }
 
 [target.'cfg(target_os = "android")'.dependencies]
 # The engines on the phone (T10.4f): whisper.cpp, ONNX Runtime (loaded at run time from the APK's
