@@ -911,89 +911,58 @@ const VAULT_KEEPER_CALLERS: [&str; 2] = [
     "crates/earshot-worker/src/worker.rs",
 ];
 
-/// The calls of `name` in `src`: `name(` not preceded by an identifier character (so not
-/// `fn name(` either), outside `//` comment lines.
-fn sync_calls_of(src: &str, name: &str) -> usize {
-    let pattern = format!("{name}(");
-    src.lines()
-        .filter(|line| !line.trim_start().starts_with("//"))
-        .map(|line| {
-            line.match_indices(&pattern)
-                .filter(|(at, _)| {
-                    let before = &line[..*at];
-                    let ident = before
-                        .chars()
-                        .next_back()
-                        .is_some_and(|c| c.is_alphanumeric() || c == '_');
-                    !ident && !before.trim_end().ends_with("fn")
-                })
-                .count()
-        })
-        .sum()
+/// The uses of `name` in `code` (shipped code: comments and literals blanked, test items
+/// dropped): any naming of it as a whole identifier, a call, a path or a value, except its
+/// declaration (`fn name`).
+fn vault_keeper_uses(code: &str, name: &str) -> usize {
+    uses_of(code, name, &["fn "])
 }
 
-/// Every shipped `.rs` file: `crates/*/src` and `apps/*/src-tauri/src`, leaving out test files
-/// (a name ending in `tests.rs`). Files are read whole, so an inline `#[cfg(test)]` module
-/// counts as shipped code; T10.8k's shared reader of shipped code replaces this once it is on
-/// this branch.
-fn sync_shipped_sources(root: &std::path::Path) -> Vec<(String, String)> {
-    fn walk(dir: &std::path::Path, root: &std::path::Path, out: &mut Vec<(String, String)>) {
-        let mut entries: Vec<_> = std::fs::read_dir(dir)
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .collect();
-        entries.sort();
-        for path in entries {
-            if path.is_dir() {
-                walk(&path, root, out);
-            } else if path.extension().is_some_and(|e| e == "rs")
-                && !path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.ends_with("tests.rs"))
-            {
-                let rel = path
-                    .strip_prefix(root)
-                    .unwrap()
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                out.push((rel, std::fs::read_to_string(&path).unwrap()));
-            }
+/// The control: the matcher, on what the scan reads, sees a call placed after each kind of
+/// test-only item exactly once; it counts a function value and an argument, and not a
+/// declaration, a doc link or a longer name.
+#[test]
+fn sync_vault_keeper_scan_finds_a_use_after_test_items() {
+    for name in VAULT_KEEPERS {
+        let line = format!("let x = super::{name}(a, b);");
+        for planted in crate::local::tests::after_test_items(&line) {
+            assert_eq!(
+                vault_keeper_uses(&shipped_code(&planted), name),
+                1,
+                "{planted}"
+            );
         }
-    }
-    let mut out = Vec::new();
-    for (parent, inner) in [("crates", "src"), ("apps", "src-tauri/src")] {
-        let mut members: Vec<_> = std::fs::read_dir(root.join(parent))
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .collect();
-        members.sort();
-        for member in members {
-            let src = member.join(inner);
-            if src.is_dir() {
-                walk(&src, root, &mut out);
-            }
+        for value in [
+            format!("let f = sync::{name};\n"),
+            format!("let r = codes.map({name});\n"),
+        ] {
+            assert_eq!(vault_keeper_uses(&shipped_code(&value), name), 1, "{value}");
         }
+        let not_uses = format!("pub fn {name}(\n/// [`{name}`] or {name}(..)\nmy_{name}(x)\n");
+        assert_eq!(
+            vault_keeper_uses(&shipped_code(&not_uses), name),
+            0,
+            "{name}"
+        );
     }
-    out
 }
 
 #[test]
 fn sync_vault_keepers_are_called_only_by_the_checked_calls_and_the_worker() {
-    // The rule sees a call, and leaves a definition, a doc link and a longer name alone.
-    let control = "let x = super::join_with_code(a, b);\n    sync::set_up_first_device(\n";
-    assert_eq!(sync_calls_of(control, "join_with_code"), 1);
-    assert_eq!(sync_calls_of(control, "set_up_first_device"), 1);
-    let not_calls = "pub fn join_with_code(\n/// [`join_with_code`] or join_with_code(..)\nmy_join_with_code(x)\n";
-    assert_eq!(sync_calls_of(not_calls, "join_with_code"), 0);
-
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let sources = sync_shipped_sources(&root);
+    let root = workspace_root();
+    let files = shipped_files(false);
+    let rel = |f: &std::path::Path| {
+        f.strip_prefix(&root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/")
+    };
     let mut found = Vec::new();
-    for (path, src) in &sources {
+    for file in &files {
+        let code = shipped_code(&std::fs::read_to_string(file).unwrap());
         for name in VAULT_KEEPERS {
-            if sync_calls_of(src, name) > 0 {
-                found.push(format!("{path}: {name}"));
+            if vault_keeper_uses(&code, name) > 0 {
+                found.push(format!("{}: {name}", rel(file)));
             }
         }
     }
@@ -1013,6 +982,6 @@ fn sync_vault_keepers_are_called_only_by_the_checked_calls_and_the_worker() {
         "apps/desktop/src-tauri/src/sync_settings.rs",
         "apps/android/src-tauri/src/phone_sync.rs",
     ] {
-        assert!(sources.iter().any(|(p, _)| p == page), "{page} not scanned");
+        assert!(files.iter().any(|f| rel(f) == page), "{page} not scanned");
     }
 }
