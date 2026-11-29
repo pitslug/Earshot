@@ -261,6 +261,16 @@ pub(crate) fn live_factory_for_on<L: WhisperLoader + Send + Sync + 'static>(
 /// Makes the live factory of a plan ([`start_in_person`]'s seam).
 pub type FactoryFn<'a> = &'a dyn Fn(&InPersonPlan) -> Option<LiveAsrFactory>;
 
+/// A recording started by [`start_meeting`].
+#[derive(Debug)]
+pub struct StartedMeeting {
+    /// The session.
+    pub session: LiveSession,
+    /// ONNX Runtime libraries that did not load and were replaced by the CPU library (the phone
+    /// has only the CPU library, so normally empty): the host says so in its own copy.
+    pub library_fallbacks: Vec<Accelerator>,
+}
+
 /// Starts the recording of an in-person meeting on the production paths (module docs, step 2):
 /// ONNX Runtime for the plan's model first, then [`start_in_person`] with [`live_factory_for`].
 ///
@@ -272,15 +282,21 @@ pub fn start_meeting<S>(
     models: &ModelDir,
     plan: &InPersonPlan,
     config: LiveConfig,
-) -> Result<LiveSession, RuntimeError>
+) -> Result<StartedMeeting, RuntimeError>
 where
     S: AudioSource + Send + 'static,
     S::Error: std::fmt::Debug,
 {
-    // The phone has only the CPU library (T10.4f): no other library to fall back from.
-    host::init_onnx_for(models, &plan.live.model, &plan.order, &mut |_, _| {})?;
-    start_in_person(source, services, plan, config, &|p| {
+    let mut library_fallbacks = Vec::new();
+    host::init_onnx_for(models, &plan.live.model, &plan.order, &mut |accel, _| {
+        library_fallbacks.push(accel);
+    })?;
+    let session = start_in_person(source, services, plan, config, &|p| {
         Some(live_factory_for(services, models, p))
+    })?;
+    Ok(StartedMeeting {
+        session,
+        library_fallbacks,
     })
 }
 
@@ -484,8 +500,11 @@ impl Default for CleanupClocks {
 pub struct CleanupReport {
     /// The meeting was left before any step because its live work stalled.
     pub left_before: Option<LeftUnprocessed>,
-    /// The final pass's outcome (`None`: not run, left by the watch, or panicked).
+    /// The final pass's outcome (`None`: not run, or [`CleanupReport::speakers_missing`]).
     pub speakers: Option<HostOutcome>,
+    /// Why the final pass gave no outcome although it was due (`None`: it answered, or never was
+    /// due). A left pass keeps its lease until it ends, so the host asks for a restart (T9.22).
+    pub speakers_missing: Option<NoOutcome>,
     /// How the scheduler ended (`None` when left before any step, stopped or panicked).
     pub outcome: Option<CleanupOutcome>,
     /// Why no re-transcription was wanted (`None`: one was wanted).
@@ -506,12 +525,49 @@ impl CleanupReport {
         Self {
             left_before: None,
             speakers: None,
+            speakers_missing: None,
             outcome: None,
             skipped,
             runs: 0,
             retranscription: None,
             stopped: false,
             panicked: false,
+        }
+    }
+}
+
+/// Why a due step gave no outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoOutcome {
+    /// Its thread could not be started.
+    NotStarted,
+    /// It stopped answering and the watch left it (its thread is never joined).
+    Left,
+    /// It panicked (on its own thread).
+    Panicked,
+}
+
+/// The driver's surroundings: the device's readings, the clocks, the meeting's place in the queue
+/// and the caller's stop token (the app closing, the user).
+pub struct CleanupContext<'a> {
+    /// The device's readings.
+    pub readings: &'a dyn Readings,
+    /// How the cleanup waits and watches.
+    pub clocks: &'a CleanupClocks,
+    /// The meeting's place in the queue (module docs, step 3).
+    pub ticket: &'a QueueTicket,
+    /// Ends the cleanup at once.
+    pub stop: &'a CancelToken,
+}
+
+/// The running step, cancelled whenever it is dropped still running: on a stop, and on a panic's
+/// unwind, so a final pass never runs on beside the next meeting's once the place has ended.
+struct CurrentStep(Option<Step>);
+
+impl Drop for CurrentStep {
+    fn drop(&mut self) {
+        if let Some(s) = &self.0 {
+            s.cancel.cancel();
         }
     }
 }
@@ -585,29 +641,23 @@ fn spawn_step(
     })
 }
 
-/// The cleanup of an in-person meeting (module docs, step 3), in `ticket`'s turn. Blocks until the
-/// scheduler is done, `stop` is cancelled, or the driver panics; a step that stops answering is
-/// left, never joined.
-#[allow(clippy::too_many_arguments)]
+/// The cleanup of an in-person meeting (module docs, step 3), in the context's queue turn.
+/// Blocks until the scheduler is done, the stop token is cancelled, or the driver panics; a step
+/// that stops answering is left, never joined.
 pub fn cleanup(
     services: &Services,
     outcome: &LiveOutcome,
     plan: &InPersonPlan,
     work: CleanupWork,
-    readings: &dyn Readings,
-    clocks: &CleanupClocks,
-    ticket: &QueueTicket,
-    stop: &CancelToken,
+    ctx: &CleanupContext<'_>,
 ) -> CleanupReport {
     let skipped = match &plan.retranscription {
         Retranscription::With(_) => None,
         Retranscription::Skipped(why) => Some(*why),
     };
-    let _end = EndTicket(ticket);
+    let _end = EndTicket(ctx.ticket);
     std::panic::catch_unwind(AssertUnwindSafe(|| {
-        drive(
-            services, outcome, work, readings, clocks, ticket, stop, skipped,
-        )
+        drive(services, outcome, work, ctx, skipped)
     }))
     .unwrap_or_else(|_| CleanupReport {
         panicked: true,
@@ -615,17 +665,19 @@ pub fn cleanup(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn drive(
     services: &Services,
     outcome: &LiveOutcome,
     work: CleanupWork,
-    readings: &dyn Readings,
-    clocks: &CleanupClocks,
-    ticket: &QueueTicket,
-    stop: &CancelToken,
+    ctx: &CleanupContext<'_>,
     skipped: Option<NoRetranscription>,
 ) -> CleanupReport {
+    let CleanupContext {
+        readings,
+        clocks,
+        ticket,
+        stop,
+    } = *ctx;
     let mut report = CleanupReport::new(skipped);
     report.left_before = left_unprocessed(outcome);
     if report.left_before.is_some() {
@@ -641,12 +693,10 @@ fn drive(
     } = work;
     let mut speakers = Some(speakers);
     let mut scheduler = CleanupScheduler::new(clocks.deadline.clone(), skipped.is_none());
-    let mut step: Option<Step> = None;
+    // Dropped (cancelling a running step) on every way out.
+    let mut current = CurrentStep(None);
     loop {
         if stop.is_cancelled() {
-            if let Some(s) = &step {
-                s.cancel.cancel();
-            }
             report.stopped = true;
             return report;
         }
@@ -661,9 +711,10 @@ fn drive(
                     spawn_step(Running::Speakers, after, services, outcome, clocks)
                 });
                 match spawned {
-                    Some(s) => step = Some(s),
+                    Some(s) => current.0 = Some(s),
                     None => {
                         scheduler.finished(CleanupStep::Speakers, RunReport::Failed);
+                        report.speakers_missing = Some(NoOutcome::NotStarted);
                         ticket.final_pass_done();
                     }
                 }
@@ -687,14 +738,14 @@ fn drive(
                     stale: slot,
                 };
                 match spawn_step(running, after, services, outcome, clocks) {
-                    Some(s) => step = Some(s),
+                    Some(s) => current.0 = Some(s),
                     None => {
                         scheduler.finished(CleanupStep::Retranscription(run), RunReport::Failed)
                     }
                 }
             }
             CleanupAction::Wait => {
-                let Some(s) = &step else {
+                let Some(s) = &current.0 else {
                     std::thread::sleep(clocks.poll);
                     continue;
                 };
@@ -706,17 +757,19 @@ fn drive(
                     // The scheduler cancels its token; the run hears it through the meeting's.
                     s.cancel.cancel();
                 }
-                let host = match s.done.recv_timeout(clocks.poll) {
-                    Ok(host) => host,
+                let (host, missing) = match s.done.recv_timeout(clocks.poll) {
+                    Ok(Some(host)) => (Some(host), None),
+                    Ok(None) => (None, Some(NoOutcome::Left)),
                     Err(RecvTimeoutError::Timeout) => continue,
                     // The step panicked: a failed step.
-                    Err(RecvTimeoutError::Disconnected) => None,
+                    Err(RecvTimeoutError::Disconnected) => (None, Some(NoOutcome::Panicked)),
                 };
                 let finished = report_of(host.as_ref());
                 match &s.running {
                     Running::Speakers => {
                         scheduler.finished(CleanupStep::Speakers, finished);
                         report.speakers = host;
+                        report.speakers_missing = missing;
                         // Newer meetings' final passes may go; a re-transcription is a job and
                         // runs out of the queue.
                         ticket.final_pass_done();
@@ -737,7 +790,7 @@ fn drive(
                         }
                     }
                 }
-                step = None;
+                current.0 = None;
             }
             CleanupAction::Done(done) => {
                 report.outcome = Some(done);

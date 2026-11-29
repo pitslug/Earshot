@@ -1068,6 +1068,13 @@ pub trait WhisperLoader {
         model: &Path,
         expected: BackendKind,
     ) -> Result<Self::Transcriber, AsrError>;
+
+    /// The CPU threads a live factory over this loader gives every live model, Parakeet's as well
+    /// as whisper's, when the host's rule fixed them (the in-person rule, T10.4j); `None`: the
+    /// T6.10b two-track budget ([`live_parakeet_threads`]).
+    fn live_threads(&self) -> Option<std::num::NonZeroUsize> {
+        None
+    }
 }
 
 /// A whisper model loaded on a verified backend.
@@ -2700,6 +2707,10 @@ impl WhisperLoader for EvidenceLoader {
             evidence,
         })
     }
+
+    fn live_threads(&self) -> Option<std::num::NonZeroUsize> {
+        self.threads
+    }
 }
 
 /// A whisper model whose backend was verified at load and is re-checked after every call
@@ -2851,30 +2862,6 @@ pub fn check_live_options(config: &ChunkerConfig) -> Result<(), RuntimeError> {
     }
 }
 
-/// Live ASR for [`crate::live::start_live`]: per track, the live transcription model `model`
-/// (whisper or Parakeet, [`select_asr`]) on the best verified accelerator of `order` and a
-/// Silero VAD on `vad_accel` (ONNX Runtime must be initialised for it), with the default
-/// chunker settings. Parakeet gets the T6.10b live thread budget for a two-track session
-/// ([`live_whisper_threads`]). Segment ids
-/// are UUIDv7 from `clock` and a generator seeded from `rng` per track
-/// ([`EntityId::generate`]); the refused backends go into the [`TrackAsr`].
-///
-/// The name is checked when the factory runs ([`asr_model`]).
-pub fn live_asr_factory<L>(
-    loader: Arc<L>,
-    models: ModelDir,
-    model: String,
-    order: Vec<Accelerator>,
-    vad_accel: Accelerator,
-    clock: SharedClock,
-    rng: BoxRng,
-) -> LiveAsrFactory
-where
-    L: WhisperLoader + Send + Sync + 'static,
-{
-    live_asr_factory_with_threads(loader, models, model, order, vad_accel, clock, rng, None)
-}
-
 /// Parakeet's CPU threads in a live factory on `backend` with `cores`: `threads` when the host's
 /// rule set them, else the two-track budget ([`live_whisper_threads`]).
 #[must_use]
@@ -2889,11 +2876,16 @@ pub fn live_parakeet_threads(
     )
 }
 
-/// [`live_asr_factory`] with Parakeet's CPU threads fixed at `threads` (`None`: the two-track
-/// budget), for a host whose own rule sets them (the in-person rule, T10.4j); whisper's come
-/// from `loader`.
-#[allow(clippy::too_many_arguments)]
-pub fn live_asr_factory_with_threads<L>(
+/// Live ASR for [`crate::live::start_live`]: per track, the live transcription model `model`
+/// (whisper or Parakeet, [`select_asr`]) on the best verified accelerator of `order` and a
+/// Silero VAD on `vad_accel` (ONNX Runtime must be initialised for it), with the default
+/// chunker settings. Parakeet gets the loader's [`WhisperLoader::live_threads`], else the
+/// T6.10b live thread budget for a two-track session ([`live_parakeet_threads`]). Segment ids
+/// are UUIDv7 from `clock` and a generator seeded from `rng` per track
+/// ([`EntityId::generate`]); the refused backends go into the [`TrackAsr`].
+///
+/// The name is checked when the factory runs ([`asr_model`]).
+pub fn live_asr_factory<L>(
     loader: Arc<L>,
     models: ModelDir,
     model: String,
@@ -2901,14 +2893,17 @@ pub fn live_asr_factory_with_threads<L>(
     vad_accel: Accelerator,
     clock: SharedClock,
     mut rng: BoxRng,
-    threads: Option<std::num::NonZeroUsize>,
 ) -> LiveAsrFactory
 where
     L: WhisperLoader + Send + Sync + 'static,
 {
     Box::new(move |_track: TrackId, entity: EntityId| {
         let choice = select_asr(&*loader, &models, &model, &order, &|backend| {
-            Some(live_parakeet_threads(threads, backend, cores()))
+            Some(live_parakeet_threads(
+                loader.live_threads(),
+                backend,
+                cores(),
+            ))
         })?;
         let vad = load_silero(&models, vad_accel)?;
         let config = ChunkerConfig::default();

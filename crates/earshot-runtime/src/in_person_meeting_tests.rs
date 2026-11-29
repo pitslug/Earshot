@@ -176,15 +176,54 @@ fn in_person_device_readings_pass_the_hosts_backlog_through() {
     assert_eq!(readings.live_backlog(), Duration::from_secs(7));
 }
 
-/// A whisper loader that records the threads it was made with and every model it was asked for,
-/// and loads nothing.
+/// A loader that records the threads it was made with, every whisper model it was asked to load
+/// (it loads nothing), and every time a factory asked it for Parakeet's threads.
 struct Recording {
     threads: Option<NonZeroUsize>,
     seen: Seen,
 }
 
-/// What a [`Recording`] loader saw: its threads and the model, per load.
-type Seen = Arc<Mutex<Vec<(Option<NonZeroUsize>, PathBuf)>>>;
+/// What a [`Recording`] loader saw, in order.
+type Seen = Arc<Mutex<Vec<Asked>>>;
+
+/// One thing a [`Recording`] loader was asked.
+#[derive(Debug, Clone, PartialEq)]
+enum Asked {
+    /// A whisper load: the loader's threads and the model.
+    Whisper(Option<NonZeroUsize>, PathBuf),
+    /// The live threads (Parakeet's), answered with the loader's threads.
+    LiveThreads(Option<NonZeroUsize>),
+}
+
+/// A models folder holding stand-in files of `names`.
+fn stand_in_models(dir: &TempDir, names: &[&str]) -> ModelDir {
+    for name in names {
+        for rel in crate::backends::asr_model(name).unwrap().files() {
+            let path = dir.0.join("models").join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"stand-in").unwrap();
+        }
+    }
+    ModelDir::new(dir.0.join("models"))
+}
+
+/// Runs `plan`'s production factory over a [`Recording`] loader once; what it was asked.
+fn asked_of(dir: &TempDir, models: &ModelDir, plan: &InPersonPlan) -> Vec<Asked> {
+    let (svc, _) = services(dir);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let record = Arc::clone(&seen);
+    let mut factory = live_factory_for_on(
+        move |threads| Recording {
+            threads,
+            seen: record,
+        },
+        &svc,
+        models,
+        plan,
+    );
+    assert!(factory(TrackId::Mic, EntityId::from_bytes([3; 16])).is_err());
+    seen.lock().unwrap().clone()
+}
 
 impl WhisperLoader for Recording {
     type Transcriber = FakeTranscriber;
@@ -197,52 +236,78 @@ impl WhisperLoader for Recording {
         self.seen
             .lock()
             .unwrap()
-            .push((self.threads, model.to_path_buf()));
+            .push(Asked::Whisper(self.threads, model.to_path_buf()));
         Err(AsrError::Config("recorded only".into()))
+    }
+
+    fn live_threads(&self) -> Option<NonZeroUsize> {
+        self.seen
+            .lock()
+            .unwrap()
+            .push(Asked::LiveThreads(self.threads));
+        self.threads
     }
 }
 
 #[test]
-fn in_person_live_factory_loads_the_live_model_with_the_plans_threads() {
-    // Through the production function's own seam: the threads given to the whisper loader (the
-    // same value Parakeet gets, `backends::live_parakeet_threads`) and the model it loads.
+fn in_person_live_factory_loads_the_live_whisper_model_with_the_plans_threads() {
+    // Through the production function's own seam: the threads the loader was made with and the
+    // model it loads.
     let dir = TempDir::new("in-person-factory");
-    let (svc, _) = services(&dir);
-    let models = ModelDir::new(dir.0.join("models"));
     let ladder = ["small.en", "base.en"];
-    for name in ladder {
-        for rel in crate::backends::asr_model(name).unwrap().files() {
-            let path = dir.0.join("models").join(rel);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, b"stand-in").unwrap();
-        }
-    }
+    let models = stand_in_models(&dir, &ladder);
     let plan = plan_over(&ladder, ThermalState::Hot, PowerSupply::Mains);
     assert_eq!(
         (plan.live.model.as_str(), plan.live.threads.get()),
         ("base.en", 2)
     );
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let record = Arc::clone(&seen);
-    let mut factory = live_factory_for_on(
-        move |threads| Recording {
-            threads,
-            seen: record,
-        },
-        &svc,
-        &models,
-        &plan,
-    );
-    assert!(factory(TrackId::Mic, EntityId::from_bytes([3; 16])).is_err());
-    let seen = seen.lock().unwrap().clone();
+    let asked = asked_of(&dir, &models, &plan);
     let live_file = crate::backends::asr_model("base.en").unwrap().files()[0].clone();
-    assert_eq!(seen.len(), 1, "{seen:?}");
-    assert_eq!(seen[0].0, Some(plan.live.threads), "the plan's threads");
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    let Asked::Whisper(threads, path) = &asked[0] else {
+        panic!("a whisper load: {asked:?}")
+    };
+    assert_eq!(*threads, Some(plan.live.threads), "the plan's threads");
     assert!(
-        seen[0].1.ends_with(&live_file),
-        "the live model, not the chosen one: {:?}",
-        seen[0].1
+        path.ends_with(&live_file),
+        "the live model, not the chosen one: {path:?}"
     );
+}
+
+#[test]
+fn in_person_live_factory_gives_parakeet_the_plans_threads_from_the_same_loader() {
+    // The phone's live model is Parakeet on most rungs: the factory takes Parakeet's threads from
+    // the one loader made with the plan's threads (`WhisperLoader::live_threads`), before its
+    // load (which then fails on the stand-in files).
+    let dir = TempDir::new("in-person-factory-parakeet");
+    let ladder = ["parakeet-ctc-110m"];
+    let models = stand_in_models(&dir, &ladder);
+    let plan = plan_over(&ladder, ThermalState::Cool, PowerSupply::Battery);
+    assert_eq!(plan.live.threads.get(), 2);
+    let asked = asked_of(&dir, &models, &plan);
+    assert!(
+        asked.contains(&Asked::LiveThreads(Some(plan.live.threads))),
+        "Parakeet's threads came from the loader made with the plan's: {asked:?}"
+    );
+    assert!(
+        !asked.iter().any(|a| matches!(a, Asked::Whisper(..))),
+        "no whisper load for a Parakeet model: {asked:?}"
+    );
+}
+
+#[test]
+fn in_person_evidence_loader_gives_the_rules_threads_or_the_two_track_budget() {
+    let three = NonZeroUsize::new(3).unwrap();
+    let given = host::evidence_loader(Some(three));
+    assert_eq!((given.threads, given.live_tracks), (Some(three), None));
+    assert_eq!(given.live_threads(), Some(three), "Parakeet's too");
+    let budget = host::evidence_loader(None);
+    let two_track = crate::backends::EvidenceLoader::for_live(2);
+    assert_eq!(
+        (budget.threads, budget.live_tracks),
+        (two_track.threads, two_track.live_tracks)
+    );
+    assert_eq!(budget.live_threads(), None);
 }
 
 #[test]
@@ -467,10 +532,12 @@ fn cleanup_now(
         outcome,
         plan,
         work,
-        readings,
-        clocks,
-        &queue.enter(),
-        &CancelToken::new(),
+        &CleanupContext {
+            readings,
+            clocks,
+            ticket: &queue.enter(),
+            stop: &CancelToken::new(),
+        },
     )
 }
 
@@ -714,21 +781,24 @@ fn in_person_cleanup_leaves_a_meeting_whose_live_work_stalled() {
 }
 
 /// The next meeting recorded and cleaned up on `ticket` while an earlier step hangs or waits.
-fn next_meeting_finishes(svc: &Services, ticket: &QueueTicket) {
+fn next_meeting_finishes(svc: &Services, ticket: QueueTicket) {
     let plan = plan_on(ThermalState::Cool, PowerSupply::Mains);
     let next = recorded_in_room(svc, &plan);
-    let log = Arc::new(Mutex::new(Vec::new()));
-    let (svc, ticket_ref) = (svc.clone(), ticket);
-    let report = cleanup(
-        &svc,
-        &next,
-        &plan,
-        work(&log, |_, _| panic!("no re-transcription")),
-        &*Fixed::cool(),
-        &clocks(),
-        ticket_ref,
-        &CancelToken::new(),
-    );
+    let svc = svc.clone();
+    // Bounded: its queue turn waits on a token nobody cancels.
+    let report = in_background(move || {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let w = work(&log, |_, _| panic!("no re-transcription"));
+        let ctx = CleanupContext {
+            readings: &*Fixed::cool(),
+            clocks: &clocks(),
+            ticket: &ticket,
+            stop: &CancelToken::new(),
+        };
+        cleanup(&svc, &next, &plan, w, &ctx)
+    })
+    .recv_timeout(WAIT)
+    .expect("the next meeting's cleanup ends");
     assert_eq!(
         report.outcome,
         Some(CleanupOutcome::Complete {
@@ -767,10 +837,12 @@ fn in_person_cleanup_never_blocks_the_next_meeting_when_its_final_pass_hangs() {
             &first,
             &plan1,
             hung,
-            &*Fixed::cool(),
-            &watch,
-            &t1,
-            &CancelToken::new(),
+            &CleanupContext {
+                readings: &*Fixed::cool(),
+                clocks: &watch,
+                ticket: &t1,
+                stop: &CancelToken::new(),
+            },
         )
     });
     awake.read_twice_more();
@@ -778,7 +850,8 @@ fn in_person_cleanup_never_blocks_the_next_meeting_when_its_final_pass_hangs() {
     let report = driver.recv_timeout(WAIT).expect("the cleanup ends");
     assert_eq!(report.outcome, Some(CleanupOutcome::SpeakersFailed));
     assert!(report.speakers.is_none(), "left, not answered");
-    next_meeting_finishes(&svc, &t2);
+    assert_eq!(report.speakers_missing, Some(NoOutcome::Left));
+    next_meeting_finishes(&svc, t2);
     release.send(()).unwrap();
 }
 
@@ -813,10 +886,12 @@ fn in_person_cleanup_leaves_a_hung_retranscription_and_the_next_meeting_finishes
             &first,
             &plan1,
             w,
-            &*Fixed::cool(),
-            &watch,
-            &t1,
-            &CancelToken::new(),
+            &CleanupContext {
+                readings: &*Fixed::cool(),
+                clocks: &watch,
+                ticket: &t1,
+                stop: &CancelToken::new(),
+            },
         )
     });
     assert_eq!(started.recv_timeout(WAIT).expect("the run starts"), 0);
@@ -831,7 +906,7 @@ fn in_person_cleanup_leaves_a_hung_retranscription_and_the_next_meeting_finishes
         report.retranscription.is_none(),
         "the left run never answered"
     );
-    next_meeting_finishes(&svc, &t2);
+    next_meeting_finishes(&svc, t2);
     release.send(()).unwrap();
 }
 
@@ -855,12 +930,24 @@ fn in_person_cleanup_lets_the_next_meeting_record_and_finish_while_a_run_waits_t
         Arc::clone(&readings),
         stop.clone(),
     );
-    let driver =
-        in_background(move || cleanup(&svc1, &first, &plan1, w, &*r1, &clocks(), &t1, &stop1));
+    let driver = in_background(move || {
+        cleanup(
+            &svc1,
+            &first,
+            &plan1,
+            w,
+            &CleanupContext {
+                readings: &*r1,
+                clocks: &clocks(),
+                ticket: &t1,
+                stop: &stop1,
+            },
+        )
+    });
     readings.looked(10);
     // The first meeting's place in the queue ended with its final pass: the next one records and
     // finishes its own cleanup.
-    next_meeting_finishes(&svc, &t2);
+    next_meeting_finishes(&svc, t2);
     assert!(driver.try_recv().is_err(), "the first still waits");
     stop.cancel();
     let report = driver.recv_timeout(WAIT).expect("the stop ends it");
@@ -896,10 +983,12 @@ fn in_person_cleanup_stop_cancels_a_running_step_without_waiting_for_it() {
             &first,
             &plan,
             hung,
-            &*Fixed::cool(),
-            &clocks(),
-            &ticket,
-            &stop1,
+            &CleanupContext {
+                readings: &*Fixed::cool(),
+                clocks: &clocks(),
+                ticket: &ticket,
+                stop: &stop1,
+            },
         )
     });
     let step_token = token.recv_timeout(WAIT).expect("the final pass runs");
@@ -924,6 +1013,7 @@ fn in_person_cleanup_counts_a_panicking_final_pass_as_failed() {
     };
     let report = cleanup_now(&svc, &outcome, &plan, panicking, &*Fixed::cool(), &clocks());
     assert_eq!(report.outcome, Some(CleanupOutcome::SpeakersFailed));
+    assert_eq!(report.speakers_missing, Some(NoOutcome::Panicked));
     assert!(!report.panicked, "the driver itself did not panic");
 }
 
@@ -953,13 +1043,64 @@ fn in_person_cleanup_ends_with_one_report_when_the_driver_panics() {
         &outcome,
         &plan,
         work(&log, |_, _| panic!("no run")),
-        &Panics,
-        &clocks(),
-        &t1,
-        &CancelToken::new(),
+        &CleanupContext {
+            readings: &Panics,
+            clocks: &clocks(),
+            ticket: &t1,
+            stop: &CancelToken::new(),
+        },
     );
     assert!(report.panicked);
     assert_eq!(report.outcome, None);
     // Its place in the queue ended with it.
     assert!(!t2.behind_older_work());
+}
+
+#[test]
+fn in_person_cleanup_cancels_the_running_step_when_the_driver_panics() {
+    // The driver panics while the final pass runs: the pass is cancelled on the unwind, so it
+    // cannot run on beside the next meeting's once the place has ended.
+    struct PanicsSecond(AtomicUsize);
+    impl Readings for PanicsSecond {
+        fn thermal(&self) -> ThermalState {
+            assert!(
+                self.0.fetch_add(1, Ordering::SeqCst) == 0,
+                "a reading that panics on its second look"
+            );
+            ThermalState::Cool
+        }
+        fn power(&self) -> PowerSupply {
+            PowerSupply::Mains
+        }
+        fn live_backlog(&self) -> Duration {
+            Duration::ZERO
+        }
+    }
+    let dir = TempDir::new("in-person-unwind");
+    let (svc, _) = services(&dir);
+    let plan = plan_on(ThermalState::Cool, PowerSupply::Mains);
+    let outcome = recorded_in_room(&svc, &plan);
+    let (token_tx, token) = mpsc::channel::<CancelToken>();
+    let (release, hold) = mpsc::channel::<()>();
+    let hung = CleanupWork {
+        speakers: Box::new(move |_, _, cancel, _| {
+            token_tx.send(cancel.clone()).unwrap();
+            let _ = hold.recv();
+            done(HostPost::NothingToProcess)
+        }),
+        retranscribe: Box::new(|| -> RunWork { Box::new(|_, _, _, _| unreachable!()) }),
+    };
+    let queue = MeetingQueue::new();
+    let ticket = queue.enter();
+    let ctx = CleanupContext {
+        readings: &PanicsSecond(AtomicUsize::new(0)),
+        clocks: &clocks(),
+        ticket: &ticket,
+        stop: &CancelToken::new(),
+    };
+    let report = cleanup(&svc, &outcome, &plan, hung, &ctx);
+    assert!(report.panicked);
+    let step = token.recv_timeout(WAIT).expect("the final pass started");
+    assert!(step.is_cancelled(), "cancelled on the unwind");
+    release.send(()).unwrap();
 }

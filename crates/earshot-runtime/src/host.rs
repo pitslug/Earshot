@@ -40,7 +40,7 @@ use earshot_store::{DataDir, Store};
 use crate::StoredRecord;
 use crate::backends::{
     Accelerator, CAMPPLUS, EvidenceLoader, ModelDir, SEGMENTATION, SILERO, asr_model, init_onnx,
-    onnx_library, order_from, post_processor, with_live_speakers,
+    live_asr_factory, onnx_library, order_from, post_processor, with_live_speakers,
 };
 pub use crate::keep_local::SummaryPrivacy;
 use crate::live::{LiveAsrFactory, LiveConfig, LiveOutcome, LiveSession};
@@ -1908,32 +1908,12 @@ pub fn live_factory(
     clock: SharedClock,
     speakers: bool,
 ) -> LiveAsrFactory {
-    live_factory_with(models, model, order, clock, speakers, None)
+    live_factory_on(evidence_loader, models, model, order, clock, speakers, None)
 }
 
-/// [`live_factory`] with every live track's CPU threads fixed at `threads` (`None`: the
-/// two-track budget of [`live_factory`]), whisper's and Parakeet's alike: the in-person rule's
-/// threads (T10.4j).
-pub fn live_factory_with(
-    models: &ModelDir,
-    model: &str,
-    order: &[Accelerator],
-    clock: SharedClock,
-    speakers: bool,
-    threads: Option<std::num::NonZeroUsize>,
-) -> LiveAsrFactory {
-    live_factory_on(
-        evidence_loader,
-        models,
-        model,
-        order,
-        clock,
-        speakers,
-        threads,
-    )
-}
-
-/// The production whisper loader of a live factory with `threads` ([`live_factory_with`]).
+/// The production whisper loader of a live factory with `threads` ([`live_factory_on`]): the
+/// two-track budget without them, else `threads` for every live model
+/// ([`crate::backends::WhisperLoader::live_threads`]).
 #[must_use]
 pub fn evidence_loader(threads: Option<std::num::NonZeroUsize>) -> EvidenceLoader {
     threads.map_or_else(
@@ -1945,9 +1925,10 @@ pub fn evidence_loader(threads: Option<std::num::NonZeroUsize>) -> EvidenceLoade
     )
 }
 
-/// [`live_factory_with`] with the whisper loader from `make_loader` (given `threads`): production
-/// passes [`evidence_loader`]; tests record what reached it.
-#[allow(clippy::too_many_arguments)]
+/// [`live_factory`] with the loader from `make_loader` given `threads` (`None`: the two-track
+/// budget; the in-person rule's threads, T10.4j): that one loader yields whisper's threads and
+/// Parakeet's ([`crate::backends::WhisperLoader::live_threads`]). Production passes
+/// [`evidence_loader`]; tests record what reached it.
 pub fn live_factory_on<L: crate::backends::WhisperLoader + Send + Sync + 'static>(
     make_loader: impl FnOnce(Option<std::num::NonZeroUsize>) -> L,
     models: &ModelDir,
@@ -1957,7 +1938,7 @@ pub fn live_factory_on<L: crate::backends::WhisperLoader + Send + Sync + 'static
     speakers: bool,
     threads: Option<std::num::NonZeroUsize>,
 ) -> LiveAsrFactory {
-    let factory = crate::backends::live_asr_factory_with_threads(
+    let factory = live_asr_factory(
         Arc::new(make_loader(threads)),
         models.clone(),
         model.to_owned(),
@@ -1965,7 +1946,6 @@ pub fn live_factory_on<L: crate::backends::WhisperLoader + Send + Sync + 'static
         ONNX_ACCELERATOR,
         clock,
         os_seeded_rng(),
-        threads,
     );
     if speakers {
         with_live_speakers(
