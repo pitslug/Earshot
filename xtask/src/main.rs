@@ -444,6 +444,13 @@ enum AndroidCmd {
         /// The APK file to scan.
         apk: std::path::PathBuf,
     },
+    /// Generate the adaptive launcher icon from the app's source art (icon.svg); with
+    /// --check, only compare the committed files.
+    Icon {
+        /// Compare only; fail when a file differs.
+        #[arg(long)]
+        check: bool,
+    },
 }
 
 /// `cargo xtask t613` subcommands.
@@ -564,6 +571,9 @@ fn main() -> ExitCode {
         Cmd::Android {
             what: AndroidCmd::Scan { apk },
         } => xtask::android::scan_command(&apk).map(|()| true),
+        Cmd::Android {
+            what: AndroidCmd::Icon { check },
+        } => xtask::android::icon::run(&root, check),
         Cmd::CleanBuild { name } => xtask::build::clean_build(&name),
         Cmd::Doctor { json } => xtask::doctor::run_doctor(json),
         Cmd::Accept { milestone, backend } => {
@@ -1109,6 +1119,6 @@ mod tests {
             .get_subcommands()
             .map(|c| c.get_name().to_string())
             .collect();
-        assert_eq!(android, ["build", "clippy", "scan"]);
+        assert_eq!(android, ["build", "clippy", "scan", "icon"]);
     }
 }
