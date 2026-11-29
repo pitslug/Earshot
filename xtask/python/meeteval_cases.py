@@ -109,11 +109,13 @@ def scale_case(rng, reference_words, hypothesis_words, collar):
 WORD_COLLARS = [0.0, 0.0, 1.0, 1.0, 5.0, 0.25]
 
 
-def word_timed_reference(rng, n_speakers, utterances, max_words, horizon):
+def word_timed_reference(rng, n_speakers, utterances, max_words, horizon, long_runs=False):
     """Word-timed reference segments (T10.6e): every reference word its own segment with its
     own span (some of zero length, as a few AMI words are), and now and then a segment of two
     words in one span (one AMI word the normaliser turns into two tokens, such as a
-    contraction). Speakers overlap in time; one speaker's words never do. Also returns the
+    contraction). With `long_runs`, some segments hold three or four words instead (a run
+    the normaliser joins, such as a spoken number, or an expansion past two tokens).
+    Speakers overlap in time; one speaker's words never do. Also returns the
     true (word, start, end) of every token, the middle of its share of the span."""
     reference = []
     truth = []
@@ -123,7 +125,9 @@ def word_timed_reference(rng, n_speakers, utterances, max_words, horizon):
             for _ in range(rng.randint(1, max_words)):
                 start = t + grid(rng, 0, 0.5)
                 end = start + rng.choice([0.0, 0.125, 0.25, 0.375, 0.5, 0.75])
-                if rng.random() < 0.15:
+                if long_runs and rng.random() < 0.3:
+                    words = [rng.choice(VOCABULARY) for _ in range(rng.choice([3, 4]))]
+                elif rng.random() < 0.15:
                     words = [rng.choice(VOCABULARY), rng.choice(VOCABULARY)]
                 else:
                     words = [rng.choice(VOCABULARY)]
@@ -171,6 +175,18 @@ def word_timed_case(rng, index):
     }
 
 
+def word_timed_long_case(rng, index):
+    """A word-timed case whose reference has segments of three and four words in one span."""
+    reference, truth = word_timed_reference(
+        rng, rng.randint(1, 4), rng.randint(1, 3), 8, 20, long_runs=True)
+    return {
+        "name": f"word_timed_long_{index:03d}",
+        "collar": rng.choice(WORD_COLLARS),
+        "reference": reference,
+        "hypothesis": word_timed_hypothesis(rng, truth, 10**9),
+    }
+
+
 def word_timed_scale_case(rng, reference_words, hypothesis_words, collar):
     """One meeting-sized word-timed case: four speakers, about `reference_words` tokens."""
     utterances = max(1, reference_words // (4 * 10))
@@ -199,6 +215,11 @@ def main(inputs_path, expected_path):
         for s in word_timed.get("scale", []):
             cases.append(word_timed_scale_case(
                 wrng, s["reference_words"], s["hypothesis_words"], s["collar"]))
+    # Word-timed cases with three- and four-word segments, from their own seed (T10.6e review).
+    long_runs = inputs.get("word_timed_long")
+    if long_runs is not None:
+        lrng = random.Random(long_runs["seed"])
+        cases += [word_timed_long_case(lrng, i) for i in range(long_runs["count"])]
     out = []
     for case in cases:
         reference = [segment(s, s["speaker"]) for s in case["reference"]]

@@ -408,7 +408,7 @@ mod tests {
     /// SHA-256 of `fixtures/meeteval/tcorc_expected.json` as `cargo xtask meeteval-cases`
     /// wrote it: a hand edit of the file fails the test until this pin is moved, visibly.
     const EXPECTED_SHA256: &str =
-        "124c9f6780f500ed31319801663d1eb4d88c505f06694de40958cffe2db615e3";
+        "eacb06035e6fd7b645da0f8f376e6c2dfb200d5631255bbc180b64b654089147";
 
     #[test]
     fn m2_prod_tcorc_matches_meeteval_on_every_committed_case() {
@@ -480,7 +480,8 @@ mod tests {
             );
         }
         // Word-timed cases (T10.6e): every reference word its own segment, as meeteval takes
-        // word-level references (some segments of two words in one span, some of zero length),
+        // word-level references (some segments of two, three or four words in one span, as
+        // normaliser joins and expansions give, some of zero length),
         // at each collar the word-timed readings use, and meeting-sized ones.
         let word_timed: Vec<&Value> = cases
             .iter()
@@ -497,8 +498,13 @@ mod tests {
                 .flat_map(|c| segments(&c["reference"]))
                 .collect::<Vec<_>>()
         };
-        assert!(reference_segments().iter().all(|s| s.words.len() <= 2));
-        assert!(reference_segments().iter().any(|s| s.words.len() == 2));
+        assert!(reference_segments().iter().all(|s| s.words.len() <= 4));
+        for n in [2, 3, 4] {
+            assert!(
+                reference_segments().iter().any(|s| s.words.len() == n),
+                "no word-timed reference segment of {n} words"
+            );
+        }
         assert!(reference_segments().iter().any(|s| s.start == s.end));
         let word_errors: usize = word_timed
             .iter()

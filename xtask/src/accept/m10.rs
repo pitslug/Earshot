@@ -1934,6 +1934,38 @@ mod tests {
     }
 
     #[test]
+    fn m10_word_timed_keys_and_collars_are_m2_prods() {
+        // m2_prod's `in_person.rs` names the same keys and collars; xtask cannot link the
+        // example, so its constants are read from the source.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let src = std::fs::read_to_string(
+            root.join("crates/earshot-runtime/examples/m2_prod/in_person.rs"),
+        )
+        .unwrap();
+        let body = |name: &str| -> String {
+            let at = src
+                .find(&format!("pub const {name}: "))
+                .unwrap_or_else(|| panic!("{name} missing from in_person.rs"));
+            let rest = &src[at..];
+            let open = rest.find("= [").unwrap() + 3;
+            rest[open..open + rest[open..].find("];").unwrap()].to_owned()
+        };
+        let keys: Vec<String> = body("WORD_TIMED_KEYS")
+            .split(',')
+            .map(|k| k.trim().trim_matches('"').to_owned())
+            .filter(|k| !k.is_empty())
+            .collect();
+        assert_eq!(keys, WORD_TIMED_KEYS);
+        let collars: Vec<f64> = body("WORD_TIMED_COLLARS_S")
+            .split(',')
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .map(|c| c.parse().unwrap())
+            .collect();
+        assert_eq!(collars, WORD_TIMED_COLLARS_S);
+    }
+
+    #[test]
     fn m10_word_timed_outcome_follows_the_rule_fixed_before_measuring() {
         assert_eq!(word_timed_outcome(33.0, 30.0).0, 1);
         assert_eq!(word_timed_outcome(30.0, 30.0).0, 1);
