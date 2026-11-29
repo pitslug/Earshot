@@ -498,16 +498,16 @@ impl Computer {
     }
 
     /// The computer's own sync thread, running.
-    /// Stops the computer's sync thread `host` and waits for it (the phone's own files never
-    /// name the host's thread calls: network_scan).
-    fn stop(host: &SyncHost) {
-        host.stop_thread_and_wait();
-    }
-
     fn sync(&self) -> SyncHost {
         let host = SyncHost::with_timing(Arc::clone(&self.vault) as Arc<dyn SyncVault>, quick());
         host.start_if_on(&self.svc);
         host
+    }
+
+    /// Stops the computer's sync thread `host` and waits for it (the phone's own files never
+    /// name the host's thread calls: network_scan).
+    fn stop(host: &SyncHost) {
+        host.stop_thread_and_wait();
     }
 
     fn lists(&self, meeting: earshot_core::identity::EntityId) -> bool {

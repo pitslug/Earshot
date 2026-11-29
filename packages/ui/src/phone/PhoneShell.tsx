@@ -595,6 +595,23 @@ export function PhoneShell({
   const [damageShown, setDamageShown] = useDamageBanner(ipc);
   const [damageDetails, setDamageDetails] = useState(false);
   const page = useRef<HTMLElement | null>(null);
+  // Details hands focus back to the banner's Details button; when the banner went while it was
+  // open (a Repair healed everything), that target is gone, so focus goes to the page, as the
+  // desktop's `closeDamageDetails` does.
+  const [damageClosedBannerGone, setDamageClosedBannerGone] = useState(false);
+  const closeDamageDetails = () => {
+    setDamageDetails(false);
+    if (!damageShown) setDamageClosedBannerGone(true);
+  };
+  useEffect(() => {
+    if (!damageClosedBannerGone) return;
+    setDamageClosedBannerGone(false);
+    // Focus is still on the closing dialog's button (it unmounts after this), or already lost.
+    const active = document.activeElement;
+    if (active === null || active === document.body || active.closest('[role="dialog"]') !== null) {
+      page.current?.focus();
+    }
+  }, [damageClosedBannerGone]);
   const choose = (s: Section) => {
     // Meetings pressed on Meetings goes back to the list, as the system's tabs do, and Settings
     // on Settings from the notices.
@@ -612,7 +629,7 @@ export function PhoneShell({
   useEffect(() => {
     if (closable === null || backButton === undefined) return;
     return backButton(() => {
-      if (closable === "damage") return setDamageDetails(false);
+      if (closable === "damage") return closeDamageDetails();
       if (closable === "notices") return setNoticesOpen(false);
       // The open meeting's question (T10.5c) closes first.
       if (backFirst.current?.() === true) return;
@@ -639,7 +656,7 @@ export function PhoneShell({
           copy={PHONE_DAMAGED_COPY}
           surfaceClassName={styles.dialogTouch}
           open={damageDetails}
-          onClose={() => setDamageDetails(false)}
+          onClose={closeDamageDetails}
         />
         {section === "meetings" ? (
           open === null ? (

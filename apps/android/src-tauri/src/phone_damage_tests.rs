@@ -65,8 +65,10 @@ fn one_meeting() -> DamageCountsView {
 /// A row pulled from another device and damaged here is reported by the phone's own list,
 /// scanned, shown by the banner and listed by Details; Repair from sync, through the relay, puts
 /// the good copy back and ends with nothing left, the banner gone. The listener is set before
-/// the first start, as the app sets it. Controls: before the damage nothing shows; and ticks
-/// alone, before Repair, never bring the row back.
+/// the first start, as the app sets it (each tick's damaged rows reach the scans through it as
+/// well as the list's report, so either may start the scan that shows the banner). Controls:
+/// before the damage nothing is scanned; and ticks alone, before Repair, never bring the row
+/// back.
 #[test]
 fn damaged_phone_reports_a_pulled_row_and_repairs_it_through_the_relay() {
     let (_env, computer, phone) = joined(quick());
@@ -89,7 +91,8 @@ fn damaged_phone_reports_a_pulled_row_and_repairs_it_through_the_relay() {
     // scan below is the report's own, never held back by the debounce).
     assert!(!banner(&slot.damage, svc).unwrap());
     assert_eq!(slot.damage.scans(svc).started_for_test(), 0);
-    // The pulled row is damaged here: the list leaves it out and reports it, a scan runs.
+    // The pulled row is damaged here: the list leaves it out and reports it, and the next tick's
+    // damage reaches the listener; whichever comes first starts the scan.
     damage_meeting(&phone, theirs);
     assert!(!listed(&slot, theirs));
     wait_for("the report's scan never told the web view", || {
@@ -139,24 +142,96 @@ fn damaged_phone_without_sync_offers_no_repair() {
     );
 }
 
-/// A meeting page that cannot be read reports its meeting's damaged parts to the phone's scans;
-/// the persons list reports too. Control: over an undamaged store nothing is scanned.
+/// Runs SQL `sql` with `id` on the phone's store from a second connection.
+fn damage_row(phone: &Phone, sql: &str, id: EntityId) {
+    let db = phone._dir.0.join("data").join("earshot.db");
+    let c = rusqlite::Connection::open(db).unwrap();
+    let changed = c
+        .execute(sql, rusqlite::params![id.as_uuid().as_bytes().to_vec()])
+        .unwrap();
+    assert!(changed > 0, "{sql}");
+}
+
+/// Whether reading with `read` alone made the phone's scans start a scan, over a store where
+/// `damage` has (or, `false`, has not) damaged a row of an invented meeting.
+fn read_scans(
+    damaged: bool,
+    damage: impl Fn(&Phone, &earshot_views_testkit::Fixture),
+    read: impl Fn(&StoreSlot, &earshot_views_testkit::Fixture),
+) -> bool {
+    let phone = phone();
+    let slot = slot_of(&phone);
+    let fixture = earshot_views_testkit::call_meeting(&phone.svc, 45);
+    if damaged {
+        damage(&phone, &fixture);
+    }
+    read(&slot, &fixture);
+    let scans = slot.damage.scans(&phone.svc);
+    wait_for("the scan never finished", || {
+        !scans.gate_for_test().running_for_test()
+    });
+    scans.started_for_test() > 0
+}
+
+/// The meeting list reports a damaged meeting row to the phone's scans. Control: over an
+/// undamaged store nothing is scanned.
 #[test]
-fn damaged_phone_views_report_to_the_phones_scans() {
+fn damaged_phone_list_reports_to_the_phones_scans() {
     for damaged in [true, false] {
-        let phone = phone();
-        let slot = slot_of(&phone);
-        let m = earshot_views_testkit::call_meeting(&phone.svc, 45).meeting;
-        if damaged {
-            damage_meeting(&phone, m);
-        }
-        let _ = crate::detail_from(&slot, &m.to_string(), OPEN_WAIT);
-        let _ = crate::list_from(&slot, OPEN_WAIT);
-        let scans = slot.damage.scans(&phone.svc);
-        wait_for("the scan never finished", || {
-            !scans.gate_for_test().running_for_test()
-        });
-        assert_eq!(scans.started_for_test() > 0, damaged);
+        let scanned = read_scans(
+            damaged,
+            |phone, f| damage_meeting(phone, f.meeting),
+            |slot, _| {
+                let _ = crate::list_from(slot, OPEN_WAIT);
+            },
+        );
+        assert_eq!(scanned, damaged);
+    }
+}
+
+/// A meeting page that cannot be read (a damaged speaker row) reports its meeting's damaged
+/// parts to the phone's scans; only the page is read. Control: the same page over an undamaged
+/// meeting reads and scans nothing.
+#[test]
+fn damaged_phone_detail_reports_to_the_phones_scans() {
+    for damaged in [true, false] {
+        let scanned = read_scans(
+            damaged,
+            |phone, f| {
+                damage_row(
+                    phone,
+                    "UPDATE speaker SET role = 'bogus' WHERE meeting_id = ?1",
+                    f.meeting,
+                );
+            },
+            |slot, f| {
+                let read = crate::detail_from(slot, &f.meeting.to_string(), OPEN_WAIT);
+                assert_eq!(read.is_err(), damaged, "{read:?}");
+            },
+        );
+        assert_eq!(scanned, damaged);
+    }
+}
+
+/// The persons list (the Speakers tab's name fields) reports a damaged person row to the
+/// phone's scans; only the list is read. Control: over an undamaged store nothing is scanned.
+#[test]
+fn damaged_phone_persons_report_to_the_phones_scans() {
+    for damaged in [true, false] {
+        let scanned = read_scans(
+            damaged,
+            |phone, f| {
+                damage_row(
+                    phone,
+                    "UPDATE person SET display_name = CAST(X'FF00FE' AS TEXT) WHERE id = ?1",
+                    f.priya_person,
+                );
+            },
+            |slot, _| {
+                crate::persons_from(slot, OPEN_WAIT).unwrap();
+            },
+        );
+        assert_eq!(scanned, damaged);
     }
 }
 
@@ -275,4 +350,91 @@ fn damaged_phone_listener_before_the_store_opens_does_nothing() {
     listen(&tick);
     let scans = slot.damage.made().expect("made from the open store");
     assert_eq!(scans.started_for_test(), 1);
+}
+
+/// A Repair pressed while no sync thread runs (the screen lifecycle not started yet) stays armed,
+/// never starts the thread itself, and Details says it reads; the next start (the screen in
+/// front) reads everything again and ends it. Control: nothing runs before or after the press.
+#[test]
+fn damaged_phone_repair_armed_with_no_thread_ends_at_the_next_start() {
+    let (_env, _computer, phone) = joined(quick());
+    let slot = slot_of(&phone);
+    phone
+        .sync
+        .hear_damage(crate::damage_listener(Arc::clone(&slot)));
+    assert!(!phone.sync.running());
+    repair(&slot.damage, &phone.svc, &phone.sync).unwrap();
+    assert!(
+        !phone.sync.running(),
+        "Repair never starts the phone's thread"
+    );
+    assert_eq!(
+        earshot_runtime::sync::repair_step(&phone.svc).unwrap(),
+        Some(earshot_runtime::sync::RepairStep::Armed)
+    );
+    assert_eq!(
+        details(&slot.damage, &phone.svc, &phone.sync)
+            .unwrap()
+            .repair,
+        RepairView::Reading { percent: None }
+    );
+    let life = run_screen(&phone);
+    assert!(life.settled(SETTLE));
+    wait_for("the next start never ended the Repair", || {
+        details(&slot.damage, &phone.svc, &phone.sync)
+            .unwrap()
+            .repair
+            == RepairView::Done {
+                left: DamageCountsView::default(),
+            }
+    });
+    assert_eq!(
+        earshot_runtime::sync::repair_step(&phone.svc).unwrap(),
+        None
+    );
+    phone.sync.close(CLOSE_WAIT);
+}
+
+/// The start-up scan runs on the thread its `Spawn` starts once the store has opened. Control: a
+/// spawn that cannot start a thread leaves no scans made and never panics (the next report or
+/// banner read makes them then).
+#[test]
+fn damaged_phone_start_up_scan_runs_on_its_thread_and_a_refused_spawn_does_nothing() {
+    let phone = phone();
+    let slot = slot_of(&phone);
+    crate::start_damage_scan(&slot, super::refuse);
+    assert!(slot.damage.made().is_none(), "no thread: nothing made");
+    crate::start_damage_scan(&slot, crate::spawn_named);
+    wait_for("the start-up scan never ran", || {
+        slot.damage
+            .made()
+            .is_some_and(|s| s.started_for_test() == 1 && !s.gate_for_test().running_for_test())
+    });
+}
+
+/// A damage step runs with the store's scans and the store, and the sync it was given; with none
+/// (a build without the vault), Details and Repair answer `not_on_phone`. Control: a store still
+/// opening answers busy and runs nothing.
+#[test]
+fn damaged_phone_damage_step_and_sync_of() {
+    let phone = phone();
+    let slot = slot_of(&phone);
+    let ran = crate::damage_step(&slot, None, OPEN_WAIT, |damage, services, sync| {
+        assert!(sync.is_none());
+        assert!(std::ptr::eq(damage, &slot.damage));
+        banner(damage, services)
+    });
+    assert_eq!(ran, Ok(false));
+    let refused = crate::sync_of(None).map(|_| ()).unwrap_err();
+    assert_eq!(
+        (refused.kind.as_str(), refused.message.as_str()),
+        ("not_on_phone", crate::phone_sync::SYNC_NOT_HERE_COPY)
+    );
+    assert!(crate::sync_of(Some(&phone.sync)).is_ok());
+    let opening = Arc::new(StoreSlot::default());
+    let busy = crate::damage_step(&opening, None, Duration::ZERO, |_, _, _| -> Result<(), _> {
+        panic!("ran on a store still opening")
+    })
+    .unwrap_err();
+    assert_eq!(busy.kind, "busy");
 }

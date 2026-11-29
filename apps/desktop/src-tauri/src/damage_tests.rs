@@ -432,6 +432,33 @@ fn damaged_details_offer_repair_only_with_sync_set_up_and_on() {
     );
 }
 
+/// T10.8e2b: Repair runs the app's tick, which on this computer starts the sync thread (set up
+/// on a real relay, sync on, no thread yet) so it reads at once. Control: nothing runs before.
+#[test]
+fn damaged_repair_starts_the_sync_thread() {
+    let dir = TempDir::new("damaged-repair-tick");
+    let svc = services(&dir);
+    let relay_dir = TempDir::new("damaged-repair-relay");
+    let secret = "an-invented-setup-secret-for-tests";
+    let relay = earshot_sync_server::LocalRelay::start(
+        earshot_sync_server::Relay::open(&earshot_sync_server::Config {
+            setup_secret: secret.into(),
+            data: relay_dir.0.join("relay"),
+            listen: "127.0.0.1:0".parse().unwrap(),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let vault = Arc::new(MemoryVault::default());
+    earshot_runtime::sync::set_up_first_device(&svc, &*vault, &relay.url(), secret).unwrap();
+    let sync = SyncHost::new(Arc::clone(&vault) as Arc<dyn SyncVault>);
+    assert!(!sync.running(), "nothing runs before Repair");
+    let w = Watch::new(&svc);
+    repair(&w.scans, &sync).unwrap();
+    assert!(sync.running(), "Repair starts the sync thread");
+    sync.stop_thread_and_wait();
+}
+
 /// Test 9: progress has no percentage while `seen_seq` is 0, at most 99 otherwise; a stopping
 /// problem shows Stopped. Control: with sync running no stopped line.
 #[test]

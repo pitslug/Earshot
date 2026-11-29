@@ -896,7 +896,7 @@ describe("phone shell", () => {
   });
 
   it("phone shell: the tour's parts together call every command the phone registers", () => {
-    // Runs after the four parts (tests in a file run in order).
+    // Runs after the five parts (tests in a file run in order).
     expect(tourCalls).toEqual(new Set([...PHONE_COMMANDS, ...PHONE_EVENTS]));
   });
 
@@ -1109,10 +1109,30 @@ describe("phone shell", () => {
     await waitFor(() => expect(pressed).toHaveLength(1));
     act(() => pressed[0]());
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    // Dismiss hides the banner and tells Rust.
+    // Dismiss hides the banner, tells Rust, and puts focus on the page (the button is gone).
     await user.click(within(main()).getByRole("button", { name: PHONE_DAMAGED_COPY.dismiss }));
     await waitFor(() => expect(within(main()).queryByText(PHONE_DAMAGED_COPY.banner)).toBeNull());
     expect(calls).toContain("dismissDamageBanner");
+    await waitFor(() => expect(document.activeElement).toBe(main()));
+  });
+
+  it("phone damage: Details closed after a Repair healed everything puts focus on the page", async () => {
+    const timer = createManualTimer(SAMPLE_NOW);
+    const base = createMockIpc({ now: SAMPLE_NOW, timer, damaged: { counts: { meetings: 1 }, syncOn: true } });
+    const { user } = renderPhone(base, timer);
+    await listLoaded();
+    await user.click(await within(main()).findByRole("button", { name: PHONE_DAMAGED_COPY.details_button }));
+    const dialog = await screen.findByRole("dialog");
+    await user.click(await within(dialog).findByRole("button", { name: PHONE_DAMAGED_COPY.repair_button }));
+    act(() => timer.advance(MOCK_REPAIR_STEP_MS));
+    act(() => timer.advance(MOCK_REPAIR_STEP_MS));
+    await within(dialog).findByText(PHONE_DAMAGED_COPY.result_none);
+    // The banner went while Details was open: its Details button, the dialog's restore target,
+    // is gone.
+    await waitFor(() => expect(within(main()).queryByText(PHONE_DAMAGED_COPY.banner)).toBeNull());
+    await user.click(within(dialog).getByRole("button", { name: PHONE_DAMAGED_COPY.close }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await waitFor(() => expect(document.activeElement).toBe(main()));
   });
 
   it("phone damage: with nothing damaged no banner shows", async () => {

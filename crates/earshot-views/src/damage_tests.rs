@@ -327,3 +327,37 @@ fn damaged_a_scan_in_flight_when_a_repair_ends_does_not_close_it() {
         }
     );
 }
+
+/// Repair's tick (the app's way of asking its sync thread for a tick) runs exactly once, after
+/// the Repair started, and never on a refusal. Controls: sync off (refused `SyncOff`) and a
+/// second press while it runs (refused `Busy`) leave the count where it was.
+#[test]
+fn damage_repair_ticks_once_after_it_starts_and_never_on_a_refusal() {
+    let dir = TempDir::new("damage-shared-tick");
+    let svc = services(&dir);
+    let (scans, _, _) = held_scans(&svc);
+    let ticks = std::cell::Cell::new(0);
+    let off = SyncHost::new(Arc::new(MemoryVault::default()));
+    assert_eq!(
+        repair(&scans, &off, |_| ticks.set(ticks.get() + 1)),
+        Err(DamageError::SyncOff)
+    );
+    assert_eq!(ticks.get(), 0, "no tick on SyncOff");
+    let sync = sync_set_up(&svc);
+    repair(&scans, &sync, |_| {
+        // The tick follows the start: the Repair is armed when it runs.
+        assert!(
+            earshot_runtime::sync::repair_progress(&svc)
+                .unwrap()
+                .is_some()
+        );
+        ticks.set(ticks.get() + 1);
+    })
+    .unwrap();
+    assert_eq!(ticks.get(), 1);
+    assert_eq!(
+        repair(&scans, &sync, |_| ticks.set(ticks.get() + 1)),
+        Err(DamageError::Busy)
+    );
+    assert_eq!(ticks.get(), 1, "no tick on Busy");
+}
