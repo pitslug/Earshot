@@ -23,6 +23,16 @@ const exportButton = () => screen.getByRole("button", { name: "Export to Obsidia
 const copyButton = () => screen.getByRole("button", { name: "Copy summary" });
 const retranscribe = () => screen.getByRole("button", { name: "Re-transcribe" });
 
+/** The row's buttons by accessible name, in page order, for the sample meeting. */
+const ROW_BUTTONS = [
+  "Speakers, 2 need names",
+  "Export to Obsidian",
+  "Copy summary",
+  "Re-transcribe",
+  "Re-summarise",
+  "Re-summarise: choose who writes it",
+];
+
 /** Whether `a` comes before `b` in the page. */
 const before = (a: Element, b: Element) =>
   (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
@@ -40,7 +50,7 @@ describe("the meeting header", () => {
   });
 
   it("shows every button as an icon with its accessible name", async () => {
-    const { user } = await setup();
+    await setup();
     await screen.findByText(/TL;DR/);
     const buttons = within(row());
     // Speakers: its count as a badge, its name saying what it counts.
@@ -54,20 +64,36 @@ describe("the meeting header", () => {
     expect(resummarise.textContent).toBe("");
     // The split menu stays.
     expect(buttons.getByRole("button", { name: "Re-summarise: choose who writes it" })).toBeInTheDocument();
+    // The row holds exactly these buttons, so the hover tests below cover every one.
+    const all = buttons.getAllByRole("button");
+    expect(all).toHaveLength(ROW_BUTTONS.length);
+    all.forEach((b, i) => expect(b).toHaveAccessibleName(ROW_BUTTONS[i]));
     // Every button in the row has an icon.
-    for (const b of buttons.getAllByRole("button")) {
+    for (const b of all) {
       expect(b.querySelector("svg")).not.toBeNull();
     }
-    // Every button's label shows on hover: its own tooltip leads with its name.
-    for (const b of buttons.getAllByRole("button")) {
+  });
+
+  // Every button's label shows on hover: its own tooltip leads with its name. One test per button
+  // (T10.8o): each hover waits out Fluent's real 250 ms show and hide delays, so all six in one
+  // test took 3.5 s idle and passed the 5 s timeout under load.
+  it.each(ROW_BUTTONS.map((name, i) => [name, i] as const))(
+    "shows the label of %s on hover",
+    async (accessibleName, i) => {
+      const { user } = await setup();
+      await screen.findByText(/TL;DR/);
+      const all = within(row()).getAllByRole("button");
+      expect(all).toHaveLength(ROW_BUTTONS.length);
+      const b = all[i];
+      expect(b).toHaveAccessibleName(accessibleName);
       const name = b.getAttribute("aria-label") ?? b.textContent ?? "";
       await user.hover(b);
       const tip = await screen.findByRole("tooltip");
       expect(name.startsWith(tip.textContent ?? "-") || (tip.textContent ?? "").startsWith(name)).toBe(true);
       await user.unhover(b);
       await waitFor(() => expect(screen.queryByRole("tooltip")).toBeNull());
-    }
-  });
+    },
+  );
 
   it("keeps the title out of the button row, so it wraps across the full width", async () => {
     const long = { ...ITEM, title: LONG_TITLE };
