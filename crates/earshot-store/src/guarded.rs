@@ -2146,6 +2146,21 @@ pub(crate) fn apply_page<C: Clock + ?Sized>(
             }
             other => other,
         };
+        // A meeting row written over a local copy keeps the local copy's origin device
+        // (docs/sync-spec.md 5.3 step 6, T10.8h): an incoming row never changes which device
+        // recorded a meeting here.
+        let kept_origin;
+        let row = match (&local, row) {
+            (Some(SyncedRow::Meeting(here)), SyncedRow::Meeting(there))
+                if here.meta.origin_device_id != there.meta.origin_device_id =>
+            {
+                let mut kept = there.clone();
+                kept.meta.origin_device_id = here.meta.origin_device_id;
+                kept_origin = SyncedRow::Meeting(kept);
+                &kept_origin
+            }
+            _ => row,
+        };
         // The trigger named it; it came from elsewhere, so it is not sent.
         if g.write_or_hold(row)? == Written::MissingParent {
             g.hold(inc, HoldReason::Parent)?;

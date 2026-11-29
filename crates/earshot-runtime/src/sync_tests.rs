@@ -195,6 +195,91 @@ fn sync_two_devices_converge_after_concurrent_edits() {
     assert!(status.last_success_unix_ms.is_some());
 }
 
+/// T10.8h (docs/sync-spec.md 5.3 step 6), through the relay: a meeting row pulled over a local
+/// copy keeps this device's origin, so a copy elsewhere that names another origin never makes a
+/// meeting recorded here read as recorded elsewhere, nor the reverse; the rest of the row (a
+/// rename) applies as ever. Control: before the copy there changed, both read the same origin.
+#[test]
+fn sync_a_pulled_meeting_row_keeps_the_origin_this_device_holds() {
+    let relay = relay();
+    let (a, b) = pair(&relay);
+    let (ca, cb) = (a.client(), b.client());
+    let m = meeting(&a.svc, "Recorded on a", 1);
+    ca.tick().unwrap();
+    cb.tick().unwrap();
+    let here_a = a.svc.store().device();
+    let here_b = b.svc.store().device();
+    let origin = |dev: &Device| {
+        dev.svc
+            .store()
+            .meeting(m)
+            .unwrap()
+            .unwrap()
+            .meta
+            .origin_device_id
+    };
+    assert_eq!((origin(&a), origin(&b)), (here_a, here_a), "control");
+    let elsewhere = |dev: &Device| {
+        let db = dev.svc.store();
+        crate::recorded_elsewhere(&**db, db.device(), m).unwrap()
+    };
+    assert_eq!((elsewhere(&a), elsewhere(&b)), (false, true));
+    // B's copy comes to name B as its origin, and B renames it; both go to the relay.
+    b.clock.advance_ms(1_000);
+    {
+        let clock = Arc::clone(&b.svc.clock);
+        let mut db = b.svc.store();
+        let (store, hlc) = db.parts();
+        let mut row = store.meeting(m).unwrap().unwrap();
+        row.meta.origin_device_id = here_b;
+        row.title = "Renamed on b".into();
+        row.meta.touch(hlc, &*clock);
+        store.put_meeting(row).unwrap();
+    }
+    cb.tick().unwrap();
+    let pulled = ca.tick().unwrap();
+    assert!(pulled.written >= 1, "{pulled:?}");
+    assert_eq!(a.title(m).as_deref(), Some("Renamed on b"));
+    assert_eq!(origin(&a), here_a, "a keeps its own origin");
+    assert!(!elsewhere(&a), "still recorded here");
+    // A renames it back; B's copy keeps the origin B holds.
+    a.clock.advance_ms(2_000);
+    a.rename(m, "Renamed on a");
+    ca.tick().unwrap();
+    cb.tick().unwrap();
+    assert_eq!(b.title(m).as_deref(), Some("Renamed on a"));
+    assert_eq!(origin(&b), here_b, "b keeps the origin it holds");
+}
+
+/// T10.8h: a meeting another device recorded that has no length yet reads as not finished
+/// elsewhere, and the recording device's deletion still reaches it through the relay: a pulled
+/// tombstone is never refused for it (only a person's deletion here is).
+#[test]
+fn sync_a_meeting_not_finished_elsewhere_is_still_deleted_by_its_device() {
+    let relay = relay();
+    let (a, b) = pair(&relay);
+    let (ca, cb) = (a.client(), b.client());
+    let m = meeting(&a.svc, "Not saved yet", 1);
+    {
+        let mut db = a.svc.store();
+        let (store, _) = db.parts();
+        let mut row = store.meeting(m).unwrap().unwrap();
+        row.duration_ms = None;
+        store.put_meeting(row).unwrap();
+    }
+    ca.tick().unwrap();
+    cb.tick().unwrap();
+    assert_eq!(
+        b.svc.meeting_activity(m).unwrap(),
+        Some(crate::MeetingActivity::UnfinishedElsewhere)
+    );
+    a.svc.delete_meeting(m).unwrap();
+    ca.tick().unwrap();
+    cb.tick().unwrap();
+    assert_eq!(b.svc.meeting_activity(m).unwrap(), None, "deleted on b too");
+    assert_eq!(b.title(m), None);
+}
+
 #[test]
 fn sync_a_name_the_summary_used_changed_elsewhere_marks_the_summary_here() {
     use rand_core::SeedableRng;
