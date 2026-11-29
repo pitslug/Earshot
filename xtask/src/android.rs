@@ -288,18 +288,382 @@ pub fn check_apk_paths(apk: &Path, needles: &crate::bundle::paths::Needles) -> R
     Ok(scanned)
 }
 
-/// `cargo xtask android scan <apk>` (T10.6h): [`check_apk_paths`] with this user's name and home
-/// folder, on any APK file as given, signed or not. A signed APK carries bytes the build's own
-/// scan never saw (the APK signing block, and with v1 signing `META-INF/<ALIAS>.SF`, `.RSA` and
-/// the like, which can hold a certificate's subject or key alias), so the signed file is scanned
-/// this way before it leaves the owner's devices. No certificate line is allowed: a name there
-/// fails like any other, and allowing exact certificate bytes is the owner's decision. The file
-/// is never moved. Returns how many entries were scanned.
+/// Whether the private names list (`public_guard`'s, [`crate::public_guard::LIST_ENV`] or its
+/// place under the home folder) took part in a [`scan`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NamesList {
+    /// The list was read and every place was checked against its `entries`.
+    Checked { entries: usize },
+    /// No list, or an empty one: only the running account's name and home folder were checked.
+    Absent { reason: String },
+}
+
+impl std::fmt::Display for NamesList {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Checked { entries } => {
+                write!(
+                    f,
+                    "the private names list was present and checked ({entries} entries)"
+                )
+            }
+            Self::Absent { reason } => write!(
+                f,
+                "the private names list was NOT present ({reason}): only the running account's \
+                 name and home folder were checked"
+            ),
+        }
+    }
+}
+
+/// What a passing [`scan`] covered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanReport {
+    /// Entries scanned.
+    pub entries: usize,
+    /// Whether the private names list took part.
+    pub names_list: NamesList,
+}
+
+/// The places in the APK at `apk` that hold an entry of `list` by `public_guard`'s rule
+/// ([`crate::public_guard::hits_in_bytes`]: whole words, any case, UTF-8 and UTF-16), as
+/// `names list line <n> in <place>`: each entry decompressed, the entry names
+/// ([`ENTRY_NAMES_FINDING`]) and the file's own bytes ([`RAW_BYTES_FINDING`]). A place whose
+/// name holds an entry is shown as [`crate::public_guard::safe_label`] shows it, so no list text
+/// is ever printed.
 ///
 /// # Errors
-/// As [`check_apk_paths`]; this user's name or home folder unreadable.
-pub fn scan(apk: &Path) -> Result<usize> {
-    check_apk_paths(apk, &crate::bundle::paths::Needles::of_this_user()?)
+/// As [`apk_path_findings`].
+pub fn apk_list_findings(apk: &Path, list: &[crate::public_guard::Entry]) -> Result<Vec<String>> {
+    use crate::public_guard::{hits_in_bytes, safe_label};
+    let raw = std::fs::read(apk).with_context(|| format!("read {}", apk.display()))?;
+    let mut found = Vec::new();
+    let mut names = String::new();
+    let mut at = |place: &str, bytes: &[u8]| {
+        for line in hits_in_bytes(bytes, list) {
+            found.push(format!(
+                "names list line {line} in {}",
+                safe_label(place, list)
+            ));
+        }
+    };
+    crate::archive::each_zip_entry(
+        std::io::Cursor::new(&raw),
+        PATH_SCAN_MAX_BYTES,
+        |name, bytes| {
+            names.push_str(name);
+            names.push('\n');
+            at(name, bytes);
+            Ok(())
+        },
+    )
+    .with_context(|| format!("scan {} against the private names list", apk.display()))?;
+    at(ENTRY_NAMES_FINDING, names.as_bytes());
+    at(RAW_BYTES_FINDING, &raw);
+    Ok(found)
+}
+
+/// [`scan`] with its needles and names list given: [`check_apk_paths`] and
+/// [`apk_list_findings`] when `list` holds entries. Both run whatever the other finds, and an
+/// error says whether the list took part.
+///
+/// # Errors
+/// As [`check_apk_paths`] and [`apk_list_findings`]; any finding of either.
+pub fn scan_with(
+    apk: &Path,
+    needles: &crate::bundle::paths::Needles,
+    list: std::result::Result<Vec<crate::public_guard::Entry>, String>,
+) -> Result<ScanReport> {
+    let paths = check_apk_paths(apk, needles);
+    let (names_list, hits) = match list {
+        Ok(list) => (
+            NamesList::Checked {
+                entries: list.len(),
+            },
+            apk_list_findings(apk, &list)?,
+        ),
+        Err(reason) => (NamesList::Absent { reason }, Vec::new()),
+    };
+    let listed = if hits.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "{} holds entries of the private names list in {} places: {}",
+            apk.display(),
+            hits.len(),
+            hits.join("; ")
+        )
+    };
+    match (paths, listed.is_empty()) {
+        (Ok(entries), true) => Ok(ScanReport {
+            entries,
+            names_list,
+        }),
+        (Ok(_), false) => bail!("{listed} ({names_list})"),
+        (Err(e), true) => Err(e.context(format!("{names_list}"))),
+        (Err(e), false) => Err(e.context(format!("{listed} ({names_list})"))),
+    }
+}
+
+/// `cargo xtask android scan <apk>` (T10.6h): the build's scan ([`check_apk_paths`]) with the
+/// running account's name and home folder, plus `public_guard`'s private names list when it is
+/// present ([`apk_list_findings`]), on any APK file as given, signed or not. A signed APK
+/// carries bytes the build's own scan never saw (the APK signing block, and with v1 signing
+/// `META-INF/<ALIAS>.SF`, `.RSA` and the like, which can hold a certificate's subject or key
+/// alias), so the signed file is scanned this way before it leaves the owner's devices. No
+/// certificate line is allowed: a name there fails like any other, and allowing exact
+/// certificate bytes is the owner's decision. The file is never moved.
+///
+/// # Errors
+/// As [`scan_with`]; this user's name or home folder unreadable; a names list that exists but
+/// cannot be read.
+pub fn scan(apk: &Path) -> Result<ScanReport> {
+    let config = crate::public_guard::Config::from_env(false);
+    let list = crate::public_guard::read_list(config.list_path.as_deref())?;
+    scan_with(apk, &crate::bundle::paths::Needles::of_this_user()?, list)
+}
+
+/// The whole `cargo xtask android scan <apk>`: prints the APK's signing certificates' subject
+/// and issuer to the terminal ([`signing_certificates`]; why not, when they cannot be read),
+/// then runs [`scan`] and prints what it covered. The names are printed so the person signing
+/// sees what the certificate says: the scan judges them only by its own needles and list.
+///
+/// # Errors
+/// As [`scan`].
+pub fn scan_command(apk: &Path) -> Result<()> {
+    match signing_certificates(apk) {
+        Ok(certs) => {
+            for (i, (subject, issuer)) in certs.iter().enumerate() {
+                eprintln!("xtask android scan: signer #{} subject: {subject}", i + 1);
+                eprintln!("xtask android scan: signer #{} issuer:  {issuer}", i + 1);
+            }
+        }
+        Err(e) => eprintln!("xtask android scan: no signing certificate read: {e:#}"),
+    }
+    let report = scan(apk)?;
+    eprintln!(
+        "xtask android scan: none of the {} entries of {}, their names or the file's own bytes          names the account running this scan or its home folder; {}",
+        report.entries,
+        apk.display(),
+        report.names_list
+    );
+    Ok(())
+}
+
+/// Deadline of one `apksigner verify`.
+const APKSIGNER_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The SDK's `apksigner` under the newest `build-tools` version of `sdk`.
+#[must_use]
+pub fn find_apksigner(sdk: &Path) -> Option<PathBuf> {
+    let tools = sdk.join("build-tools");
+    let names = std::fs::read_dir(&tools)
+        .ok()?
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .filter_map(|e| e.file_name().into_string().ok());
+    let dir = tools.join(crate::doctor::latest_version(names)?);
+    let exe = dir.join(if cfg!(windows) {
+        "apksigner.bat"
+    } else {
+        "apksigner"
+    });
+    exe.is_file().then_some(exe)
+}
+
+/// Every certificate in PEM text (`-----BEGIN CERTIFICATE-----` blocks), decoded; a block that
+/// is not base64 is left out.
+#[must_use]
+pub fn pem_certificates(text: &str) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("-----BEGIN CERTIFICATE-----") {
+        let body = &rest[start + "-----BEGIN CERTIFICATE-----".len()..];
+        let Some(end) = body.find("-----END CERTIFICATE-----") else {
+            break;
+        };
+        if let Some(der) = base64_decode(&body[..end]) {
+            out.push(der);
+        }
+        rest = &body[end..];
+    }
+    out
+}
+
+/// Standard base64 with padding, white space ignored.
+fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for c in text.bytes().filter(|c| !c.is_ascii_whitespace()) {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            _ => return None,
+        };
+        acc = (acc << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(u8::try_from((acc >> bits) & 0xff).ok()?);
+        }
+    }
+    Some(out)
+}
+
+/// One DER element of `bytes` at `at`: its tag, where its content starts and where it ends.
+fn der_element(bytes: &[u8], at: usize) -> Option<(u8, usize, usize)> {
+    let tag = *bytes.get(at)?;
+    let first = *bytes.get(at + 1)?;
+    let (len, start) = if first < 0x80 {
+        (usize::from(first), at + 2)
+    } else {
+        let n = usize::from(first & 0x7f);
+        if n == 0 || n > 4 {
+            return None;
+        }
+        let mut len = 0usize;
+        for i in 0..n {
+            len = (len << 8) | usize::from(*bytes.get(at + 2 + i)?);
+        }
+        (len, at + 2 + n)
+    };
+    let end = start.checked_add(len)?;
+    (end <= bytes.len()).then_some((tag, start, end))
+}
+
+/// The DER elements directly inside `bytes[start..end]`, as (tag, content start, end).
+fn der_children(bytes: &[u8], start: usize, end: usize) -> Option<Vec<(u8, usize, usize)>> {
+    let mut out = Vec::new();
+    let mut at = start;
+    while at < end {
+        let element = der_element(&bytes[..end], at)?;
+        at = element.2;
+        out.push(element);
+    }
+    Some(out)
+}
+
+/// A DER object identifier's content as dotted numbers (`2.5.4.3`).
+fn dotted_oid(oid: &[u8]) -> String {
+    let mut arcs: Vec<u64> = Vec::new();
+    let mut value = 0u64;
+    for &b in oid {
+        value = (value << 7) | u64::from(b & 0x7f);
+        if b & 0x80 == 0 {
+            if arcs.is_empty() {
+                let first = (value / 40).min(2);
+                arcs.extend([first, value - first * 40]);
+            } else {
+                arcs.push(value);
+            }
+            value = 0;
+        }
+    }
+    arcs.iter()
+        .map(u64::to_string)
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// An X.501 name as a distinguished name, last stored attribute first (RFC 4514's order, as
+/// `apksigner verify --print-certs` shows it), common attribute types by their short names,
+/// others by their dotted object identifier.
+fn der_name(bytes: &[u8], start: usize, end: usize) -> Option<String> {
+    let mut parts = Vec::new();
+    for (_, set_start, set_end) in der_children(bytes, start, end)? {
+        for (_, seq_start, seq_end) in der_children(bytes, set_start, set_end)? {
+            let inner = der_children(bytes, seq_start, seq_end)?;
+            let [
+                (0x06, oid_start, oid_end),
+                (tag, value_start, value_end),
+                ..,
+            ] = inner[..]
+            else {
+                return None;
+            };
+            let oid = &bytes[oid_start..oid_end];
+            let key = match oid {
+                [0x55, 0x04, 0x03] => "CN".to_owned(),
+                [0x55, 0x04, 0x06] => "C".to_owned(),
+                [0x55, 0x04, 0x07] => "L".to_owned(),
+                [0x55, 0x04, 0x08] => "ST".to_owned(),
+                [0x55, 0x04, 0x0a] => "O".to_owned(),
+                [0x55, 0x04, 0x0b] => "OU".to_owned(),
+                _ => dotted_oid(oid),
+            };
+            let value = &bytes[value_start..value_end];
+            let text = if tag == 0x1e {
+                let (units, _) = value.as_chunks::<2>();
+                char::decode_utf16(units.iter().map(|&u| u16::from_be_bytes(u)))
+                    .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+                    .collect()
+            } else {
+                String::from_utf8_lossy(value).into_owned()
+            };
+            parts.push(format!("{key}={text}"));
+        }
+    }
+    parts.reverse();
+    Some(parts.join(", "))
+}
+
+/// The subject and issuer distinguished names of an X.509 certificate in DER.
+#[must_use]
+pub fn certificate_names(der: &[u8]) -> Option<(String, String)> {
+    let (_, cert_start, cert_end) = der_element(der, 0)?;
+    let (_, tbs_start, tbs_end) = *der_children(der, cert_start, cert_end)?.first()?;
+    let fields = der_children(der, tbs_start, tbs_end)?;
+    // An explicit version ([0]) comes first when present; then serial, signature algorithm,
+    // issuer, validity, subject.
+    let skip = usize::from(fields.first()?.0 == 0xa0);
+    let issuer = fields.get(skip + 2)?;
+    let subject = fields.get(skip + 4)?;
+    Some((
+        der_name(der, subject.1, subject.2)?,
+        der_name(der, issuer.1, issuer.2)?,
+    ))
+}
+
+/// The signing certificates of the APK at `apk`, as `apksigner verify --print-certs-pem` (the
+/// SDK's newest build-tools under `ANDROID_HOME` / `ANDROID_SDK_ROOT`, with `JAVA_HOME`'s `bin`
+/// first on PATH) gives them, each as (subject, issuer); for the terminal only, never a file.
+///
+/// # Errors
+/// No SDK or `apksigner`, a run that fails, times out or is cut off (an unsigned APK does not
+/// verify), or no certificate that reads.
+pub fn signing_certificates(apk: &Path) -> Result<Vec<(String, String)>> {
+    let sdk = std::env::var_os("ANDROID_HOME")
+        .or_else(|| std::env::var_os("ANDROID_SDK_ROOT"))
+        .context("ANDROID_HOME is not set")?;
+    let apksigner =
+        find_apksigner(Path::new(&sdk)).context("no apksigner in the SDK's build-tools")?;
+    let mut cmd = Command::new(&apksigner);
+    cmd.args(["verify", "--print-certs-pem"]).arg(apk);
+    if let Some(java) = std::env::var_os("JAVA_HOME") {
+        let old = std::env::var_os("PATH").unwrap_or_default();
+        let dirs = std::iter::once(Path::new(&java).join("bin")).chain(std::env::split_paths(&old));
+        cmd.env("PATH", std::env::join_paths(dirs)?);
+    }
+    let out = run_with_timeout(&mut cmd, APKSIGNER_TIMEOUT).context("apksigner did not finish")?;
+    out.require_complete("apksigner verify")?;
+    ensure!(
+        out.success,
+        "apksigner verify failed ({}): the APK is not signed, or does not verify",
+        out.status_text()
+    );
+    let names: Vec<(String, String)> = pem_certificates(&out.stdout)
+        .iter()
+        .filter_map(|der| certificate_names(der))
+        .collect();
+    ensure!(
+        !names.is_empty(),
+        "apksigner printed no certificate that reads"
+    );
+    Ok(names)
 }
 
 /// xtask's own manifest of the APK's build inputs from outside `models/manifest.toml` (T10.4f:
@@ -2510,6 +2874,269 @@ Symbol table '.dynsym' contains 7 entries:
         );
         let err = format!("{:#}", check_apk_paths(&apk, &needles).unwrap_err());
         assert!(err.contains(RAW_BYTES_FINDING), "{err}");
+        // A v1 key alias naming a person names the signature files themselves. Their contents
+        // are deflated filler, so the name is only in the entry names: found there, and in the
+        // file's own bytes (local headers and central directory).
+        let alias: &'static str =
+            Box::leak(format!("META-INF/{}.SF", name.to_uppercase()).into_boxed_str());
+        let alias_rsa: &'static str =
+            Box::leak(format!("META-INF/{}.RSA", name.to_uppercase()).into_boxed_str());
+        let mut entries = base.to_vec();
+        entries.push(spec(alias, clean_sf, true));
+        entries.push(spec(alias_rsa, clean_rsa, true));
+        std::fs::write(&apk, crate::archive::tests::zip_bytes(&entries)).unwrap();
+        let (scanned, found) = apk_path_findings(&apk, &needles).unwrap();
+        assert_eq!(scanned, 5);
+        let files: Vec<&Path> = found.iter().map(|f| f.file.as_path()).collect();
+        assert_eq!(
+            files,
+            [Path::new(ENTRY_NAMES_FINDING), Path::new(RAW_BYTES_FINDING)],
+            "{found:?}"
+        );
+        assert_eq!(found[0].kinds, [NeedleKind::UserName]);
+        let err = format!("{:#}", check_apk_paths(&apk, &needles).unwrap_err());
+        assert!(err.contains(ENTRY_NAMES_FINDING), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A DER element: `tag`, its length, `content`.
+    fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+        let len = content.len();
+        let mut out = vec![tag];
+        if len < 0x80 {
+            out.push(u8::try_from(len).unwrap());
+        } else {
+            let bytes = u16::try_from(len).unwrap().to_be_bytes();
+            out.extend([0x82, bytes[0], bytes[1]]);
+        }
+        out.extend_from_slice(content);
+        out
+    }
+
+    /// A DER name of (OID content, string tag, value) attributes, one per set.
+    fn der_name_of(attrs: &[(&[u8], u8, &[u8])]) -> Vec<u8> {
+        let sets: Vec<u8> = attrs
+            .iter()
+            .flat_map(|(oid, tag, value)| {
+                tlv(
+                    0x31,
+                    &tlv(0x30, &[tlv(0x06, oid), tlv(*tag, value)].concat()),
+                )
+            })
+            .collect();
+        tlv(0x30, &sets)
+    }
+
+    /// An invented certificate with the X.509 field order, `version` optional.
+    fn der_certificate(version: bool, subject: &[u8], issuer: &[u8]) -> Vec<u8> {
+        let mut tbs = Vec::new();
+        if version {
+            tbs.extend(tlv(0xa0, &tlv(0x02, &[2])));
+        }
+        tbs.extend(tlv(0x02, &[0x01, 0x23]));
+        tbs.extend(tlv(
+            0x30,
+            &tlv(
+                0x06,
+                &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b],
+            ),
+        ));
+        tbs.extend_from_slice(issuer);
+        tbs.extend(tlv(
+            0x30,
+            &[tlv(0x17, b"260101000000Z"), tlv(0x17, b"560101000000Z")].concat(),
+        ));
+        tbs.extend_from_slice(subject);
+        tbs.extend(tlv(0x30, &[0u8; 140]));
+        tlv(
+            0x30,
+            &[tlv(0x30, &tbs), tlv(0x30, &[]), tlv(0x03, &[0u8; 20])].concat(),
+        )
+    }
+
+    fn base64_encode(bytes: &[u8]) -> String {
+        const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let n = chunk
+                .iter()
+                .enumerate()
+                .fold(0u32, |acc, (i, b)| acc | (u32::from(*b) << (16 - 8 * i)));
+            for i in 0..4 {
+                if i <= chunk.len() {
+                    out.push(char::from(
+                        ABC[usize::try_from((n >> (18 - 6 * i)) & 63).unwrap()],
+                    ));
+                } else {
+                    out.push('=');
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn android_apk_scan_reads_certificate_subject_and_issuer_from_apksigners_pem() {
+        let subject = der_name_of(&[
+            (&[0x55, 0x04, 0x06], 0x13, b"US"),
+            (&[0x55, 0x04, 0x0a], 0x0c, b"Earshot"),
+            (&[0x55, 0x04, 0x03], 0x0c, "Ünsigned Test".as_bytes()),
+        ]);
+        let bmp: Vec<u8> = "Test CA"
+            .encode_utf16()
+            .flat_map(u16::to_be_bytes)
+            .collect();
+        let issuer = der_name_of(&[
+            (&[0x55, 0x04, 0x0b], 0x1e, &bmp),
+            (
+                &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x01],
+                0x16,
+                b"x@example.invalid",
+            ),
+        ]);
+        for version in [true, false] {
+            let der = der_certificate(version, &subject, &issuer);
+            let b64 = base64_encode(&der);
+            let wrapped: Vec<&str> = b64
+                .as_bytes()
+                .chunks(64)
+                .map(|c| std::str::from_utf8(c).unwrap())
+                .collect();
+            let pem = format!(
+                "Signer #1 certificate DN: ...\n-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n\
+                 -----BEGIN CERTIFICATE-----\n!!not base64!!\n-----END CERTIFICATE-----\n",
+                wrapped.join("\n")
+            );
+            let certs = pem_certificates(&pem);
+            assert_eq!(certs, std::slice::from_ref(&der), "version {version}");
+            assert_eq!(
+                certificate_names(&certs[0]).unwrap(),
+                (
+                    "CN=Ünsigned Test, O=Earshot, C=US".to_owned(),
+                    "1.2.840.113549.1.9.1=x@example.invalid, OU=Test CA".to_owned()
+                ),
+                "version {version}"
+            );
+        }
+        // Damaged input reads as nothing, never a panic.
+        assert!(certificate_names(b"\x30\x84\xff\xff\xff\xff").is_none());
+        assert!(certificate_names(&[]).is_none());
+        let der = der_certificate(true, &subject, &issuer);
+        for cut in [1, 10, der.len() / 2, der.len() - 1] {
+            assert!(certificate_names(&der[..cut]).is_none(), "cut at {cut}");
+        }
+        assert!(pem_certificates("-----BEGIN CERTIFICATE-----\nAAAA").is_empty());
+    }
+
+    #[test]
+    fn android_apk_scan_checks_the_private_names_list_and_never_prints_its_text() {
+        use crate::bundle::paths::Needles;
+        use crate::public_guard::parse_list;
+        // Invented needles that appear nowhere, and an invented list.
+        let needles = Needles::new("qxzuser", r"D:\home\qxzuser").unwrap();
+        let list = parse_list("# invented\nzorblat quinn\n\nvexmor\n");
+        let dir =
+            std::env::temp_dir().join(format!("earshot-apk-scan-list-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let apk = dir.join("app.apk");
+        let spec = |entry: &'static str, bytes: &'static [u8], deflate: bool| {
+            (entry, bytes, deflate, 0o100_644u32, 0u16)
+        };
+        let clean = [
+            spec("AndroidManifest.xml", b"<manifest/>", true),
+            spec(
+                "META-INF/RELEASE.SF",
+                b"Created-By: 1.0 (Android)\r\n",
+                true,
+            ),
+        ];
+        std::fs::write(&apk, crate::archive::tests::zip_bytes(&clean)).unwrap();
+        let report = scan_with(&apk, &needles, Ok(list.clone())).unwrap();
+        assert_eq!(report.entries, 2);
+        assert_eq!(report.names_list, NamesList::Checked { entries: 2 });
+        assert!(
+            report
+                .names_list
+                .to_string()
+                .contains("present and checked")
+        );
+        // No list: still a pass, and it says plainly what was not checked.
+        let absent = scan_with(&apk, &needles, Err("no names list".to_owned())).unwrap();
+        assert!(
+            absent
+                .names_list
+                .to_string()
+                .contains("NOT present (no names list)"),
+            "{}",
+            absent.names_list
+        );
+        // A certificate subject holding a listed name (in UTF-16, as a BMPString would), and a
+        // listed name in an entry's name: each found by line, the text never in the error. The
+        // entry whose name holds a listed name is labelled by a hash when its content hits.
+        let cn: Vec<u8> = "CN=Vexmor, O=X"
+            .encode_utf16()
+            .flat_map(u16::to_be_bytes)
+            .collect();
+        let mut entries = clean.to_vec();
+        entries.push(spec(
+            "META-INF/RELEASE.RSA",
+            Box::leak(cn.into_boxed_slice()),
+            false,
+        ));
+        entries.push(spec(
+            "META-INF/ZORBLAT QUINN.SF",
+            b"Created-By: vexmor
+",
+            true,
+        ));
+        std::fs::write(&apk, crate::archive::tests::zip_bytes(&entries)).unwrap();
+        let hits = apk_list_findings(&apk, &list).unwrap();
+        assert!(
+            hits.contains(&"names list line 4 in META-INF/RELEASE.RSA".to_owned()),
+            "{hits:?}"
+        );
+        assert!(
+            hits.iter().any(
+                |h| h.starts_with("names list line 4 in <path hidden, sha256 ")
+                    && h.ends_with(", .sf>")
+            ),
+            "{hits:?}"
+        );
+        assert!(
+            hits.contains(&format!("names list line 2 in {ENTRY_NAMES_FINDING}")),
+            "{hits:?}"
+        );
+        assert!(
+            hits.contains(&format!("names list line 4 in {RAW_BYTES_FINDING}")),
+            "{hits:?}"
+        );
+        let err = format!(
+            "{:#}",
+            scan_with(&apk, &needles, Ok(list.clone())).unwrap_err()
+        );
+        assert!(
+            err.contains("private names list") && err.contains("line 4"),
+            "{err}"
+        );
+        assert!(err.contains("present and checked"), "{err}");
+        let lower = err.to_lowercase();
+        assert!(
+            !lower.contains("vexmor") && !lower.contains("zorblat"),
+            "{err}"
+        );
+        // The same file passes without the list, so the list is what caught it.
+        assert!(scan_with(&apk, &needles, Err("no names list".to_owned())).is_ok());
+        // A path finding with no list hit says the list's state too.
+        let needles = Needles::new("vexmor", r"D:\home\vexmor").unwrap();
+        let err = format!(
+            "{:#}",
+            scan_with(&apk, &needles, Err("no names list".to_owned())).unwrap_err()
+        );
+        assert!(
+            err.contains("NOT present") && err.contains("names the build machine"),
+            "{err}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2517,11 +3144,20 @@ Symbol table '.dynsym' contains 7 entries:
     fn android_apk_scan_command_runs_the_build_scan_on_any_file() {
         let body = function_body("pub fn scan(");
         assert!(
-            body.contains("check_apk_paths(apk, &crate::bundle::paths::Needles::of_this_user()?)"),
+            body.contains("scan_with(apk, &crate::bundle::paths::Needles::of_this_user()?, list)"),
             "{body}"
         );
+        assert!(body.contains("crate::public_guard::read_list("), "{body}");
+        let with = function_body("pub fn scan_with(");
+        assert!(with.contains("check_apk_paths(apk, needles)"), "{with}");
+        assert!(with.contains("apk_list_findings(apk, &list)"), "{with}");
+        let command = function_body("pub fn scan_command(");
+        assert!(command.contains("signing_certificates(apk)"), "{command}");
+        assert!(command.contains("scan(apk)?"), "{command}");
         // Any file is scanned as given: nothing is set aside or moved, signed or not.
-        assert!(!body.contains("set_aside_unverified"), "{body}");
+        for b in [&body, &with, &command] {
+            assert!(!b.contains("set_aside_unverified"), "{b}");
+        }
         let dir = std::env::temp_dir().join(format!("earshot-apk-scan-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -2530,6 +3166,37 @@ Symbol table '.dynsym' contains 7 entries:
         std::fs::write(&apk, b"not a zip").unwrap();
         assert!(scan(&apk).is_err());
         assert!(apk.exists(), "a failed scan leaves the file where it is");
+        // A real finding: the running account's name, read at run time, in a signature file.
+        let user = std::env::var("USERNAME").unwrap();
+        let sf: &'static [u8] = Box::leak(
+            format!("Created-By: {user}\r\n")
+                .into_bytes()
+                .into_boxed_slice(),
+        );
+        let entries = [
+            (
+                "AndroidManifest.xml",
+                &b"<manifest/>"[..],
+                true,
+                0o100_644u32,
+                0u16,
+            ),
+            ("META-INF/RELEASE.SF", sf, false, 0o100_644, 0),
+        ];
+        let bytes = crate::archive::tests::zip_bytes(&entries);
+        std::fs::write(&apk, &bytes).unwrap();
+        let err = format!("{:#}", scan(&apk).unwrap_err());
+        assert!(err.contains("META-INF/RELEASE.SF"), "{err}");
+        assert!(
+            err.contains("private names list"),
+            "the error says the list's state: {err}"
+        );
+        assert_eq!(
+            std::fs::read(&apk).unwrap(),
+            bytes,
+            "a failed scan leaves the file where it is, unchanged"
+        );
+        assert!(!unverified_path(&apk).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

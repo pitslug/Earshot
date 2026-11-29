@@ -563,14 +563,7 @@ fn main() -> ExitCode {
         } => xtask::android::clippy(&root).map(|()| true),
         Cmd::Android {
             what: AndroidCmd::Scan { apk },
-        } => xtask::android::scan(&apk).map(|scanned| {
-            eprintln!(
-                "xtask android scan: none of the {scanned} entries of {}, their names or the \
-                 file's own bytes names the build user or their home folder",
-                apk.display()
-            );
-            true
-        }),
+        } => xtask::android::scan_command(&apk).map(|()| true),
         Cmd::CleanBuild { name } => xtask::build::clean_build(&name),
         Cmd::Doctor { json } => xtask::doctor::run_doctor(json),
         Cmd::Accept { milestone, backend } => {

@@ -118,7 +118,23 @@ Signing adds bytes the build's scan never saw: the APK signing block (v2 and v3,
 cargo xtask android scan <signed.apk>
 ```
 
-It runs the build's scan (`android::check_apk_paths`: every entry decompressed, the entry names and the file's own bytes, for the build user's name and home folder by `bundle::paths`' rule) on any APK file as given, signed or not, prints the same findings and fails on any. It never moves the file. Nothing in a certificate is allowed: a name in a subject or alias fails like any other finding, and allowing exact certificate bytes is the owner's decision, not the scan's. A key whose certificate names nobody avoids the question.
+What it does, in order:
+
+1. **Prints the signing certificates** (each signer's subject and issuer distinguished names) to the terminal, never to a file, so the person signing sees what the certificate says. They come from the SDK's own `apksigner verify --print-certs-pem` (the newest build-tools under `ANDROID_HOME`, with `JAVA_HOME`'s `bin` first on PATH); when that cannot run or the file does not verify (an unsigned APK), it says so and goes on. Printing judges nothing.
+2. **Runs the build's scan** (`android::check_apk_paths`: every entry decompressed, the entry names and the file's own bytes) for the name and home folder of the account running `scan`, by `bundle::paths`' rule (UTF-8 and UTF-16, any case, Earshot's own copyright line the one allowed sentence).
+3. **Checks the same three views against the private names list** that `cargo xtask public-guard` uses (`EARSHOT_PRIVATE_NAMES`, else `%USERPROFILE%\.earshot-private\names.txt`), by its rule (whole words, any case, UTF-8 and UTF-16), when that list is present. Findings name the list line and the place, never the list's text, and an entry whose own name holds a listed name is shown by a hash, as public-guard shows paths.
+
+Its last line says whether the names list was present and checked or NOT present. It fails on any finding of step 2 or 3, and never moves the file.
+
+What it detects: a name or home folder of the account running it, or any listed name, written as text in UTF-8 or UTF-16 anywhere in the file, inside an entry (decompressed), in an entry's name (a v1 key alias names `META-INF/<ALIAS>.SF`), or in bytes outside every entry (the v2 and v3 signing block, which holds the certificate in DER). A certificate subject is plain text in those bytes (UTF-8, PrintableString or BMPString), so a name there is found.
+
+What it does not detect:
+
+- **Another account's names:** step 2 knows only the account running `scan`. Run it under the account that built and signed the APK. A different build account's name is found only if it is on the names list.
+- **Names not on the list:** without the list (the last line says NOT present), a person's real name in a certificate subject passes unless it is the running account's user name. Read the printed subject and issuer.
+- **Text the rules do not read:** names split across fields, abbreviated, in another encoding (UTF-32, T61 text outside ASCII) or a whole-word list entry run into letters; and anything compressed inside an entry's own data (a nested archive), since only the APK's own entries are decompressed.
+
+Nothing in a certificate is allowed: a name in a subject or alias fails like any other finding, and allowing exact certificate bytes is the owner's decision, not the scan's. A key whose certificate names nobody avoids the question.
 
 ## Linting the Android-only Rust (T10.4l)
 
