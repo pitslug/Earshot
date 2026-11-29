@@ -228,7 +228,10 @@ fn page_names_details_kind_off_sentences_name_the_sync_page_with_its_switches() 
     let voice = copy["kind_off_voice"].as_str().unwrap();
     assert!(voice.contains("Turning on Sync voiceprints"), "{voice}");
     let words = copy["kind_off_words"].as_str().unwrap();
-    assert!(words.contains("Turning on Dictionary sync"), "{words}");
+    assert!(
+        words.contains("Turning on Sync Dictionary words"),
+        "{words}"
+    );
     let settings = include_str!("../../../../packages/ui/src/settings/SettingsView.tsx");
     let sections = settings
         .split_once("export const SETTINGS_SECTIONS = [")
