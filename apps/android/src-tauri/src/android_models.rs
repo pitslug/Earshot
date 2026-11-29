@@ -96,7 +96,10 @@ impl ModelFiles for PhoneModelFiles {
     }
 
     fn recover(&self) {
-        host::recover_extractions(&self.models);
+        // `host::recover_extractions` over the phone's catalogue, as every method here reads it.
+        if let Ok(c) = phone_models::catalogue() {
+            let _ = c.recover_extractions(&self.models);
+        }
     }
 
     fn remove(&self, name: &str) -> Result<(), PhoneError> {

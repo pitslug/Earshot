@@ -8,7 +8,7 @@ import { IpcFailure, SAMPLE_NOW, createMockIpc } from "../ipc";
 import { type PhoneModelItem, type PhoneModelsIpc, phoneIpc } from "../ipc/phone";
 import { createMockPhoneVault } from "../ipc/mockPhoneVault";
 import { createMockPhoneRecorder } from "../ipc/mockPhoneRecorder";
-import { MOCK_DOWNLOAD_BYTES_PER_MS, createMockPhoneModels } from "../ipc/mockPhoneModels";
+import { MOCK_DOWNLOAD_BYTES_PER_MS, createMockPhoneModels, mockToDownload } from "../ipc/mockPhoneModels";
 import { recordingIpc } from "../test/recordingIpc";
 import { type ManualTimer, createManualTimer } from "../time";
 import { PhoneRoot } from "./PhoneShell";
@@ -16,6 +16,8 @@ import {
   MODELS_POLL_MS,
   PHONE_MODELS_INTRO,
   PHONE_MODEL_CONTINUE,
+  PHONE_MODELS_ALL_DOWNLOADED,
+  PHONE_MODELS_FINISHING,
   downloadLabel,
   modelStateLine,
   toDownloadLine,
@@ -72,8 +74,20 @@ describe("phone models", () => {
     expect(within(region).getByText("Still to download: 3.1 GB")).toBeInTheDocument();
     expect(calls.filter((c) => c !== "phoneModels" && /PhoneModel/.test(c))).toEqual([]);
     expect(within(region).queryByRole("progressbar")).toBeNull();
-    expect(toDownloadLine(0)).toBe("Every model is downloaded.");
-    expect(toDownloadLine(147_964_211)).toBe("Still to download: 148 MB");
+    const view = (models: PhoneModelItem[]) => ({ models, to_download: mockToDownload(models) });
+    expect(toDownloadLine(view([item({ installed: "yes", held: 478_000_000 })]))).toBe(PHONE_MODELS_ALL_DOWNLOADED);
+    expect(toDownloadLine(view([item({ size: 147_964_211 })]))).toBe("Still to download: 148 MB");
+    // Every byte held but not yet unpacked (an archive fetched, its extraction still to end):
+    // never "every model is downloaded".
+    const unpacking = view([
+      item({ installed: "yes", held: 478_000_000 }),
+      item({ name: "speech-helpers", installed: "partly", size: 38_882_946, held: 38_882_946 }),
+    ]);
+    expect(unpacking.to_download).toBe(0);
+    expect(toDownloadLine(unpacking)).toBe(PHONE_MODELS_FINISHING);
+    expect(toDownloadLine({ ...unpacking, models: [{ ...unpacking.models[1], downloading: true }] })).toBe(
+      PHONE_MODELS_FINISHING,
+    );
   });
 
   it("phone models: Settings lists what the phone needs with sizes and offers Download", async () => {

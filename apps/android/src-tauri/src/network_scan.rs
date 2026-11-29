@@ -95,6 +95,14 @@ fn forbidden() -> Vec<String> {
         ("ToSocket", "Addrs"),
         ("to_socket", "_addrs"),
         ("lookup_", "host"),
+        // Summary writers and the work after a meeting: a phone meeting (T10.4) brings any of
+        // these in only through a reviewed change.
+        ("Llm", "Client"),
+        ("earshot_", "llm"),
+        ("run_", "summary"),
+        ("after_", "meeting"),
+        ("Settings", "Writers"),
+        ("Off", "load"),
     ]
     .iter()
     .map(|(a, b)| format!("{a}{b}"))
@@ -163,7 +171,14 @@ const JVM_NETWORK: &[&str] = &[
     concat!("Socket", "("),
     concat!("Download", "Manager"),
     concat!("Volley", ""),
+    concat!("setData", "Source"),
+    concat!("open", "Connection"),
+    concat!("open", "Stream"),
 ];
+
+/// Web addresses written in the app's own Kotlin (Tauri's generated classes are left out: they
+/// are the web view's, whose navigations the guard decides).
+const JVM_ADDRESSES: &[&str] = &[concat!("\"http", "://"), concat!("\"https", "://")];
 
 #[test]
 fn kotlin_opens_no_connection() {
@@ -179,8 +194,9 @@ fn kotlin_opens_no_connection() {
             assert!(!text.contains(word), "{} names {word}", path.display());
         }
         if !generated {
-            let word = concat!("loadUrl", "(");
-            assert!(!text.contains(word), "{} names {word}", path.display());
+            for word in std::iter::once(&concat!("loadUrl", "(")).chain(JVM_ADDRESSES) {
+                assert!(!text.contains(word), "{} names {word}", path.display());
+            }
         }
     }
     assert!(own >= 7, "found {own} of the app's own Kotlin files");
@@ -189,6 +205,11 @@ fn kotlin_opens_no_connection() {
         JVM_NETWORK
             .iter()
             .any(|w| "import java.net.URL".contains(w))
+    );
+    assert!(
+        JVM_ADDRESSES
+            .iter()
+            .any(|w| r#"val a = "https://example.org""#.contains(w))
     );
 }
 

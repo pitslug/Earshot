@@ -183,9 +183,16 @@ impl ModelJobs {
     }
 
     /// Recovers the models folder once ([`ModelFiles::recover`]); every other step waits for it.
-    /// The app calls it at start on a thread of its own, before any download.
+    /// The app calls it at start on a thread of its own, before any download. A recovery that
+    /// panics is caught, so the `Once` is never poisoned: it counts as done (a later download
+    /// recovers its own archive's folder anyway, `Catalogue::download`), with fixed words logged.
     pub fn prepare(&self) {
-        self.recovered.call_once(|| self.files.recover());
+        self.recovered.call_once(|| {
+            let files = &self.files;
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| files.recover())).is_err() {
+                eprintln!("earshot-android: the models folder could not be checked at start");
+            }
+        });
     }
 
     fn lock(&self) -> MutexGuard<'_, BTreeMap<String, Job>> {
@@ -332,7 +339,9 @@ impl ModelJobs {
 
     /// Runs `step` with no removal in progress or able to start: the seam through which a phone
     /// meeting (T10.4) takes its models (`host::use_model`), so a removal's in-use check and the
-    /// removal itself never straddle a meeting's start.
+    /// removal itself never straddle a meeting's start. `step` runs under the jobs' lock, which
+    /// is not reentrant: it must not call any `ModelJobs` method (it would deadlock), and it must
+    /// be quick (every download's progress waits for it).
     pub fn without_removal<T>(&self, step: impl FnOnce() -> T) -> T {
         let _held = self.lock();
         step()

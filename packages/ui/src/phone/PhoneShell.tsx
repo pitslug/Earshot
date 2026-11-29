@@ -1369,7 +1369,7 @@ function ModelsSection({ timer }: { timer: Timer }) {
           <MessageBarBody>{error}</MessageBarBody>
         </MessageBar>
       )}
-      {view !== null && <Body1 className={styles.rowTitle}>{toDownloadLine(view.to_download)}</Body1>}
+      {view !== null && <Body1 className={styles.rowTitle}>{toDownloadLine(view)}</Body1>}
       {view !== null && (
         <ul aria-labelledby={headingId} className={styles.modelList}>
           {view.models.map((m) => (
