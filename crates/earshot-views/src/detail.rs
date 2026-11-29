@@ -330,9 +330,9 @@ pub struct MeetingDetail {
     /// At least one track's recording is still kept: re-transcription and speaker samples
     /// need it (T7.4k: audio retention deletes recordings, everything else stays).
     pub audio_kept: bool,
-    /// Another device recorded the meeting ([`recorded_elsewhere`], T10.8f): every live track
-    /// was created there, so its recording and the voices its final pass stored stay there
-    /// (audio and `speaker-identities` never sync). Tells such a meeting apart from one whose
+    /// Another device recorded the meeting ([`recorded_elsewhere`], T10.8f): its Meeting row
+    /// was created there, so its recording and the voices its final pass stored are there, not
+    /// here (audio and `speaker-identities` never sync). Tells such a meeting apart from one whose
     /// recording this device no longer keeps.
     pub recorded_elsewhere: bool,
     /// This computer exported the meeting to Obsidian before (its export record,
@@ -467,10 +467,14 @@ fn named_by_voiceprint(row: &Speaker, identities: &[SpeakerIdentity], legacy: bo
     })
 }
 
-/// Whether another device recorded `meeting` (T10.8f): it has a live track and every live track
-/// was created by a device other than `here` (`SyncMeta::origin_device_id`; the device that
-/// records a meeting creates its Track rows, and sync keeps the origin). A meeting with any
-/// track created here was recorded here, whatever is left of its audio.
+/// Whether another device recorded `meeting` (T10.8f): its live Meeting row was created by a
+/// device other than `here` (`SyncMeta::origin_device_id`). The one production creation path
+/// (`earshot_runtime::live`'s session start) creates the Meeting row and its Track rows in one
+/// transaction on the recording device; every later write re-reads the row and only `touch`es
+/// it (`updated_at`), which keeps the origin, and sync stores the origin it receives. The
+/// Meeting row is read rather than the tracks because sync can hold a child row back (a later
+/// pull page, `parent`), while the meeting row is there whenever the detail is. An unknown or
+/// deleted meeting is not recorded elsewhere.
 ///
 /// # Errors
 /// Store errors.
@@ -479,9 +483,8 @@ pub fn recorded_elsewhere(
     here: DeviceId,
     meeting: EntityId,
 ) -> Result<bool, RuntimeError> {
-    let tracks = repo.tracks(meeting).map_err(RuntimeError::from)?;
-    let mut live = tracks.iter().filter(|t| !t.meta.deleted).peekable();
-    Ok(live.peek().is_some() && live.all(|t| t.meta.origin_device_id != here))
+    let row = repo.meeting(meeting).map_err(RuntimeError::from)?;
+    Ok(row.is_some_and(|m| !m.meta.deleted && m.meta.origin_device_id != here))
 }
 
 /// What the Speakers panel reads beside the meeting's rows, from one snapshot.

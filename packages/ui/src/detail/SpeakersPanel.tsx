@@ -385,8 +385,7 @@ interface RowProps extends SpeakersPanelProps {
   card: SpeakerCard;
 }
 
-/** Play, where it came from, talk share, sample line and why there is no audio (
-oAudioNote). */
+/** Play, where it came from, talk share, sample line and why there is no audio (`noAudioNote`). */
 function RowFacts({ card, detail, noAudio }: RowProps) {
   const styles = useStyles();
   return (

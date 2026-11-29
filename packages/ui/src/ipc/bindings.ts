@@ -1540,9 +1540,9 @@ export type MeetingDetail = {
 	 */
 	audio_kept: boolean,
 	/**
-	 *  Another device recorded the meeting ([`recorded_elsewhere`], T10.8f): every live track
-	 *  was created there, so its recording and the voices its final pass stored stay there
-	 *  (audio and `speaker-identities` never sync). Tells such a meeting apart from one whose
+	 *  Another device recorded the meeting ([`recorded_elsewhere`], T10.8f): its Meeting row
+	 *  was created there, so its recording and the voices its final pass stored are there, not
+	 *  here (audio and `speaker-identities` never sync). Tells such a meeting apart from one whose
 	 *  recording this device no longer keeps.
 	 */
 	recorded_elsewhere: boolean,

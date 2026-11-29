@@ -510,22 +510,63 @@ fn detail_tells_recorded_elsewhere_apart_from_audio_kept_or_removed_here() {
     }
 }
 
-/// A meeting with one track created on this device was (partly) recorded here, so it never reads
-/// as recorded elsewhere. Positive control: once every track was created elsewhere it does.
+/// Sets the Meeting row's own origin and deleted flag, leaving its tracks alone.
+fn set_meeting_row(svc: &Services, meeting: EntityId, origin: DeviceId, deleted: bool) {
+    let mut db = svc.store();
+    let (store, _) = db.parts();
+    let mut row = store.meeting(meeting).unwrap().unwrap();
+    row.meta.origin_device_id = origin;
+    row.meta.deleted = deleted;
+    store.put_meeting(row).unwrap();
+}
+
+/// The rule reads only `meeting`'s own row, with this device's id.
+fn elsewhere(svc: &Services, meeting: EntityId) -> bool {
+    let db = svc.store();
+    recorded_elsewhere(&**db, db.device(), meeting).unwrap()
+}
+
+/// The Meeting row decides (T10.8f review): tracks created elsewhere under a meeting row from
+/// here do not make it recorded elsewhere, and a meeting row from elsewhere whose tracks have not
+/// arrived (held by sync, or none) does.
 #[test]
-fn detail_a_meeting_with_a_track_recorded_here_is_never_recorded_elsewhere() {
-    let dir = TempDir::new("detail-elsewhere-mixed");
+fn detail_recorded_elsewhere_follows_the_meeting_row_not_its_tracks() {
+    let dir = TempDir::new("detail-elsewhere-row");
     let svc = services(&dir);
     let f = call_meeting(&svc, 760);
+    let here = svc.store().device();
+    recorded_on_another_device(&svc, f.meeting);
+    set_meeting_row(&svc, f.meeting, here, false);
+    // Every track from elsewhere, the meeting row from here.
+    assert!(!meeting_detail(&svc, f.meeting).unwrap().recorded_elsewhere);
+    // Positive control: the meeting row from elsewhere.
+    set_meeting_row(&svc, f.meeting, earshot_views_testkit::OTHER_DEVICE, false);
+    assert!(meeting_detail(&svc, f.meeting).unwrap().recorded_elsewhere);
+
+    // A meeting row from elsewhere with no track rows here yet.
+    let g = call_meeting(&svc, 770);
     {
         let mut db = svc.store();
         let (store, _) = db.parts();
-        let mut tracks = store.tracks(f.meeting).unwrap();
-        tracks[0].meta.origin_device_id = earshot_views_testkit::OTHER_DEVICE;
-        store.put_track(tracks.remove(0)).unwrap();
+        for mut t in store.tracks(g.meeting).unwrap() {
+            t.meta.deleted = true;
+            store.put_track(t).unwrap();
+        }
     }
-    // One track from here: this device recorded (part of) it.
-    assert!(!meeting_detail(&svc, f.meeting).unwrap().recorded_elsewhere);
-    recorded_on_another_device(&svc, f.meeting);
-    assert!(meeting_detail(&svc, f.meeting).unwrap().recorded_elsewhere);
+    set_meeting_row(&svc, g.meeting, earshot_views_testkit::OTHER_DEVICE, false);
+    assert!(elsewhere(&svc, g.meeting));
+}
+
+/// An unknown meeting, and a deleted one whatever its origin, are not recorded elsewhere.
+/// Positive control: the same row live is.
+#[test]
+fn detail_recorded_elsewhere_is_false_for_an_unknown_or_deleted_meeting() {
+    let dir = TempDir::new("detail-elsewhere-gone");
+    let svc = services(&dir);
+    assert!(!elsewhere(&svc, EntityId::from_bytes([7; 16])));
+    let f = call_meeting(&svc, 780);
+    set_meeting_row(&svc, f.meeting, earshot_views_testkit::OTHER_DEVICE, true);
+    assert!(!elsewhere(&svc, f.meeting));
+    set_meeting_row(&svc, f.meeting, earshot_views_testkit::OTHER_DEVICE, false);
+    assert!(elsewhere(&svc, f.meeting));
 }

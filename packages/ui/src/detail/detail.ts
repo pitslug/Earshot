@@ -186,8 +186,8 @@ export function savedText(name: string, outcome: RememberOutcome): string {
 }
 
 /** No recording of the meeting is there to use: another device recorded it (T10.8f), it was
- * recorded here and its recordings were deleted (audio retention, or by hand), or Earshot closed during it and start-up recovery
- * (T9.18) gave it no audio (none was saved, or recovery could not read it this time). While it
+ * recorded here and its recordings were deleted (audio retention, or by hand), or Earshot
+ * closed during it and start-up recovery (T9.18) gave it no audio (none was saved, or recovery could not read it this time). While it
  * records or is being finished, nothing is gone. */
 export function recordingsGone(detail: MeetingDetail): boolean {
   return (

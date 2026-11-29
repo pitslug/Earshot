@@ -223,19 +223,32 @@ pub fn save_voice(
     choice: &LinkChoice,
 ) -> Result<SavedVoiceResult, ViewError> {
     let saved = edit::save_voice(services, meeting, speaker, &person_choice(choice)?)?;
-    let mut outcome = RememberOutcome::of(&saved.remembered);
-    if outcome == RememberOutcome::NoStoredVoice {
+    let outcome = saved_outcome(&saved.remembered, || {
         let db = services.store();
-        if crate::detail::recorded_elsewhere(&**db, db.device(), meeting)? {
-            outcome = RememberOutcome::RecordedElsewhere;
-        }
-    }
+        crate::detail::recorded_elsewhere(&**db, db.device(), meeting)
+    });
     Ok(SavedVoiceResult {
         person: saved.person.to_string(),
         outcome,
         taken_back: count(saved.took_back.taken_back),
         moved: saved.moved_from.is_some(),
     })
+}
+
+/// What Save answers for `remembered`, once the save is committed: `NoStoredVoice` becomes
+/// `RecordedElsewhere` when `elsewhere` (read only then) says another device recorded the
+/// meeting. A failed read answers `NoStoredVoice`, never an error: the save already happened
+/// (the T11.6c rule).
+fn saved_outcome(
+    remembered: &Remembered,
+    elsewhere: impl FnOnce() -> Result<bool, RuntimeError>,
+) -> RememberOutcome {
+    match RememberOutcome::of(remembered) {
+        RememberOutcome::NoStoredVoice if elsewhere().unwrap_or(false) => {
+            RememberOutcome::RecordedElsewhere
+        }
+        outcome => outcome,
+    }
 }
 
 /// The bytes of a 16-bit mono WAV file of `samples` at `rate_hz` (the core WAV writer).
