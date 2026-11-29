@@ -184,6 +184,9 @@ fn recover_drops_a_notice_whose_meeting_was_deleted() {
     let m = crashed(&svc, &[(TrackId::Mic, &mic)], 6);
     assert_eq!(recover_interrupted(&svc).recovered.len(), 1);
     svc.delete_meeting(m).unwrap();
+    // Deletion sweeps the notice itself; a crash between the tombstone and the sweep would
+    // leave it, so it is written back: the meeting check alone must drop it.
+    crate::local::set(&mut svc.store(), &notice_key(m), &encode_notice(4096)).unwrap();
     assert!(take_notices(&svc).unwrap().is_empty());
     assert!(
         svc.store()
@@ -247,10 +250,29 @@ fn recover_pending_notices_leave_out_deleted_meetings_and_unreadable_records() {
     let mic = quiet(4096 * 2);
     let m = crashed(&svc, &[(TrackId::Mic, &mic)], 9);
     let kept = crashed(&svc, &[(TrackId::Mic, &mic)], 10);
-    assert_eq!(recover_interrupted(&svc).recovered.len(), 2);
+    let bad = crashed(&svc, &[(TrackId::Mic, &mic)], 11);
+    assert_eq!(recover_interrupted(&svc).recovered.len(), 3);
+    let before = pending_notices(&svc).unwrap();
+    assert_eq!(before.len(), 3);
     svc.delete_meeting(m).unwrap();
-    crate::local::set(&mut svc.store(), &notice_key(kept), b"not a notice").unwrap();
-    assert!(pending_notices(&svc).unwrap().is_empty());
+    // Deletion sweeps the notice itself; a crash between the tombstone and the sweep would
+    // leave it, so it is written back: the meeting check alone must leave it out.
+    crate::local::set(&mut svc.store(), &notice_key(m), &encode_notice(4096)).unwrap();
+    crate::local::set(&mut svc.store(), &notice_key(bad), b"not a notice").unwrap();
+    let after = pending_notices(&svc).unwrap();
+    let live: Vec<RecoveryNotice> = before.into_iter().filter(|n| n.meeting == kept).collect();
+    assert_eq!(after, live);
+    assert!(after.iter().all(|n| n.meeting != m));
+    // Neither holds anything to show, so both records are gone; the live one stays.
+    for gone in [m, bad] {
+        assert!(
+            svc.store()
+                .local_value(notice_key(gone).as_str())
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert_eq!(pending_notices(&svc).unwrap(), live);
 }
 
 #[test]

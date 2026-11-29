@@ -305,7 +305,10 @@ pub struct RecoveryNotice {
 /// without being returned.
 ///
 /// # Errors
-/// Store errors (nothing is deleted then).
+/// Store errors. Records are read and deleted one at a time, each deletion its own write: an
+/// error while listing or reading the records deletes nothing more, and an error part-way
+/// leaves the records already deleted deleted (their notices are lost, never shown) and every
+/// later record stored for the next call.
 pub fn take_notices(services: &Services) -> Result<Vec<RecoveryNotice>, RuntimeError> {
     let mut db = services.store();
     let mut out = Vec::new();
@@ -317,18 +320,25 @@ pub fn take_notices(services: &Services) -> Result<Vec<RecoveryNotice>, RuntimeE
     Ok(out)
 }
 
-/// The notices [`recover_interrupted`] stored, read without deleting any (T10.4n: the phone,
-/// which deletes each only once its screen has drawn it, [`notice_shown`]). A notice whose
-/// meeting is gone, or that this version cannot read, is left out.
+/// The notices [`recover_interrupted`] stored, never deleting one it returns (T10.4n: the
+/// phone, which deletes each only once its screen has drawn it, [`notice_shown`]). A record
+/// that holds nothing to show (its meeting is gone, or this version cannot read it) is deleted
+/// and left out, as [`take_notices`] does.
 ///
 /// # Errors
-/// Store errors.
+/// Store errors. A failed deletion of such a record leaves it for the next call; the notices
+/// are kept either way.
 pub fn pending_notices(services: &Services) -> Result<Vec<RecoveryNotice>, RuntimeError> {
-    let db = services.store();
-    let mut out: Vec<RecoveryNotice> = read_notices(&db)?
-        .into_iter()
-        .filter_map(|(_, n)| n)
-        .collect();
+    let mut db = services.store();
+    let mut out = Vec::new();
+    for (key, notice) in read_notices(&db)? {
+        match notice {
+            Some(n) => out.push(n),
+            None => {
+                db.delete_local_value(&key)?;
+            }
+        }
+    }
     out.sort_by_key(|n| n.meeting);
     Ok(out)
 }

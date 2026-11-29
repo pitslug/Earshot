@@ -351,9 +351,10 @@ pub struct RecoveredRecording {
 
 /// The recordings start-up recovery saved whose notice the screen has not drawn yet
 /// ([`earshot_runtime::recover::pending_notices`]), once the store has opened (so after
-/// recovery), waiting at most `wait` for it. Reading deletes nothing: unlike the desktop, which
-/// takes each notice as the window asks, the phone keeps it until [`recovered_seen_from`], so a
-/// notice whose screen never drew it (the app closed or the page reloaded first) is not lost.
+/// recovery), waiting at most `wait` for it. Reading never deletes a notice it returns (only a
+/// record with nothing to show): unlike the desktop, which takes each notice as the window asks,
+/// the phone keeps it until [`recovered_seen_from`], so a notice whose screen never drew it (the
+/// app closed or the page reloaded first) is not lost.
 fn recovered_from(slot: &StoreSlot, wait: Duration) -> Result<Vec<RecoveredRecording>, PhoneError> {
     let services = slot.services(wait)?;
     let notices = earshot_runtime::recover::pending_notices(&services)

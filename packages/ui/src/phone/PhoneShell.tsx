@@ -686,12 +686,15 @@ function CentreRecordButton({ selected, onPress }: { selected: boolean; onPress(
 type ListLoad = { status: "loading" } | { status: "failed"; error: string } | { status: "loaded"; meetings: MeetingListItem[] };
 
 /** The recordings start-up recovery saved whose notice still shows (T10.4n), for the shell's
- * life: read once when the shell mounts, each shown on the meeting list until dismissed. Rust
- * keeps a notice until `drawn` reports it (once per meeting), so one the screen never drew (the
- * app closed or the page reloaded first) shows at the next start, and one it drew never again. */
+ * life: read when the shell mounts (again after a failed read, when the list next loads), each
+ * shown on the meeting list until dismissed. Rust keeps a notice until `drawn` reports it (once
+ * per meeting), so one the screen never drew (the app closed or the page reloaded first) shows
+ * at the next start, and one it drew never again. */
 type PhoneRecovered = {
   /** The notices still shown, the first on top. */
   notices: RecoveredRecording[];
+  /** The meeting list loaded: reads the notices again if the last read failed. */
+  listLoaded(): void;
   /** The list has drawn `meeting`'s notice. */
   drawn(meeting: string): void;
   /** The notice of `meeting` is closed (Dismiss, or Open meeting). */
@@ -702,19 +705,28 @@ function usePhoneRecovered(): PhoneRecovered {
   const ipc = usePhoneIpc();
   const [notices, setNotices] = useState<RecoveredRecording[]>([]);
   const reported = useRef(new Set<string>());
+  // Whether the last read failed (the store still opening past its wait, say): the notices
+  // stay stored, and the next successful list load reads them again.
+  const readFailed = useRef(false);
+  const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     let live = true;
-    // A failed read shows nothing, as the desktop's: the notices stay for the next start.
+    readFailed.current = false;
     ipc.phoneRecoveredRecordings().then(
       (r) => {
         if (live && r.length > 0) setNotices(r);
       },
-      () => {},
+      () => {
+        if (live) readFailed.current = true;
+      },
     );
     return () => {
       live = false;
     };
-  }, [ipc]);
+  }, [ipc, attempt]);
+  const listLoaded = useCallback(() => {
+    if (readFailed.current) setAttempt((n) => n + 1);
+  }, []);
   const drawn = useCallback(
     (meeting: string) => {
       if (reported.current.has(meeting)) return;
@@ -725,12 +737,13 @@ function usePhoneRecovered(): PhoneRecovered {
     [ipc],
   );
   const dismiss = useCallback((meeting: string) => setNotices((all) => all.filter((n) => n.meeting !== meeting)), []);
-  return { notices, drawn, dismiss };
+  return { notices, listLoaded, drawn, dismiss };
 }
 
 /** The recovery notice on the meeting list (T10.4n): the desktop's words and buttons. It tells
- * Rust it was drawn once it is on the screen; Open meeting shows only while the list holds the
- * meeting. */
+ * Rust it was drawn once it is on the screen and the page is visible (mounted while the app is
+ * in the background, it waits for the page to show); Open meeting shows only while the list
+ * holds the meeting. */
 function RecoveredBar({
   notice,
   item,
@@ -745,7 +758,19 @@ function RecoveredBar({
   onDismiss(meeting: string): void;
 }) {
   const styles = useStyles();
-  useEffect(() => onDrawn(notice.meeting), [notice.meeting, onDrawn]);
+  useEffect(() => {
+    if (document.visibilityState === "visible") {
+      onDrawn(notice.meeting);
+      return;
+    }
+    const shown = () => {
+      if (document.visibilityState !== "visible") return;
+      document.removeEventListener("visibilitychange", shown);
+      onDrawn(notice.meeting);
+    };
+    document.addEventListener("visibilitychange", shown);
+    return () => document.removeEventListener("visibilitychange", shown);
+  }, [notice.meeting, onDrawn]);
   return (
     <MessageBar intent="info" layout="multiline" className={styles.note}>
       <MessageBarBody>
@@ -801,6 +826,10 @@ function MeetingsPage({
     };
   }, [ipc, attempt]);
   const notice = recovered.notices[0];
+  const { listLoaded } = recovered;
+  useEffect(() => {
+    if (load.status === "loaded") listLoaded();
+  }, [load.status, listLoaded]);
 
   return (
     <>
