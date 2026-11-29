@@ -2,6 +2,7 @@
 // rows, with the refusals of `earshot_runtime::folders` in its fixed copy. The rules
 // themselves live in Rust and are tested there.
 
+import { UNFINISHED_ELSEWHERE_COPY } from "../shell/unfinishedElsewhereCopy";
 import type { FolderCommands, FolderDeleted, FolderListItem } from "./folders";
 import { IpcFailure, type MeetingListItem } from "./ipc";
 
@@ -24,6 +25,8 @@ export interface FoldersMockHooks {
   call: (...args: unknown[]) => void;
   /** Whether a meeting is recording (it cannot be moved). */
   recording: (meeting: string) => boolean;
+  /** Whether a meeting has not finished on another device (T10.8h: it cannot be moved). */
+  unfinishedElsewhere: (meeting: string) => boolean;
   /** Whether a meeting is busy (it cannot be deleted). */
   busy: (meeting: string) => boolean;
   /** Deletes a meeting that is not busy. */
@@ -107,6 +110,9 @@ export function createFoldersMock(
     moveToFolder: async (meeting, folder) => {
       hooks.call("moveToFolder", meeting, folder);
       const m = meetings.find((x) => x.id === meeting) ?? fail("meeting_not_found", "This meeting no longer exists.");
+      if (hooks.unfinishedElsewhere(meeting)) {
+        fail("meeting_unfinished_elsewhere", UNFINISHED_ELSEWHERE_COPY.refusal);
+      }
       if (hooks.recording(meeting)) {
         fail("meeting_recording", "A meeting can be moved to a folder once it has finished recording.");
       }

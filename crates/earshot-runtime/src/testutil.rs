@@ -169,6 +169,33 @@ pub fn store_offset_zero(svc: &Services, meeting: EntityId) {
     store.put_meeting(m).unwrap();
 }
 
+/// The device a meeting synced from elsewhere names as its origin (T10.8h tests).
+pub const OTHER_DEVICE: earshot_core::identity::DeviceId =
+    earshot_core::identity::DeviceId::from_bytes([0x5a; 16]);
+
+/// Makes `meeting` read as not finished on another device (T10.8h), as sync stores it while
+/// that device has not saved it: its Meeting row created there, no duration yet. Returns the
+/// row as it was, for [`put_meeting_back`].
+pub fn unfinished_elsewhere(svc: &Services, meeting: EntityId) -> earshot_core::model::Meeting {
+    use earshot_core::model::MeetingRepo;
+    let mut db = svc.store();
+    let (store, _) = db.parts();
+    let before = store.meeting(meeting).unwrap().unwrap();
+    let mut m = before.clone();
+    m.meta.origin_device_id = OTHER_DEVICE;
+    m.duration_ms = None;
+    store.put_meeting(m).unwrap();
+    before
+}
+
+/// Writes a Meeting row back as [`unfinished_elsewhere`] found it.
+pub fn put_meeting_back(svc: &Services, row: earshot_core::model::Meeting) {
+    use earshot_core::model::MeetingRepo;
+    let mut db = svc.store();
+    let (store, _) = db.parts();
+    store.put_meeting(row).unwrap();
+}
+
 /// A finished two-track meeting: "Me" and "Alice", a final transcript, one note.
 pub fn meeting(svc: &Services, title: &str, seed: u64) -> EntityId {
     let clock = Arc::clone(&svc.clock);

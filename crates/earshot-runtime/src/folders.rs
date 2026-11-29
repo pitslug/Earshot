@@ -264,12 +264,13 @@ pub fn rename(services: &Services, folder: EntityId, name: &str) -> Result<bool,
 }
 
 /// Files `meeting` in `folder` (`None`: no folder). Refused while a live session in this
-/// process records the meeting; allowed while it finishes or a job runs on it. The meeting
+/// process records the meeting or it has not finished on another device (T10.8h); allowed while it finishes or a job runs on it. The meeting
 /// row is re-read in the transaction and only its folder changes. Returns whether the row
 /// changed.
 ///
 /// # Errors
-/// [`EditError::MeetingRecording`], [`EditError::MeetingNotFound`],
+/// [`EditError::MeetingRecording`], [`EditError::UnfinishedElsewhere`] (T10.8h),
+/// [`EditError::MeetingNotFound`],
 /// [`EditError::FolderNotFound`] (the target is deleted or unknown); store errors.
 pub fn move_meeting(
     services: &Services,
@@ -280,10 +281,20 @@ pub fn move_meeting(
     // meeting holds its lease from before the user can see it.
     match services.meeting_activity(meeting)? {
         None => return Err(EditError::MeetingNotFound(meeting).into()),
+        // A meeting not finished on another device is locked as a recording here is (T10.8h).
         Some(MeetingActivity::Recording) => {
             return Err(EditError::MeetingRecording(meeting).into());
         }
-        Some(_) => {}
+        Some(MeetingActivity::UnfinishedElsewhere) => {
+            return Err(EditError::UnfinishedElsewhere(meeting).into());
+        }
+        Some(
+            MeetingActivity::Processing
+            | MeetingActivity::Waiting
+            | MeetingActivity::Interrupted
+            | MeetingActivity::Unprocessed
+            | MeetingActivity::Ready,
+        ) => {}
     }
     write(services, |tx, stamp| {
         let mut m = live_meeting(&*tx, meeting)?;
@@ -326,7 +337,14 @@ fn close_folder(
     folder: EntityId,
 ) -> Result<usize, RuntimeError> {
     delete_folder(&mut *tx, folder, stamp.hlc, stamp.clock)?;
-    let filed = members(tx.live_meetings_or_damaged()?, folder)?;
+    // A meeting not finished on another device keeps its row as it is (T10.8h): a write with no
+    // length would compete with that device's finish. Its folder is a tombstone now, which reads
+    // as no folder.
+    let here = stamp.hlc.node();
+    let filed: Vec<_> = members(tx.live_meetings_or_damaged()?, folder)?
+        .into_iter()
+        .filter(|m| !crate::unfinished_elsewhere(m, here))
+        .collect();
     let unfiled = filed.len();
     for mut m in filed {
         m.folder_id = None;
@@ -361,7 +379,7 @@ pub fn delete_keeping_meetings(
 /// Deletes `folder` and its meetings: each meeting through [`Services::delete_meeting`]
 /// (people and voiceprints stay), with no store or activity lock held across the loop. A
 /// deletion that fails (the meeting is busy, [`RuntimeError::MeetingBusy`], or any other
-/// error) is counted and the rest go on; one whose checkpoint was blocked after its commit
+/// error, or it has not finished on another device, T10.8h) is counted and the rest go on; one whose checkpoint was blocked after its commit
 /// (`Busy`, the meeting reading deleted) counts as deleted, with
 /// [`FolderDeletion::checkpoint_pending`] (T14.26). Only when every one was deleted does the folder go,
 /// in the closing transaction of [`delete_keeping_meetings`] (a meeting moved in during the
@@ -386,7 +404,14 @@ pub(crate) fn delete_with_meetings_then(
     delete_with_meetings_using(
         services,
         folder,
-        &mut |m| services.delete_meeting(m).map(drop),
+        &mut |m| {
+            // Not deleted here while it has not finished on another device (T10.8h): it counts
+            // as left, and the folder stays with it. A pulled tombstone still deletes it.
+            if services.deletion_activity(m)? == Some(MeetingActivity::UnfinishedElsewhere) {
+                return Err(EditError::UnfinishedElsewhere(m).into());
+            }
+            services.delete_meeting(m).map(drop)
+        },
         after_each,
     )
 }

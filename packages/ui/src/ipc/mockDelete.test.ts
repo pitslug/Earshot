@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { IpcFailure, type JobEvent, type MeetingEvent, MOCK_DELETE_COPY, POST_STEP_MS, createMockIpc } from ".";
 import { createManualTimer } from "../time";
+import { UNFINISHED_ELSEWHERE_COPY } from "../shell/unfinishedElsewhereCopy";
 
 // T12.38: the mock follows `deletion::ask` and `deletion::delete`, so the preview and the UI tests
 // see what the app does.
@@ -51,6 +52,31 @@ describe("mock meeting deletion", () => {
     // The cancelled job's own ending never comes.
     timer.advance(20 * POST_STEP_MS);
     expect(jobEvents).toHaveLength(1);
+  });
+
+  it("keeps a meeting not finished on another device: no deletion, no folder move, no job (T10.8h)", async () => {
+    const ipc = createMockIpc({ now: 10_000 });
+    const [first, ...rest] = (await ipc.listMeetings()).meetings;
+    const away = { ...first, state: "UnfinishedElsewhere" as const, duration_ms: null };
+    const mock = createMockIpc({ now: 10_000, meetings: [away, ...rest] });
+    expect(await mock.meetingDeletion(away.id)).toBe("UnfinishedElsewhere");
+    for (const stop of [false, true]) {
+      await expect(mock.deleteMeeting(away.id, stop)).rejects.toMatchObject({
+        error: { kind: "meeting_unfinished_elsewhere", message: MOCK_DELETE_COPY.unfinished_elsewhere },
+      });
+    }
+    const folder = await mock.createFolder("Invented folder");
+    // Edits it locks answer with the page's words as a sentence, never "being recorded".
+    const refused = { error: { kind: "meeting_unfinished_elsewhere", message: UNFINISHED_ELSEWHERE_COPY.refusal } };
+    expect(UNFINISHED_ELSEWHERE_COPY.refusal).toBe(`${UNFINISHED_ELSEWHERE_COPY.page}.`);
+    await expect(mock.moveToFolder(away.id, folder)).rejects.toMatchObject(refused);
+    await expect(mock.retranscribe(away.id)).rejects.toMatchObject(refused);
+    await expect(mock.resummarise(away.id)).rejects.toMatchObject(refused);
+    await expect(mock.renameMeeting(away.id, "Invented title")).rejects.toMatchObject(refused);
+    await expect(mock.allowSummaryWriter(away.id)).rejects.toMatchObject(refused);
+    expect((await mock.listMeetings()).meetings.map((m) => m.id)).toContain(away.id);
+    // Control: another meeting goes.
+    expect(await mock.meetingDeletion(rest[0].id)).toBe("Free");
   });
 
   it("cancels a job with one Cancelled event, and a cancel without a job does nothing", async () => {

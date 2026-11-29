@@ -271,6 +271,15 @@ pub enum MeetingActivity {
     Processing,
     /// Recorded; its final pass and summary wait for an older meeting's ([`crate::meeting_queue`]).
     Waiting,
+    /// Not finished on another device (T10.8h): it has no duration yet and another device
+    /// created its Meeting row ([`recorded_elsewhere`]). That device may still be recording it,
+    /// or it may have stopped without saving; nothing here can tell which. Its duration arrives
+    /// through sync when the recording ends there, and from then it reads as any other meeting.
+    /// Never [`MeetingActivity::Interrupted`] here: the recording is not this device's, so
+    /// nothing here stopped during it. Until then it locks what a recording here locks and is
+    /// not deleted here (the app's deletion, a folder's delete-with-meetings); a pulled
+    /// tombstone still deletes it.
+    UnfinishedElsewhere,
     /// Nothing works on it and its recording never finished: the meeting has no duration,
     /// which a live session sets only at its end, so the process (or the machine) stopped
     /// during the meeting. The live transcript up to then is stored; the audio may be in
@@ -313,14 +322,58 @@ fn job_activity(jobs: Option<&BTreeSet<MeetingJob>>) -> Option<MeetingActivity> 
     }
 }
 
+/// Whether another device recorded `meeting` (T10.8f): its live Meeting row was created by a
+/// device other than `here` (`SyncMeta::origin_device_id`). The one production creation path
+/// (`crate::live`'s session start) creates the Meeting row and its Track rows in one
+/// transaction on the recording device; every later write re-reads the row and only `touch`es
+/// it (`updated_at`), which keeps the origin, and sync stores the origin it receives. The
+/// Meeting row is read rather than the tracks because sync can hold a child row back (a later
+/// pull page, `parent`), while the meeting row is there whenever the detail is. An unknown or
+/// deleted meeting is not recorded elsewhere. The one rule: the meeting detail
+/// (`earshot_views::detail`), [`Services::meeting_activity`] (T10.8h), start-up recovery and the
+/// phone's finish all ask it.
+///
+/// # Errors
+/// Store errors.
+pub fn recorded_elsewhere(
+    repo: &dyn earshot_core::model::MeetingRepo,
+    here: DeviceId,
+    meeting: EntityId,
+) -> Result<bool, RuntimeError> {
+    let row = repo.meeting(meeting).map_err(RuntimeError::from)?;
+    Ok(row.is_some_and(|m| meeting_recorded_elsewhere(&m, here)))
+}
+
+/// [`recorded_elsewhere`] for a Meeting row already read (T10.8h): the rule itself, so a caller
+/// holding the row reads it no second time.
+#[must_use]
+pub fn meeting_recorded_elsewhere(m: &earshot_core::model::Meeting, here: DeviceId) -> bool {
+    !m.meta.deleted && m.meta.origin_device_id != here
+}
+
+/// Whether the Meeting row `m` has not finished on another device (T10.8h): recorded elsewhere
+/// ([`meeting_recorded_elsewhere`]) with no duration yet. The one rule behind
+/// [`MeetingActivity::UnfinishedElsewhere`], also asked inside write transactions so that no
+/// write of this device to such a row competes with that device's finish.
+#[must_use]
+pub fn unfinished_elsewhere(m: &earshot_core::model::Meeting, here: DeviceId) -> bool {
+    m.duration_ms.is_none() && meeting_recorded_elsewhere(m, here)
+}
+
 /// What the rows of `store` say of the live meeting `m` when no job holds it.
 fn rows_activity(
-    store: &Store,
+    store: &Db,
     m: &earshot_core::model::Meeting,
 ) -> Result<MeetingActivity, RuntimeError> {
     use earshot_core::model::{MeetingRepo, TranscriptPass};
     Ok(if m.duration_ms.is_none() {
-        MeetingActivity::Interrupted
+        // No duration: this device stopped during its recording, unless the recording is
+        // another device's and its duration has not synced yet (T10.8h).
+        if unfinished_elsewhere(m, store.device()) {
+            MeetingActivity::UnfinishedElsewhere
+        } else {
+            MeetingActivity::Interrupted
+        }
     } else if store.has_live_segment(m.id, TranscriptPass::Final)?
         // A pass backend this build cannot read still says the final pass ran (T12.56).
         || crate::pass_backend::pass_backend_record(store, m.id, TranscriptPass::Final, None)?
@@ -638,6 +691,27 @@ impl Services {
         })
     }
 
+    /// [`Services::lease_meeting_alone`], refused the same way also while `meeting` has not
+    /// finished on another device ([`MeetingActivity::UnfinishedElsewhere`], T10.8h): what a
+    /// user's edit or job takes, so such a meeting locks what a recording here locks (line edits
+    /// and word actions, "Not <name>", re-transcription, re-summary). Background work keeps
+    /// [`Services::lease_meeting_alone`]. Reads the meeting's activity first (the activity lock,
+    /// then the store lock, each briefly and never nested), so the caller holds neither.
+    ///
+    /// # Errors
+    /// [`RuntimeError::MeetingBusy`] (retryable) as [`Services::lease_meeting_alone`];
+    /// [`crate::edit::EditError::UnfinishedElsewhere`]; store errors.
+    pub fn lease_meeting_alone_finished(
+        &self,
+        meeting: EntityId,
+        job: MeetingJob,
+    ) -> Result<MeetingLease, RuntimeError> {
+        if self.meeting_activity(meeting)? == Some(MeetingActivity::UnfinishedElsewhere) {
+            return Err(crate::edit::EditError::UnfinishedElsewhere(meeting).into());
+        }
+        self.lease_meeting_alone(meeting, job)
+    }
+
     /// What is happening to `meeting` ([`MeetingActivity`]); `None` if it does not exist or
     /// is deleted. Safe after a crash: a job's claim lives only in this process, so a
     /// meeting whose recording or processing died with an earlier process reads as
@@ -663,9 +737,13 @@ impl Services {
         }))
     }
 
-    /// [`Services::meeting_activity`] for a deletion (T14.26): a meeting must always be
-    /// deletable, so a meeting row that does not read is still answered. Its jobs (held in
-    /// memory) decide as ever; with none, it reads as [`MeetingActivity::Ready`], which a
+    /// [`Services::meeting_activity`] for a deletion (T14.26): a meeting row that does not read
+    /// is still answered, so damage never makes a meeting undeletable. A readable row is read
+    /// as [`Services::meeting_activity`] reads it, so a meeting not finished on another device
+    /// answers [`MeetingActivity::UnfinishedElsewhere`], which the app's deletions refuse
+    /// (T10.8h: the desktop's `deletion::ask` and [`crate::folders::delete_with_meetings`]); a
+    /// pulled tombstone deletes it through [`Services::delete_meeting`], which asks nothing of
+    /// this. Its jobs (held in memory) decide as ever; with none, it reads as [`MeetingActivity::Ready`], which a
     /// deletion takes as free to go and which only deletions ask. A damaged row whose `deleted`
     /// column says deleted is `None`.
     ///
@@ -861,6 +939,137 @@ mod tests {
         let id = m.id;
         store.put_meeting(m).unwrap();
         id
+    }
+
+    /// The device a track from elsewhere names as its origin (sync keeps it).
+    const OTHER_DEVICE: DeviceId = DeviceId::from_bytes([0x5a; 16]);
+
+    /// A Track row of `meeting` of `kind`, created by `origin` (this device, or another device
+    /// whose row sync brought here).
+    fn track_row(
+        svc: &Services,
+        meeting: EntityId,
+        kind: earshot_core::capture::TrackId,
+        origin: Option<DeviceId>,
+        seed: u64,
+    ) {
+        use earshot_core::model::{ClockDomain, MeetingRepo, Stamp, Track};
+        let clock = Arc::clone(&svc.clock);
+        let mut rng = ChaCha20Rng::seed_from_u64(seed);
+        let mut db = svc.store();
+        let (store, hlc) = db.parts();
+        let mut stamp = Stamp {
+            clock: &*clock,
+            hlc,
+            rng: &mut rng,
+        };
+        let mut t = Track::new(meeting, kind, None, ClockDomain::Replay, &mut stamp);
+        if let Some(origin) = origin {
+            t.meta.origin_device_id = origin;
+        }
+        store.put_track(t).unwrap();
+    }
+
+    /// Makes `meeting`'s row read as created by another device, as sync stores it.
+    fn from_another_device(svc: &Services, meeting: EntityId) {
+        use earshot_core::model::MeetingRepo;
+        let mut db = svc.store();
+        let (store, _) = db.parts();
+        let mut m = store.meeting(meeting).unwrap().unwrap();
+        m.meta.origin_device_id = OTHER_DEVICE;
+        store.put_meeting(m).unwrap();
+    }
+
+    fn set_duration(svc: &Services, meeting: EntityId, duration: Option<u64>) {
+        use earshot_core::model::MeetingRepo;
+        let mut db = svc.store();
+        let (store, _) = db.parts();
+        let mut m = store.meeting(meeting).unwrap().unwrap();
+        m.duration_ms = duration;
+        store.put_meeting(m).unwrap();
+    }
+
+    /// T10.8h: a meeting another device is still recording (its rows synced in, its duration
+    /// not yet) is never Interrupted here: it reads as not finished elsewhere, in the list and on its
+    /// own. Once its duration arrives it reads as any other meeting, Unprocessed then Ready.
+    #[test]
+    fn runtime_activity_of_a_meeting_not_finished_on_another_device_is_unfinished_elsewhere() {
+        use earshot_core::capture::TrackId;
+        let svc = services_in_memory();
+        let away = meeting_row(&svc, 1, None);
+        from_another_device(&svc, away);
+        track_row(&svc, away, TrackId::Mic, Some(OTHER_DEVICE), 11);
+        track_row(&svc, away, TrackId::Reference, Some(OTHER_DEVICE), 12);
+        assert_eq!(
+            svc.meeting_activity(away).unwrap(),
+            Some(MeetingActivity::UnfinishedElsewhere)
+        );
+        assert_eq!(listed(&svc)[&away], MeetingActivity::UnfinishedElsewhere);
+        // A job of this process still says what it does (none ever holds such a meeting, but
+        // the order is the documented one).
+        let lease = svc.lease_meeting_for(away, MeetingJob::Processing).unwrap();
+        assert_eq!(
+            svc.meeting_activity(away).unwrap(),
+            Some(MeetingActivity::Processing)
+        );
+        drop(lease);
+        // Its duration arrives through sync: read as today.
+        set_duration(&svc, away, Some(60_000));
+        assert_eq!(
+            svc.meeting_activity(away).unwrap(),
+            Some(MeetingActivity::Unprocessed)
+        );
+        assert_eq!(listed(&svc)[&away], MeetingActivity::Unprocessed);
+        crate::pass_backend::record_pass_backend(
+            &mut svc.store(),
+            away,
+            earshot_core::model::TranscriptPass::Final,
+            None,
+            &earshot_core::asr::BackendInfo {
+                kind: earshot_core::asr::BackendKind::Cpu,
+                device: "cpu".into(),
+                model: "invented-model".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            svc.meeting_activity(away).unwrap(),
+            Some(MeetingActivity::Ready)
+        );
+    }
+
+    /// T10.8h: a meeting recorded here (its row created here) with no duration is still
+    /// Interrupted, whatever device its track rows name. Positive control: a meeting whose row
+    /// another device created reads as not finished elsewhere, even before its tracks sync in.
+    #[test]
+    fn runtime_activity_of_a_meeting_recorded_here_without_duration_is_still_interrupted() {
+        use earshot_core::capture::TrackId;
+        let svc = services_in_memory();
+        let here = meeting_row(&svc, 1, None);
+        track_row(&svc, here, TrackId::Mic, None, 11);
+        assert_eq!(
+            svc.meeting_activity(here).unwrap(),
+            Some(MeetingActivity::Interrupted)
+        );
+        // Track rows naming another device do not make it another device's meeting.
+        let odd = meeting_row(&svc, 2, None);
+        track_row(&svc, odd, TrackId::Mic, Some(OTHER_DEVICE), 21);
+        assert_eq!(
+            svc.meeting_activity(odd).unwrap(),
+            Some(MeetingActivity::Interrupted)
+        );
+        let bare = meeting_row(&svc, 3, None);
+        assert_eq!(
+            svc.meeting_activity(bare).unwrap(),
+            Some(MeetingActivity::Interrupted)
+        );
+        // Control: the row from elsewhere, its tracks not synced yet.
+        let away = meeting_row(&svc, 4, None);
+        from_another_device(&svc, away);
+        assert_eq!(
+            svc.meeting_activity(away).unwrap(),
+            Some(MeetingActivity::UnfinishedElsewhere)
+        );
     }
 
     fn listed(svc: &Services) -> BTreeMap<EntityId, MeetingActivity> {

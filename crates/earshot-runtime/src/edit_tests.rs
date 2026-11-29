@@ -446,6 +446,15 @@ fn edit_retranscribe_keeps_a_renamed_speaker_and_reports_missing_audio() {
             Err(RuntimeError::MeetingBusy(id)) if id == m
         ));
     }
+    // T10.8h: refused while it has not finished on another device, as while it records here.
+    {
+        let row = crate::testutil::unfinished_elsewhere(&svc, m);
+        assert!(matches!(
+            retranscribe_with(&svc, m, &cancel, fake_post, &mut |_| {}),
+            Err(RuntimeError::Edit(EditError::UnfinishedElsewhere(id))) if id == m
+        ));
+        crate::testutil::put_meeting_back(&svc, row);
+    }
     // Cancelled before it starts.
     let cancelled = CancelToken::new();
     cancelled.cancel();

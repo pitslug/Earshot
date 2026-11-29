@@ -11,7 +11,7 @@ use earshot_core::asr::Segment;
 use earshot_core::capture::TrackId;
 use earshot_core::diar::SpeakerRole;
 use earshot_core::identity::{DeviceId, EntityId};
-use earshot_core::model::{AudioFileRepo, MeetingRepo, Speaker, TranscriptPass};
+use earshot_core::model::{AudioFileRepo, Speaker, TranscriptPass};
 use earshot_core::summary::SummaryV1;
 use earshot_runtime::edit::{self, EditError, PersonInfo};
 use earshot_runtime::identities::SpeakerIdentity;
@@ -467,25 +467,9 @@ fn named_by_voiceprint(row: &Speaker, identities: &[SpeakerIdentity], legacy: bo
     })
 }
 
-/// Whether another device recorded `meeting` (T10.8f): its live Meeting row was created by a
-/// device other than `here` (`SyncMeta::origin_device_id`). The one production creation path
-/// (`earshot_runtime::live`'s session start) creates the Meeting row and its Track rows in one
-/// transaction on the recording device; every later write re-reads the row and only `touch`es
-/// it (`updated_at`), which keeps the origin, and sync stores the origin it receives. The
-/// Meeting row is read rather than the tracks because sync can hold a child row back (a later
-/// pull page, `parent`), while the meeting row is there whenever the detail is. An unknown or
-/// deleted meeting is not recorded elsewhere.
-///
-/// # Errors
-/// Store errors.
-pub fn recorded_elsewhere(
-    repo: &dyn MeetingRepo,
-    here: DeviceId,
-    meeting: EntityId,
-) -> Result<bool, RuntimeError> {
-    let row = repo.meeting(meeting).map_err(RuntimeError::from)?;
-    Ok(row.is_some_and(|m| !m.meta.deleted && m.meta.origin_device_id != here))
-}
+/// Whether another device recorded a meeting (T10.8f): the runtime's one rule, which
+/// `Services::meeting_activity` asks too (T10.8h).
+pub use earshot_runtime::recorded_elsewhere;
 
 /// What the Speakers panel reads beside the meeting's rows, from one snapshot.
 struct SpeakerReads {

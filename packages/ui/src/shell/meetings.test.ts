@@ -12,6 +12,7 @@ import {
   secondaryLine,
   workOfStep,
 } from "./meetings";
+import unfinishedElsewhere from "../../../../fixtures/ui/unfinished_elsewhere_copy_cases.json";
 
 // Local times, so the tests hold in any time zone.
 const at = (day: number, hour: number, minute = 0) =>
@@ -126,6 +127,23 @@ describe("secondaryLine", () => {
     );
     expect(secondaryLine({ ...m, state: "Unprocessed" })).toBe("2 Nov 2026 07:00 · 47 min · Draft transcript");
     expect(secondaryLine({ ...m, state: "Ready" })).toBe("2 Nov 2026 07:00 · 47 min");
+  });
+
+  // T10.8h: the recording-elsewhere table, whose states earshot-views' tests build through the
+  // real list and detail builders, which check each case's `state` and `duration_ms` too.
+  for (const c of unfinishedElsewhere.cases) {
+    it(`words a meeting by the device that records it: ${c.setup}`, () => {
+      const state = c.state as MeetingListItem["state"];
+      const m = { ...meeting("a", at(2, 7, 0), c.duration_ms), state };
+      expect(secondaryLine(m)).toBe(`2 Nov 2026 07:00 · ${c.line}`);
+      expect(rowDot(m)).toBeNull();
+    });
+  }
+
+  it("never says a meeting not finished on another device was interrupted", () => {
+    const m = { ...meeting("a", at(2, 7, 0), null), state: "UnfinishedElsewhere" as const };
+    expect(secondaryLine(m)).toBe(`2 Nov 2026 07:00 · ${unfinishedElsewhere.copy.list}`);
+    expect(secondaryLine(m)).not.toContain("Interrupted");
   });
 
   it("says truthfully what the work after the meeting does (T12.76)", () => {

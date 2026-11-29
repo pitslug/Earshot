@@ -262,6 +262,73 @@ fn edit_segment_waits_while_a_summary_or_final_pass_works_on_the_meeting() {
     drop(svc.lease_meeting_alone(m, MeetingJob::Processing).unwrap());
 }
 
+/// T10.8h: a meeting not finished on another device locks line edits and word actions as a
+/// recording here does (refused with its own [`EditError::UnfinishedElsewhere`], nothing written), and its background lease is still
+/// given. Control: once its length arrives the same edit goes through.
+#[test]
+fn edit_segment_waits_while_the_meeting_has_not_finished_on_another_device() {
+    let dir = TempDir::new("edit");
+    let (svc, _) = services(&dir);
+    let m = meeting(&svc, "Release", 411);
+    let id = view(&svc, m).segments[1].id;
+    set_words_for_lines(&svc, &["Zorbek"]);
+    let row = crate::testutil::unfinished_elsewhere(&svc, m);
+    assert_eq!(
+        svc.meeting_activity(m).unwrap(),
+        Some(crate::MeetingActivity::UnfinishedElsewhere)
+    );
+    let before = segment_row(&svc, m, id);
+    for r in [
+        edit_segment(&svc, m, id, "yes Friday works").map(|_| ()),
+        edit_segment_offering(&svc, m, id, "yes Friday works").map(|_| ()),
+        use_word(&svc, m, id, 0, "Zorbek").map(|_| ()),
+        put_back_word(&svc, m, id, 0).map(|_| ()),
+    ] {
+        assert!(
+            matches!(r, Err(RuntimeError::Edit(EditError::UnfinishedElsewhere(x))) if x == m),
+            "{r:?}"
+        );
+    }
+    assert_eq!(segment_row(&svc, m, id), before, "nothing written");
+    assert!(matches!(
+        svc.lease_meeting_alone_finished(m, MeetingJob::Processing),
+        Err(RuntimeError::Edit(EditError::UnfinishedElsewhere(x))) if x == m
+    ));
+    drop(svc.lease_meeting_alone(m, MeetingJob::Processing).unwrap());
+    // Its length arrives through sync: the edit goes through.
+    crate::testutil::put_meeting_back(&svc, row);
+    assert!(edit_segment(&svc, m, id, "yes Friday works").unwrap());
+}
+
+/// T10.8h review: no write of this device to a Meeting row not finished on another device
+/// competes with that device's finish. A rename is refused (the row untouched); a summary stored
+/// for it never fills its empty title. Controls: once its length arrives both write.
+#[test]
+fn edit_rename_and_summary_title_leave_a_meeting_not_finished_elsewhere_alone() {
+    let dir = TempDir::new("edit");
+    let (svc, _) = services(&dir);
+    let m = meeting(&svc, "", 412);
+    let before = crate::testutil::unfinished_elsewhere(&svc, m);
+    let row = svc.store().meeting(m).unwrap().unwrap();
+    assert_eq!(
+        refused(rename_meeting(&svc, m, "Invented title")),
+        EditError::UnfinishedElsewhere(m)
+    );
+    store_full(&svc, m, 413);
+    assert_eq!(
+        svc.store().meeting(m).unwrap().unwrap(),
+        row,
+        "row untouched"
+    );
+    crate::testutil::put_meeting_back(&svc, before);
+    store_full(&svc, m, 414);
+    assert!(
+        !svc.store().meeting(m).unwrap().unwrap().title.is_empty(),
+        "title filled"
+    );
+    assert!(rename_meeting(&svc, m, "Invented title").unwrap());
+}
+
 fn set_words_for_lines(svc: &Services, words: &[&str]) {
     crate::testutil::replace_words(svc, words).unwrap();
 }

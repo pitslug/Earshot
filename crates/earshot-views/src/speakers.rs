@@ -321,6 +321,14 @@ pub enum EditRefusal {
     Internal,
 }
 
+/// The refusal of an edit to a meeting not finished on another device (T10.8h): the page's
+/// words as a sentence, pinned to `fixtures/ui/unfinished_elsewhere_copy_cases.json` `refusal`.
+pub const UNFINISHED_ELSEWHERE_REFUSAL: &str =
+    "Recorded on another device; it has not finished there yet.";
+
+/// The IPC kind of [`UNFINISHED_ELSEWHERE_REFUSAL`], shared with the desktop's delete refusal.
+pub const UNFINISHED_ELSEWHERE_KIND: &str = "meeting_unfinished_elsewhere";
+
 const fn copy(kind: &'static str, message: &'static str) -> EditRefusal {
     EditRefusal::Copy { kind, message }
 }
@@ -469,6 +477,10 @@ pub fn edit_refusal(e: &EditError) -> EditRefusal {
             "Earshot is still working on this meeting, and that work keeps the summary on this \
              computer. Allow the summary writer once it has finished.",
         ),
+        // T10.8h: locked as a recording here is.
+        EditError::UnfinishedElsewhere(_) => {
+            copy(UNFINISHED_ELSEWHERE_KIND, UNFINISHED_ELSEWHERE_REFUSAL)
+        }
         // T12.77: "Not <name>" is for someone else's voice.
         EditError::UserRow(_) => copy(
             "user_row",

@@ -570,3 +570,70 @@ fn detail_recorded_elsewhere_is_false_for_an_unknown_or_deleted_meeting() {
     set_meeting_row(&svc, f.meeting, earshot_views_testkit::OTHER_DEVICE, false);
     assert!(elsewhere(&svc, f.meeting));
 }
+
+/// The not-finished-elsewhere table (`fixtures/ui/unfinished_elsewhere_copy_cases.json`,
+/// T10.8h), read by the UI's tests too.
+fn unfinished_elsewhere_cases() -> serde_json::Value {
+    serde_json::from_str(include_str!(
+        "../../../fixtures/ui/unfinished_elsewhere_copy_cases.json"
+    ))
+    .unwrap()
+}
+
+/// Each case of the table through the real list and detail builders: a meeting not finished on
+/// another device reads as not finished elsewhere, never Interrupted; once its duration arrives
+/// it reads as today; a meeting recorded here with no duration is still Interrupted.
+#[test]
+fn detail_and_list_say_a_meeting_not_finished_on_another_device_is_unfinished_elsewhere() {
+    // The refusal of an edit to it is the page's words as a sentence (T10.8h review).
+    let copy = &unfinished_elsewhere_cases()["copy"];
+    assert_eq!(
+        copy["refusal"].as_str().unwrap(),
+        crate::speakers::UNFINISHED_ELSEWHERE_REFUSAL
+    );
+    assert_eq!(
+        format!("{}.", copy["page"].as_str().unwrap()),
+        crate::speakers::UNFINISHED_ELSEWHERE_REFUSAL
+    );
+    let table = unfinished_elsewhere_cases();
+    let cases = table["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 3);
+    for (i, case) in cases.iter().enumerate() {
+        let setup = case["setup"].as_str().unwrap();
+        let dir = TempDir::new("detail-unfinished-elsewhere");
+        let svc = services(&dir);
+        let f = call_meeting(&svc, 800 + 10 * i as u64);
+        let (elsewhere, ended) = match setup {
+            "elsewhere" => (true, false),
+            "elsewhere_ended" => (true, true),
+            "here" => (false, false),
+            other => panic!("unknown setup {other}"),
+        };
+        if elsewhere {
+            recorded_on_another_device(&svc, f.meeting);
+        }
+        if !ended {
+            let mut db = svc.store();
+            let (store, _) = db.parts();
+            let mut m = store.meeting(f.meeting).unwrap().unwrap();
+            m.duration_ms = None;
+            store.put_meeting(m).unwrap();
+        }
+        let want = &case["state"];
+        let d = meeting_detail(&svc, f.meeting).unwrap();
+        assert_eq!(serde_json::to_value(d.state).unwrap(), *want, "{setup}");
+        let list = crate::list::meeting_list(&svc, &Heard::default()).unwrap();
+        let row = list
+            .meetings
+            .iter()
+            .find(|m| m.id == f.meeting.to_string())
+            .unwrap();
+        assert_eq!(serde_json::to_value(row.state).unwrap(), *want, "{setup}");
+        // The length the UI's tests build the row's line from.
+        assert_eq!(
+            serde_json::to_value(row.duration_ms).unwrap(),
+            case["duration_ms"],
+            "{setup}"
+        );
+    }
+}

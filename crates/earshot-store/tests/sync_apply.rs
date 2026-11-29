@@ -734,6 +734,65 @@ fn store_sync_a_live_meeting_never_overwrites_a_deletion_here() {
     assert!(e.store.meeting(id(2)).unwrap().unwrap().meta.deleted);
 }
 
+/// T10.8h (docs/sync-spec.md 5.3 step 6): a pulled meeting row written over a local copy keeps
+/// the local copy's origin device, whatever origin it names, so which device recorded a meeting
+/// never moves with sync; every other field and the stamps are the pulled row's. Controls: with
+/// no local copy the pulled origin is stored, and a row that names the same origin is written
+/// as it came.
+#[test]
+fn store_sync_an_incoming_meeting_row_never_changes_the_local_origin() {
+    let mut e = env("sync-origin-kept");
+    // Recorded here, renamed there; the copy there names another origin.
+    e.store
+        .put_meeting(meeting(1, "Recorded here", at(T0 + 1, 0, HERE)))
+        .unwrap();
+    let mut renamed = meeting(1, "Renamed there", at(T0 + 5, 0, THERE));
+    renamed.meta.origin_device_id = THERE;
+    renamed.duration_ms = Some(90_000);
+    let a = e.apply(&[incoming(1, SyncedRow::Meeting(renamed))], &rules(false));
+    assert_eq!(a.written, 1, "{a:?}");
+    let m = e.store.meeting(id(1)).unwrap().unwrap();
+    assert_eq!(m.meta.origin_device_id, HERE, "the local origin is kept");
+    assert_eq!(m.title, "Renamed there");
+    assert_eq!(m.duration_ms, Some(90_000));
+    assert_eq!(m.meta.updated_at, at(T0 + 5, 0, THERE));
+    // Recorded there; a later copy naming this device as origin does not make it ours.
+    let mut there = meeting(2, "Recorded there", at(T0 + 2, 0, THERE));
+    there.duration_ms = None;
+    let a = e.apply(&[incoming(2, SyncedRow::Meeting(there))], &rules(false));
+    assert_eq!(a.written, 1, "{a:?}");
+    assert_eq!(
+        e.store
+            .meeting(id(2))
+            .unwrap()
+            .unwrap()
+            .meta
+            .origin_device_id,
+        THERE,
+        "control: with no local copy the pulled origin is stored"
+    );
+    let mut claimed = meeting(2, "Recorded there", at(T0 + 6, 0, THERE));
+    claimed.meta.origin_device_id = HERE;
+    e.apply(&[incoming(3, SyncedRow::Meeting(claimed))], &rules(false));
+    assert_eq!(
+        e.store
+            .meeting(id(2))
+            .unwrap()
+            .unwrap()
+            .meta
+            .origin_device_id,
+        THERE
+    );
+    // Control: the same origin is written as it came.
+    let mut same = meeting(2, "Retitled", at(T0 + 7, 0, THERE));
+    same.meta.origin_device_id = THERE;
+    e.apply(
+        &[incoming(4, SyncedRow::Meeting(same.clone()))],
+        &rules(false),
+    );
+    assert_eq!(e.store.meeting(id(2)).unwrap().unwrap(), same);
+}
+
 #[test]
 fn store_sync_waiting_counts_only_what_the_push_would_send() {
     let mut e = env("sync-waiting");

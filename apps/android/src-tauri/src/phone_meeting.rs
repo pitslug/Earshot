@@ -340,7 +340,8 @@ impl Finisher for PhoneMeetings {
                 } => (*outcome, recorded_model),
                 FinishCheck::NotUnfinished => return Err(not_needed()),
                 FinishCheck::NotInPerson => return Err(not_in_person()),
-                FinishCheck::NoAudio => return Err(no_audio()),
+                // Another device's recording is not on this phone either (T10.8h).
+                FinishCheck::NoAudio | FinishCheck::RecordedElsewhere => return Err(no_audio()),
             };
         let ready = self.plan(services, |s, m, r| {
             match plan_for_finish(s, m, r, recorded.as_deref()).map_err(|e| finish_refusal(&e))? {

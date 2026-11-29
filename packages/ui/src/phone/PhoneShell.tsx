@@ -82,6 +82,7 @@ import { useLocalDay } from "../meeting/hooks";
 import { clock, meterValue } from "../meeting/liveMeeting";
 import { RECOVERED_TITLE, clockTime, displayTitle, groupByDay, recoveredText, secondaryLine } from "../shell/meetings";
 import { CrashScreen } from "../shell/RootErrorBoundary";
+import { UNFINISHED_ELSEWHERE_COPY } from "../shell/unfinishedElsewhereCopy";
 import { type Timer, realTimer } from "../time";
 import { EarshotThemeProvider, type ThemeChoice, useThemeChoice } from "../theme/EarshotThemeProvider";
 import {
@@ -173,9 +174,12 @@ export const NO_MEETINGS = "No meetings on this phone yet.";
  * this process's activity and this device's records, so for a meeting synced from another device
  * they would mislead (Interrupted while it records elsewhere, Unprocessed when its final pass
  * found no speech). The phone neither records nor syncs yet, so it shows the desktop's line for
- * a settled meeting and nothing more. */
+ * a settled meeting and nothing more, except a meeting not finished on another device (T10.8h):
+ * that comes from the synced rows alone (no duration yet, the meeting made by another device),
+ * so it is said as on the desktop. */
 export function phoneLine(m: MeetingListItem, timeOnly = false): string {
-  return secondaryLine({ ...m, state: "Ready", new_summary: false, summary_elsewhere: false }, undefined, timeOnly);
+  const state = m.state === "UnfinishedElsewhere" ? m.state : "Ready";
+  return secondaryLine({ ...m, state, new_summary: false, summary_elsewhere: false }, undefined, timeOnly);
 }
 
 /** The groups whose heading already says the day, so their rows show only the time (T10.2d). */
@@ -1121,7 +1125,8 @@ function PhoneMeeting({
         {detail !== null && detail.state !== "Recording" && (
           <PhoneFinish
             meeting={item.id}
-            offered={detail.state === "Unprocessed" && detail.audio_kept}
+            // Never another device's meeting: its recording is that device's (T10.8h).
+            offered={detail.state === "Unprocessed" && detail.audio_kept && !detail.recorded_elsewhere}
             timer={timer}
             onFinished={finished}
           />
@@ -1344,8 +1349,10 @@ function PhoneSpeakers({
   // and "Not <name>" while it records or finishes. The phone has no finishing signal yet: it locks
   // both while the list said the meeting records or waits for or runs its work after recording,
   // as read when the meeting was opened. T10.4 must wire the finishing signal, as the desktop's.
-  // Interrupted and Unprocessed meetings are settled, as on the desktop, and stay editable.
-  const locked = state === "Recording" || state === "Processing" || state === "Waiting";
+  // Interrupted and Unprocessed meetings are settled, as on the desktop, and stay editable. A
+  // meeting not finished on another device is locked as on the desktop (T10.8h).
+  const locked =
+    state === "Recording" || state === "Processing" || state === "Waiting" || state === "UnfinishedElsewhere";
   const success = (text: string | null): SpeakerNotice | null => (text === null ? null : { intent: "success", text });
   return (
     <div className={styles.speakers}>
@@ -1363,6 +1370,7 @@ function PhoneSpeakers({
         persons={persons}
         noAudio={sample.noAudio}
         locked={locked}
+        lockedNote={state === "UnfinishedElsewhere" ? UNFINISHED_ELSEWHERE_COPY.page : undefined}
         linesLocked={locked}
         onPlay={(s) => void sample.play(s)}
         onLink={(s, choice: LinkChoice) =>

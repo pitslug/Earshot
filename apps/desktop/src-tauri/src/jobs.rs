@@ -378,7 +378,12 @@ impl JobRunner {
         let pass = self.0.gate.enter_work()?;
         // Refused now rather than from the thread. A re-transcription takes its own lease on
         // the thread, so this one is only a check there.
-        let lease = services.lease_meeting_alone(meeting, MeetingJob::Processing)?;
+        // A meeting not finished on another device is refused as a recording here is (T10.8h).
+        // Lock order here: `running` (held), then the WorkGate pass (taken above, held), then
+        // the activity and store locks inside `meeting_activity`, each briefly and released
+        // before the lease. Nothing takes `running` or a WorkGate pass while holding the store
+        // or activity lock: `running_job` and the gate are only asked with neither held.
+        let lease = services.lease_meeting_alone_finished(meeting, MeetingJob::Processing)?;
         let lease = match job {
             JobKind::Resummarise => Some(lease),
             JobKind::Retranscribe => {

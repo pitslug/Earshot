@@ -1,6 +1,7 @@
 {
-  "_comment": "T12.38: the words of a meeting deletion that cannot go now, by refusal. Rust's deletion.rs and the UI's one copy (shell/deleteCopy.ts, read by the delete question and the mock) say them; both suites check against this table, so a copy change edits it.",
+  "_comment": "T12.38: the words of a meeting deletion that cannot go now, by refusal. Rust's deletion.rs and the UI's one copy (shell/deleteCopy.ts, read by the delete question and the mock) say them; both suites check against this table, so a copy change edits it. `unfinished_elsewhere` (T10.8h) is the owner's wording of 2026-11-30, for a meeting another device recorded that has no length here yet.",
   "recording": "This meeting is still recording. Stop the recording first, then delete the meeting.",
+  "unfinished_elsewhere": "This meeting is still being recorded on another device. Delete it there, or after it finishes.",
   "finishing": "This meeting is still being finished. Delete it again to stop that work and delete the meeting.",
   "still_stopping": "Earshot is still stopping the work on this meeting, so it was not deleted yet. Try again in a minute.",
   "needs_restart": "Earshot could not stop earlier work on this meeting, and that work still holds it. Restart Earshot, then delete the meeting.",

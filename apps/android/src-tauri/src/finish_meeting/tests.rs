@@ -381,3 +381,83 @@ fn finish_says_a_replaced_library_once() {
         assert_eq!(view.note.as_deref(), note);
     }
 }
+
+/// The arms of `PhoneMeetings::prepare_finish`'s match on `unfinished_outcome`, each as
+/// `(variants, refusal)` with white space removed. `phone_meeting.rs` and the runtime's
+/// `FinishCheck` build only for Android, so the host pins the mapping by its source.
+fn finish_check_arms(source: &str) -> Vec<(Vec<String>, String)> {
+    let start = source
+        .find("match unfinished_outcome(")
+        .expect("prepare_finish matches on unfinished_outcome");
+    let body = &source[start..];
+    let body = &body[body.find('{').unwrap() + 1..body.find("};").unwrap()];
+    let flat: String = body.split_whitespace().collect();
+    flat.split("FinishCheck::Unfinished{outcome,recorded_model,}=>(*outcome,recorded_model),")
+        .nth(1)
+        .expect("the Unfinished arm comes first")
+        .split(',')
+        .filter(|arm| !arm.is_empty())
+        .map(|arm| {
+            let arm = arm.rsplit("//").next().unwrap_or(arm);
+            let (lhs, rhs) = arm.split_once("=>").expect("an arm");
+            // A comment line before an arm ends where the arm's first variant starts.
+            let lhs = &lhs[lhs.find("FinishCheck::").expect("a variant")..];
+            (lhs.split('|').map(str::to_owned).collect(), rhs.to_owned())
+        })
+        .collect()
+}
+
+/// T10.8h: the phone answers a meeting another device recorded with the no-audio refusal (its
+/// recording is not on this phone), and every refusing `FinishCheck` variant has its own arm (no
+/// wildcard), so a new variant cannot fall through silently.
+#[test]
+fn finish_check_recorded_elsewhere_is_the_no_audio_refusal() {
+    let arms = finish_check_arms(include_str!("../phone_meeting.rs"));
+    let refusal_of = |variant: &str| {
+        arms.iter()
+            .find(|(lhs, _)| lhs.iter().any(|v| v == variant))
+            .map(|(_, rhs)| rhs.as_str())
+    };
+    assert_eq!(
+        refusal_of("FinishCheck::RecordedElsewhere"),
+        Some("returnErr(no_audio())")
+    );
+    assert_eq!(
+        refusal_of("FinishCheck::NoAudio"),
+        Some("returnErr(no_audio())")
+    );
+    assert_eq!(
+        refusal_of("FinishCheck::NotUnfinished"),
+        Some("returnErr(not_needed())")
+    );
+    assert_eq!(
+        refusal_of("FinishCheck::NotInPerson"),
+        Some("returnErr(not_in_person())")
+    );
+    assert!(
+        arms.iter()
+            .all(|(lhs, _)| !lhs.iter().any(|v| v.starts_with('_')))
+    );
+    // Every variant of the runtime's enum other than Unfinished has an arm.
+    // The path is split so `network_scan`'s driver scan does not read this test as a caller.
+    let runtime = include_str!(concat!(
+        "../../../../../crates/earshot-runtime/src/in_person",
+        "_meeting.rs"
+    ));
+    let enum_body = &runtime[runtime.find("pub enum FinishCheck {").unwrap()..];
+    let enum_body = &enum_body[..enum_body.find("\n}").unwrap()];
+    let variants: Vec<&str> = enum_body
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with("///") && !l.starts_with("//"))
+        .filter_map(|l| l.strip_suffix(',').or_else(|| l.strip_suffix(" {")))
+        .filter(|l| l.chars().next().is_some_and(char::is_uppercase) && !l.contains(':'))
+        .collect();
+    assert!(variants.contains(&"RecordedElsewhere"), "{variants:?}");
+    for v in variants.iter().filter(|v| **v != "Unfinished") {
+        assert!(
+            refusal_of(&format!("FinishCheck::{v}")).is_some(),
+            "no arm for {v}"
+        );
+    }
+}

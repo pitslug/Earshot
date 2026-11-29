@@ -40,6 +40,7 @@ import {
 } from "./ipc";
 import { dictionaryWord, splitToken, tokensOf, withoutEndQuotes } from "../detail/dictionaryWord";
 import { DELETE_COPY } from "../shell/deleteCopy";
+import { UNFINISHED_ELSEWHERE_COPY } from "../shell/unfinishedElsewhereCopy";
 import { marksAfterEdit, withWord, wordListOf, wordsToOffer } from "./mockWords";
 import {
   ignoredVoice,
@@ -764,8 +765,12 @@ export function createMockIpc(data: MockIpcData = {}): Ipc {
   };
   // What the last `linkIn` took back (the runtime's `TakenBack`).
   let takenBack = 0;
+  const unfinishedElsewhere = (meeting: string) =>
+    meetings.find((m) => m.id === meeting)?.state === "UnfinishedElsewhere";
   const deletionAsk = (meeting: string): DeleteAsk => {
     if (live !== null && live.row.id === meeting) return "Recording";
+    // T10.8h: a meeting not finished on another device is never deleted here.
+    if (unfinishedElsewhere(meeting)) return "UnfinishedElsewhere";
     const job = jobs.get(meeting);
     if (job !== undefined) return job;
     // Only a meeting this mock is finishing: a sample row's state may be older than its events.
@@ -773,6 +778,10 @@ export function createMockIpc(data: MockIpcData = {}): Ipc {
   };
   const startJob = (meeting: string, kind: "Retranscribing" | "Resummarising") => {
     detailOf(meeting);
+    // T10.8h: refused as the runtime's `lease_meeting_alone_finished` refuses it.
+    if (unfinishedElsewhere(meeting)) {
+      fail("meeting_unfinished_elsewhere", UNFINISHED_ELSEWHERE_COPY.refusal);
+    }
     if (jobs.has(meeting)) {
       fail("busy", "This meeting is already being re-transcribed or re-summarised.", true);
     }
@@ -798,8 +807,10 @@ export function createMockIpc(data: MockIpcData = {}): Ipc {
 
   const foldersMock = createFoldersMock(meetings, data.folders ?? (data.meetings ? [] : SAMPLE_FOLDERS), {
     call,
+    // T10.8h: a meeting not finished on another device is locked and kept as a recording is.
     recording: (id) => live !== null && live.row.id === id,
-    busy: (id) => jobs.has(id) || (live !== null && live.row.id === id),
+    unfinishedElsewhere,
+    busy: (id) => jobs.has(id) || (live !== null && live.row.id === id) || unfinishedElsewhere(id),
     remove: (id) => {
       meetings.splice(
         meetings.findIndex((m) => m.id === id),
@@ -1202,6 +1213,8 @@ export function createMockIpc(data: MockIpcData = {}): Ipc {
     // T12.16: the rules of `edit::clean_title` and `edit::clean_segment_text`.
     renameMeeting: async (meeting, title) => {
       call("renameMeeting", meeting, title);
+      // T10.8h: as `edit::rename_meeting`.
+      if (unfinishedElsewhere(meeting)) fail("meeting_unfinished_elsewhere", UNFINISHED_ELSEWHERE_COPY.refusal);
       const t = title.trim();
       if (t.length > 200) fail("invalid_title", "Titles can be up to 200 characters long.");
       if (/\p{Cc}/u.test(t)) fail("invalid_title", "Titles cannot contain line breaks or tabs.");
@@ -1680,6 +1693,8 @@ export function createMockIpc(data: MockIpcData = {}): Ipc {
       call("allowSummaryWriter", meeting);
       detailOf(meeting);
       // `keep_local::allow_writer` (T12.45): refused while the meeting is still worked on.
+      // T10.8h: as `allow_writer`'s own arm.
+      if (unfinishedElsewhere(meeting)) fail("meeting_unfinished_elsewhere", UNFINISHED_ELSEWHERE_COPY.refusal);
       if (deletionAsk(meeting) !== "Free") fail("meeting_still_working", MOCK_STILL_WORKING_COPY);
       keptLocal.delete(meeting);
     },
@@ -1754,6 +1769,7 @@ export function createMockIpc(data: MockIpcData = {}): Ipc {
       detailOf(meeting);
       const ask = deletionAsk(meeting);
       if (ask === "Recording") fail("meeting_recording", MOCK_DELETE_COPY.recording);
+      if (ask === "UnfinishedElsewhere") fail("meeting_unfinished_elsewhere", MOCK_DELETE_COPY.unfinished_elsewhere);
       if (ask === "Retranscribing" || ask === "Resummarising") {
         if (stopFinishing !== true) {
           fail(

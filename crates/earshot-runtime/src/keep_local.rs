@@ -89,18 +89,31 @@ pub fn summary_privacy(store: &Store, meeting: EntityId) -> SummaryPrivacy {
 /// # Errors
 /// [`crate::edit::EditError::MeetingNotFound`] for an unknown or deleted meeting;
 /// [`crate::edit::EditError::MeetingStillWorking`] while it records, waits, is finished or has a
-/// re-transcribe or re-summarise running (nothing changes); store errors.
+/// re-transcribe or re-summarise running (nothing changes);
+/// [`crate::edit::EditError::UnfinishedElsewhere`] while it has not finished on another device
+/// (T10.8h); store errors.
 pub fn allow_writer(services: &Services, meeting: EntityId) -> Result<(), RuntimeError> {
     // The work after a meeting chose its summary writer when the meeting started, and a
     // re-summarise when it started: allowing now would change nothing for it (T12.45). Read
     // before the store lock (`meeting_activity` takes the activity lock, then the store's).
-    if matches!(
-        services.meeting_activity(meeting)?,
-        Some(MeetingActivity::Recording | MeetingActivity::Waiting | MeetingActivity::Processing)
-    ) {
-        return Err(RuntimeError::Edit(
-            crate::edit::EditError::MeetingStillWorking(meeting),
-        ));
+    match services.meeting_activity(meeting)? {
+        Some(
+            MeetingActivity::Recording | MeetingActivity::Waiting | MeetingActivity::Processing,
+        ) => {
+            return Err(RuntimeError::Edit(
+                crate::edit::EditError::MeetingStillWorking(meeting),
+            ));
+        }
+        // A whole-row write with no length would compete with that device's finish (T10.8h).
+        Some(MeetingActivity::UnfinishedElsewhere) => {
+            return Err(RuntimeError::Edit(
+                crate::edit::EditError::UnfinishedElsewhere(meeting),
+            ));
+        }
+        None
+        | Some(
+            MeetingActivity::Interrupted | MeetingActivity::Unprocessed | MeetingActivity::Ready,
+        ) => {}
     }
     crate::edit::write(services, |tx, stamp| {
         let mut m = crate::edit::live_meeting(&*tx, meeting)?;

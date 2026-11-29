@@ -587,6 +587,24 @@ fn offload_resummarise_on_another_computer_asks_it_only_when_it_would_be_asked()
         .unwrap();
     assert!(ask_helper(&a.svc, &a.host, &mid, &bid).is_err());
     drop(lease);
+    // T10.8h: so is one not finished on another device, as while it records here.
+    {
+        let before = {
+            let mut db = a.svc.store();
+            let (store, _) = db.parts();
+            let before = store.meeting(m).unwrap().unwrap();
+            let mut row = before.clone();
+            row.meta.origin_device_id = earshot_core::identity::DeviceId::from_bytes([0x5a; 16]);
+            row.duration_ms = None;
+            store.put_meeting(row).unwrap();
+            before
+        };
+        let busy = ask_helper(&a.svc, &a.host, &mid, &bid).unwrap_err();
+        assert_eq!(busy.kind, "meeting_unfinished_elsewhere");
+        let mut db = a.svc.store();
+        let (store, _) = db.parts();
+        store.put_meeting(before).unwrap();
+    }
     // A meeting with no final transcript is not sent.
     let bare = meeting_with_final(&a.svc, 8, 0);
     let none = ask_helper(&a.svc, &a.host, &bare.to_string(), &bid).unwrap_err();

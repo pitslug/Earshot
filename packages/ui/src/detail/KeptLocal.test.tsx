@@ -9,6 +9,7 @@ import { MOCK_STILL_WORKING_COPY } from "../ipc/mock";
 import { KEEP_LOCAL_HINT } from "../meeting/MeetingViews";
 import { ITEM, OTHER, setup } from "../test/meetingDetail";
 import { KEPT_LOCAL_TEXT, allowWriterText } from "./KeptLocal";
+import { UNFINISHED_ELSEWHERE_COPY } from "../shell/unfinishedElsewhereCopy";
 
 const claudeCode: MockIpcData["summaries"] = { settings: { writer: "ClaudeCode" } };
 
@@ -86,6 +87,22 @@ describe("keeping a meeting on this computer", () => {
     // The page stays usable after the dialog closes (tabster's hide pass).
     await act(() => new Promise((r) => setTimeout(r, 400)));
     expect(screen.getByRole("tab", { name: "Summary" })).toBeInTheDocument();
+  });
+
+  it("waits to allow the writer while the meeting has not finished on another device (T10.8h)", async () => {
+    const away = { ...ITEM, state: "UnfinishedElsewhere" as const, duration_ms: null };
+    const { calls, ipc, user } = await setup({ meetings: [away, OTHER], keptLocal: [ITEM.id], summaries: claudeCode });
+    const allow = await screen.findByRole("button", { name: "Let Claude Code summarise it" });
+    expect(allow).toHaveAttribute("aria-disabled", "true");
+    expect(allow).toHaveAccessibleDescription(UNFINISHED_ELSEWHERE_COPY.page);
+    await user.click(allow);
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(calls.some((c) => c[0] === "allowSummaryWriter")).toBe(false);
+    // The mock refuses it as the runtime does, with the page's words.
+    await expect(ipc.allowSummaryWriter(ITEM.id)).rejects.toMatchObject({
+      error: { kind: "meeting_unfinished_elsewhere", message: UNFINISHED_ELSEWHERE_COPY.refusal },
+    });
+    expect((await ipc.getMeeting(ITEM.id)).kept_local).not.toBeNull();
   });
 
   it("refuses the writer while the meeting is still worked on, with the reason", async () => {

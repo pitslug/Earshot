@@ -945,6 +945,10 @@ fn detail_edit_refusals_become_plain_user_copy() {
         (EditError::SplitNeedsWordTimes(id), "split_needs_word_times"),
         (EditError::SplitOutOfRange(id), "split_out_of_range"),
         (EditError::UserRow(id), "user_row"),
+        (
+            EditError::UnfinishedElsewhere(id),
+            "meeting_unfinished_elsewhere",
+        ),
     ];
     for (e, kind) in all {
         let ipc = IpcError::from(RuntimeError::Edit(e.clone()));

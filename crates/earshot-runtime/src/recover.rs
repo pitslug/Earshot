@@ -15,7 +15,13 @@
 //! meetings with live Track rows that either have no duration or have a live track with
 //! something left on disk: no `AudioFile` row and a `.part` or finished file at its layout
 //! path, or a row and a `.part` beside its file. A meeting a job of this process holds (a live
-//! session of this process first of all) is never touched. For each it:
+//! session of this process first of all) is never touched, nor a meeting another device
+//! recorded ([`crate::recorded_elsewhere`], T10.8h: it reads
+//! [`MeetingActivity::UnfinishedElsewhere`](crate::MeetingActivity::UnfinishedElsewhere) until its
+//! duration syncs, and its audio is that device's). So after a lost database whose audio folder
+//! was kept, followed by rejoining the vault (a new device id), the meetings pulled back read as
+//! recorded elsewhere, and recovery no longer adopts their audio files that have no row. For
+//! each it:
 //! - finishes each track's file with the whole frames it holds
 //!   ([`earshot_store::recover_track_file`], no store lock held) and writes its `AudioFile`
 //!   row ([`earshot_store::Store::adopt_track_audio`]);
@@ -145,7 +151,9 @@ fn interrupted_meetings(services: &Services) -> Result<Vec<(EntityId, Vec<Track>
                 .into_iter()
                 .filter(|t| !t.meta.deleted)
                 .collect();
-            if tracks.is_empty() {
+            // A meeting another device recorded is that device's to recover (T10.8h): its
+            // audio never syncs here, and its duration arrives through sync.
+            if tracks.is_empty() || crate::meeting_recorded_elsewhere(&m, db.device()) {
                 continue;
             }
             let rows = db.audio_files(m.id)?;

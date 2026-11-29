@@ -20,6 +20,10 @@ pub enum MeetingState {
     Processing,
     /// Recorded; the work after the meeting waits for an older meeting's to end.
     Waiting,
+    /// Recorded on another device and not finished there yet (T10.8h): that device may still
+    /// be recording it or may have stopped without saving. Its rows synced in, its length not
+    /// yet; it reads as any other meeting once its length arrives through sync.
+    UnfinishedElsewhere,
     /// The recording never finished (the app or the computer stopped during the meeting);
     /// the live transcript up to then is kept.
     Interrupted,
@@ -38,6 +42,7 @@ impl MeetingState {
             MeetingActivity::Recording => Self::Recording,
             MeetingActivity::Processing => Self::Processing,
             MeetingActivity::Waiting => Self::Waiting,
+            MeetingActivity::UnfinishedElsewhere => Self::UnfinishedElsewhere,
             MeetingActivity::Interrupted => Self::Interrupted,
             MeetingActivity::Unprocessed => Self::Unprocessed,
             MeetingActivity::Ready => Self::Ready,

@@ -431,7 +431,7 @@ pub fn ask_helper(
     let (meeting, device) = (crate::detail::parse_id(meeting)?, device_id(device)?);
     // The work after a meeting or a job holds it; asking now would race that summary.
     let _lease = services
-        .lease_meeting_alone(meeting, earshot_runtime::MeetingJob::Processing)
+        .lease_meeting_alone_finished(meeting, earshot_runtime::MeetingJob::Processing)
         .map_err(IpcError::from)?;
     let ready = {
         let db = services.store();

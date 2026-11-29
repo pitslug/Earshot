@@ -211,7 +211,8 @@ impl HardwareCache {
 }
 pub use services::{
     BoxRng, Db, LiveMeetings, MeetingActivity, MeetingJob, MeetingLease, Services, SharedClock,
-    SystemClock, os_seeded_rng,
+    SystemClock, meeting_recorded_elsewhere, os_seeded_rng, recorded_elsewhere,
+    unfinished_elsewhere,
 };
 
 /// Runtime failures that end a job (recoverable problems are events instead).
