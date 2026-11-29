@@ -3078,8 +3078,32 @@ Held from the review, with the reason (not done in this batch):
   - deps: T10.4, T6.21b, T10.4d, T10.4g, T10.4k
   - do: superseded by the owner, 2026-11-30: "no ML kit, and not on device (would kill the battery) - Online or backend server only". No ML Kit, Gemini Nano or on-device writer on the phone (not the 4B on the CPU either). Phone summaries come from T10.8 to T10.10. The host-side seam built for it (T10.4a1) was dropped unmerged: nothing in it served the online or backend paths.
   - accept: none (superseded).
+- [ ] T10.8a Measure the phone's sync foreground time
+  - deps: T11.3
+  - do: T10.8's caveat (the owner, 2026-11-30). An evaluation-only earshot-runtime example (`phone_sync_cost`) over `LocalRelay` and the production `SyncClient`: push a finished one-hour in-person phone meeting (meeting, track, live and final segments, speakers, people, voiceprints and voice samples with voiceprint sync on, the summary request) and pull a written summary back; counts, bytes, requests and desktop times only, the phone's time computed from a stated rule (CPU factor, round trips, link rates), never claimed as measured.
+  - accept: `cargo run --release -p earshot-runtime --example phone_sync_cost` passes its checks and prints the figures. Reviewed.
+- [ ] T10.8b Share the sync host core
+  - deps: T10.8a
+  - do: move the desktop's `SyncHost` lifecycle (start-if-on, slot and lock order, `stop_saying_gone`, replaced threads; `apps/desktop/src-tauri/src/sync_settings.rs`) into an ungated `earshot_runtime::sync::host` behind a `SyncVault` seam and an injected gone-on-suspend hook (no Tauri, no Credential Manager), and the Sync page's views and copy into `earshot-views::sync`; the desktop keeps `sync_vault.rs`, `power_win.rs` and thin command wrappers. A move, not a copy: behaviour unchanged.
+  - accept: `cargo test -p earshot-desktop --bin earshot sync`, `cargo test -p earshot-runtime sync`, `cargo test -p earshot-views` pass; `bindings.ts` byte-identical; `cargo xtask ci`. Reviewed.
+- [ ] T10.8c Android Keystore vault
+  - deps: T10.8b
+  - do: a Kotlin plugin holds an AES key in Android Keystore that wraps the vault key, token and (for T10.10) API key in app-private files; a Rust `SyncVault` over a host-tested `Calls` seam, its JNI in its own file following T10.5bb's pattern (`android_pins`, `xtask::android::JNI_SOURCES`, R8 keep rule only where Rust names a class).
+  - accept: host tests of the seam; `cargo test -p xtask android`; `cargo xtask android build`; checked on the phone at the owner's check. Reviewed.
+- [ ] T10.8d Pairing and the phone's Sync screen
+  - deps: T10.8c
+  - do: join an existing vault with a code (setting up the first device stays on the desktop), remove this device, and the kinds switches (voiceprints, Dictionary) with the desktop's defaults through `SyncKinds` / `SyncSettings::kinds`; the relay is the phone's second network user, its allowlist exactly the paired relay address, `network_scan` pinning exactly the model downloader and the sync client; the desktop's `JoinWithCodeForm` and Sync parts reused; new commands join `PHONE_COMMANDS` and `generate_handler!` together.
+  - accept: `cargo test -p earshot-android`; the phone UI tests; `network_scan`; `cargo xtask android build`. Reviewed (network and privacy).
+- [ ] T10.8e Run sync on the phone while the app is open
+  - deps: T10.8d
+  - do: start on resume when sync is on, presence beats, gone on pause or background, stop on close (re-check the plugin main-thread rules); forward `SyncEvent` to list and detail reloads; a damage listener in place of `NoScans`; sweep `cacheDir/shared-notes/` when a pulled meeting deletion arrives (`SyncChanges.meetings`). The phone runs no summary offload here (T10.9).
+  - accept: host lifecycle tests through `LocalRelay`; a sweep test; `cargo test -p earshot-android`; `cargo xtask android build`. Reviewed (network and privacy).
+- [ ] T10.8f Wording for meetings recorded on another device
+  - deps: T10.8a
+  - do: a meeting synced from another device has Track rows but no audio here (`AudioFile` rows never sync); add an explicit "recorded on another device" signal and change "Audio no longer kept" (`SpeakersPanel.tsx`, `samplePlayer.ts`, `detail.ts`) and the `NoStoredVoice` refusal (`earshot-views/src/speakers.rs`) to say the recording and its voice samples live on the device that recorded it; shared by the desktop and the phone; copy pinned in a fixture both suites read; new copy listed for the owner.
+  - accept: `cargo test -p earshot-views`; `cargo test -p earshot-desktop --bin earshot detail`; `cmd /c pnpm -r test`. Reviewed.
 - [ ] T10.8 Phone sync
-  - deps: T11.3, T11.4, T10.4m
+  - deps: T11.3, T11.4, T10.4m, T10.8a, T10.8b, T10.8c, T10.8d, T10.8e, T10.8f
   - do: the owner, 2026-11-30 (D26). The phone joins an existing vault with a pairing code (the Sync page's join form reused) and runs `earshot_runtime::sync::SyncClient`: the paired relay only, through its own `earshot-net` allowlist. The vault key and token live in Android Keystore through a Kotlin plugin (glue only; JNI and Kotlin pinned like the other plugins). Sync runs while the app is open, with presence and gone as on the desktop, never as a standing background job. The owner's caveat ("the foreground could be a problem depending on how long it takes"): measure the foreground time needed to push a finished phone meeting's rows plus its summary request (audio never syncs) and later pull the summary, at realistic sizes (a one-hour meeting's transcript) on `LocalRelay`, and on the phone at the owner's check. If it is not a few seconds, propose to the coordinator a bounded push once the meeting finishes (one sync pass inside the window the phone already runs in the foreground for the recording and its cleanup, stopping when done or after a fixed limit) before building it. Pulling the summary still needs the app open; the waiting banner shows meanwhile.
   - accept: `cargo test -p earshot-android` with a `LocalRelay` round trip (pair, push a phone meeting, pull it on a second store) and the timing measurement reported; `network_scan` pins exactly the model downloader and the relay client; `cargo xtask android build`; `cargo xtask android clippy`. Reviewed (network and privacy).
 - [ ] T10.9 Phone summaries through the backend
