@@ -36,7 +36,8 @@ pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
 
 /// Total physical memory of the machine (bytes), `None` where it cannot be read.
 ///
-/// Windows: `GlobalMemoryStatusEx`. Elsewhere: not read yet (v2 Android, M10).
+/// Windows: `GlobalMemoryStatusEx` (the reading `earshot_hardware::read()` makes). Android:
+/// `earshot_hardware::read()`'s own `/proc/meminfo` reading. Elsewhere: not read.
 #[must_use]
 pub fn total_memory() -> Option<u64> {
     imp::total_memory()
@@ -144,8 +145,17 @@ mod imp {
         std::fs::File::open(dir)?.sync_all()
     }
 
+    /// Android: the hardware facts' own reading (T10.4k), so this and `earshot_hardware::read()`
+    /// never disagree. Every other platform (Linux, the summary worker): not read.
     pub(super) fn total_memory() -> Option<u64> {
-        None
+        #[cfg(target_os = "android")]
+        {
+            earshot_hardware::read().total_memory
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            None
+        }
     }
 }
 

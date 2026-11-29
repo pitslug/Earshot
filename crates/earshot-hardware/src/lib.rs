@@ -6,8 +6,12 @@
 //!   DXCore for the integrated flag and the NPUs, `GlobalMemoryStatusEx` for the memory).
 //!   Every OS call and all `unsafe` code live in `windows.rs`; this file holds the
 //!   portable rules that turn raw answers into facts, tested on fixed inputs.
+//! - Android (T10.4k) reads only the total memory from `/proc/meminfo` ([`parse_meminfo`]) and
+//!   the logical cores from [`std::thread::available_parallelism`] ([`phone_hardware`]); the
+//!   file read lives in `android.rs`. Every other platform (Linux, and so the summary worker)
+//!   reads nothing.
 //! - A fact that cannot be read is `None` (or an empty list), never a guess; a failing
-//!   call never panics. Off Windows every fact is unknown.
+//!   call never panics.
 //! - Software adapters (the Microsoft Basic Render Driver, WARP) are not hardware and are
 //!   left out ([`is_software_adapter`]); an NPU is an adapter that offers machine learning
 //!   but not graphics ([`is_npu`]).
@@ -20,6 +24,9 @@
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod windows;
+
+#[cfg(target_os = "android")]
+mod android;
 
 /// What this machine has.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -171,9 +178,101 @@ pub fn read() -> Hardware {
     {
         windows::read()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "android")]
+    {
+        android::read()
+    }
+    #[cfg(not(any(windows, target_os = "android")))]
     {
         Hardware::default()
+    }
+}
+
+/// Physical memory free for use now, in bytes (Windows: `GlobalMemoryStatusEx` `ullAvailPhys`;
+/// Android: `/proc/meminfo` `MemAvailable`); `None` where it cannot be read and on every other
+/// platform. Not a field of [`Hardware`]: it changes from one second to the next, so it must
+/// never be cached with the facts or enter a fingerprint. Today no rule reads it; it is here for
+/// the phone's memory rules (T10.4k, before T10.4a).
+#[must_use]
+pub fn available_memory() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        windows::available_memory()
+    }
+    #[cfg(target_os = "android")]
+    {
+        android::available_memory()
+    }
+    #[cfg(not(any(windows, target_os = "android")))]
+    {
+        None
+    }
+}
+
+/// The memory figures of a Linux `/proc/meminfo`, in bytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MemInfo {
+    /// `MemTotal`: usable physical memory (installed memory less what the kernel and firmware
+    /// reserve, so a 16 GB phone reads below 16 GiB, as Windows does).
+    pub total: Option<u64>,
+    /// `MemAvailable`: the kernel's own estimate of memory a new program can have without
+    /// swapping (Linux 3.14 and later).
+    pub available: Option<u64>,
+}
+
+/// Reads [`MemInfo`] from the text of `/proc/meminfo`. The kernel writes each line as the name,
+/// a colon, the value and ` kB` (`fs/proc/meminfo.c`, `show_val_kb`: kibibytes despite the
+/// name). Whatever does not have exactly that shape is unknown rather than guessed: another or
+/// missing unit, anything but one whole number, zero, a size that does not fit in bytes, a name
+/// given twice, and an available figure above the total. A missing `MemAvailable` is unknown,
+/// never estimated from `MemFree` and `Cached`. Other lines are ignored, so one line of garbage
+/// spoils only itself.
+#[must_use]
+pub fn parse_meminfo(text: &str) -> MemInfo {
+    let total = meminfo_field(text, "MemTotal");
+    let available = meminfo_field(text, "MemAvailable").filter(|a| total.is_none_or(|t| *a <= t));
+    MemInfo { total, available }
+}
+
+/// The value of the one line named `name`, in bytes ([`parse_meminfo`]).
+fn meminfo_field(text: &str, name: &str) -> Option<u64> {
+    let mut lines = text.lines().filter_map(|line| {
+        let (key, rest) = line.split_once(':')?;
+        (key == name).then_some(rest)
+    });
+    let rest = lines.next()?;
+    if lines.next().is_some() {
+        return None;
+    }
+    let mut words = rest.split_ascii_whitespace();
+    let (Some(value), Some("kB"), None) = (words.next(), words.next(), words.next()) else {
+        return None;
+    };
+    if !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let kib: u64 = value.parse().ok()?;
+    kib.checked_mul(1024).filter(|bytes| *bytes > 0)
+}
+
+/// The facts of an Android phone from what it offers an app without special permissions: the
+/// text of `/proc/meminfo` and the logical core count (`None` where either could not be read).
+/// Only the total memory and the logical cores are facts there: no processor name (newer kernels
+/// leave the `Hardware` line out of `/proc/cpuinfo`, and nothing decides from it), no physical
+/// core count (not readable without guessing), and no display adapters or NPUs (no rule reads
+/// them on the phone; every card rule then reads "no graphics card", which is what a phone's
+/// shared-memory GPU is to them).
+#[must_use]
+pub fn phone_hardware(meminfo: Option<&str>, logical_cores: Option<usize>) -> Hardware {
+    Hardware {
+        cpu: Cpu {
+            name: None,
+            physical_cores: None,
+            logical_cores: logical_cores.filter(|n| *n > 0),
+        },
+        gpus: Vec::new(),
+        npus: Vec::new(),
+        total_memory: meminfo.and_then(|text| parse_meminfo(text).total),
     }
 }
 
@@ -668,10 +767,142 @@ mod tests {
 
     #[test]
     #[cfg_attr(
-        windows,
-        ignore = "off Windows nothing is read; on Windows see the test above"
+        any(windows, target_os = "android"),
+        ignore = "only Linux and other platforms read nothing; Windows and Android see the tests above"
     )]
     fn hardware_off_windows_reads_nothing() {
         assert_eq!(read(), Hardware::default());
+        assert_eq!(available_memory(), None);
+    }
+
+    /// An invented `/proc/meminfo` in the kernel's own layout (`fs/proc/meminfo.c`: the name, a
+    /// colon, the value right-aligned, then ` kB`; the HugePages counts carry no unit), with the
+    /// sizes of a 16 GB phone.
+    const PHONE_MEMINFO: &str = "\
+MemTotal:       15729152 kB
+MemFree:          612344 kB
+MemAvailable:    7340032 kB
+Buffers:            4096 kB
+Cached:          6123456 kB
+SwapCached:        10240 kB
+Active:          5242880 kB
+Inactive:        4194304 kB
+SwapTotal:       8388604 kB
+SwapFree:        6291452 kB
+HugePages_Total:       0
+HugePages_Free:        0
+Hugepagesize:       2048 kB
+";
+
+    const KIB: u64 = 1024;
+
+    #[test]
+    fn hardware_meminfo_reads_total_and_available_in_bytes() {
+        let m = parse_meminfo(PHONE_MEMINFO);
+        assert_eq!(m.total, Some(15_729_152 * KIB));
+        assert_eq!(m.available, Some(7_340_032 * KIB));
+        // Tabs and no padding are the same reading; the order of lines does not matter.
+        let m = parse_meminfo("MemAvailable:\t2048 kB\nMemTotal:4096 kB");
+        assert_eq!(m.total, Some(4096 * KIB));
+        assert_eq!(m.available, Some(2048 * KIB));
+        // Windows line ends are tolerated.
+        let m = parse_meminfo("MemTotal: 4096 kB\r\nMemAvailable: 1024 kB\r\n");
+        assert_eq!((m.total, m.available), (Some(4096 * KIB), Some(1024 * KIB)));
+    }
+
+    #[test]
+    fn hardware_meminfo_missing_lines_are_unknown() {
+        assert_eq!(parse_meminfo(""), MemInfo::default());
+        // Kernels before 3.14 have no MemAvailable: it is unknown, never MemFree plus Cached.
+        let old = "MemTotal: 4096 kB\nMemFree: 1024 kB\nCached: 2048 kB\n";
+        let m = parse_meminfo(old);
+        assert_eq!((m.total, m.available), (Some(4096 * KIB), None));
+        // Only MemAvailable: total unknown, and available still read.
+        let m = parse_meminfo("MemAvailable: 1024 kB\n");
+        assert_eq!((m.total, m.available), (None, Some(1024 * KIB)));
+        // A name that only starts like one is another line.
+        let m = parse_meminfo("MemTotalX: 4096 kB\nXMemTotal: 4096 kB\n");
+        assert_eq!(m.total, None);
+    }
+
+    #[test]
+    fn hardware_meminfo_odd_units_and_garbage_are_unknown() {
+        for line in [
+            // Another unit, a unit in another case, no unit, an extra word.
+            "MemTotal: 4096 MB",
+            "MemTotal: 4096 KB",
+            "MemTotal: 4096 kb",
+            "MemTotal: 4096",
+            "MemTotal: 4096 kB extra",
+            // Not a number, negative, fractional, empty, two numbers.
+            "MemTotal: lots kB",
+            "MemTotal: -4096 kB",
+            "MemTotal: 40.96 kB",
+            "MemTotal: kB",
+            "MemTotal:",
+            "MemTotal: 40 96 kB",
+            // Zero is no answer (as Windows' reading), and a value whose bytes do not fit.
+            "MemTotal: 0 kB",
+            "MemTotal: 18446744073709551615 kB",
+            "MemTotal: 99999999999999999999999 kB",
+        ] {
+            assert_eq!(parse_meminfo(line).total, None, "{line:?}");
+        }
+        // A line of garbage beside good lines spoils only itself.
+        let m = parse_meminfo("\u{fffd}\u{0}garbage\nMemTotal: 4096 kB\n:::\nMemAvailable: 1 kB");
+        assert_eq!((m.total, m.available), (Some(4096 * KIB), Some(KIB)));
+    }
+
+    #[test]
+    fn hardware_meminfo_contradictions_are_unknown() {
+        // The same line twice: which one is true is not known.
+        let m = parse_meminfo("MemTotal: 4096 kB\nMemTotal: 8192 kB\nMemAvailable: 1024 kB");
+        assert_eq!((m.total, m.available), (None, Some(1024 * KIB)));
+        // Even when the copies agree, a file that repeats itself is not trusted for that line.
+        let m = parse_meminfo("MemAvailable: 1 kB\nMemAvailable: 1 kB\nMemTotal: 4 kB");
+        assert_eq!((m.total, m.available), (Some(4 * KIB), None));
+        // More available than there is: the available figure is unknown, the total kept.
+        let m = parse_meminfo("MemTotal: 4096 kB\nMemAvailable: 8192 kB");
+        assert_eq!((m.total, m.available), (Some(4096 * KIB), None));
+        // Exactly all of it is possible.
+        let m = parse_meminfo("MemTotal: 4096 kB\nMemAvailable: 4096 kB");
+        assert_eq!(m.available, Some(4096 * KIB));
+    }
+
+    #[test]
+    fn hardware_of_a_phone_holds_memory_and_cores_and_nothing_else() {
+        let hw = phone_hardware(Some(PHONE_MEMINFO), Some(8));
+        assert_eq!(
+            hw,
+            Hardware {
+                cpu: Cpu {
+                    name: None,
+                    physical_cores: None,
+                    logical_cores: Some(8),
+                },
+                gpus: Vec::new(),
+                npus: Vec::new(),
+                total_memory: Some(15_729_152 * KIB),
+            }
+        );
+        // Nothing readable: every fact unknown, never a guess.
+        assert_eq!(phone_hardware(None, None), Hardware::default());
+        assert_eq!(phone_hardware(Some("garbage"), None), Hardware::default());
+        // A zero core count is no answer.
+        assert_eq!(phone_hardware(None, Some(0)).cpu.logical_cores, None);
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(any(windows, target_os = "android")),
+        ignore = "available memory is read only on Windows and Android"
+    )]
+    fn hardware_available_memory_of_this_host_is_at_most_the_total() {
+        let available = available_memory().expect("available memory is read");
+        let total = read().total_memory.expect("total memory is read");
+        assert!(
+            available > 0 && available <= total,
+            "{available} of {total}"
+        );
     }
 }
