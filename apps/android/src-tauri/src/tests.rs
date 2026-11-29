@@ -605,13 +605,11 @@ fn phone_a_panicking_command_thread_is_its_kinds_fixed_copy() {
 /// Every command that changes something runs as a change, every read as a read.
 #[test]
 fn phone_commands_name_whether_they_read_or_change() {
-    let source = include_str!("lib.rs");
+    let code = crate::shipped_scan::shipped(include_str!("lib.rs"));
     let body = |name: &str| {
-        let start = source
-            .find(&format!("async fn {name}("))
-            .unwrap_or_else(|| panic!("no command {name}"));
-        let end = source[start..].find("\n}\n").unwrap() + start;
-        &source[start..end]
+        let found = crate::shipped_scan::items(&code, &format!("async fn {name}("));
+        assert_eq!(found.len(), 1, "command {name} once");
+        found[0]
     };
     for name in [
         "link_speaker",
@@ -632,6 +630,36 @@ fn phone_commands_name_whether_they_read_or_change() {
         "phone_recovered_recordings",
     ] {
         assert!(body(name).contains("Job::Read"), "{name}");
+    }
+}
+
+/// The jobs (`Job::Read`, `Job::Change`) named in every item of `code` starting with one of
+/// `starts`.
+fn jobs_named<'a>(code: &'a str, starts: &[&str]) -> Vec<&'a str> {
+    starts
+        .iter()
+        .flat_map(|s| crate::shipped_scan::items(code, s))
+        .flat_map(|body| {
+            ["Job::Read", "Job::Change"]
+                .into_iter()
+                .flat_map(move |job| body.matches(job))
+        })
+        .collect()
+}
+
+/// The command scan, through the shared item matcher on what it reads, sees a job named in a
+/// shipped function after each kind of test-only item, once (T10.8k).
+#[test]
+fn phone_command_scan_finds_shipped_code_after_test_items() {
+    for planted in crate::source_scan::after_test_items("off_main(&state, Job::Change, f);") {
+        assert_eq!(
+            jobs_named(
+                &crate::shipped_scan::shipped(&planted),
+                &["fn t(", "fn shipped("]
+            ),
+            ["Job::Change"],
+            "{planted}"
+        );
     }
 }
 

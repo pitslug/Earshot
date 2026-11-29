@@ -470,16 +470,41 @@ fn sync_the_summaries_page_asks_for_the_computers_only_while_sync_is_on() {
 /// claimed request.
 #[test]
 fn sync_the_apps_host_hears_presence_through_the_name_cache() {
-    let src = include_str!("sync_settings.rs");
-    let at = src
-        .find("pub fn with_timing(")
-        .expect("SyncHost::with_timing");
-    let body = &src[at..];
-    let body = &body[..body.find("\n    }\n").expect("its body ends")];
-    assert!(
-        body.contains("host.set_presence_listener(Arc::new(crate::offload::hear_presence));"),
-        "{body}"
-    );
+    let code = crate::shipped_scan::shipped(include_str!("sync_settings.rs"));
+    let bodies = crate::shipped_scan::bodies(&code, "pub fn with_timing(", "\n    }\n");
+    assert_eq!(bodies.len(), 1, "SyncHost::with_timing once");
+    assert_eq!(presence_listeners(&bodies), 1, "{}", bodies[0]);
+}
+
+/// The line that gives a thread the app's cache of computer names.
+const PRESENCE_LISTENER: &str =
+    "host.set_presence_listener(Arc::new(crate::offload::hear_presence));";
+
+/// How many times `bodies` set the app's presence listener.
+fn presence_listeners(bodies: &[&str]) -> usize {
+    bodies
+        .iter()
+        .map(|b| b.matches(PRESENCE_LISTENER).count())
+        .sum()
+}
+
+/// The two thread scans, through their own matchers on what they read, see the listener and the
+/// start-up call placed in a shipped function after each kind of test-only item, once (T10.8k).
+#[test]
+fn sync_thread_scans_find_shipped_code_after_test_items() {
+    let line = format!("{PRESENCE_LISTENER} {START_UP_CALL};");
+    for planted in crate::source_scan::after_test_items(&line) {
+        let code = crate::shipped_scan::shipped(&planted);
+        let bodies: Vec<&str> = ["fn t(", "fn shipped("]
+            .iter()
+            .flat_map(|s| crate::shipped_scan::bodies(&code, s, "\n}\n"))
+            .collect();
+        assert_eq!(
+            (presence_listeners(&bodies), start_up_calls(&bodies)),
+            (1, 1),
+            "{planted}"
+        );
+    }
 }
 
 #[cfg(windows)]
@@ -522,16 +547,12 @@ fn sync_sleep_says_gone_at_once_and_resume_says_online_again() {
 /// `main.rs` starts sync or runs the repair.
 #[test]
 fn sync_host_start_up_is_what_the_sync_start_thread_runs() {
-    let main = include_str!("main.rs");
-    let at = main
-        .find("\"earshot-sync-start\"")
-        .expect("the sync start thread");
-    let body = &main[at..];
-    let body = &body[..body.find("});").expect("its closure ends")];
-    assert!(
-        body.contains("sync_for_start.start_up(&services)"),
-        "the thread runs start_up"
-    );
+    // Shipped code only (T10.8k): a test's call is not the app's thread.
+    let main = crate::shipped_scan::shipped(include_str!("main.rs"));
+    let threads = crate::shipped_scan::bodies(&main, "\"earshot-sync-start\"", "});");
+    assert_eq!(threads.len(), 1, "the sync start thread once");
+    let body = threads[0];
+    assert_eq!(start_up_calls(&threads), 1, "the thread runs start_up");
     assert!(!body.contains("if "), "unconditionally");
     for other in [
         "start_if_on(",
@@ -542,10 +563,12 @@ fn sync_host_start_up_is_what_the_sync_start_thread_runs() {
     }
     // The order inside `start_up`: a thread test cannot see it, because the new thread's first
     // tick comes after the repair either way, so its source is pinned.
-    let host = include_str!("../../../../crates/earshot-runtime/src/sync/host.rs");
-    let at = host.find("pub fn start_up(").expect("SyncHost::start_up");
-    let body = &host[at..];
-    let body = &body[..body.find("\n    }\n").expect("its body ends")];
+    let host = crate::shipped_scan::shipped(include_str!(
+        "../../../../crates/earshot-runtime/src/sync/host.rs"
+    ));
+    let start_ups = crate::shipped_scan::bodies(&host, "pub fn start_up(", "\n    }\n");
+    assert_eq!(start_ups.len(), 1, "SyncHost::start_up once");
+    let body = start_ups[0];
     let pos = |call: &str| {
         body.find(call)
             .unwrap_or_else(|| panic!("start_up calls {call}"))
@@ -556,4 +579,15 @@ fn sync_host_start_up_is_what_the_sync_start_thread_runs() {
         "the ignore copy, then the removal repair, then the sync thread"
     );
     assert!(!body.contains("if "), "each unconditionally");
+}
+
+/// The call by which the sync start thread runs [`SyncHost::start_up`].
+const START_UP_CALL: &str = "sync_for_start.start_up(&services)";
+
+/// How many times `bodies` call [`START_UP_CALL`].
+fn start_up_calls(bodies: &[&str]) -> usize {
+    bodies
+        .iter()
+        .map(|b| b.matches(START_UP_CALL).count())
+        .sum()
 }

@@ -1183,3 +1183,12 @@ mod android_pins;
 
 #[cfg(test)]
 mod network_scan;
+
+#[cfg(test)]
+mod shipped_scan;
+
+// The runtime's source-scan reader, the same file compiled here (T10.8k): the runtime keeps it
+// private to its own tests.
+#[cfg(test)]
+#[path = "../../../../crates/earshot-runtime/src/source_scan.rs"]
+mod source_scan;

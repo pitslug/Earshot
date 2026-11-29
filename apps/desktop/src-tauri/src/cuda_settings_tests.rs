@@ -1485,12 +1485,14 @@ fn cuda_settings_the_check_after_a_start_gives_way_to_a_meeting() {
 fn cuda_settings_every_app_path_to_onnx_runtime_waits_for_the_choice() {
     // A job waits at the gate. A meeting's capture never reaches it: everything of a meeting that
     // loads ONNX Runtime goes through `MeetingModels`, on the session's hold thread or in its turn.
-    let jobs = include_str!("jobs.rs");
+    // Shipped code only (T10.8k): a test's call proves nothing about a path of the app.
+    use crate::shipped_scan::shipped;
+    let jobs = shipped(include_str!("jobs.rs"));
     let load = jobs.find("host::init_onnx_for(&");
     assert!(load.is_some(), "jobs.rs loads it");
     let at = jobs.find("host::settled_order()");
     assert!(at.is_some() && at < load, "jobs.rs");
-    let meeting = include_str!("meeting.rs");
+    let meeting = shipped(include_str!("meeting.rs"));
     for direct in [
         concat!("init_onnx", "_for("),
         concat!("host::settled", "_order"),
@@ -1498,16 +1500,36 @@ fn cuda_settings_every_app_path_to_onnx_runtime_waits_for_the_choice() {
     ] {
         assert!(!meeting.contains(direct), "{direct}");
     }
-    assert!(meeting.contains("MeetingModels::new("));
-    let host = include_str!("../../../../crates/earshot-runtime/src/host.rs");
+    assert_eq!(meeting_models(&meeting), 1);
+    let host = shipped(include_str!(
+        "../../../../crates/earshot-runtime/src/host.rs"
+    ));
     let resolve = host.find("pub fn resolve(&self)").unwrap();
     let settled = host[resolve..].find("settled_order()").unwrap();
     let init = host[resolve..].find("init_onnx_for(").unwrap();
     assert!(settled < init, "the order is read after the choice");
     // Nothing holding a pass that refuses meetings waits (`activity` refuses it first).
-    let child = include_str!("check_child.rs");
+    let child = shipped(include_str!("check_child.rs"));
     assert!(!child.contains(concat!("wait_for", "_onnx")));
-    assert!(include_str!("main.rs").contains("WorkGate::for_app()"));
+    assert!(shipped(include_str!("main.rs")).contains("WorkGate::for_app()"));
+}
+
+/// How many times `code` builds the meeting's models.
+fn meeting_models(code: &str) -> usize {
+    code.matches("MeetingModels::new(").count()
+}
+
+/// The meeting scan, through its own matcher on what it reads, sees the models built after each
+/// kind of test-only item, once (T10.8k).
+#[test]
+fn cuda_settings_onnx_path_scan_finds_shipped_code_after_test_items() {
+    for planted in crate::source_scan::after_test_items("let m = MeetingModels::new(a);") {
+        assert_eq!(
+            meeting_models(&crate::shipped_scan::shipped(&planted)),
+            1,
+            "{planted}"
+        );
+    }
 }
 
 /// The app runs on the real files; the fake is this test file's.
