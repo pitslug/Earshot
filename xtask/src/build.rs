@@ -882,6 +882,14 @@ fn cmake_path(p: &Path) -> String {
     p.display().to_string().replace('\\', "/")
 }
 
+/// `CMAKE_C_FLAGS` and `CMAKE_CXX_FLAGS` of an Android build ([`android_env`]). The NDK's
+/// toolchain file, which llama-cpp-sys-2 uses, puts `-g` in front of them; the APK carries
+/// llama.cpp's libraries as built (their bytes are pinned, so nothing strips them), and their
+/// debug records named the NDK's folder, which sits under the build user's home (T10.6f). The
+/// later `-g0` wins. After a change, `cargo clean -p llama-cpp-sys-2` for the target, because it
+/// never configures again.
+pub const ANDROID_C_FLAGS: &str = "-fPIC -g0";
+
 /// The whisper.cpp environment of an Android build (T10.1): CMake's own Android support
 /// (`CMAKE_SYSTEM_NAME=Android`, set by the `cmake` crate for the target, plus the NDK and API
 /// level here; whisper-rs-sys forwards every `CMAKE_*` variable), Ninja by full path, and
@@ -895,6 +903,8 @@ fn cmake_path(p: &Path) -> String {
 /// `CMAKE_*` variables, so its value wins) and finds the NDK and API level from `ANDROID_NDK`
 /// and `ANDROID_API_LEVEL`, set here so both C++ builds use one NDK and one API level (its
 /// default API is 28). It reads the NDK sysroot for bindgen itself.
+///
+/// The flags are [`ANDROID_C_FLAGS`].
 #[must_use]
 pub fn android_env(ndk: &Path, ninja: &Path, clang_version: &str) -> Vec<(String, String)> {
     let ndk = cmake_path(ndk);
@@ -906,8 +916,8 @@ pub fn android_env(ndk: &Path, ninja: &Path, clang_version: &str) -> Vec<(String
         ("CMAKE_SYSTEM_VERSION", ANDROID_API.to_string()),
         ("ANDROID_NDK", ndk.clone()),
         ("ANDROID_API_LEVEL", ANDROID_API.to_string()),
-        ("CMAKE_C_FLAGS", "-fPIC".to_owned()),
-        ("CMAKE_CXX_FLAGS", "-fPIC".to_owned()),
+        ("CMAKE_C_FLAGS", ANDROID_C_FLAGS.to_owned()),
+        ("CMAKE_CXX_FLAGS", ANDROID_C_FLAGS.to_owned()),
         (
             "BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android",
             format!(
@@ -1882,9 +1892,11 @@ mod tests {
         assert_eq!(get("ANDROID_NDK"), "C:/Sdk/ndk/30.0.1");
         assert_eq!(get("ANDROID_API_LEVEL"), "26");
         // Defining the flags keeps the cmake crate's own (with whisper-rs-sys's host-only
-        // `/utf-8`) out of the clang command lines.
-        assert_eq!(get("CMAKE_C_FLAGS"), "-fPIC");
-        assert_eq!(get("CMAKE_CXX_FLAGS"), "-fPIC");
+        // `/utf-8`) out of the clang command lines. `-g0` comes after the `-g` the NDK's
+        // toolchain file puts first for llama.cpp, whose libraries the APK carries unstripped:
+        // their debug records named the NDK's folder under the build user's home (T10.6f).
+        assert_eq!(get("CMAKE_C_FLAGS"), "-fPIC -g0");
+        assert_eq!(get("CMAKE_CXX_FLAGS"), "-fPIC -g0");
         assert_eq!(
             get("BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android"),
             "--sysroot=C:/Sdk/ndk/30.0.1/toolchains/llvm/prebuilt/windows-x86_64/sysroot \
