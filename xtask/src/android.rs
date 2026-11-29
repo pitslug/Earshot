@@ -33,6 +33,7 @@ use anyhow::{Context, Result, bail, ensure};
 
 use crate::proc::{CmdOutput, run_in_job_with_timeout, run_with_timeout};
 
+pub mod icon;
 pub mod notices;
 
 /// Deadline of one APK build: a cold one downloads Gradle and its plugins and compiles Tauri.
