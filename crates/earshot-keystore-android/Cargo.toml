@@ -1,0 +1,22 @@
+[package]
+name = "earshot-keystore-android"
+description = "The phone's secrets in Android Keystore (T10.8c): the sync vault key, the device token and the API key, wrapped by a Keystore AES key in app-private files."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The seams the secrets are kept for (`sync::SyncVault`, `summary_settings::ApiKeyStore`) and
+# their secret types, from the runtime without its engines, as earshot-android depends on it.
+earshot-runtime = { path = "../earshot-runtime", default-features = false }
+# Wipes the plaintext copies this crate holds (earshot-sync's version and features).
+zeroize = { version = "1", default-features = false }
+
+# The JNI side (src/android.rs) exists only on Android, at T10.3's pin (the version Tauri, tao
+# and wry already use there, so no second copy is built).
+[target.'cfg(target_os = "android")'.dependencies]
+jni = { version = "0.21", default-features = false }
+
+[lints]
+workspace = true

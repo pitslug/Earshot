@@ -10,14 +10,14 @@ fn saf_documents() -> String {
 }
 
 /// The JNI type of a Kotlin type as `SafDocuments` writes its parameters and results.
-fn jni_type(kotlin: &str) -> &'static str {
+pub(super) fn jni_type(kotlin: &str) -> &'static str {
     match kotlin {
         "Context" => "Landroid/content/Context;",
         "String" | "String?" => "Ljava/lang/String;",
         "Int" => "I",
         "Long" => "J",
         "Boolean" => "Z",
-        "ByteArray" => "[B",
+        "ByteArray" | "ByteArray?" => "[B",
         "Array<String?>" => "[Ljava/lang/String;",
         "Unit" => "V",
         other => panic!("no JNI type for {other}"),
@@ -27,16 +27,16 @@ fn jni_type(kotlin: &str) -> &'static str {
 /// A `@JvmStatic` function as declared: its name, parameter names in order, JNI signature and
 /// whether it is `external`.
 #[derive(Debug, PartialEq, Eq)]
-struct Declared {
-    name: String,
-    params: Vec<String>,
-    signature: String,
-    external: bool,
+pub(super) struct Declared {
+    pub(super) name: String,
+    pub(super) params: Vec<String>,
+    pub(super) signature: String,
+    pub(super) external: bool,
 }
 
 /// The functions annotated `@JvmStatic` (the line before) in a Kotlin file, `external` ones
 /// included.
-fn jvm_static_funs(text: &str) -> Vec<Declared> {
+pub(super) fn jvm_static_funs(text: &str) -> Vec<Declared> {
     let lines: Vec<&str> = text.lines().map(str::trim).collect();
     lines
         .windows(2)

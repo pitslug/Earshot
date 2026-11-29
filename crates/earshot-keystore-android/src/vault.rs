@@ -1,0 +1,189 @@
+//! The phone's [`SyncVault`] ([`KeystoreVault`], T10.8d wires it) and API key store
+//! ([`KeystoreApiKeys`], for T10.10), both over [`Secrets`].
+//!
+//! [`KeystoreVault`] keeps the desktop's rules (`sync_vault.rs`): a save that cannot keep the
+//! token removes the key, so a key never stays without its token; a key that is not 32 bytes, a
+//! token that is not UTF-8 or over [`MAX_TOKEN_BYTES`], or a damaged file reads as not set up
+//! (`Ok(None)`), so the person can pair again; a store that fails to answer is
+//! [`VaultError::Store`], which the sync loop retries. Before the Kotlin side's init (and off
+//! Android) every call fails with `Store`.
+
+use earshot_runtime::summary_settings::{ApiKey, ApiKeyError, ApiKeyStore};
+use earshot_runtime::sync::{DeviceToken, SyncSecrets, SyncVault, VaultError, VaultKey};
+
+use crate::secrets::{Calls, Item, KEYSTORE_FAILED, Read, Secrets};
+
+/// Longest token accepted when read back (the relay's are 44 characters; the desktop's limit).
+pub const MAX_TOKEN_BYTES: usize = 256;
+
+/// Longest API key kept (the secrets' own limit is larger; T10.10's caller checks the key's
+/// form first).
+pub const MAX_API_KEY_BYTES: usize = 1024;
+
+/// The vault key and token in Android Keystore.
+#[derive(Debug)]
+pub struct KeystoreVault<C> {
+    secrets: Secrets<C>,
+}
+
+impl<C: Calls> KeystoreVault<C> {
+    /// The vault over `secrets`.
+    #[must_use]
+    pub fn new(secrets: Secrets<C>) -> Self {
+        Self { secrets }
+    }
+
+    /// The secrets (tests).
+    #[must_use]
+    pub fn secrets(&self) -> &Secrets<C> {
+        &self.secrets
+    }
+}
+
+impl<C: Calls> SyncVault for KeystoreVault<C> {
+    fn save(&self, key: &VaultKey, token: &DeviceToken) -> Result<(), VaultError> {
+        self.secrets
+            .put(Item::SyncKey, key.as_bytes())
+            .map_err(|_| VaultError::Store)?;
+        if self
+            .secrets
+            .put(Item::SyncToken, token.as_str().as_bytes())
+            .is_err()
+        {
+            // Never leave a key without its token.
+            let _ = self.secrets.remove(Item::SyncKey);
+            return Err(VaultError::Store);
+        }
+        Ok(())
+    }
+
+    fn has(&self) -> Result<bool, VaultError> {
+        Ok(self.load()?.is_some())
+    }
+
+    fn remove(&self) -> Result<(), VaultError> {
+        // Both are tried, the token first (a key alone reads as not set up).
+        let token = self.secrets.remove(Item::SyncToken);
+        let key = self.secrets.remove(Item::SyncKey);
+        token.and(key).map_err(|_| VaultError::Store)
+    }
+
+    fn load(&self) -> Result<Option<SyncSecrets>, VaultError> {
+        let Read::Secret(key) = self
+            .secrets
+            .get(Item::SyncKey)
+            .map_err(|_| VaultError::Store)?
+        else {
+            return Ok(None);
+        };
+        let Read::Secret(token) = self
+            .secrets
+            .get(Item::SyncToken)
+            .map_err(|_| VaultError::Store)?
+        else {
+            return Ok(None);
+        };
+        // Something else wrote these files: treated as not set up. `key` and `token` are wiped
+        // when dropped.
+        let Ok(bytes) = <[u8; 32]>::try_from(key.as_slice()) else {
+            return Ok(None);
+        };
+        let key = VaultKey::from_bytes(bytes);
+        if token.len() > MAX_TOKEN_BYTES {
+            return Ok(None);
+        }
+        let Ok(text) = std::str::from_utf8(&token) else {
+            return Ok(None);
+        };
+        Ok(Some(SyncSecrets {
+            key,
+            token: DeviceToken::new(text.to_owned()),
+        }))
+    }
+}
+
+/// Where the phone keeps the online summary service's API key (T10.10): the desktop's
+/// `KeyVault` shape, never read back by a window.
+pub trait ApiKeyVault: ApiKeyStore + Send + Sync {
+    /// Stores `key` (trimmed), replacing an earlier one.
+    ///
+    /// # Errors
+    /// [`ApiKeyError::Invalid`] for an empty key or one over [`MAX_API_KEY_BYTES`] (nothing
+    /// stored); [`ApiKeyError::Store`] with fixed words.
+    fn save(&self, key: &str) -> Result<(), ApiKeyError>;
+    /// Whether a key that reads is stored.
+    ///
+    /// # Errors
+    /// [`ApiKeyError::Store`] with fixed words.
+    fn has(&self) -> Result<bool, ApiKeyError>;
+    /// Removes the stored key; no key is not an error.
+    ///
+    /// # Errors
+    /// [`ApiKeyError::Store`] with fixed words.
+    fn remove(&self) -> Result<(), ApiKeyError>;
+}
+
+/// The API key in Android Keystore.
+#[derive(Debug)]
+pub struct KeystoreApiKeys<C> {
+    secrets: Secrets<C>,
+}
+
+impl<C: Calls> KeystoreApiKeys<C> {
+    /// The store over `secrets`.
+    #[must_use]
+    pub fn new(secrets: Secrets<C>) -> Self {
+        Self { secrets }
+    }
+
+    /// The secrets (tests).
+    #[must_use]
+    pub fn secrets(&self) -> &Secrets<C> {
+        &self.secrets
+    }
+}
+
+/// The store failing, in fixed words (never the key).
+fn store_failed() -> ApiKeyError {
+    ApiKeyError::Store(KEYSTORE_FAILED.to_owned())
+}
+
+impl<C: Calls> ApiKeyStore for KeystoreApiKeys<C> {
+    fn anthropic_key(&self) -> Result<Option<ApiKey>, ApiKeyError> {
+        let Read::Secret(bytes) = self.secrets.get(Item::ApiKey).map_err(|_| store_failed())?
+        else {
+            return Ok(None);
+        };
+        // Not UTF-8, or blank: not a key (`bytes` is wiped when dropped; `ApiKey::new` wipes
+        // the copy it is given).
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            return Ok(None);
+        };
+        Ok(ApiKey::new(text.to_owned()))
+    }
+}
+
+impl<C: Calls> ApiKeyVault for KeystoreApiKeys<C> {
+    fn save(&self, key: &str) -> Result<(), ApiKeyError> {
+        let key = key.trim();
+        if key.is_empty() {
+            return Err(ApiKeyError::Invalid("the key is empty"));
+        }
+        if key.len() > MAX_API_KEY_BYTES {
+            return Err(ApiKeyError::Invalid("the key is too long"));
+        }
+        self.secrets
+            .put(Item::ApiKey, key.as_bytes())
+            .map_err(|_| store_failed())
+    }
+
+    fn has(&self) -> Result<bool, ApiKeyError> {
+        Ok(self.anthropic_key()?.is_some())
+    }
+
+    fn remove(&self) -> Result<(), ApiKeyError> {
+        self.secrets
+            .remove(Item::ApiKey)
+            .map_err(|_| store_failed())
+    }
+}
