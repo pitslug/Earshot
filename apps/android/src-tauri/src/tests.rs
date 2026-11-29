@@ -443,6 +443,39 @@ fn phone_link_speaker_names_a_voice_and_refuses_with_the_shared_words() {
     assert_eq!(e.kind, "speaker_not_found");
 }
 
+/// A meeting another device recorded (T10.8f), as sync leaves it on the phone: the detail says
+/// so (no audio here, recorded elsewhere) and Save says the voice is saved on that device.
+#[test]
+fn phone_a_meeting_recorded_on_another_device_says_so() {
+    let dir = TempDir::new("elsewhere");
+    let (slot, f) = speakers_slot(&dir, 26);
+    let m = f.meeting.to_string();
+    let here = detail_from(&slot, &m, Duration::ZERO).unwrap();
+    assert!(!here.audio_kept && !here.recorded_elsewhere);
+    earshot_views_testkit::recorded_on_another_device(
+        &slot.services(Duration::ZERO).unwrap(),
+        f.meeting,
+    );
+    let d = detail_from(&slot, &m, Duration::ZERO).unwrap();
+    assert!(!d.audio_kept);
+    assert!(d.recorded_elsewhere);
+    let saved = save_from(
+        &slot,
+        &m,
+        &f.unnamed.to_string(),
+        &LinkChoice::Existing {
+            person: f.priya_person.to_string(),
+        },
+        Duration::ZERO,
+    )
+    .unwrap();
+    assert_eq!(
+        saved.outcome,
+        earshot_views::speakers::RememberOutcome::RecordedElsewhere
+    );
+    assert_eq!(card_of(&slot, &m, f.unnamed).0, "Priya Shah");
+}
+
 /// Save names and links the voice; the voice is remembered only from one this phone stored
 /// for it (the meeting's final pass), so the unnamed voice of the fixture says no stored voice.
 #[test]

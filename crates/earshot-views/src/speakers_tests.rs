@@ -565,3 +565,26 @@ fn speakers_link_stores_no_voice_sample() {
     .unwrap();
     assert_eq!(samples(&svc), before + 1, "the control: Save stores one");
 }
+
+/// After the save has committed, a failed read of where the meeting was recorded answers
+/// `NoStoredVoice`, never an error (T10.8f review, the T11.6c rule); the read happens only for
+/// `NoStoredVoice`. Positive control: a read that says elsewhere answers `RecordedElsewhere`.
+#[test]
+fn speakers_save_outcome_falls_back_to_no_stored_voice_when_the_read_fails() {
+    let failed = saved_outcome(&Remembered::NoStoredVoice, || {
+        Err(RuntimeError::Internal("an injected store failure"))
+    });
+    assert_eq!(failed, RememberOutcome::NoStoredVoice);
+    assert_eq!(
+        saved_outcome(&Remembered::NoStoredVoice, || Ok(true)),
+        RememberOutcome::RecordedElsewhere
+    );
+    assert_eq!(
+        saved_outcome(&Remembered::NoStoredVoice, || Ok(false)),
+        RememberOutcome::NoStoredVoice
+    );
+    let unread = saved_outcome(&Remembered::AlreadySaved, || {
+        panic!("read only for NoStoredVoice")
+    });
+    assert_eq!(unread, RememberOutcome::AlreadyRemembered);
+}

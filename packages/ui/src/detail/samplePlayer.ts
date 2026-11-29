@@ -1,7 +1,8 @@
 // Playing a voice's sample (T7.3), shared by the desktop's meeting page and the phone's Speakers
 // tab (T10.2c): the base64 WAV the `speaker_sample` command answers, played from a `blob:` URL
 // (the CSP's `media-src blob:` exists only for it). A speaker whose audio is gone (`null`) joins
-// `noAudio`, which the Speakers panel shows as "Audio no longer kept".
+// `noAudio`, which the Speakers panel explains with `noAudioNote` ("Audio no longer kept", or
+// "Recorded on another device" for a meeting another device recorded, T10.8f).
 
 import { type RefObject, useEffect, useRef, useState } from "react";
 

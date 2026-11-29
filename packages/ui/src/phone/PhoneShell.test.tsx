@@ -41,6 +41,7 @@ import { MOCK_SYNC_CODE } from "../ipc/mockSync";
 import { MOCK_REPAIR_STEP_MS } from "../ipc/mockDamage";
 import { DAMAGED_COPY, PHONE_DAMAGED_COPY } from "../ipc/damagedCopy";
 import { REEXPORT_COPY } from "../detail/reexportCopy";
+import { RECORDED_ELSEWHERE_COPY } from "../detail/recordedElsewhereCopy";
 import { choiceName, exportedText } from "../detail/detail";
 import { TABSTER_HIDE_PASS_MS } from "../test/meetingDetail";
 import { ReadOnlySummary } from "../detail/MeetingDetailView";
@@ -1561,6 +1562,22 @@ describe("phone shell", () => {
     expect(await within(row).findByText("Audio no longer kept")).toBeInTheDocument();
   });
 
+  it("phone speakers: a meeting another device recorded says so, and Save says where to save the voice", async () => {
+    const item = sampleMeetings(SAMPLE_NOW)[1];
+    const { user, spies } = await openSpeakers({
+      details: { [item.id]: { ...sampleDetail(item), audio_kept: false, recorded_elsewhere: true } },
+      rememberOutcomes: { [SAMPLE_SPEAKERS.second]: "RecordedElsewhere" },
+    });
+    const row = screen.getByRole("listitem", { name: "Speaker 2" });
+    expect(within(row).getByText(RECORDED_ELSEWHERE_COPY.recorded_elsewhere)).toBeInTheDocument();
+    expect(screen.queryByText(RECORDED_ELSEWHERE_COPY.no_audio_here)).toBeNull();
+    expect(screen.getByRole("button", { name: "Play a sample of Speaker 2" })).toBeDisabled();
+    await user.type(screen.getByRole("combobox", { name: "Name of Speaker 2" }), "Jo Park{Enter}");
+    expect(spies.saveVoice).toHaveBeenCalled();
+    expect(
+      await screen.findByText(RECORDED_ELSEWHERE_COPY.saved_recorded_elsewhere.replace("{name}", () => "Jo Park")),
+    ).toBeInTheDocument();
+  });
   it("phone speakers: Save saves the voice, by button and by Enter, in the desktop's words", async () => {
     const { user, spies, meeting } = await openSpeakers();
     const field = screen.getByRole("combobox", { name: "Name of Speaker 2" });
