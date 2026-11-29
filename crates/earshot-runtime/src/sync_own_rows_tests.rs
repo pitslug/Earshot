@@ -187,9 +187,12 @@ fn sync_own_rows_the_cursor_never_moves_backwards() {
         .unwrap();
     };
     let at = || cursor_record(&dev.svc.store()).unwrap().pull_seq;
-    let advance = |after, to| {
+    // The record a page pulled after `after` would hold: the stored one, at `after`.
+    let advance = |after: u64, to| {
+        let mut from = cursor_record(&dev.svc.store()).unwrap();
+        from.pull_seq = after;
         dev.svc
-            .guarded_write(|w| advance_cursor(w, after, to))
+            .guarded_write(|w| advance_cursor(w, &from, to))
             .unwrap()
     };
     set(5);
@@ -576,7 +579,7 @@ fn sync_own_rows_a_cursor_rewound_under_the_last_page_refuses_the_move() {
                     return;
                 }
                 let mut c = cursor_record(&svc.store()).unwrap();
-                c.pull_seq = 0;
+                c.rewind();
                 let mut db = svc.store();
                 local::set(
                     &mut db,
@@ -682,4 +685,52 @@ fn sync_own_rows_a_lost_push_answer_brings_its_rows_back() {
     assert!(ca.own_ranges_for_test().is_empty(), "nothing was accepted");
     assert_eq!(r.pulled, 1, "the relay's copy comes back: {r:?}");
     assert_eq!(a.svc.store().outbox_len().unwrap(), 0);
+}
+
+/// Review advisory 5: the empty last page of a pull that named this tick's rows, read from
+/// cursor 0, while `Cursor::rewind` is made under it (a Repair or a switch turned on, from 0 to
+/// 0 with the count bumped): the move to `max_seq` is refused by the compare and the pull is
+/// not reported complete. Control: without the rewind the same tick is complete and the cursor
+/// is at the vault's highest.
+#[test]
+fn sync_own_rows_an_empty_last_page_from_zero_with_a_rewind_under_it_is_not_complete() {
+    for rewind in [true, false] {
+        let relay = relay();
+        let (a, _b) = pair(&relay);
+        assert_eq!(stored_cursor(&a).pull_seq, 0, "from cursor 0");
+        let fired = Arc::new(AtomicBool::new(false));
+        let ca = {
+            let (fired, svc) = (Arc::clone(&fired), a.svc.clone());
+            a.client().with_after_pull(Arc::new(move || {
+                if !rewind || fired.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                let mut c = cursor_record(&svc.store()).unwrap();
+                c.rewind();
+                let mut db = svc.store();
+                local::set(
+                    &mut db,
+                    &DeviceRecord::SyncCursor.key(),
+                    &encode_cursor_record(&c),
+                )
+                .unwrap();
+            }))
+        };
+        meeting(&a.svc, "Invented Kestrelford review", 43);
+        let r = ca.tick().unwrap();
+        assert!(r.pushed > 0 && r.pulled == 0, "an empty page: {r:?}");
+        assert!(
+            !ca.own_ranges_for_test().is_empty(),
+            "the pull named its rows"
+        );
+        let c = stored_cursor(&a);
+        if rewind {
+            assert!(fired.load(Ordering::SeqCst));
+            assert!(!r.pull_complete, "{r:?}");
+            assert_eq!(c.pull_seq, 0, "the rewind stands");
+        } else {
+            assert!(r.pull_complete, "{r:?}");
+            assert!(c.pull_seq > 0 && c.pull_seq == c.seen(), "{c:?}");
+        }
+    }
 }
