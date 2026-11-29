@@ -145,7 +145,8 @@ export interface SyncMockData {
    * not start sync, and a join on a paired phone refused. */
   phone?: boolean;
   /** This computer was set up after the page read it (another window, the first-run wizard):
-   * the page still offers the join, and a join is refused as set up (T10.8l). */
+   * views read as not set up until a join or set up is asked, which is refused as set up, and
+   * every read after shows it set up (T10.8l). */
   setUpMeanwhile?: boolean;
 }
 
@@ -253,7 +254,9 @@ export function canonicalCode(input: string): string | null {
 
 /** The Sync page of the mock `Ipc`. */
 export function createSyncMock(data: SyncMockData = {}): SyncCommands {
-  let setUp = data.setUp ?? false;
+  let setUp = data.setUp ?? data.setUpMeanwhile ?? false;
+  // Views read as not set up until a join or set up finds out (`setUpMeanwhile`).
+  let stale = data.setUpMeanwhile === true;
   let on = data.on ?? setUp;
   let running = data.running ?? (setUp && on);
   let voiceprints = data.voiceprints ?? false;
@@ -344,6 +347,7 @@ export function createSyncMock(data: SyncMockData = {}): SyncCommands {
   return {
     syncView: async () => {
       call("syncView");
+      if (stale) return { ...view(), set_up: false, on: false, running: false, address: null };
       return view();
     },
     syncDevices: async () => {
@@ -354,6 +358,8 @@ export function createSyncMock(data: SyncMockData = {}): SyncCommands {
       call("setUpSync");
       const at = storedAddress(input);
       if (secret.trim() === "") invalid(SECRET_MISSING);
+      stale = false;
+      if (setUp) throw new IpcFailure({ kind: "already_set_up", message: ALREADY_SET_UP, retryable: false });
       if (secret !== MOCK_SYNC_SECRET) commandFailure("bad_secret");
       begin(at);
       devices = devices.filter((d) => d.this_device);
@@ -366,7 +372,8 @@ export function createSyncMock(data: SyncMockData = {}): SyncCommands {
     joinSync: async (input, code) => {
       call("joinSync");
       const at = storedAddress(input);
-      if (setUp || data.setUpMeanwhile === true) {
+      stale = false;
+      if (setUp) {
         if (data.phone) {
           throw new IpcFailure({ kind: "already_paired", message: table.phone.already_paired, retryable: false });
         }

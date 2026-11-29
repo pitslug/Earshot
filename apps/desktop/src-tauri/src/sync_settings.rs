@@ -138,10 +138,15 @@ pub fn devices(services: &Services, host: &SyncHost) -> Result<Vec<SyncDeviceVie
         .collect())
 }
 
-/// Sets this computer up as the vault's first device.
+/// Sets this computer up as the vault's first device, unless it is set up already: the set-up
+/// check and the set up run under the host's lifecycle lock
+/// ([`earshot_runtime::sync::SyncHost::set_up_unless_set_up`], T10.8l review), then the thread
+/// starts.
 ///
 /// # Errors
-/// [`IpcError::invalid`] for an address the rule refuses; fixed copy of the problem.
+/// [`IpcError::invalid`] for an address the rule refuses or an empty secret; kind
+/// [`ALREADY_SET_UP_KIND`] on a computer that is set up (nothing is sent either way); fixed
+/// copy of the problem.
 pub fn set_up(
     services: &Services,
     host: &SyncHost,
@@ -152,10 +157,27 @@ pub fn set_up(
     if secret.trim().is_empty() {
         return Err(IpcError::invalid("Enter the server's setup secret."));
     }
-    earshot_runtime::sync::set_up_first_device(services, &*host.vault(), address, secret)
-        .map_err(sync_error)?;
-    host.start_if_on(services);
-    view(services, host)
+    joined(
+        services,
+        host,
+        host.set_up_unless_set_up(services, address, secret),
+    )
+}
+
+/// The page's answer to a checked join or set up: the thread starts after one that went
+/// through; a computer that is set up already is refused with [`ALREADY_SET_UP_COPY`].
+fn joined(
+    services: &Services,
+    host: &SyncHost,
+    outcome: Result<Join, SyncProblem>,
+) -> Result<SyncView, IpcError> {
+    match outcome.map_err(sync_error)? {
+        Join::Joined => {
+            host.start_if_on(services);
+            view(services, host)
+        }
+        Join::AlreadySetUp => Err(IpcError::new(ALREADY_SET_UP_KIND, ALREADY_SET_UP_COPY)),
+    }
 }
 
 /// A pairing code to show for adding a device.
@@ -188,10 +210,10 @@ pub fn offer_code(services: &Services, host: &SyncHost) -> Result<SyncCodeView, 
     })
 }
 
-/// The IPC error kind of a join on a computer that is set up (T10.8l).
+/// The IPC error kind of a join or set up on a computer that is set up (T10.8l).
 pub const ALREADY_SET_UP_KIND: &str = "already_set_up";
 
-/// What a join on a computer that is set up is told (`already_set_up` in
+/// What a join or set up on a computer that is set up is told (`already_set_up` in
 /// `fixtures/ui/sync_copy_cases.json`; the phone's is `phone.already_paired`).
 pub const ALREADY_SET_UP_COPY: &str =
     "This computer is already set up for sync. Remove it from sync first, then join again.";
@@ -210,16 +232,11 @@ pub fn join(
     code: &str,
 ) -> Result<SyncView, IpcError> {
     check_address(address).map_err(address_error)?;
-    match host
-        .join_unless_set_up(services, address, code)
-        .map_err(sync_error)?
-    {
-        Join::Joined => {
-            host.start_if_on(services);
-            view(services, host)
-        }
-        Join::AlreadySetUp => Err(IpcError::new(ALREADY_SET_UP_KIND, ALREADY_SET_UP_COPY)),
-    }
+    joined(
+        services,
+        host,
+        host.join_unless_set_up(services, address, code),
+    )
 }
 
 /// Turns sync on or off. Off stops the thread and keeps every row, the key and the token.

@@ -552,6 +552,11 @@ impl SyncHost {
     /// starts its thread when it chooses ([`Self::start_if_on`]). The phone and the desktop's
     /// Sync page (T10.8l) both join through it.
     ///
+    /// The lifecycle lock is held across the join's relay requests (up to 60 s each, the
+    /// client's request timeout, per redirect hop), so a page command that takes it (start,
+    /// stop, remove, another join or set up) may wait that long; quitting and sleep never take
+    /// it (they use slot-only calls: [`Self::say_gone`], [`Self::back`]).
+    ///
     /// # Errors
     /// [`super::join_with_code`]'s problems; [`SyncProblem::Store`] when the vault cannot be
     /// read.
@@ -567,6 +572,34 @@ impl SyncHost {
         }
         super::join_with_code(services, &*self.vault, address, code)?;
         // A page client made before the join was made for no address.
+        self.drop_spare();
+        Ok(Join::Joined)
+    }
+
+    /// Sets this device up as the vault's first device with the relay's setup secret
+    /// ([`super::set_up_first_device`]) unless it is set up already, deciding and setting up
+    /// under the lifecycle lock, so a set up racing a join (or another set up) never both keep
+    /// a vault, and a device that is set up never has its vault replaced (T10.8l review).
+    /// Starts nothing: the host starts its thread when it chooses ([`Self::start_if_on`]).
+    ///
+    /// The lifecycle lock is held across the relay requests (up to 60 s each, per redirect
+    /// hop), as in [`Self::join_unless_set_up`]; quitting and sleep never take it.
+    ///
+    /// # Errors
+    /// [`super::set_up_first_device`]'s problems; [`SyncProblem::Store`] when the vault cannot
+    /// be read.
+    pub fn set_up_unless_set_up(
+        &self,
+        services: &Services,
+        address: &str,
+        setup_secret: &str,
+    ) -> Result<Join, SyncProblem> {
+        let _lifecycle = self.lifecycle();
+        if self.vault.has()? {
+            return Ok(Join::AlreadySetUp);
+        }
+        super::set_up_first_device(services, &*self.vault, address, setup_secret)?;
+        // A page client made before the set up was made for no address.
         self.drop_spare();
         Ok(Join::Joined)
     }
@@ -627,10 +660,10 @@ impl SyncHost {
     }
 }
 
-/// What [`SyncHost::join_unless_set_up`] did.
+/// What [`SyncHost::join_unless_set_up`] or [`SyncHost::set_up_unless_set_up`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Join {
-    /// This device joined the vault.
+    /// This device joined the vault (or set it up as its first device).
     Joined,
     /// This device was set up already: nothing was sent.
     AlreadySetUp,

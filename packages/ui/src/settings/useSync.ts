@@ -161,7 +161,20 @@ export function useSync(timer: Timer): SyncPageState {
       shown(view);
       return view.set_up;
     } catch (e) {
-      put({ address: form.address, secret: "", error: errorText(e) });
+      const message = errorText(e);
+      put({ address: form.address, secret: "", error: message });
+      // A refusal can mean the computer was set up meanwhile (`already_set_up`, T10.8l), whose
+      // copy says to remove it first: read again, and when it is set up show that, with Remove,
+      // and the refusal above the parts. A failed read keeps what is shown.
+      try {
+        const now = await ipc.syncView();
+        if (now.set_up) {
+          setError(message);
+          shown(now);
+        }
+      } catch {
+        // Kept as shown.
+      }
       return false;
     } finally {
       setBusy(false);
