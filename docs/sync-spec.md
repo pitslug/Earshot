@@ -1619,3 +1619,65 @@ Nothing in these tests reads stderr; every value a test checks comes from a func
 - The worker reads a stored 0 as UTC.
 - A stored-0 meeting reads in whatever zone Windows is set to now: after travelling, old meetings show in the new zone.
 - A device without the meeting's export record writes a second note under the corrected name (T14.63's accepted lost-record class).
+
+## 19. A device is not sent back the rows it just pushed (T10.8p, proposed, not built)
+
+### 19.1 The cost
+
+A pull returns every row numbered after the cursor, whoever pushed it. A tick pushes first and then pulls, so the rows it has just sent come straight back: downloaded, opened and given to `apply_remote`, where they are not newer and change nothing. T10.8a measured this at about 5.6 s of a phone's 25 s worst case for a finished one-hour meeting (`phone_sync_cost`).
+
+### 19.2 What the echo does for the client today
+
+Read from `earshot_runtime::sync` and the store; nothing on the client needs its own rows back in the ordinary case:
+
+- **Cursor.** The cursor moves to the highest `seq` of the page (`advance_cursor`, compare-and-set). Own rows only push it further; nothing reads them for it.
+- **Changed vault (T14.45).** `observe_vault` judges `epoch` and `max_seq`, and `seen_seq` rises from push answers (`seq`) as well as pulls. Fewer rows in a page changes nothing there: `max_seq` is the vault's whole count.
+- **Convergence and `apply_remote`.** An own row comes back with the stamp this device gave it and its store holds that copy or a later one, so step 6 ignores it: no write, no `Hlc::observe`, no convergence rule runs for it (rules run only for kinds a page wrote, section 7). The first-page "every repair" net does not need a page: `repair_all_once` runs when a first tick applied none.
+- **Re-stamps and tombstones that stay final** (rule 4a, sections 5.4, 7A, 10.1) act on rows another device sent, against what is here. An own row is what is here.
+- **Superseded answers.** A row the relay already holds at the same stamp (a push whose answer was lost) is answered superseded and leaves the outbox; no echo is involved.
+- **T14.47 order.** That rule orders what other devices read. Leaving a device's own rows out of its own pulls does not reorder anything another device reads.
+
+So the echo is pure cost in the ordinary case. It is not pure cost in three others, where the device's store no longer holds what it pushed and the echo is what gives it back:
+
+1. **Repair from sync (T14.65, section 17.4).** It reads the vault from row 0 to replace rows here that no longer read. A damaged row this device was the last to write exists on the relay only as its own row.
+2. **A restored data folder.** A Windows backup of the data folder brings back an older store with its older `sync-cursor` record. The rows this device pushed after the backup are no longer here; today the pull from the older cursor brings them back as its own rows.
+3. **One device id in two stores** (a data folder copied to another computer, which shares the id and the token). Each copy sees the other's rows only as "its own".
+
+A rule that left out every row whose relay copy this device pushed would lose data in all three. The relay can tell who pushed the copy it holds (`row.device_id`, overwritten by every accepted push, so a row another device has since superseded is that device's row and is sent as today), but not whether this device still holds it.
+
+### 19.3 The rule
+
+The device names exactly which of its own pushes its store has recorded, and the relay leaves out only those:
+
+- **Recorded ranges.** A push's accepted rows are numbered consecutively in the relay's one transaction, and the answer's `seq` is the last of them, so a push that accepted `n > 0` rows numbered `[seq - n + 1, seq]` (trusted only when `seq >= n`). In the transaction that removes the sent rows from the outbox after the answer, the client adds that range to the `sync-cursor` record (`pushed`, merged with an adjacent range, left out while empty: the T14.45 rule for new cursor fields). Ranges at or below `pull_seq` are dropped whenever the cursor moves. At most `MAX_OWN_RANGES` (16, a judgement) are kept; past that the oldest goes, which only lets some echo through.
+- **The request.** A pull names them: `GET /v1/rows?...&mine=<lo>-<hi>[,<lo>-<hi>...]`, ascending, not overlapping, at most 16, each `lo <= hi`; anything else is `400 bad_request`. Left out with no ranges.
+- **The relay.** It leaves out of the page every row with `device_id` equal to the caller's (from its token, never from the request) whose `seq` lies in a named range, in the same read transaction and with the same `limit` and byte bounds applied to what is sent. The answer gains `through` (optional, `serde(default, skip_serializing_if)`): when `more` is false, the vault's highest `seq`, so the cursor can pass own rows at the end of the vault; absent when `more` is true (the cursor then moves to the page's last row as today).
+- **The client.** It moves the cursor to the highest of the page's last row and `through`, by the same compare-and-set. Every reset of the cursor clears `pushed` in its own transaction: `restart_pull_tx` (Repair from sync), a changed vault (`observe_vault`), a kind switched on, setting up and joining (a new record).
+
+Why each case in 19.2 still gets its rows:
+
+1. Repair resets the cursor and clears `pushed` in one transaction before its first request, so it reads every row, its own included.
+2. A restored folder restores the older record with the older store: the ranges of the pushes made after the backup are not in it, so those rows come back as today. A scalar watermark ("everything of mine up to N") would not be safe here: after a restore, a new push raises N past the rows the restore lost.
+3. Each copy records only the ranges of its own pushes, so the other copy's pushes fall outside them and are sent.
+
+A push accepted whose answer never reached the store (the process ended first) is not recorded: those rows come back once, as today. The rule only ever removes rows the store wrote down as sent in the same transaction that recorded them, so in every other case the device gets what it gets now.
+
+### 19.4 Older and newer builds
+
+- **A client that sends no `mine`** (0.4.2, 0.4.3 and any build before this rule) gets byte-for-byte today's answer, `through` aside, which it ignores (its response types never refused unknown fields, section 3, T14.45). 0.4.2 clients are in any case refused `update_needed` once a current build has pushed (section 3, Vault epoch). The frozen 0.4.2 tests stay unchanged and pass.
+- **A new client and an older relay.** The older relay ignores `mine` (its query type takes unknown parameters, as it took `seen` and `epoch`) and sends no `through`: the echo comes back as today, harmless.
+- **The worker** uses the same client and gains the same saving.
+- No envelope format change: the sealed rows are unchanged.
+
+### 19.5 Tests (when built)
+
+- Relay: a caller's rows in a named range are left out, its rows outside every range and other devices' rows are not, a row another device superseded is sent to the first device, `limit` and `more` count only what is sent, `through` only on the last page, malformed and over-long `mine` are `400`, and no `mine` gives the old answer byte for byte.
+- Frozen 0.4.2 tests unchanged.
+- Client through `LocalRelay`: two and three devices converge row for row with the rule on, in both push orders; a push tick pulls none of its own rows; Repair from sync gets back a damaged row this device last wrote; a store rolled back to an earlier copy with its cursor record gets back the rows it lost; two stores sharing one device id see each other's rows; a lost push answer brings its rows back once; each cursor reset clears `pushed`.
+- `phone_sync_cost` re-run: the push phases pull no own rows.
+
+### 19.6 For the owner
+
+- The new request parameter `mine` and the answer field `through` (both optional; older builds unaffected either way).
+- `MAX_OWN_RANGES` = 16.
+- Not chosen: the relay leaving out a device's rows always, with no request field (loses data in the three cases of 19.2), and a watermark in place of exact ranges (loses data after a restored folder).
