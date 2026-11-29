@@ -41,6 +41,7 @@ use serde_json::Value;
 
 use super::m2::{EVAL_TIMEOUT, prod_build_args, prod_executable};
 use super::{Check, Ctx, Measurement, RunOutput};
+use crate::bundle::paths::{Needles, scan_bytes};
 use crate::ci::cargo_command;
 use crate::proc::{CmdOutput, run_in_job_with_timeout, run_with_timeout};
 
@@ -196,9 +197,14 @@ fn run_with(ctx: &Ctx, decided: Option<&str>) -> Result<RunOutput> {
     let built = run_in_job_with_timeout(&mut apk, APK_CHECK_TIMEOUT);
     let home =
         std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
-    output
-        .checks
-        .push(apk_check(built, ctx.root, home.as_deref()));
+    // None (no user name or home known): no build output is quoted at all.
+    let needles = Needles::of_this_user().ok();
+    output.checks.push(apk_check(
+        built,
+        ctx.root,
+        home.as_deref(),
+        needles.as_ref(),
+    ));
     output.checks.push(device_check(&probe_adb()));
     Ok(output)
 }
@@ -1130,25 +1136,93 @@ pub fn apk_command(exe: &Path, root: &Path) -> std::process::Command {
     cmd
 }
 
-/// `text` with the repository root and the home folder replaced by `<repo>` and `<home>`: the
-/// report is committed, and the build user's folder names them.
+/// What a detail says in place of build output that still names the build user or their home
+/// folder after [`without_local_paths`] (or when no user-path matcher could be made).
+pub const OUTPUT_NOT_QUOTED: &str = "its output names the build user or their home folder in a \
+     form not replaced, so it is not quoted here (the committed report is public); run `cargo \
+     xtask android build` to read it";
+
+/// The spellings of `path` a tool may print: as given, with forward slashes, with doubled
+/// backslashes, as an MSYS path (`/c/Users/...`) and as a `file:///` URL (`file:///C:/Users/...`).
+fn path_spellings(path: &Path) -> Vec<String> {
+    let native = path.display().to_string();
+    if native.is_empty() {
+        return Vec::new();
+    }
+    let forward = native.replace('\\', "/");
+    let mut out = vec![
+        native.replace('\\', "\\\\"),
+        format!("file:///{forward}"),
+        native.clone(),
+        forward.clone(),
+    ];
+    let mut chars = forward.chars();
+    if let (Some(drive), Some(':')) = (chars.next(), chars.next()) {
+        out.push(format!("/{}{}", drive.to_ascii_lowercase(), chars.as_str()));
+    }
+    out
+}
+
+/// `text` with every ASCII-case-insensitive occurrence of `needle` replaced by `with`.
+fn replace_ignoring_case(text: &str, needle: &str, with: &str) -> String {
+    if needle.is_empty() {
+        return text.to_owned();
+    }
+    // ASCII folding keeps every byte offset, so offsets in `lower` are offsets in `text`.
+    let lower = text.to_ascii_lowercase();
+    let needle = needle.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut from = 0;
+    while let Some(i) = lower[from..].find(&needle) {
+        let at = from + i;
+        out.push_str(&text[from..at]);
+        out.push_str(with);
+        from = at + needle.len();
+    }
+    out.push_str(&text[from..]);
+    out
+}
+
+/// `text` with the repository root and the home folder, in every spelling of
+/// [`path_spellings`] and in any ASCII case, replaced by `<repo>` and `<home>`: the report is
+/// committed, and the build user's folder names them.
 #[must_use]
 pub fn without_local_paths(text: &str, root: &Path, home: Option<&Path>) -> String {
-    let mut text = text.replace(&root.display().to_string(), "<repo>");
+    let mut text = text.to_owned();
+    for spelling in path_spellings(root) {
+        text = replace_ignoring_case(&text, &spelling, "<repo>");
+    }
     if let Some(home) = home {
-        let home = home.display().to_string();
-        if !home.is_empty() {
-            text = text.replace(&home, "<home>");
+        for spelling in path_spellings(home) {
+            text = replace_ignoring_case(&text, &spelling, "<home>");
         }
     }
     text
 }
 
+/// `text` for a committed detail: [`without_local_paths`], then refused ([`OUTPUT_NOT_QUOTED`])
+/// when the case-folding user-path matcher of the APK's own path scan
+/// (`bundle::paths::scan_bytes`) still finds the build user or their home folder, or when no
+/// matcher could be made (`needles` `None`).
+#[must_use]
+pub fn quotable(text: &str, root: &Path, home: Option<&Path>, needles: Option<&Needles>) -> String {
+    let text = without_local_paths(text, root, home);
+    match needles {
+        Some(n) if scan_bytes(Path::new("detail"), text.as_bytes(), n).is_none() => text,
+        _ => OUTPUT_NOT_QUOTED.to_owned(),
+    }
+}
+
 /// The APK build Check from the build's output (`None`: it could not start or ran past
 /// [`APK_CHECK_TIMEOUT`]). Passes only on exit 0, both streams read to their end and every
-/// [`APK_MARKERS`] line printed. Never a skip.
+/// [`APK_MARKERS`] line printed. Never a skip. Every quoted text goes through [`quotable`].
 #[must_use]
-pub fn apk_check(out: Option<CmdOutput>, root: &Path, home: Option<&Path>) -> Check {
+pub fn apk_check(
+    out: Option<CmdOutput>,
+    root: &Path,
+    home: Option<&Path>,
+    needles: Option<&Needles>,
+) -> Check {
     let Some(out) = out else {
         return Check::new(
             APK_CHECK,
@@ -1169,11 +1243,9 @@ pub fn apk_check(out: Option<CmdOutput>, root: &Path, home: Option<&Path>) -> Ch
             detail.push_str(TOOLCHAIN_INSTALL);
             detail.push_str("; ");
         }
-        detail.push_str(&super::m7::tail(&without_local_paths(
-            &out.describe(),
-            root,
-            home,
-        )));
+        // Replaced over the whole output first, so the tail never starts inside a path.
+        let tail = super::m7::tail(&without_local_paths(&out.describe(), root, home));
+        detail.push_str(&quotable(&tail, root, home, needles));
         return Check::new(APK_CHECK, false, detail);
     }
     let mut found = Vec::new();
@@ -1200,7 +1272,7 @@ pub fn apk_check(out: Option<CmdOutput>, root: &Path, home: Option<&Path>) -> Ch
     Check::new(
         APK_CHECK,
         true,
-        without_local_paths(&found.join("; "), root, home),
+        quotable(&found.join("; "), root, home, needles),
     )
 }
 
@@ -1213,12 +1285,19 @@ pub struct AdbDevice {
     pub ready: bool,
 }
 
-/// The devices `adb devices` lists: the lines after `List of devices attached`.
+/// What the device Check says when adb's output holds no [`ADB_LIST_HEADER`].
+pub const ADB_NO_LIST: &str = "adb did not answer (its output holds no list of devices)";
+
+/// The header line before `adb devices`' list.
+pub const ADB_LIST_HEADER: &str = "List of devices attached";
+
+/// The devices `adb devices` lists: the lines after [`ADB_LIST_HEADER`]. `None` without the
+/// header: adb did not answer with a list, which says nothing about devices.
 #[must_use]
-pub fn adb_devices(text: &str) -> Vec<AdbDevice> {
-    text.lines()
-        .skip_while(|l| !l.starts_with("List of devices attached"))
-        .skip(1)
+pub fn adb_devices(text: &str) -> Option<Vec<AdbDevice>> {
+    let mut lines = text.lines();
+    lines.find(|l| l.trim_end() == ADB_LIST_HEADER)?;
+    let found = lines
         .filter_map(|l| {
             let mut parts = l.split_whitespace();
             let serial = parts.next()?;
@@ -1228,7 +1307,8 @@ pub fn adb_devices(text: &str) -> Vec<AdbDevice> {
                 ready: state == "device",
             })
         })
-        .collect()
+        .collect();
+    Some(found)
 }
 
 /// What looking for an emulator or device found.
@@ -1253,6 +1333,13 @@ pub fn adb_path(
 }
 
 /// Runs `adb devices` when adb exists.
+///
+/// When no adb server is running, `adb devices` starts one, and that server outlives this run
+/// (it is adb's own long-lived daemon, used by Android Studio and any later `adb` call). The
+/// command is deliberately not run in a job object: closing the job would kill a server other
+/// tools may be using, and the probe gates nothing. `run_with_timeout` bounds the wait, and a
+/// server holding the output pipe open shows as output not read to its end, reported as no
+/// answer.
 fn probe_adb() -> AdbProbe {
     let Some(adb) = adb_path(
         std::env::var_os("ANDROID_HOME"),
@@ -1271,7 +1358,10 @@ fn probe_adb() -> AdbProbe {
         Some(out) if !out.stdout_complete => {
             AdbProbe::Unanswered("adb devices' output was not read to its end".into())
         }
-        Some(out) => AdbProbe::Listed(adb_devices(&out.stdout)),
+        Some(out) => adb_devices(&out.stdout).map_or_else(
+            || AdbProbe::Unanswered(ADB_NO_LIST.into()),
+            AdbProbe::Listed,
+        ),
     }
 }
 
@@ -1281,7 +1371,9 @@ fn probe_adb() -> AdbProbe {
 pub fn device_check(probe: &AdbProbe) -> Check {
     let detail = match probe {
         AdbProbe::NoAdb => "no emulator (no adb in the Android SDK); not gated".to_owned(),
-        AdbProbe::Unanswered(why) => format!("no emulator known: {why}; not gated"),
+        AdbProbe::Unanswered(why) => {
+            format!("{why}; whether an emulator or device is reachable is not known; not gated")
+        }
         AdbProbe::Listed(found) if found.is_empty() => {
             "no emulator or device reachable through adb; not gated".to_owned()
         }
@@ -2368,21 +2460,88 @@ mod tests {
         .concat()
     }
 
+    /// The user-path matcher of an invented build user.
+    fn someone() -> Needles {
+        Needles::new("someone", r"C:\Users\someone").unwrap()
+    }
+
+    /// The body of the function declared by the line starting with `signature` in `source`: up
+    /// to the next line that starts a top-level item.
+    fn body_of<'a>(source: &'a str, signature: &str) -> &'a str {
+        let start = source
+            .find(&format!("\n{signature}"))
+            .unwrap_or_else(|| panic!("no {signature}"));
+        let rest = &source[start + 1..];
+        let end = rest.find("\n}\n").expect("end of the function");
+        &rest[..end]
+    }
+
+    /// Each check `android build` makes of the APK, as `build_checked` calls it, in the order of
+    /// [`APK_MARKERS`].
+    const CHECK_CALLS: [&str; 4] = [
+        "entries == want",
+        "check_jni_exports(root, ndk, apk)",
+        "check_symbols(ndk, &extracted_library_path(root), &files)",
+        "check_apk_paths(apk, ",
+    ];
+
     #[test]
-    fn m10_apk_markers_are_the_lines_android_build_prints() {
-        // A reworded summary line in android.rs would otherwise fail a good build's Check.
-        let source = include_str!("../android.rs");
-        for (what, marker) in APK_MARKERS {
-            assert!(source.contains(&format!("\"{marker}")), "{what}: {marker}");
+    fn m10_apk_markers_follow_their_own_checks_in_build_checked() {
+        // Each marker line must be printed right after its own check and before the next one,
+        // so a line can only appear once the check it names has passed.
+        let body = body_of(include_str!("../android.rs"), "fn build_checked(");
+        let once = |text: &str| {
+            let at = body.find(text).unwrap_or_else(|| panic!("no {text}"));
+            assert_eq!(body.matches(text).count(), 1, "{text} more than once");
+            at
+        };
+        let mut previous = 0;
+        for (i, ((what, marker), call)) in APK_MARKERS.iter().zip(CHECK_CALLS).enumerate() {
+            let call_at = once(call);
+            let marker_at = once(&format!("\"{marker}"));
+            assert!(
+                previous <= call_at,
+                "{what}: its check comes after the previous marker"
+            );
+            assert!(call_at < marker_at, "{what}: printed before its check");
+            if let Some(next) = CHECK_CALLS.get(i + 1) {
+                assert!(
+                    marker_at < once(next),
+                    "{what}: printed after the next check"
+                );
+            }
+            previous = marker_at;
         }
     }
 
     #[test]
-    fn m10_apk_toolchain_signs_are_the_messages_the_build_gives() {
-        let sources = [include_str!("../android.rs"), include_str!("../build.rs")].concat();
-        for sign in TOOLCHAIN_SIGNS {
-            assert!(sources.contains(sign), "{sign}");
+    fn m10_apk_toolchain_signs_are_the_messages_of_the_builds_own_guards() {
+        let android = include_str!("../android.rs");
+        let build = body_of(android, "pub fn build(root: &Path)");
+        // The guards `android build` runs before anything else.
+        let ndk = build
+            .find("crate::build::android_ndk()?")
+            .expect("android build looks up the NDK");
+        for sign in ["ANDROID_HOME is not set", "JAVA_HOME is not set"] {
+            let at = build
+                .find(&format!("bail!(\n            r\"{sign}"))
+                .or_else(|| build.find(&format!("bail!(\"{sign}")));
+            let at = at.unwrap_or_else(|| panic!("android build's own guard gives {sign}"));
+            assert!(at < ndk, "{sign} comes before the NDK lookup");
         }
+        let ndk_body = body_of(include_str!("../build.rs"), "pub fn android_ndk()");
+        assert!(
+            ndk_body.contains("\"no Android NDK"),
+            "android_ndk's own error gives no Android NDK"
+        );
+        assert_eq!(
+            TOOLCHAIN_SIGNS,
+            [
+                "ANDROID_HOME is not set",
+                "JAVA_HOME is not set",
+                "no Android NDK"
+            ]
+        );
     }
 
     #[test]
@@ -2397,7 +2556,12 @@ mod tests {
     #[test]
     fn m10_apk_check_passes_only_with_every_check_reported() {
         let root = Path::new(r"C:\repo");
-        let c = apk_check(Some(out(true, &apk_report(), true)), root, None);
+        let c = apk_check(
+            Some(out(true, &apk_report(), true)),
+            root,
+            None,
+            Some(&someone()),
+        );
         assert!(c.pass, "{c:?}");
         assert_eq!(c.name, APK_CHECK);
         let detail = c.detail.unwrap();
@@ -2417,7 +2581,7 @@ mod tests {
                 .filter(|l| !l.starts_with(marker))
                 .map(|l| format!("{l}\n"))
                 .collect();
-            let c = apk_check(Some(out(true, &report, true)), root, None);
+            let c = apk_check(Some(out(true, &report, true)), root, None, Some(&someone()));
             assert!(!c.pass, "{what}");
             assert!(c.detail.unwrap().contains(what), "{what}");
         }
@@ -2430,14 +2594,20 @@ mod tests {
             Some(out(false, "Error: the APK build failed: boom", true)),
             root,
             None,
+            Some(&someone()),
         );
         assert!(!failed.pass);
         assert!(failed.detail.unwrap().contains("boom"));
-        let none = apk_check(None, root, None);
+        let none = apk_check(None, root, None, Some(&someone()));
         assert!(!none.pass);
         assert!(none.detail.unwrap().contains("deadline"));
         // A success whose output was not read to its end is not a pass, even with every line.
-        let cut = apk_check(Some(out(true, &apk_report(), false)), root, None);
+        let cut = apk_check(
+            Some(out(true, &apk_report(), false)),
+            root,
+            None,
+            Some(&someone()),
+        );
         assert!(!cut.pass);
     }
 
@@ -2449,12 +2619,79 @@ mod tests {
                 Some(out(false, &format!("Error: {sign} (x)"), true)),
                 root,
                 None,
+                Some(&someone()),
             );
             assert!(!c.pass, "{sign}");
             assert!(c.detail.unwrap().contains(TOOLCHAIN_INSTALL), "{sign}");
         }
-        let other = apk_check(Some(out(false, "Error: gradle broke", true)), root, None);
+        let other = apk_check(
+            Some(out(false, "Error: gradle broke", true)),
+            root,
+            None,
+            Some(&someone()),
+        );
         assert!(!other.detail.unwrap().contains(TOOLCHAIN_INSTALL));
+    }
+
+    #[test]
+    fn m10_build_output_paths_are_replaced_in_every_spelling() {
+        let root = Path::new(r"C:\Users\someone\repo");
+        let home = Path::new(r"C:\Users\someone");
+        let cases = [
+            (r"C:\Users\someone\repo\a.apk", r"<repo>\a.apk"),
+            ("c:/users/someone/repo/b.kt", "<repo>/b.kt"),
+            (r"C:\USERS\SOMEONE\.gradle\c", r"<home>\.gradle\c"),
+            ("/c/Users/someone/.cargo/d", "<home>/.cargo/d"),
+            ("file:///C:/Users/someone/repo/e.kt:3", "<repo>/e.kt:3"),
+            ("file:///c:/users/someone/f", "<home>/f"),
+            (r"C:\\Users\\someone\\repo\\g.c", r"<repo>\\g.c"),
+        ];
+        for (text, want) in cases {
+            let got = quotable(
+                &format!("Error at {text} here"),
+                root,
+                Some(home),
+                Some(&someone()),
+            );
+            assert_eq!(got, format!("Error at {want} here"), "{text}");
+        }
+    }
+
+    #[test]
+    fn m10_build_output_still_naming_the_user_is_not_quoted() {
+        let root = Path::new(r"C:\Users\someone\repo");
+        let home = Path::new(r"C:\Users\someone");
+        // Spellings no replacement covers: the matcher still finds the user, so nothing is quoted.
+        for text in [
+            r"D:\cache\Someone-builds\x.o",
+            r"\\server\SOMEONE\share",
+            "user someone failed",
+        ] {
+            assert_eq!(
+                quotable(text, root, Some(home), Some(&someone())),
+                OUTPUT_NOT_QUOTED,
+                "{text}"
+            );
+        }
+        // No matcher: nothing is quoted at all.
+        assert_eq!(
+            quotable("gradle broke", root, Some(home), None),
+            OUTPUT_NOT_QUOTED
+        );
+        assert_eq!(
+            quotable("gradle broke", root, Some(home), Some(&someone())),
+            "gradle broke"
+        );
+        let c = apk_check(
+            Some(out(false, r"Error: see D:\x\someone\log", true)),
+            root,
+            Some(home),
+            Some(&someone()),
+        );
+        assert!(!c.pass);
+        let detail = c.detail.unwrap();
+        assert!(detail.contains(OUTPUT_NOT_QUOTED), "{detail}");
+        assert!(!detail.to_lowercase().contains("someone"), "{detail}");
     }
 
     #[test]
@@ -2469,6 +2706,7 @@ mod tests {
             )),
             root,
             Some(home),
+            Some(&someone()),
         );
         let detail = c.detail.unwrap();
         assert!(!detail.contains("someone"), "{detail}");
@@ -2488,7 +2726,7 @@ mod tests {
             "",
         ]
         .join("\n");
-        let found = adb_devices(&text);
+        let found = adb_devices(&text).unwrap();
         assert_eq!(
             found,
             [
@@ -2506,7 +2744,10 @@ mod tests {
                 },
             ]
         );
-        assert!(adb_devices("List of devices attached\n\n").is_empty());
+        assert_eq!(adb_devices("List of devices attached\n\n"), Some(vec![]));
+        // No header: adb did not answer with a list, which is not "no device".
+        assert_eq!(adb_devices("error: protocol fault\n"), None);
+        assert_eq!(adb_devices(""), None);
     }
 
     #[test]
@@ -2546,6 +2787,13 @@ mod tests {
         assert!(some.contains("nothing was run"), "{some}");
         let no_adb = device_check(&AdbProbe::NoAdb).detail.unwrap();
         assert!(no_adb.contains("no emulator"), "{no_adb}");
+        // adb gave no list: said so, never "no emulator" or "no device".
+        let no_list = device_check(&AdbProbe::Unanswered(ADB_NO_LIST.into()))
+            .detail
+            .unwrap();
+        assert!(no_list.contains("adb did not answer"), "{no_list}");
+        assert!(!no_list.contains("no emulator"), "{no_list}");
+        assert!(!no_list.contains("no device"), "{no_list}");
     }
 
     #[test]
