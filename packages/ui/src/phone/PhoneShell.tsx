@@ -1986,7 +1986,22 @@ function SyncSection({ timer }: { timer: Timer }) {
         setView(v);
         return v.set_up;
       } catch (e) {
-        setJoin({ address: join.address, secret: "", error: errorText(e) });
+        const message = errorText(e);
+        setJoin({ address: join.address, secret: "", error: message });
+        // A phone paired meanwhile (`already_paired`) is told to remove itself first: read again,
+        // and when it is paired show that, with Remove, and the refusal there. A failed read
+        // keeps what is shown.
+        try {
+          const now = await ipc.syncView();
+          if (now.set_up) {
+            // Shown above the parts instead: a later removal brings back a clean join form.
+            setJoin({ ...EMPTY_JOIN, address: join.address });
+            setError(message);
+            setView(now);
+          }
+        } catch {
+          // Kept as shown.
+        }
         return false;
       } finally {
         setBusy(false);
@@ -2087,7 +2102,13 @@ function SyncSection({ timer }: { timer: Timer }) {
                   disabled={busy}
                   onClick={() => {
                     setConfirming(false);
-                    change(() => ipc.removeSyncDevice());
+                    change(() =>
+                      ipc.removeSyncDevice().then((v) => {
+                        // A removed phone comes back to an empty join form.
+                        if (!v.set_up) setJoin(EMPTY_JOIN);
+                        return v;
+                      }),
+                    );
                   }}
                 >
                   Remove

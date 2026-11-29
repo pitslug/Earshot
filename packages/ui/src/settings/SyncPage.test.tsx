@@ -147,6 +147,48 @@ describe("the Sync page", () => {
     expect(within(list).getByText(seenText(7_200))).toBeInTheDocument();
   });
 
+  it("shows a join refused because this computer was set up meanwhile, with Remove (T10.8l)", async () => {
+    const { user, calls } = await setup({ setUpMeanwhile: true });
+    await screen.findByRole("form", { name: "Join with a pairing code" });
+    await fill(user, joinForm(), "https://sync.example.com", MOCK_SYNC_CODE);
+    await user.click(within(joinForm()).getByRole("button", { name: "Join" }));
+    // Read again: the set-up page, the refusal above its parts, and the Remove its copy names.
+    expect(await screen.findByText(table.already_set_up)).toBeInTheDocument();
+    expect(screen.getByRole("switch", { name: "Sync is on" })).toBeChecked();
+    expect(screen.getByRole("button", { name: "Remove this computer" })).toBeInTheDocument();
+    expect(screen.queryByRole("form", { name: "Join with a pairing code" })).toBeNull();
+    expect(screen.queryByRole("form", { name: "Set up the first computer" })).toBeNull();
+    expect(calls.filter((c) => c === "syncView").length).toBeGreaterThanOrEqual(2);
+    // Removed as the copy says: both forms come back without the refusal.
+    await user.click(screen.getByRole("button", { name: "Remove this computer" }));
+    const dialog = await screen.findByRole("alertdialog", { name: "Remove this computer from sync?" });
+    await user.click(within(dialog).getByRole("button", { name: "Remove" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(await screen.findByRole("form", { name: "Join with a pairing code" })).toBeInTheDocument();
+    expect(screen.queryByText(table.already_set_up)).toBeNull();
+  });
+
+  it("shows a set up refused because this computer was set up meanwhile, with Remove (T10.8l)", async () => {
+    const { user } = await setup({ setUpMeanwhile: true });
+    await screen.findByRole("form", { name: "Set up the first computer" });
+    await fill(user, setUpForm(), "https://sync.example.com", MOCK_SYNC_SECRET);
+    await user.click(within(setUpForm()).getByRole("button", { name: "Set up" }));
+    expect(await screen.findByText(table.already_set_up)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Remove this computer" })).toBeInTheDocument();
+    expect(screen.queryByRole("form", { name: "Set up the first computer" })).toBeNull();
+  });
+
+  it("keeps a refused join under its form when the computer is still not set up", async () => {
+    const { user, calls } = await setup();
+    await screen.findByRole("form", { name: "Join with a pairing code" });
+    await fill(user, joinForm(), "https://sync.example.com", "00000-11111-22222-33333-444444");
+    await user.click(within(joinForm()).getByRole("button", { name: "Join" }));
+    expect(await within(joinForm()).findByText(table.command_problems.no_slot)).toBeInTheDocument();
+    await waitFor(() => expect(calls.filter((c) => c === "syncView").length).toBeGreaterThanOrEqual(2));
+    expect(within(joinForm()).getByText(table.command_problems.no_slot)).toBeInTheDocument();
+    expect(screen.queryByRole("switch", { name: "Sync is on" })).toBeNull();
+  });
+
   it("syncs Dictionary words by default and turns that off and on at once (T11.3e)", async () => {
     const { user, calls } = await setup({ setUp: true });
     const dictionary = await screen.findByRole("switch", { name: "Sync Dictionary words" });

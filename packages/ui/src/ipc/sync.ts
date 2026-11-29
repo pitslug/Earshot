@@ -1,7 +1,8 @@
 // The Sync page commands (T11.3a) and summary offload's (T11.3db), kept apart from ipc.ts so
 // `IpcCommands` gains them in one line. Refusals are `IpcError` kind `sync` (fixed copy by problem
 // word, `fixtures/ui/sync_copy_cases.json`), `invalid_setting` (an address, setup secret or name
-// the rule refuses) or `offload` (a computer that would not be asked,
+// the rule refuses), `already_set_up` (a join on a computer that is set up, the table's
+// `already_set_up`, T10.8l) or `offload` (a computer that would not be asked,
 // `fixtures/ui/offload_copy_cases.json`).
 
 import type {

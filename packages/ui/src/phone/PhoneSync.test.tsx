@@ -93,6 +93,21 @@ describe("phone sync", () => {
     expect(await within(wrong).findByText(table.command_problems.no_slot)).toBeInTheDocument();
   });
 
+  it("phone sync: a join on a phone paired meanwhile shows it paired, with Remove (T10.8l)", async () => {
+    const { user } = renderSync({ setUpMeanwhile: true, running: false });
+    const region = await openSync(user);
+    await joinWith(user, region, "https://sync.example.com", MOCK_SYNC_CODE);
+    expect(await within(region).findByText(table.phone.already_paired)).toBeInTheDocument();
+    expect(within(region).getByRole("button", { name: PHONE_SYNC.remove })).toBeInTheDocument();
+    expect(within(region).queryByRole("form", { name: "Join with a pairing code" })).toBeNull();
+    // Removed as the copy says: the join form comes back without the refusal.
+    await user.click(within(region).getByRole("button", { name: PHONE_SYNC.remove }));
+    await user.click(within(region).getByRole("button", { name: "Remove" }));
+    const form = await within(region).findByRole("form", { name: "Join with a pairing code" });
+    expect(within(form).queryByText(table.phone.already_paired)).toBeNull();
+    expect(within(region).queryByText(table.phone.already_paired)).toBeNull();
+  });
+
   it("phone sync: a paired phone's status line is in the phone's words", async () => {
     const { user } = renderSync({ setUp: true, running: false, problem: "vault", refused: 2 });
     const region = await openSync(user);

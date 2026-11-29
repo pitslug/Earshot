@@ -55,6 +55,10 @@ export const SYNC_COMMAND_PROBLEMS: Record<SyncProblemWord, string> = table.comm
 /** What the app says when the setup secret is left empty. */
 export const SECRET_MISSING = table.secret_missing;
 
+/** What the app says to a join on a computer that is set up (T10.8l,
+ * `sync_settings::ALREADY_SET_UP_COPY`). */
+export const ALREADY_SET_UP = table.already_set_up;
+
 /** What the app says when the last sync left `count` queued items unsent because they cannot be
  * sealed (too large, or holding an audio file's signature; T14.43, `sync_settings::refused_note`):
  * null for none. */
@@ -140,6 +144,10 @@ export interface SyncMockData {
   /** The phone's Sync section (T10.8d): its words (the table's `phone` entries), a join that does
    * not start sync, and a join on a paired phone refused. */
   phone?: boolean;
+  /** This computer was set up after the page read it (another window, the first-run wizard):
+   * views read as not set up until a join or set up is asked, which is refused as set up, and
+   * every read after shows it set up (T10.8l). */
+  setUpMeanwhile?: boolean;
 }
 
 const DEFAULT_DEVICES: SyncDeviceView[] = [
@@ -246,7 +254,9 @@ export function canonicalCode(input: string): string | null {
 
 /** The Sync page of the mock `Ipc`. */
 export function createSyncMock(data: SyncMockData = {}): SyncCommands {
-  let setUp = data.setUp ?? false;
+  let setUp = data.setUp ?? data.setUpMeanwhile ?? false;
+  // Views read as not set up until a join or set up finds out (`setUpMeanwhile`).
+  let stale = data.setUpMeanwhile === true;
   let on = data.on ?? setUp;
   let running = data.running ?? (setUp && on);
   let voiceprints = data.voiceprints ?? false;
@@ -338,6 +348,7 @@ export function createSyncMock(data: SyncMockData = {}): SyncCommands {
   return {
     syncView: async () => {
       call("syncView");
+      if (stale) return { ...view(), set_up: false, on: false, running: false, address: null };
       return view();
     },
     syncDevices: async () => {
@@ -348,6 +359,8 @@ export function createSyncMock(data: SyncMockData = {}): SyncCommands {
       call("setUpSync");
       const at = storedAddress(input);
       if (secret.trim() === "") invalid(SECRET_MISSING);
+      stale = false;
+      if (setUp) throw new IpcFailure({ kind: "already_set_up", message: ALREADY_SET_UP, retryable: false });
       if (secret !== MOCK_SYNC_SECRET) commandFailure("bad_secret");
       begin(at);
       devices = devices.filter((d) => d.this_device);
@@ -360,8 +373,12 @@ export function createSyncMock(data: SyncMockData = {}): SyncCommands {
     joinSync: async (input, code) => {
       call("joinSync");
       const at = storedAddress(input);
-      if (data.phone && setUp) {
-        throw new IpcFailure({ kind: "already_paired", message: table.phone.already_paired, retryable: false });
+      stale = false;
+      if (setUp) {
+        if (data.phone) {
+          throw new IpcFailure({ kind: "already_paired", message: table.phone.already_paired, retryable: false });
+        }
+        throw new IpcFailure({ kind: "already_set_up", message: ALREADY_SET_UP, retryable: false });
       }
       const given = canonicalCode(code);
       if (given === null) commandFailure("bad_code", data.phone);
