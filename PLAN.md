@@ -3100,11 +3100,11 @@ Held from the review, with the reason (not done in this batch):
   - deps: T10.6d
   - do: decided by the coordinator under the owner's delegation, 2026-11-29: `cargo xtask android build` scans every file the built APK holds (decompressed) for build-machine paths and user names the way `bundle-check` scans an install (`bundle::paths`, UTF-8 and UTF-16, case-insensitive; `OWN_COPYRIGHT` the one allowed line) and fails on a hit, so no APK leaves the owner's devices with them. Before GATE-07.
   - accept: `cargo test -p xtask android`; `cargo xtask android build` passes its path scan
-- [ ] T10.6g Lint the shared crates' non-Windows code
+- [x] T10.6g Lint the shared crates' non-Windows code
   - deps: T10.4l
   - do: found by T10.4l's review: `#[cfg(not(windows))]` code in earshot-proc, earshot-store, earshot-llm-local, earshot-llm and earshot-runtime compiles on Android and Linux and is linted by neither the Windows clippy nor `cargo xtask android clippy` (which lints only crates with Android-only code), and linux-check lints only some of it. Extend linux-check's clippy step (or `cargo xtask android clippy`) so every crate with non-Windows code is linted with `-D warnings` somewhere ci or linux-check runs, fixing what it finds.
   - accept: the extended lint passes on main (linux-check run by hand on a `linux/**` branch, or `cargo xtask android clippy` locally)
-- [ ] T10.6h Path scan of the signed APK
+- [x] T10.6h Path scan of the signed APK
   - deps: T10.6f
   - do: found by T10.6f's review: signing happens after `cargo xtask android build` and adds bytes its scan never sees (the APK signing block, and with v1 signing `META-INF/<ALIAS>.SF`/`.RSA`, which can carry the certificate's names). Wherever the owner signs, the signed file is scanned the same way (`android::check_apk_paths` through `cargo xtask android scan <apk>`, or the signing step itself) before it leaves the owner's devices; a certificate line that must be allowed is the owner's decision, by exact bytes.
   - accept: `cargo test -p xtask android`; the scan run on a signed APK
