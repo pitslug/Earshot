@@ -17,13 +17,16 @@ import { createRoot } from "react-dom/client";
 // words for a microphone that could not be used. The models page (T10.4g) runs on a mock that
 // downloads nothing (its bytes follow the clock); `?modelsHeld=1` starts with the speech helpers
 // downloaded and Parakeet 110M partly, and `?modelFails=1` makes every Whisper base.en download
-// fail with the phone's words for a network problem.
+// fail with the phone's words for a network problem. `?unfinished=1` marks the second sample
+// meeting's cleanup as not completed, so its page offers Finish (T10.4m), which runs 5 s on a mock
+// that finishes nothing; `?finishFails=1` makes it end with the phone's words for a failed one.
 const params = new URLSearchParams(window.location.search);
 
 async function previewIpc(): Promise<PhoneAppIpc> {
   const {
     createMockIpc,
     createMockPhoneAbout,
+    createMockPhoneFinish,
     createMockPhoneModels,
     createMockPhoneRecorder,
     createMockPhoneVault,
@@ -42,6 +45,7 @@ async function previewIpc(): Promise<PhoneAppIpc> {
           state: "Ready" as const,
         }))
       : [];
+  if (params.get("unfinished") === "1") samples[1] = { ...samples[1], state: "Unprocessed" };
   const item = samples[1];
   const notes = params.get("notes") === "1";
   const vault = params.get("vault");
@@ -75,6 +79,11 @@ async function previewIpc(): Promise<PhoneAppIpc> {
               }
             : {},
       }),
+      finish: createMockPhoneFinish(
+        params.get("finishFails") === "1"
+          ? { problem: "The recording is saved, but Earshot could not finish the transcript or find the speakers." }
+          : {},
+      ),
     },
   );
 }

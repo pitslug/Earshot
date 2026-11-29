@@ -5,8 +5,9 @@
 // to the vault folder, or hands it to the share sheet when none is chosen. Record starts the
 // phone's recorder and shows the recording screen (T10.4h: elapsed time, the mic level and voice
 // activity, Stop); since T10.4 it records an in-person meeting kept on the phone, and Save voice
-// works on the meetings it recorded. Everything goes through `usePhoneIpc`, which
-// offers only the commands `earshot-android` registers.
+// works on the meetings it recorded. Since T10.4m a meeting whose cleanup did not complete offers
+// Finish on its page. Everything goes through `usePhoneIpc`, which offers only the commands
+// `earshot-android` registers.
 
 import {
   Body1,
@@ -51,6 +52,7 @@ import {
   type MeetingListItem,
   type PersonItem,
   type PhoneAppIpc,
+  type PhoneFinishView,
   type PhoneIpc,
   type PhoneModelItem,
   type PhoneModelsView,
@@ -102,6 +104,16 @@ export const RECORD_POLL_MS = 200;
 /** How often it asks while a meeting's cleanup runs and nothing records, so the cleanup's note
  * shows without reopening the screen (the owner, 2026-11-29). */
 export const FINISHING_POLL_MS = 5_000;
+
+/** What a meeting's page says when its cleanup did not complete (T10.4m): the recording is kept,
+ * but its transcript is the live draft and its speakers are not found. */
+export const PHONE_FINISH_INTRO =
+  "Earshot did not finish the transcript of this meeting, so its speakers are not found yet.";
+/** The button that finishes it. */
+export const PHONE_FINISH = "Finish meeting";
+/** What the page says while a cleanup runs on the meeting (a finish, or the cleanup after its
+ * recording). */
+export const PHONE_FINISHING = "Finishing the transcript and finding the speakers.";
 
 /** The about line on Settings. */
 export const PHONE_ABOUT = "Earshot for Android, an early version.";
@@ -469,6 +481,13 @@ const useStyles = makeStyles({
   note: {
     flexShrink: 0,
   },
+  // Finishing a meeting (T10.4m): its words, then its button.
+  finish: {
+    display: "flex",
+    flexDirection: "column",
+    alignItems: "flex-start",
+    gap: tokens.spacingVerticalS,
+  },
   // The re-export question's buttons (T10.5c): the shared dialog takes this class on its surface.
   dialogTouch: {
     "& button": {
@@ -580,7 +599,14 @@ export function PhoneShell({
           open === null ? (
             <MeetingsPage timer={timer} now={now} onOpen={setOpen} />
           ) : (
-            <PhoneMeeting item={open} tab={tab} onTab={setTab} onBack={() => setOpen(null)} backFirst={backFirst} />
+            <PhoneMeeting
+              item={open}
+              tab={tab}
+              onTab={setTab}
+              onBack={() => setOpen(null)}
+              backFirst={backFirst}
+              timer={timer}
+            />
           )
         ) : section === "record" ? (
           <RecordPage recording={recording} />
@@ -722,6 +748,7 @@ function PhoneMeeting({
   onTab,
   onBack,
   backFirst,
+  timer,
 }: {
   item: MeetingListItem;
   tab: Tab;
@@ -729,6 +756,8 @@ function PhoneMeeting({
   onBack(): void;
   /** Set to what Back closes first while this page shows something above it. */
   backFirst?: MutableRefObject<(() => boolean) | null>;
+  /** The clock a finish's progress is asked on (T10.4m). */
+  timer: Timer;
 }) {
   const styles = useStyles();
   const ipc = usePhoneIpc();
@@ -743,6 +772,10 @@ function PhoneMeeting({
   const reload = useCallback(async () => {
     setDetail(await ipc.getMeeting(item.id));
   }, [ipc, item.id]);
+  // A finish ended (T10.4m): read the meeting again; a failed read says so with Try again.
+  const finished = useCallback(() => {
+    reload().catch((e: unknown) => setError(errorText(e)));
+  }, [reload]);
   useEffect(() => {
     let live = true;
     setError(null);
@@ -841,6 +874,14 @@ function PhoneMeeting({
             </Button>
           </div>
         )}
+        {detail !== null && (
+          <PhoneFinish
+            meeting={item.id}
+            offered={detail.state === "Unprocessed" && detail.audio_kept}
+            timer={timer}
+            onFinished={finished}
+          />
+        )}
         <ReexportQuestion
           open={askingReexport}
           onExport={() => void runExport()}
@@ -897,6 +938,100 @@ function PhoneMeeting({
         </div>
       )}
     </>
+  );
+}
+
+/** Finish on a meeting's page (T10.4m). `offered`: the meeting's cleanup did not complete (it
+ * reads Unprocessed) and its recording is on this phone. Whether a cleanup runs on it is asked
+ * when the page opens, then every `FINISHING_POLL_MS` while one runs; when it ends, `onFinished`
+ * reads the meeting again. A finish that did not finish the meeting leaves its words and the
+ * button to try again. */
+function PhoneFinish({
+  meeting,
+  offered,
+  timer,
+  onFinished,
+}: {
+  meeting: string;
+  offered: boolean;
+  timer: Timer;
+  onFinished(): void;
+}) {
+  const styles = useStyles();
+  const ipc = usePhoneIpc();
+  const [view, setView] = useState<PhoneFinishView | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [starting, setStarting] = useState(false);
+  // Set at once on a tap, so a second tap cannot start a second request.
+  const running = useRef(false);
+  const live = useRef(true);
+  const ask = useCallback(() => {
+    ipc.phoneMeetingFinish(meeting).then(
+      (v) => {
+        if (live.current) setView(v);
+      },
+      // The next look asks again; a look has nothing to show.
+      () => {},
+    );
+  }, [ipc, meeting]);
+  useEffect(() => {
+    live.current = true;
+    ask();
+    return () => {
+      live.current = false;
+    };
+  }, [ask]);
+  const finishing = view?.finishing ?? false;
+  useEffect(() => {
+    if (finishing) return timer.setInterval(ask, FINISHING_POLL_MS);
+  }, [finishing, timer, ask]);
+  // The end of a cleanup this page saw running.
+  const wasFinishing = useRef(false);
+  useEffect(() => {
+    if (wasFinishing.current && !finishing) onFinished();
+    wasFinishing.current = finishing;
+  }, [finishing, onFinished]);
+  const finish = async () => {
+    if (running.current) return;
+    running.current = true;
+    setStarting(true);
+    setError(null);
+    try {
+      const v = await ipc.finishPhoneMeeting(meeting);
+      if (live.current) setView(v);
+    } catch (e) {
+      if (live.current) setError(errorText(e));
+    } finally {
+      running.current = false;
+      if (live.current) setStarting(false);
+    }
+  };
+  if (finishing) {
+    return (
+      <div role="status">
+        <Spinner size="tiny" labelPosition="after" label={PHONE_FINISHING} />
+      </div>
+    );
+  }
+  if (!offered) return null;
+  return (
+    <div className={styles.finish}>
+      {view !== null && view.problem !== null && (
+        <MessageBar intent="warning" layout="multiline">
+          <MessageBarBody>{view.problem}</MessageBarBody>
+        </MessageBar>
+      )}
+      {error !== null && (
+        <MessageBar intent="error" layout="multiline">
+          <MessageBarBody>{error}</MessageBarBody>
+        </MessageBar>
+      )}
+      <Body1>{PHONE_FINISH_INTRO}</Body1>
+      {/* Focusable while off, so focus stays on it while the request runs. */}
+      <Button className={styles.touchButton} disabledFocusable={starting} onClick={() => void finish()}>
+        {PHONE_FINISH}
+      </Button>
+    </div>
   );
 }
 

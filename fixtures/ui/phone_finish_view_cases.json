@@ -1,0 +1,8 @@
+{
+  "about": "The shape of earshot-android's PhoneFinishView (finish_meeting.rs) and the UI's PhoneFinishView type (packages/ui/src/ipc/phone.ts), T10.4m: whether a cleanup runs on the meeting now, and how the app's last finish of it ended when it did not finish it (fixed copy, null otherwise). Both suites read every case; a field change edits both types and this table.",
+  "cases": [
+    { "finishing": false, "problem": null },
+    { "finishing": true, "problem": null },
+    { "finishing": false, "problem": "The recording is saved, but Earshot could not finish the transcript or find the speakers." }
+  ]
+}

@@ -93,6 +93,11 @@ export function createAndroidIpc(): PhoneAppIpc {
       stopPhoneModelDownload: (model) => phoneCommand("stop_phone_model_download", { model }),
       removePhoneModel: (model) => phoneCommand("remove_phone_model", { model }),
     },
+    // Finishing a meeting (T10.4m).
+    finish: {
+      finishPhoneMeeting: (meeting) => phoneCommand("finish_phone_meeting", { meeting }),
+      phoneMeetingFinish: (meeting) => phoneCommand("phone_meeting_finish", { meeting }),
+    },
   });
 }
 

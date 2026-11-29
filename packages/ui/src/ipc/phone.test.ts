@@ -22,10 +22,13 @@ import {
   mockToDownload,
 } from "./mockPhoneModels";
 import { MOCK_NOTICES, createMockPhoneAbout } from "./mockPhoneAbout";
+import { MOCK_FINISH_MS, createMockPhoneFinish } from "./mockPhoneFinish";
 import {
   NO_ABOUT,
   NOT_ON_PHONE,
+  NO_PHONE_FINISH,
   PHONE_COMMANDS,
+  PHONE_FINISH_COMMANDS,
   PHONE_MODEL_COMMANDS,
   PHONE_ONLY_COMMANDS,
   PHONE_RECORDING_COMMANDS,
@@ -38,8 +41,10 @@ import vaultViewTable from "../../../../fixtures/ui/phone_vault_view_cases.json"
 import exportDoneTable from "../../../../fixtures/ui/phone_export_done_cases.json";
 import recordingViewTable from "../../../../fixtures/ui/phone_recording_view_cases.json";
 import modelsViewTable from "../../../../fixtures/ui/phone_models_view_cases.json";
+import finishViewTable from "../../../../fixtures/ui/phone_finish_view_cases.json";
 import type {
   PhoneExportDone,
+  PhoneFinishView,
   PhoneModelInstalled,
   PhoneModelsView,
   PhoneRecordingState,
@@ -83,7 +88,8 @@ describe("phone ipc", () => {
     const { ipc: recorder, calls: recorderSeen } = recordingIpc(createMockPhoneRecorder());
     const { ipc: about, calls: aboutSeen } = recordingIpc(createMockPhoneAbout());
     const { ipc: models, calls: modelsSeen } = recordingIpc(createMockPhoneModels());
-    const ipc = phoneIpc(base, vault, recorder, { about, models });
+    const { ipc: finish, calls: finishSeen } = recordingIpc(createMockPhoneFinish());
+    const ipc = phoneIpc(base, vault, recorder, { about, models, finish });
     const list = await ipc.listMeetings();
     expect(list.meetings.map((m) => m.id)).toEqual(sampleMeetings().map((m) => m.id));
     await ipc.getMeeting(list.meetings[0].id);
@@ -129,6 +135,11 @@ describe("phone ipc", () => {
     const modelCalls = ["phoneModels", "downloadPhoneModel", "stopPhoneModelDownload", "removePhoneModel"];
     expect(modelsSeen).toEqual(modelCalls);
     expect([...PHONE_MODEL_COMMANDS]).toEqual(modelCalls);
+    // Finishing a meeting (T10.4m) reaches the finish part, not the base.
+    await ipc.finishPhoneMeeting(m);
+    await ipc.phoneMeetingFinish(m);
+    expect(finishSeen).toEqual(["finishPhoneMeeting", "phoneMeetingFinish"]);
+    expect([...PHONE_FINISH_COMMANDS]).toEqual(finishSeen);
     expect(seen).toEqual([
       "listMeetings",
       "getMeeting",
@@ -164,6 +175,17 @@ describe("phone ipc", () => {
     ]);
     expect(aboutSeen).toEqual(["thirdPartyNotices"]);
     expect(modelsSeen).toEqual(modelCalls);
+    expect(finishSeen).toEqual(["finishPhoneMeeting", "phoneMeetingFinish"]);
+  });
+
+  it("phone ipc: without a finish part the finish commands are refused like any unregistered command", async () => {
+    const ipc = phoneIpc(createMockIpc(), createMockPhoneVault(), createMockPhoneRecorder());
+    for (const name of PHONE_FINISH_COMMANDS) {
+      await expect((ipc as unknown as Record<string, (m: string) => Promise<unknown>>)[name]("m")).rejects.toMatchObject({
+        error: NOT_ON_PHONE,
+      });
+    }
+    await expect(NO_PHONE_FINISH.phoneMeetingFinish("m")).rejects.toBeInstanceOf(IpcFailure);
   });
 
   it("phone ipc: without models the model commands are refused like any unregistered command", async () => {
@@ -211,6 +233,8 @@ describe("phone ipc", () => {
     await ipc.downloadPhoneModel("base.en");
     await ipc.stopPhoneModelDownload("base.en");
     await ipc.removePhoneModel("base.en");
+    await ipc.finishPhoneMeeting(m);
+    await ipc.phoneMeetingFinish(m);
     for (const name of others) await expect(call(ipc, name)).rejects.toMatchObject({ error: NOT_ON_PHONE });
     for (const name of EVENT_METHODS) (await (call(ipc, name) as Promise<() => void>))();
     expect(invoked.mock.calls.map((c) => c[0])).toEqual([
@@ -236,6 +260,8 @@ describe("phone ipc", () => {
       "download_phone_model",
       "stop_phone_model_download",
       "remove_phone_model",
+      "finish_phone_meeting",
+      "phone_meeting_finish",
     ]);
     // The vault folder's commands take no arguments; export names its meeting.
     for (const c of invoked.mock.calls.slice(10, 13)) expect(c).toHaveLength(1);
@@ -243,7 +269,9 @@ describe("phone ipc", () => {
     // The recording screen's commands, the notices and the models list take no arguments; the
     // model commands (T10.4g) take the model's name.
     for (const c of invoked.mock.calls.slice(14, 19)) expect(c).toHaveLength(1);
-    for (const c of invoked.mock.calls.slice(19)) expect(c[1]).toEqual({ model: "base.en" });
+    for (const c of invoked.mock.calls.slice(19, 22)) expect(c[1]).toEqual({ model: "base.en" });
+    // The finish commands (T10.4m) name their meeting.
+    for (const c of invoked.mock.calls.slice(22)) expect(c[1]).toEqual({ meeting: m });
     expect(invoked.mock.calls[1][1]).toEqual({ meeting: "0190f1a2-0000-7000-8000-000000000004" });
     expect(invoked.mock.calls[4][1]).toEqual({ meeting: m, speaker: s, choice: { kind: "New", name: "Dana Kowal" } });
     expect(invoked.mock.calls[9][1]).toEqual({ meeting: m, speaker: s });
@@ -478,6 +506,27 @@ describe("phone ipc", () => {
     const kept = (await all.phoneModels()).models;
     expect(kept[0]).toMatchObject({ installed: "yes", removable: false });
     expect(kept[3]).toMatchObject({ installed: "yes", removable: false });
+  });
+
+  it("phone ipc: the finish view has the shape earshot-android serialises", async () => {
+    // The table's cases are the type (checked by tsc) and exactly its two keys.
+    const cases: PhoneFinishView[] = finishViewTable.cases;
+    for (const c of cases) {
+      expect(Object.keys(c).sort()).toEqual(["finishing", "problem"]);
+      expect(typeof c.finishing).toBe("boolean");
+      expect(c.problem === null || typeof c.problem === "string").toBe(true);
+    }
+    // The mock answers in the same shape: nothing, running, then how it ended.
+    let now = 0;
+    const finish = createMockPhoneFinish({ now: () => now, problem: cases[2].problem ?? undefined });
+    expect(await finish.phoneMeetingFinish("m")).toEqual(cases[0]);
+    expect(await finish.finishPhoneMeeting("m")).toEqual(cases[1]);
+    // A second press while it runs starts nothing.
+    now = MOCK_FINISH_MS - 1;
+    expect(await finish.finishPhoneMeeting("m")).toEqual(cases[1]);
+    now = MOCK_FINISH_MS;
+    expect(await finish.phoneMeetingFinish("m")).toEqual(cases[2]);
+    expect(await finish.phoneMeetingFinish("other")).toEqual(cases[0]);
   });
 
   it("phone ipc: a phone command's refusal is the phone's error, an Error as it is, else fixed copy", () => {

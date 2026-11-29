@@ -20,6 +20,8 @@ import {
   NOT_ON_PHONE,
   PHONE_COMMANDS,
   type PhoneAboutIpc,
+  type PhoneFinishIpc,
+  type PhoneFinishView,
   type PhoneModelsIpc,
   type PhoneRecordingIpc,
   type PhoneRecordingState,
@@ -31,6 +33,7 @@ import { MOCK_PICKED_FOLDER, createMockPhoneVault, mockNotePath } from "../ipc/m
 import { createMockPhoneRecorder } from "../ipc/mockPhoneRecorder";
 import { createMockPhoneModels } from "../ipc/mockPhoneModels";
 import { MOCK_NOTICES, createMockPhoneAbout } from "../ipc/mockPhoneAbout";
+import { MOCK_FINISH_MS, createMockPhoneFinish } from "../ipc/mockPhoneFinish";
 import { REEXPORT_COPY } from "../detail/reexportCopy";
 import { choiceName, exportedText } from "../detail/detail";
 import { TABSTER_HIDE_PASS_MS } from "../test/meetingDetail";
@@ -50,6 +53,9 @@ import {
   CIRCLE_SIZE,
   PHONE_ABOUT,
   PHONE_EXPORT,
+  PHONE_FINISH,
+  PHONE_FINISHING,
+  PHONE_FINISH_INTRO,
   PHONE_KEPT_LOCAL,
   PHONE_NOTICES,
   PHONE_NOTICES_INTRO,
@@ -83,6 +89,7 @@ function renderPhone(
     recorder?: PhoneRecordingIpc;
     about?: PhoneAboutIpc;
     models?: PhoneModelsIpc;
+    finish?: PhoneFinishIpc;
   } = {},
 ) {
   const {
@@ -90,9 +97,10 @@ function renderPhone(
     recorder = createMockPhoneRecorder({ now: timer.now }),
     about = createMockPhoneAbout(),
     models = createMockPhoneModels({ now: timer.now }),
+    finish = createMockPhoneFinish({ now: timer.now }),
     ...rest
   } = props;
-  const { ipc, calls } = recordingIpc(phoneIpc(base, vault, recorder, { about, models }));
+  const { ipc, calls } = recordingIpc(phoneIpc(base, vault, recorder, { about, models, finish }));
   const user = userEvent.setup();
   render(<PhoneRoot ipc={ipc} timer={timer} {...rest} />);
   return { calls, user, timer };
@@ -724,7 +732,8 @@ describe("phone shell", () => {
     // Its first meeting read is refused, so the tour walks a failed read and Try again too.
     const timer = createManualTimer(SAMPLE_NOW);
     const tourNote = "An invented note the tour's cleanup leaves.";
-    const { calls, user } = renderPhone(failingOnce(createMockIpc({ now: SAMPLE_NOW })), timer, {
+    const tourMeetings = sampleMeetings(SAMPLE_NOW).map((m, i) => (i === 2 ? { ...m, state: "Unprocessed" as const } : m));
+    const { calls, user } = renderPhone(failingOnce(createMockIpc({ now: SAMPLE_NOW, meetings: tourMeetings })), timer, {
       models: createMockPhoneModels({ now: timer.now, held: { "parakeet-tdt-110m": 1_000_000 } }),
       recorder: createMockPhoneRecorder({ now: timer.now, cleanup: { ms: 0, note: tourNote } }),
     });
@@ -789,7 +798,127 @@ describe("phone shell", () => {
     await user.click(screen.getByRole("button", { name: "Back to Settings" }));
     await user.click(within(nav()).getByRole("button", { name: "Meetings" }));
     await listLoaded();
+    // Finish on a meeting whose cleanup did not complete (T10.4m), from the list (Meetings
+    // reopened the meeting the tour exported).
+    await user.click(screen.getByRole("button", { name: "Back to meetings" }));
+    await listLoaded();
+    await user.click(within(main()).getByRole("button", { name: new RegExp(`^${tourMeetings[2].title}`) }));
+    await user.click(await screen.findByRole("button", { name: PHONE_FINISH }));
+    await screen.findByRole("status");
     expect(new Set(calls)).toEqual(new Set(PHONE_COMMANDS));
+  });
+
+  it("phone finish: a meeting whose cleanup did not complete offers Finish, shows it running, then reads the meeting again", async () => {
+    const timer = createManualTimer(SAMPLE_NOW);
+    const meetings = sampleMeetings(SAMPLE_NOW).map((m, i) => (i === 1 ? { ...m, state: "Unprocessed" as const } : m));
+    const { user, calls } = renderPhone(createMockIpc({ now: SAMPLE_NOW, meetings }), timer);
+    await listLoaded();
+    await user.click(within(main()).getAllByRole("button")[1]);
+    expect(await screen.findByText(PHONE_FINISH_INTRO)).toBeInTheDocument();
+    const reads = () => calls.filter((c) => c === "getMeeting").length;
+    expect(reads()).toBe(1);
+    await user.click(screen.getByRole("button", { name: PHONE_FINISH }));
+    expect(await screen.findByRole("status")).toHaveTextContent(PHONE_FINISHING);
+    expect(screen.queryByRole("button", { name: PHONE_FINISH })).toBeNull();
+    expect(calls.filter((c) => c === "finishPhoneMeeting")).toHaveLength(1);
+    // Asked again every few seconds while it runs; once it ends the meeting is read again.
+    const looks = calls.filter((c) => c === "phoneMeetingFinish").length;
+    await act(async () => timer.advance(FINISHING_POLL_MS - 1));
+    expect(calls.filter((c) => c === "phoneMeetingFinish")).toHaveLength(looks);
+    expect(FINISHING_POLL_MS).toBeGreaterThanOrEqual(MOCK_FINISH_MS);
+    await act(async () => timer.advance(1));
+    await waitFor(() => expect(reads()).toBe(2));
+    expect(screen.queryByRole("status")).toBeNull();
+    // The mock's meeting still reads Unprocessed: Finish is offered again, with nothing wrong said.
+    expect(screen.getByRole("button", { name: PHONE_FINISH })).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("phone finish: a finish that did not finish the meeting says so and offers Finish again", async () => {
+    const timer = createManualTimer(SAMPLE_NOW);
+    const problem = "An invented account of a cleanup that failed.";
+    const meetings = sampleMeetings(SAMPLE_NOW).map((m, i) => (i === 1 ? { ...m, state: "Unprocessed" as const } : m));
+    const { user } = renderPhone(createMockIpc({ now: SAMPLE_NOW, meetings }), timer, {
+      finish: createMockPhoneFinish({ now: timer.now, problem }),
+    });
+    await listLoaded();
+    await user.click(within(main()).getAllByRole("button")[1]);
+    await user.click(await screen.findByRole("button", { name: PHONE_FINISH }));
+    await screen.findByRole("status");
+    await act(async () => timer.advance(FINISHING_POLL_MS));
+    expect(await screen.findByText(problem)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: PHONE_FINISH })).toBeInTheDocument();
+  });
+
+  it("phone finish: a refused Finish shows the phone's words and offers it again", async () => {
+    const refusal = { kind: "models_missing", message: "An invented refusal to finish.", retryable: false };
+    const meetings = sampleMeetings(SAMPLE_NOW).map((m, i) => (i === 1 ? { ...m, state: "Unprocessed" as const } : m));
+    const { user } = renderPhone(createMockIpc({ now: SAMPLE_NOW, meetings }), undefined, {
+      finish: createMockPhoneFinish({ refuse: refusal }),
+    });
+    await listLoaded();
+    await user.click(within(main()).getAllByRole("button")[1]);
+    await user.click(await screen.findByRole("button", { name: PHONE_FINISH }));
+    expect(await screen.findByText(refusal.message)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: PHONE_FINISH })).toBeEnabled();
+    expect(screen.queryByRole("status")).toBeNull();
+  });
+
+  it("phone finish: a settled meeting, or one whose recording is not on this phone, offers no Finish", async () => {
+    const samples = sampleMeetings(SAMPLE_NOW);
+    const away = { ...samples[2], state: "Unprocessed" as const };
+    const meetings = samples.map((m, i) => (i === 2 ? away : m));
+    const details = { [away.id]: { ...sampleDetail(away), audio_kept: false } };
+    const { user } = renderPhone(createMockIpc({ now: SAMPLE_NOW, meetings, details }));
+    await listLoaded();
+    // Positive control: the same page offers it for an unfinished meeting with its recording.
+    expect(sampleDetail(away)).toMatchObject({ state: "Unprocessed", audio_kept: true });
+    await user.click(within(main()).getAllByRole("button")[1]);
+    await screen.findByRole("heading", { name: "TL;DR" });
+    expect(screen.queryByRole("button", { name: PHONE_FINISH })).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Back to meetings" }));
+    await listLoaded();
+    await user.click(within(main()).getAllByRole("button")[2]);
+    await screen.findByRole("heading", { level: 1, name: away.title });
+    await screen.findByRole("tab", { name: "Summary" });
+    expect(screen.queryByText(PHONE_FINISH_INTRO)).toBeNull();
+    expect(screen.queryByRole("button", { name: PHONE_FINISH })).toBeNull();
+  });
+
+  it("phone finish: a cleanup already running when the page opens shows as running, even on a settled-looking meeting", async () => {
+    const timer = createManualTimer(SAMPLE_NOW);
+    let view: PhoneFinishView = { finishing: true, problem: null };
+    const asked: string[] = [];
+    const finish: PhoneFinishIpc = {
+      finishPhoneMeeting: () => Promise.reject(new Error("never pressed")),
+      phoneMeetingFinish: async (meeting) => {
+        asked.push(meeting);
+        return view;
+      },
+    };
+    const { user, calls } = renderPhone(createMockIpc({ now: SAMPLE_NOW }), timer, { finish });
+    await listLoaded();
+    const item = sampleMeetings(SAMPLE_NOW)[1];
+    await user.click(within(main()).getAllByRole("button")[1]);
+    expect(await screen.findByRole("status")).toHaveTextContent(PHONE_FINISHING);
+    expect(asked).toEqual([item.id]);
+    view = { finishing: false, problem: null };
+    await act(async () => timer.advance(FINISHING_POLL_MS));
+    await waitFor(() => expect(calls.filter((c) => c === "getMeeting")).toHaveLength(2));
+    expect(screen.queryByRole("status")).toBeNull();
+    // A Ready meeting offers nothing once its cleanup has ended.
+    expect(screen.queryByRole("button", { name: PHONE_FINISH })).toBeNull();
+  });
+
+  it("phone finish: the Finish button is a 48 px touch target", async () => {
+    const meetings = sampleMeetings(SAMPLE_NOW).map((m, i) => (i === 1 ? { ...m, state: "Unprocessed" as const } : m));
+    const { user } = renderPhone(createMockIpc({ now: SAMPLE_NOW, meetings }));
+    await listLoaded();
+    await user.click(within(main()).getAllByRole("button")[1]);
+    const button = await screen.findByRole("button", { name: PHONE_FINISH });
+    const exportButton = screen.getByRole("button", { name: PHONE_EXPORT });
+    // The same touch class as Export.
+    expect(button.className).toBe(exportButton.className);
   });
 
   it("phone shell: Today and Yesterday rows show the time only, older groups keep the date", async () => {

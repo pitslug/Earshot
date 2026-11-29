@@ -1372,3 +1372,171 @@ fn in_person_cleanup_whose_final_pass_cannot_start_lets_newer_final_passes_go_at
         "the newer meeting's final pass could go while this cleanup still ran"
     );
 }
+
+// ---- finishing a stored meeting (T10.4m) ----
+
+#[test]
+fn in_person_unfinished_outcome_of_a_recorded_meeting_asks_for_its_tracks() {
+    let dir = TempDir::new("in-person-unfinished");
+    let (svc, _) = services(&dir);
+    let plan = plan_on(ThermalState::Cool, PowerSupply::Mains);
+    let recorded = recorded_in_room(&svc, &plan);
+    let stored = unfinished_outcome(&svc, recorded.meeting)
+        .unwrap()
+        .expect("a recorded meeting without its final pass is unfinished");
+    assert_eq!(stored.meeting, recorded.meeting);
+    assert_eq!(stored.tracks, recorded.tracks);
+    assert_eq!(stored.end, recorded.end, "the stored duration");
+    let asked: Vec<_> = stored
+        .final_pass
+        .tracks
+        .iter()
+        .map(|t| (t.track, t.track_entity))
+        .collect();
+    let live: Vec<_> = recorded
+        .tracks
+        .iter()
+        .map(|(t, id)| (*t, Some(*id)))
+        .collect();
+    assert_eq!(asked, live);
+    assert_eq!(stored.final_pass.end, recorded.end);
+    // No stretch record (the session decoded nothing live): the batch options, as a session
+    // that failed asks for.
+    assert!(
+        stored
+            .final_pass
+            .tracks
+            .iter()
+            .all(|t| t.options == earshot_core::asr::TranscribeOptions::batch())
+    );
+    assert!(stored.problems.is_empty());
+    assert_eq!(
+        left_unprocessed(&stored),
+        None,
+        "nothing stalled in this process"
+    );
+}
+
+#[test]
+fn in_person_unfinished_outcome_asks_with_the_stored_stretches_own_options() {
+    use earshot_core::asr::{BackendInfo, DecodedPieces, PieceConfig, TranscribeOptions};
+    let dir = TempDir::new("in-person-unfinished-stretches");
+    let (svc, _) = services(&dir);
+    let plan = plan_on(ThermalState::Cool, PowerSupply::Mains);
+    let recorded = recorded_in_room(&svc, &plan);
+    let record = crate::stretches::StretchRecord {
+        backend: BackendInfo {
+            kind: BackendKind::Cpu,
+            device: "cpu".into(),
+            model: "invented-model".into(),
+        },
+        options: TranscribeOptions::live(),
+        pieces: PieceConfig::default(),
+        vad: "invented-vad".into(),
+        vad_frame: 512,
+        decoded: DecodedPieces {
+            pieces: Vec::new(),
+            through: 0,
+        },
+        stopped: None,
+    };
+    crate::stretches::record_stretches(&mut svc.store(), recorded.meeting, TrackId::Mic, &record)
+        .unwrap();
+    let stored = unfinished_outcome(&svc, recorded.meeting).unwrap().unwrap();
+    assert_eq!(
+        stored.final_pass.tracks[0].options,
+        TranscribeOptions::live(),
+        "the stretches' options, so the final pass can reuse them"
+    );
+    // A record this build cannot read: the batch options.
+    crate::local::set(
+        &mut svc.store(),
+        &crate::stretches::record_key(recorded.meeting, TrackId::Mic),
+        b"not a record",
+    )
+    .unwrap();
+    let stored = unfinished_outcome(&svc, recorded.meeting).unwrap().unwrap();
+    assert_eq!(
+        stored.final_pass.tracks[0].options,
+        TranscribeOptions::batch()
+    );
+}
+
+#[test]
+fn in_person_unfinished_outcome_is_none_while_a_job_holds_the_meeting() {
+    let dir = TempDir::new("in-person-unfinished-busy");
+    let (svc, _) = services(&dir);
+    let plan = plan_on(ThermalState::Cool, PowerSupply::Mains);
+    let recorded = recorded_in_room(&svc, &plan);
+    for job in [
+        crate::MeetingJob::Processing,
+        crate::MeetingJob::Waiting,
+        crate::MeetingJob::Recording,
+    ] {
+        let lease = svc.lease_meeting_for(recorded.meeting, job).unwrap();
+        assert!(
+            unfinished_outcome(&svc, recorded.meeting)
+                .unwrap()
+                .is_none(),
+            "{job:?}"
+        );
+        drop(lease);
+    }
+    assert!(
+        unfinished_outcome(&svc, recorded.meeting)
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn in_person_unfinished_outcome_of_an_unknown_meeting_is_not_found() {
+    let dir = TempDir::new("in-person-unfinished-unknown");
+    let (svc, clock) = services(&dir);
+    let unknown = EntityId::generate(&*clock, &mut os_seeded_rng());
+    assert!(matches!(
+        unfinished_outcome(&svc, unknown),
+        Err(RuntimeError::Edit(crate::edit::EditError::MeetingNotFound(m))) if m == unknown
+    ));
+}
+
+#[test]
+fn in_person_cleanup_of_a_stored_meeting_hands_its_final_pass_the_stored_tracks() {
+    let dir = TempDir::new("in-person-finish-stored");
+    let (svc, _) = services(&dir);
+    let plan = plan_on(ThermalState::Cool, PowerSupply::Mains);
+    let recorded = recorded_in_room(&svc, &plan);
+    let stored = unfinished_outcome(&svc, recorded.meeting).unwrap().unwrap();
+    let seen = Arc::new(Mutex::new(None));
+    let into = Arc::clone(&seen);
+    let work = CleanupWork {
+        speakers: Box::new(move |_, outcome, _, _| {
+            *into.lock().unwrap() = Some((outcome.meeting, outcome.final_pass.clone()));
+            done(HostPost::NothingToProcess)
+        }),
+        retranscribe: Box::new(|| -> RunWork { Box::new(|_, _, _, _| panic!("no run")) }),
+    };
+    let report = cleanup_now(&svc, &stored, &plan, work, &*Fixed::cool(), &clocks());
+    assert_eq!(report.verdict(), CleanupVerdict::Done);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        Some((recorded.meeting, stored.final_pass.clone()))
+    );
+}
+
+#[test]
+fn in_person_load_onnx_for_a_cleanup_asks_for_onnx_runtimes_library() {
+    let dir = TempDir::new("in-person-onnx-cleanup");
+    let models = ModelDir::new(dir.0.join("models"));
+    let plan = plan_on(ThermalState::Cool, PowerSupply::Mains);
+    let e = load_onnx_for(&models, &plan).unwrap_err();
+    let library = std::path::Path::new(earshot_onnx::ORT_CPU_DYLIB)
+        .file_name()
+        .unwrap()
+        .to_owned();
+    assert!(
+        matches!(&e, RuntimeError::ModelMissing { path, .. }
+            if path.file_name() == Some(library.as_os_str())),
+        "the start's library: {e:?}"
+    );
+}

@@ -400,6 +400,91 @@ pub fn run_session(
     session.wait()
 }
 
+/// The outcome a stored meeting's cleanup runs on (T10.4m: finishing a meeting whose cleanup
+/// did not complete, as a recording that started again after the app stopped, or a cleanup that
+/// was stopped, failed or left): `None` unless the meeting reads
+/// [`MeetingActivity::Unprocessed`](crate::MeetingActivity::Unprocessed), so never while a job
+/// of this process holds it (recording, processing, waiting) and never for an interrupted
+/// recording that start-up recovery could not finish.
+///
+/// [`cleanup`] reads only an outcome's meeting, final-pass request and problems: the request
+/// asks for every live Track row, ending at the stored duration, each with the options of its
+/// stored stretch record when one reads (so the final pass can reuse what the live decode kept,
+/// as it does after a recording), else [`TranscribeOptions::batch`], as a session that failed
+/// asks; there are no problems (a stall belongs to the process it happened in). The other fields
+/// are what the rows say (`reason` [`EndReason::Finished`], no device or echo facts).
+///
+/// # Errors
+/// [`crate::edit::EditError::MeetingNotFound`] for an unknown or deleted meeting; store errors.
+///
+/// [`TranscribeOptions::batch`]: earshot_core::asr::TranscribeOptions::batch
+/// [`EndReason::Finished`]: earshot_core::capture::EndReason::Finished
+pub fn unfinished_outcome(
+    services: &Services,
+    meeting: earshot_core::identity::EntityId,
+) -> Result<Option<LiveOutcome>, RuntimeError> {
+    use earshot_core::asr::{MeetingTime, TranscribeOptions};
+    use earshot_core::model::MeetingRepo;
+    use earshot_core::pipeline::{FinalPassRequest, FinalPassTrack};
+    match services.meeting_activity(meeting)? {
+        None => return Err(crate::edit::EditError::MeetingNotFound(meeting).into()),
+        Some(crate::MeetingActivity::Unprocessed) => {}
+        Some(_) => return Ok(None),
+    }
+    let db = services.store();
+    let Some(m) = db.meeting(meeting)?.filter(|m| !m.meta.deleted) else {
+        return Err(crate::edit::EditError::MeetingNotFound(meeting).into());
+    };
+    let end = MeetingTime::from_millis(m.duration_ms.unwrap_or(0));
+    let mut rows: Vec<_> = db
+        .tracks(meeting)?
+        .into_iter()
+        .filter(|t| !t.meta.deleted)
+        .collect();
+    rows.sort_by_key(|t| t.kind);
+    let mut tracks = Vec::with_capacity(rows.len());
+    for t in &rows {
+        let options = match crate::stretches::stretch_record(&db, meeting, t.kind)? {
+            Some(crate::stretches::StoredStretches::Record(r)) => r.options,
+            _ => TranscribeOptions::batch(),
+        };
+        tracks.push(FinalPassTrack {
+            track: t.kind,
+            track_entity: Some(t.id),
+            options,
+        });
+    }
+    Ok(Some(LiveOutcome {
+        meeting,
+        tracks: rows.iter().map(|t| (t.kind, t.id)).collect(),
+        end,
+        reason: earshot_core::capture::EndReason::Finished,
+        final_pass: FinalPassRequest { end, tracks },
+        audio_files: Vec::new(),
+        unavailable_at_end: Vec::new(),
+        problems: Vec::new(),
+        echo_words_removed: 0,
+        echo_locks: Vec::new(),
+    }))
+}
+
+/// Loads ONNX Runtime for `plan`'s model, as [`start_meeting`] does before a recording, for a
+/// cleanup with no recording before it in this process (T10.4m: finishing a stored meeting after
+/// the app started again). Returns the libraries it replaced with the processor's.
+///
+/// # Errors
+/// ONNX Runtime cannot be loaded (nothing is cleaned up).
+pub fn load_onnx_for(
+    models: &ModelDir,
+    plan: &InPersonPlan,
+) -> Result<Vec<Accelerator>, RuntimeError> {
+    let mut replaced = Vec::new();
+    host::init_onnx_for(models, &plan.live.model, &plan.order, &mut |accel, _| {
+        replaced.push(accel);
+    })?;
+    Ok(replaced)
+}
+
 /// What a re-transcription run did.
 #[derive(Debug)]
 pub struct RunResult {

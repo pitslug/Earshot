@@ -1,7 +1,7 @@
 //! The phone's in-person meetings (T10.4, Android only): [`PhoneMeetings`] is the recording
 //! screen's [`Meetings`] over the runtime's in-person driver (`earshot_runtime::in_person_meeting`,
 //! T10.4j), whose rules are tested on the host there; this file is the glue, and
-//! `record_screen.rs` holds everything here that can be tested on the host.
+//! `record_screen.rs` and `finish_meeting.rs` hold everything here that can be tested on the host.
 //!
 //! - **Plan** ([`Meetings::prepare`], before the microphone prompt): ONNX Runtime's folder is
 //!   registered ([`register_onnx`]) before any ONNX load, then `plan_for_meeting` over the
@@ -22,25 +22,34 @@
 //!   ([`PhoneMeetings::stop_cleanups`]) and the recording meeting's backlog; a newer meeting's
 //!   needs reach it through that backlog (a re-transcription waits while a meeting falls behind)
 //!   and the queue (its final pass waits for older ones). The models stay in use until it ends.
+//!   The meeting is claimed in [`Cleaning`] from its start to the end of its cleanup.
+//! - **Finish** ([`Finisher::prepare_finish`], T10.4m): a stored meeting whose cleanup did not
+//!   complete gets the same cleanup: `unfinished_outcome` (only a meeting reading Unprocessed),
+//!   a plan on the phone's readings now inside `ModelJobs::without_removal` (as a start), ONNX
+//!   Runtime loaded for it (`load_onnx_for`: after the app started again nothing has loaded it),
+//!   then a new place at the end of the queue and the cleanup above, stopped by the same exit.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use earshot_capture_android::AndroidSource;
 use earshot_core::asr::CancelToken;
+use earshot_core::identity::EntityId;
 use earshot_core::model::ClockDomain;
 use earshot_device_android::{PhonePower, PhoneThermal};
-use earshot_runtime::Services;
 use earshot_runtime::backends::{ANDROID_ONNX, ModelDir};
 use earshot_runtime::host::{self, ModelUse};
 use earshot_runtime::in_person_meeting::{
     CleanupClocks, CleanupContext, CleanupVerdict, DeviceReadings, InPersonPlan, Retranscription,
-    StartedMeeting, plan_for_meeting, production_work, run_session, start_meeting,
+    StartedMeeting, load_onnx_for, plan_for_meeting, production_work, run_session, start_meeting,
+    unfinished_outcome,
 };
-use earshot_runtime::live::{LiveConfig, RuntimeEvent};
+use earshot_runtime::live::{LiveConfig, LiveOutcome, RuntimeEvent};
 use earshot_runtime::meeting_queue::{MeetingQueue, QueueTicket};
 use earshot_runtime::model_names::HELPERS_MODEL;
+use earshot_runtime::{RuntimeError, Services};
 
+use crate::finish_meeting::{Cleaning, CleaningClaim, Finisher, finish_refusal, not_needed};
 use crate::models::ModelJobs;
 use crate::record_screen::{
     BacklogSlot, Backlogs, CleanupEnd, CleanupFn, Finished, LIBRARY_FALLBACK_COPY, LastProblem,
@@ -135,11 +144,19 @@ pub struct PhoneMeetings {
     /// The live transcript lag of each meeting recording.
     backlogs: Arc<Backlogs>,
     stops: Arc<Stops>,
+    /// The meetings a cleanup runs on now (shared with the finishes).
+    cleaning: Arc<Cleaning>,
 }
 
 impl PhoneMeetings {
-    /// Meetings over the store in `slot`, the models in `models` taken through `jobs`.
-    pub(crate) fn new(slot: Arc<StoreSlot>, models: ModelDir, jobs: Arc<ModelJobs>) -> Self {
+    /// Meetings over the store in `slot`, the models in `models` taken through `jobs`, each
+    /// claimed in `cleaning` until its cleanup ends.
+    pub(crate) fn new(
+        slot: Arc<StoreSlot>,
+        models: ModelDir,
+        jobs: Arc<ModelJobs>,
+        cleaning: Arc<Cleaning>,
+    ) -> Self {
         Self {
             slot,
             models,
@@ -147,30 +164,21 @@ impl PhoneMeetings {
             queue: MeetingQueue::new(),
             backlogs: Arc::new(Backlogs::default()),
             stops: Arc::new(Stops::default()),
+            cleaning,
         }
     }
-}
 
-/// A planned meeting: the plan, the store and the models it holds in use.
-pub struct Ready {
-    services: Services,
-    plan: InPersonPlan,
-    uses: Vec<ModelUse>,
-}
-
-impl Meetings for PhoneMeetings {
-    type Source = AndroidSource;
-    type Ready = Ready;
-
-    fn prepare(&self) -> Result<Ready, PhoneError> {
-        let services = self.slot.services(OPEN_WAIT)?;
-        if !register_onnx() {
-            return Err(start_failed());
-        }
+    /// The plan for a meeting on the phone's readings now, with its models taken in use inside
+    /// `ModelJobs::without_removal`; a refusal in `refuse`'s copy.
+    fn plan(
+        &self,
+        services: Services,
+        refuse: fn(&RuntimeError) -> PhoneError,
+    ) -> Result<Ready, PhoneError> {
         let readings = readings(&self.backlogs);
         self.jobs.without_removal(|| {
-            let plan = plan_for_meeting(&services, &self.models, &readings)
-                .map_err(|e| meeting_refusal(&e))?;
+            let plan =
+                plan_for_meeting(&services, &self.models, &readings).map_err(|e| refuse(&e))?;
             let mut uses = vec![
                 host::use_model(&self.models, &plan.live.model),
                 host::use_model(&self.models, HELPERS_MODEL),
@@ -186,74 +194,39 @@ impl Meetings for PhoneMeetings {
         })
     }
 
-    fn start(&self, ready: Ready, source: AndroidSource) -> Result<Box<dyn Meeting>, PhoneError> {
-        let ticket = self.queue.enter();
-        let source = ProblemTap::new(source);
-        let problem = source.problem();
-        let config = LiveConfig {
-            clock_domain: ClockDomain::AndroidMonotonic,
-            ..LiveConfig::default()
-        };
-        let started = start_meeting(source, &ready.services, &self.models, &ready.plan, config)
-            .map_err(|e| meeting_refusal(&e))?;
-        Ok(Box::new(PhoneMeeting {
-            started,
-            ready,
-            ticket,
-            problem,
+    /// What a cleanup needs of these meetings.
+    fn parts(&self) -> CleanupParts {
+        CleanupParts {
             models: self.models.clone(),
-            backlog: self.backlogs.track(),
             backlogs: Arc::clone(&self.backlogs),
             stops: Arc::clone(&self.stops),
-        }))
+        }
     }
 }
 
-/// A meeting recording on the phone.
-struct PhoneMeeting {
-    started: StartedMeeting,
-    ready: Ready,
-    ticket: QueueTicket,
-    problem: LastProblem,
+/// What a cleanup needs of [`PhoneMeetings`].
+struct CleanupParts {
     models: ModelDir,
-    /// This meeting's own lag, removed when its run ends.
-    backlog: BacklogSlot,
     backlogs: Arc<Backlogs>,
     stops: Arc<Stops>,
 }
 
-impl Meeting for PhoneMeeting {
-    fn note(&self) -> Option<&'static str> {
-        (!self.started.library_fallbacks.is_empty()).then_some(LIBRARY_FALLBACK_COPY)
-    }
-
-    fn run(self: Box<Self>, stop: &dyn Fn() -> bool, on: &mut dyn FnMut(ScreenUpdate)) -> Finished {
+impl CleanupParts {
+    /// The cleanup of `outcome` with `ready`'s plan, in `ticket`'s turn, stopped by the app's
+    /// exit (module docs); `claim` ends with it.
+    fn cleanup(
+        self,
+        ready: Ready,
+        outcome: LiveOutcome,
+        ticket: QueueTicket,
+        claim: Option<CleaningClaim>,
+    ) -> CleanupFn {
         let Self {
-            started,
-            ready,
-            ticket,
-            problem,
             models,
-            backlog,
             backlogs,
             stops,
-        } = *self;
-        let ran = run_session(started.session, stop, &mut |event| {
-            if let RuntimeEvent::TranscriptLag { behind, .. } = event {
-                backlog.set(*behind);
-            }
-            if let Some(update) = screen_update(event, problem.get()) {
-                on(update);
-            }
-        });
-        drop(backlog);
-        let Ok(outcome) = ran else {
-            return Finished {
-                problem: Some(RECORDING_NOT_FINISHED_COPY),
-                cleanup: None,
-            };
-        };
-        let cleanup: CleanupFn = Box::new(move || {
+        } = self;
+        Box::new(move || {
             let Ready {
                 services,
                 plan,
@@ -276,11 +249,121 @@ impl Meeting for PhoneMeeting {
             );
             stops.remove(id);
             drop(uses);
+            drop(claim);
             end_of(report.verdict())
+        })
+    }
+}
+
+/// A planned meeting: the plan, the store and the models it holds in use.
+pub struct Ready {
+    services: Services,
+    plan: InPersonPlan,
+    uses: Vec<ModelUse>,
+}
+
+impl Meetings for PhoneMeetings {
+    type Source = AndroidSource;
+    type Ready = Ready;
+
+    fn prepare(&self) -> Result<Ready, PhoneError> {
+        let services = self.slot.services(OPEN_WAIT)?;
+        if !register_onnx() {
+            return Err(start_failed());
+        }
+        self.plan(services, meeting_refusal)
+    }
+
+    fn start(&self, ready: Ready, source: AndroidSource) -> Result<Box<dyn Meeting>, PhoneError> {
+        let ticket = self.queue.enter();
+        let source = ProblemTap::new(source);
+        let problem = source.problem();
+        let config = LiveConfig {
+            clock_domain: ClockDomain::AndroidMonotonic,
+            ..LiveConfig::default()
+        };
+        let started = start_meeting(source, &ready.services, &self.models, &ready.plan, config)
+            .map_err(|e| meeting_refusal(&e))?;
+        // A new meeting: nothing else holds it, so the claim is always given.
+        let claim = self.cleaning.claim(started.session.meeting());
+        Ok(Box::new(PhoneMeeting {
+            started,
+            claim,
+            ready,
+            ticket,
+            problem,
+            backlog: self.backlogs.track(),
+            parts: self.parts(),
+        }))
+    }
+}
+
+impl Finisher for PhoneMeetings {
+    fn prepare_finish(&self, meeting: EntityId) -> Result<CleanupFn, PhoneError> {
+        let services = self.slot.services(OPEN_WAIT)?;
+        if !register_onnx() {
+            return Err(finish_refusal(&RuntimeError::Internal(
+                "no ONNX Runtime folder",
+            )));
+        }
+        let outcome = unfinished_outcome(&services, meeting)
+            .map_err(|e| finish_refusal(&e))?
+            .ok_or_else(not_needed)?;
+        let ready = self.plan(services, finish_refusal)?;
+        load_onnx_for(&self.models, &ready.plan).map_err(|e| finish_refusal(&e))?;
+        // The claim is the caller's (`FinishJobs::start`), held until the cleanup ends.
+        Ok(self
+            .parts()
+            .cleanup(ready, outcome, self.queue.enter(), None))
+    }
+}
+
+/// A meeting recording on the phone.
+struct PhoneMeeting {
+    started: StartedMeeting,
+    /// The meeting's place in [`Cleaning`], to the end of its cleanup.
+    claim: Option<CleaningClaim>,
+    ready: Ready,
+    ticket: QueueTicket,
+    problem: LastProblem,
+    /// This meeting's own lag, removed when its run ends.
+    backlog: BacklogSlot,
+    parts: CleanupParts,
+}
+
+impl Meeting for PhoneMeeting {
+    fn note(&self) -> Option<&'static str> {
+        (!self.started.library_fallbacks.is_empty()).then_some(LIBRARY_FALLBACK_COPY)
+    }
+
+    fn run(self: Box<Self>, stop: &dyn Fn() -> bool, on: &mut dyn FnMut(ScreenUpdate)) -> Finished {
+        let Self {
+            started,
+            claim,
+            ready,
+            ticket,
+            problem,
+            backlog,
+            parts,
+        } = *self;
+        let ran = run_session(started.session, stop, &mut |event| {
+            if let RuntimeEvent::TranscriptLag { behind, .. } = event {
+                backlog.set(*behind);
+            }
+            if let Some(update) = screen_update(event, problem.get()) {
+                on(update);
+            }
         });
+        drop(backlog);
+        let Ok(outcome) = ran else {
+            return Finished {
+                problem: Some(RECORDING_NOT_FINISHED_COPY),
+                cleanup: None,
+            };
+        };
         Finished {
             problem: None,
-            cleanup: Some(cleanup),
+            cleanup: Some(parts.cleanup(ready, outcome, ticket, claim)),
         }
     }
 }
