@@ -1260,9 +1260,37 @@ fn cuda_every_runtime_path_to_onnx_runtime_waits_for_the_choice() {
             "crate::host::settled_order()",
         ),
     ] {
-        let at = text.find(wait);
-        assert!(at.is_some(), "{name}");
-        assert!(at < text.find("init_onnx_for("), "{name}");
+        assert!(waits_first(text, wait), "{name}");
+    }
+}
+
+/// Whether the shipped code of `text` (test items left out, T10.8i) reaches `wait` before its
+/// first `init_onnx_for(`.
+fn waits_first(text: &str, wait: &str) -> bool {
+    let code = crate::local::tests::without_test_items(text);
+    let at = code.find(wait);
+    at.is_some() && at < code.find("init_onnx_for(")
+}
+
+/// The wait scan reads shipped code: a wait after each kind of test item is found, and a wait
+/// only in test code does not count (T10.8i).
+#[test]
+fn cuda_wait_scan_reads_shipped_code_only() {
+    let wait = "host::settled_order()";
+    let line = format!("let o = {wait};\n    init_onnx_for(o);");
+    for planted in crate::local::tests::after_test_items(&line) {
+        assert!(waits_first(&planted, wait), "{planted}");
+    }
+    let test_only = format!(
+        "#[cfg(test)]\nfn t() {{\n    let o = {wait};\n}}\nfn shipped() {{\n    init_onnx_for(o);\n}}\n"
+    );
+    assert!(!waits_first(&test_only, wait));
+    // Nor one in a test-only function whose return type or parameter list holds a comma.
+    for head in ["fn t() -> Result<(), E>", "fn t<A, B>(a: A, b: B)"] {
+        let test_only = format!(
+            "#[cfg(test)]\n{head} {{\n    let o = {wait};\n}}\nfn shipped() {{\n    init_onnx_for(o);\n}}\n"
+        );
+        assert!(!waits_first(&test_only, wait), "{test_only}");
     }
 }
 

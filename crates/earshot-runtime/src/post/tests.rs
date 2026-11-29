@@ -535,12 +535,29 @@ fn post_regroup_comes_only_from_the_calibrated_table() {
     // And production sets the diarizer's regrouping only from `PostConfig::regroup`.
     let post = std::fs::read_to_string(repo.join("crates/earshot-runtime/src/post/mod.rs"))
         .expect("post/mod.rs");
+    let post = crate::local::tests::without_test_items(&post);
     assert_eq!(
-        post.matches(concat!("clustering.regroup", " = ")).count(),
+        regroup_sets(&post),
         1,
         "the final pass sets the regrouping in one place"
     );
     assert!(post.contains(concat!("clustering.regroup = config.", "regroup(&model)")));
+}
+
+/// The places in `code` that set the diarizer's regrouping.
+fn regroup_sets(code: &str) -> usize {
+    code.matches(concat!("clustering.regroup", " = ")).count()
+}
+
+/// The regrouping scan reads shipped code: a setting after each kind of test item counts once
+/// (T10.8i).
+#[test]
+fn post_regroup_scan_reads_past_test_items() {
+    let line = concat!("clustering.regroup", " = config.regroup(&model);");
+    for planted in crate::local::tests::after_test_items(line) {
+        let code = crate::local::tests::without_test_items(&planted);
+        assert_eq!(regroup_sets(&code), 1, "{planted}");
+    }
 }
 
 #[test]

@@ -1,11 +1,12 @@
 //! The phone's secrets (T10.8c): the Kotlin `KeystoreSecrets` object against
-//! earshot-keystore-android's `bridge` and `android.rs`, the R8 rule, and the backup rules that
-//! keep the wrapped secrets out of cloud backup and device transfer.
+//! earshot-keystore-android's `bridge` and `android.rs`, the R8 rule, and that the backup rules
+//! (T10.8j, `backup`) keep the wrapped secrets out of cloud backup and device transfer.
 
 use earshot_keystore_android::{TAG_LEN, TEMP_SUFFIX, bridge};
 
+use super::backup::{BACKUP_RULES, EXTRACTION_RULES, tags};
 use super::saf::{Declared, jvm_static_funs};
-use super::{KOTLIN_DIR, elements, external_funs, kotlin_body, kotlin_consts, lib_name, read};
+use super::{KOTLIN_DIR, external_funs, kotlin_body, kotlin_consts, lib_name, read};
 
 fn keystore_secrets() -> String {
     read(&format!("{KOTLIN_DIR}/KeystoreSecrets.kt"))
@@ -287,49 +288,27 @@ fn pins_r8_keeps_keystore_secrets_static_functions() {
     assert_eq!(&lines[at + 1..at + 3], ["public static <methods>;", "}"]);
 }
 
-/// The `<exclude>` and `<include>` rules of an XML text, as (tag, domain, path).
-fn rules_of(xml: &str) -> Vec<(&'static str, String, String)> {
-    let mut out = Vec::new();
-    for tag in ["exclude", "include"] {
-        for a in elements(xml, tag) {
-            out.push((tag, a["domain"].to_owned(), a["path"].to_owned()));
-        }
-    }
-    out
-}
-
 #[test]
 fn pins_the_secrets_never_go_to_backup_or_device_transfer() {
-    let manifest = read("gen/android/app/src/main/AndroidManifest.xml");
-    let apps = elements(&manifest, "application");
-    assert_eq!(apps.len(), 1);
-    let app = &apps[0];
-    // Android 8 to 11 read fullBackupContent, 12 and later dataExtractionRules.
-    assert_eq!(app["android:fullBackupContent"], "@xml/backup_rules");
-    assert_eq!(
-        app["android:dataExtractionRules"],
-        "@xml/data_extraction_rules"
-    );
-    // Whatever `allowBackup` says (unset: on), the secrets folder is excluded from both.
-    let dir = bridge::DIR.to_owned();
-    let excluded = vec![("exclude", "file".to_owned(), dir.clone())];
-
-    let backup = read("gen/android/app/src/main/res/xml/backup_rules.xml");
-    assert_eq!(backup.matches("<full-backup-content>").count(), 1);
-    assert_eq!(rules_of(&backup), excluded);
-
-    let extraction = read("gen/android/app/src/main/res/xml/data_extraction_rules.xml");
-    assert_eq!(extraction.matches("<data-extraction-rules>").count(), 1);
-    for section in ["cloud-backup", "device-transfer"] {
-        let open = format!("<{section}>");
-        let close = format!("</{section}>");
-        assert_eq!(extraction.matches(&open).count(), 1, "{section}");
-        let body = &extraction[extraction.find(&open).unwrap()..extraction.find(&close).unwrap()];
-        assert_eq!(rules_of(body), excluded, "{section}");
+    // T10.8j excludes every domain (`backup`); the secrets folder (filesDir/secrets) lies under
+    // the whole `file` domain, which the backup rules and each of the extraction rules' three
+    // sections exclude with path ".", and no rule includes anything back.
+    let dir = bridge::DIR;
+    assert!(!dir.is_empty() && !dir.contains('/') && !dir.contains(".."));
+    for (file, sections) in [(BACKUP_RULES, 1), (EXTRACTION_RULES, 3)] {
+        let tags = tags(&read(&format!(
+            "gen/android/app/src/main/res/xml/{file}.xml"
+        )))
+        .unwrap();
+        let whole_file_domain = tags
+            .iter()
+            .filter(|t| {
+                t.name == "exclude"
+                    && t.attrs.get("domain").map(String::as_str) == Some("file")
+                    && t.attrs.get("path").map(String::as_str) == Some(".")
+            })
+            .count();
+        assert_eq!(whole_file_domain, sections, "{file}");
+        assert!(tags.iter().all(|t| t.name != "include"), "{file}");
     }
-    assert_eq!(
-        rules_of(&extraction).len(),
-        2,
-        "no rule outside the two sections"
-    );
 }

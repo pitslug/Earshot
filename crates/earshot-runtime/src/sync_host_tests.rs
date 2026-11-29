@@ -575,7 +575,9 @@ fn sync_host_gives_its_presence_listener_to_the_threads_it_starts() {
 // and literals are blanked (`local::tests::blank`) and then only the item each `#[cfg(test)]`
 // guards is dropped (`without_test_items`), never the rest of the file.
 
-use crate::local::tests::{blank, production_files, test_support_packages, workspace_members};
+use crate::local::tests::{
+    production_files, shipped_code, test_support_packages, workspace_members,
+};
 
 /// The workspace root (this crate is `crates/earshot-runtime`).
 fn workspace_root() -> std::path::PathBuf {
@@ -609,98 +611,6 @@ fn shipped_files(apps_only: bool) -> Vec<std::path::PathBuf> {
         files.extend(production_files(&root.join(app)));
     }
     files
-}
-
-/// Blanked `code` with every item guarded by an outer `#[cfg(test)]` blanked too (newlines
-/// kept): after the attribute and any further attributes, the item ends at the matching `}` of
-/// its first `{`, or at a `;` or `,` outside brackets before any `{` (a `mod x;`, a const, a
-/// struct field or a field initialiser), or before a `}`, `)` or `]` that closes the block or
-/// list around it (the last element of a list with no trailing comma). Literals and comments
-/// are blank already, so a bracket inside one never counts. `<` and `>` are not counted
-/// (`->` and comparisons make them unreliable): a generic argument list inside the item holds
-/// no `;` or `{`, so its commas only end the item early (more code read, never less), and the
-/// one case left, `#[cfg(test)]` on the last generic parameter of an item's own `<..>` list,
-/// is not written in this workspace.
-fn without_test_items(code: &str) -> String {
-    const ATTR: &str = "#[cfg(test)]";
-    let b = code.as_bytes();
-    let mut out = b.to_vec();
-    let mut from = 0;
-    while let Some(found) = code[from..].find(ATTR) {
-        let start = from + found;
-        let mut i = start + ATTR.len();
-        // Further attributes on the same item.
-        loop {
-            while i < b.len() && b[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if !code[i..].starts_with("#[") {
-                break;
-            }
-            let mut depth = 0;
-            while i < b.len() {
-                match b[i] {
-                    b'[' => depth += 1,
-                    b']' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            i += 1;
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-                i += 1;
-            }
-        }
-        let (mut brackets, mut braces, mut opened) = (0i64, 0i64, false);
-        let mut end = b.len();
-        while i < b.len() {
-            match b[i] {
-                b'(' | b'[' => brackets += 1,
-                // The last element of a list with no trailing comma: its closing bracket ends
-                // the item, as `}` does below.
-                b')' | b']' if !opened && brackets == 0 => {
-                    end = i;
-                    break;
-                }
-                b')' | b']' => brackets -= 1,
-                b'{' => {
-                    braces += 1;
-                    opened = true;
-                }
-                b'}' if !opened => {
-                    end = i;
-                    break;
-                }
-                b'}' => {
-                    braces -= 1;
-                    if braces == 0 {
-                        end = i + 1;
-                        break;
-                    }
-                }
-                b';' | b',' if !opened && brackets == 0 => {
-                    end = i + 1;
-                    break;
-                }
-                _ => {}
-            }
-            i += 1;
-        }
-        for c in &mut out[start..end] {
-            if *c != b'\n' {
-                *c = b' ';
-            }
-        }
-        from = end.max(start + ATTR.len());
-    }
-    String::from_utf8(out).unwrap_or_default()
-}
-
-/// The shipped code of a source file: literals, comments and test items blanked.
-fn shipped_code(text: &str) -> String {
-    without_test_items(&blank(text))
 }
 
 /// Uses of `word` as a whole identifier in `code` not directly preceded by one of `not_after`.

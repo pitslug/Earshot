@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Auto Backup up to Android 11 (android:fullBackupContent): nothing of the app's data goes to a
+     backup (T10.8j, PLAN 3.9). Every domain is excluded whole, alongside android:allowBackup="false",
+     so the wrapped secrets (KeystoreSecrets.kt, filesDir/secrets, T10.8c) stay too. -->
+<full-backup-content>
+    <exclude domain="root" path="." />
+    <exclude domain="file" path="." />
+    <exclude domain="database" path="." />
+    <exclude domain="sharedpref" path="." />
+    <exclude domain="external" path="." />
+    <exclude domain="device_root" path="." />
+    <exclude domain="device_file" path="." />
+    <exclude domain="device_database" path="." />
+    <exclude domain="device_sharedpref" path="." />
+</full-backup-content>

@@ -31,6 +31,12 @@ mod sync;
 mod vault_fs;
 mod versioned;
 
+// The runtime's source-scan reader, the same file compiled here (T10.8k): the runtime depends
+// on this crate, so it cannot be a dependency.
+#[cfg(test)]
+#[path = "../../earshot-runtime/src/source_scan.rs"]
+mod source_scan;
+
 pub use audio::{
     AudioProvenance, DAY_MS, DueAudio, HOUR_MS, MeetingAudio, ORPHAN_GRACE_MS,
     RETENTION_CLOCK_PREFIX, RETENTION_CLOCK_VERSION, RemovedAudio, RetentionClock, RetentionPolicy,

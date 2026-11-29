@@ -3033,15 +3033,15 @@ mod tests {
         hits
     }
 
+    /// What the scan of `export.rs` reads: its text with every `#[cfg(test)]` item blanked,
+    /// everything else as it was (T10.8k).
+    fn shipped(source: &str) -> String {
+        crate::source_scan::without_test_items(source)
+    }
+
     #[test]
     fn export_vault_work_names_no_std_file_call_outside_tests() {
-        let src = include_str!("export.rs");
-        let shipped = src
-            .split("mod tests {")
-            .next()
-            .expect("export.rs has a tests module");
-        assert!(shipped.len() < src.len(), "the tests module was found");
-        let hits = std_file_calls(shipped);
+        let hits = std_file_calls(&shipped(include_str!("export.rs")));
         assert!(hits.is_empty(), "std file calls in export.rs: {hits:?}");
         // Negative control: each spelling is caught; comments and `vault_fs::` are not.
         let sample = "use std::fs;\nlet f = File::open(p);\nif p.exists() {}\n\
@@ -3053,5 +3053,14 @@ mod tests {
             "{:?}",
             std_file_calls(sample)
         );
+    }
+
+    /// The scan, through its own matcher on what it reads, sees a std file call placed after
+    /// each kind of test-only item, once (T10.8k).
+    #[test]
+    fn export_vault_scan_finds_shipped_code_after_test_items() {
+        for planted in crate::source_scan::after_test_items("let f = File::open(p);") {
+            assert_eq!(std_file_calls(&shipped(&planted)).len(), 1, "{planted}");
+        }
     }
 }

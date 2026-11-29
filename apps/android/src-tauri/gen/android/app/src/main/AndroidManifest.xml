@@ -15,12 +15,18 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
-    <!-- The phone's secrets (T10.8c, KeystoreSecrets.kt) live in filesDir/secrets, wrapped by a
-         Keystore key that never leaves the phone: that folder is left out of cloud backup and
-         device transfer (backup_rules.xml up to Android 11, data_extraction_rules.xml from 12). -->
+    <!-- Nothing of the app's data leaves the phone through Android's backup (T10.8j, PLAN 3.9:
+         meetings, transcripts, names and the wrapped secrets of T10.8c): backup is off, and both
+         rule files exclude every domain from cloud backup, device transfer and the transfer to
+         iOS (Android 16 QPR2), because from Android 12 turning backup off does not stop a
+         device-to-device transfer (earshot_no_backup_rules.xml up to Android 11,
+         earshot_no_backup_extraction.xml from 12; names no library uses). `cargo xtask android
+         build` checks the merged release manifest, that the linked resources hold no other copy
+         of either file, and the files' merged text. -->
     <application
-        android:fullBackupContent="@xml/backup_rules"
-        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:allowBackup="false"
+        android:fullBackupContent="@xml/earshot_no_backup_rules"
+        android:dataExtractionRules="@xml/earshot_no_backup_extraction"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:theme="@style/Theme.earshot_android"

@@ -109,5 +109,10 @@ mod export_tests;
 mod fake;
 #[cfg(test)]
 mod provider_tests;
+// The runtime's source-scan reader, the same file compiled here (T10.8k): this crate cannot
+// depend on the runtime.
+#[cfg(test)]
+#[path = "../../earshot-runtime/src/source_scan.rs"]
+mod source_scan;
 #[cfg(test)]
 mod tests;

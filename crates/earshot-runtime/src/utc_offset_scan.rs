@@ -81,16 +81,13 @@ fn sources_under(dirs: &[&str]) -> Vec<(String, String)> {
         .collect()
 }
 
-/// `text` up to an inline `#[cfg(test)] mod tests {` block, without comment lines, then with
-/// string literals and trailing comments blanked ([`blank_strings`]).
+/// `text` with every `#[cfg(test)]` item left out (`local::tests::without_test_items`, T10.8i),
+/// without comment lines, then with string literals and trailing comments blanked
+/// ([`blank_strings`]).
 fn code_of(text: &str) -> String {
     let mut kept = String::new();
-    let mut lines = text.lines().peekable();
-    while let Some(line) = lines.next() {
+    for line in crate::local::tests::without_test_items(text).lines() {
         let t = line.trim();
-        if t == "#[cfg(test)]" && lines.peek().is_some_and(|n| n.trim() == "mod tests {") {
-            break;
-        }
         if !t.starts_with("//") {
             kept.push_str(line);
             kept.push('\n');
@@ -290,6 +287,19 @@ fn utc_offset_scan_finds_aliases_self_and_fields_and_skips_comments_and_tests() 
     assert_eq!(naming_render(&sources), table(&[("f.rs", 2)]));
     let span = item(&code, "fn g(");
     assert!(span.contains(&idents(&code, "utc_offset_minutes")[1]));
+}
+
+/// The scans read past test items: a use placed after each kind is found (T10.8i).
+#[test]
+fn utc_offset_scan_finds_a_use_after_test_items() {
+    let line = "let o = UtcOffset::ThisComputer;";
+    for planted in crate::local::tests::after_test_items(line) {
+        assert_eq!(
+            idents(&code_of(&planted), "ThisComputer").len(),
+            1,
+            "{planted}"
+        );
+    }
 }
 
 #[test]
