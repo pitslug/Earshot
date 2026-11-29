@@ -192,17 +192,20 @@ size = 1061
 
 # CAM++ speaker embedding (3D-Speaker, English VoxCeleb, 16 kHz) as ONNX from sherpa-onnx
 # (release tag speaker-recongition-models, sic). Licence: Apache-2.0 (3D-Speaker / ModelScope
-# iic/speech_campplus_sv_en_voxceleb_16k).
+# iic/speech_campplus_sv_en_voxceleb_16k). Fetched from the Hugging Face mirror at a pinned commit:
+# the sherpa-onnx release asset (tag speaker-recongition-models) and the mirror's main branch were
+# replaced upstream on 2026-11-19 by a different file (29,596,979 bytes); the pinned commit still
+# serves the bytes every calibration was made with.
 
 [[artefact]]
 id = "campplus-en-voxceleb"
 sets = ["ci", "desktop", "helpers-x64", "helpers-arm64", "helpers-android"]
 location = "cache"
-url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx"
+url = "https://huggingface.co/csukuangfj/speaker-embedding-models/resolve/0743f301363dec56491a490f6d6cbc9d67f9a3bf/3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx"
 path = "embedding/3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx"
 sha256 = "357a834f702b80161e5b981182c038e18553c1f2ca752ed6cec2052365d4129b"
 size = 29596978
-publisher_checksum = "hf-lfs-sha256:357a834f702b80161e5b981182c038e18553c1f2ca752ed6cec2052365d4129b (csukuangfj/speaker-embedding-models)"
+publisher_checksum = "hf-lfs-sha256:357a834f702b80161e5b981182c038e18553c1f2ca752ed6cec2052365d4129b (csukuangfj/speaker-embedding-models@0743f301363dec56491a490f6d6cbc9d67f9a3bf)"
 licence = "Apache-2.0"
 attribution = "CAM++ speaker verification model (3D-Speaker, Alibaba DAMO Academy / Tongyi Lab), ONNX export by the k2-fsa sherpa-onnx project"
 
