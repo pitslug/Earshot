@@ -1605,3 +1605,139 @@ fn record_screen_a_cleanup_note_is_seen_only_when_the_record_screen_says_so_and_
     let v = s.view();
     assert_eq!((v.note, v.note_id, v.note_recorded_ms), (None, None, None));
 }
+
+// ---- the third review of T10.4 ----
+
+/// The recording thread held back until a test runs it (this test's own slot).
+static HELD_STOPPING: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
+
+fn hold_stopping_thread(name: &'static str, body: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+    if name == "earshot-record-screen" {
+        *HELD_STOPPING.lock().unwrap() = Some(body);
+        Ok(())
+    } else {
+        crate::spawn_named(name, body)
+    }
+}
+
+#[test]
+fn record_screen_a_lost_start_stopped_before_its_thread_ran_is_idle_and_stops_the_recording() {
+    // The orphan rule covers Stopping: Stop between the Recording transition and a thread that
+    // never runs (or runs late) still leaves an idle screen and a stopped recording.
+    let log = Arc::new(SourceLog::default());
+    let s = RecordScreen::with_spawn(
+        Arc::new(FakeCapture::answering(vec![Ok(Arc::clone(&log))])),
+        Arc::new(FakeMeetings::default()),
+        hold_stopping_thread,
+    );
+    assert_eq!(s.start().unwrap().state, ScreenState::Recording);
+    assert_eq!(s.stop().state, ScreenState::Stopping);
+    let lost = s.shared.lock().generation;
+    s.start_lost(lost);
+    assert_eq!(s.view().state, ScreenState::Idle);
+    let body = HELD_STOPPING.lock().unwrap().take().unwrap();
+    log.push(500);
+    body();
+    assert_eq!(log.stops.load(Ordering::SeqCst), 1);
+    let v = s.view();
+    assert_eq!((v.state, v.elapsed_ms), (ScreenState::Idle, 0));
+    // Nothing is left pending: Record starts afresh.
+    s.capture
+        .answers
+        .lock()
+        .unwrap()
+        .push_back(Ok(Arc::default()));
+    assert_eq!(s.start().unwrap().state, ScreenState::Recording);
+    assert_eq!(s.capture.starts.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn record_screen_note_seen_marks_only_the_note_drawn() {
+    // Two notes; the screen draws the newer one and says so: the older one, never drawn, stays.
+    let meetings = FakeMeetings::default();
+    *meetings.cleanup.lock().unwrap() = Some(CleanupEnd::Failed);
+    let s = screen_with(
+        FakeCapture::answering(vec![
+            Ok(Arc::default()),
+            Ok(Arc::default()),
+            Ok(Arc::default()),
+        ]),
+        meetings,
+    );
+    s.start().unwrap();
+    s.stop();
+    until(|| s.shared.lock().cleanup_notes.len() == 1);
+    *s.meetings.cleanup.lock().unwrap() = Some(CleanupEnd::Left);
+    s.start().unwrap();
+    s.stop();
+    until(|| s.shared.lock().cleanup_notes.len() == 2);
+    let v = s.view();
+    assert_eq!(
+        v.note.as_deref(),
+        Some(CLEANUP_LEFT_COPY),
+        "the newer is drawn"
+    );
+    s.note_seen(v.note_id.unwrap());
+    *s.meetings.cleanup.lock().unwrap() = None;
+    s.start().unwrap();
+    stop_and_end(&s);
+    // The older note, never drawn, is still there; the drawn one is gone.
+    let v = s.view();
+    assert_eq!(v.note.as_deref(), Some(CLEANUP_FAILED_COPY));
+    assert_eq!(s.shared.lock().cleanup_notes.len(), 1);
+}
+
+/// A clock that moves on by a second at each read (one test uses it).
+static TICKS: AtomicU64 = AtomicU64::new(1_000_000);
+
+fn ticking_clock() -> Option<u64> {
+    Some(TICKS.fetch_add(1_000, Ordering::SeqCst))
+}
+
+#[test]
+fn record_screen_a_meeting_that_lost_the_screen_names_its_own_press_never_a_later_one() {
+    // Record 1 held in its meeting's start, Stop, Record 2: meeting 1 is still finished, and its
+    // cleanup's note carries meeting 1's press time, not Record 2's.
+    let (first, second) = (
+        Arc::new(SourceLog::default()),
+        Arc::new(SourceLog::default()),
+    );
+    let capture = FakeCapture::answering(vec![Ok(Arc::clone(&first)), Ok(Arc::clone(&second))]);
+    let (open_second, second_gate) = mpsc::channel();
+    capture.gate.lock().unwrap().push_back(None);
+    capture.gate.lock().unwrap().push_back(Some(second_gate));
+    let meetings = FakeMeetings::default();
+    *meetings.cleanup.lock().unwrap() = Some(CleanupEnd::Left);
+    let (open_meeting, meeting_gate) = mpsc::channel();
+    *meetings.start_gate.lock().unwrap() = Some(meeting_gate);
+    let s = Arc::new(RecordScreen::with_seams(
+        Arc::new(capture),
+        Arc::new(meetings),
+        crate::spawn_named,
+        ticking_clock,
+    ));
+    let starter = {
+        let s = Arc::clone(&s);
+        std::thread::spawn(move || s.start())
+    };
+    until(|| s.meetings.started.load(Ordering::SeqCst) == 1);
+    let first_press = s.shared.lock().started_ms.unwrap();
+    s.stop();
+    let restarter = {
+        let s = Arc::clone(&s);
+        std::thread::spawn(move || s.start())
+    };
+    until(|| s.capture.starts.load(Ordering::SeqCst) == 2);
+    let second_press = s.shared.lock().started_ms.unwrap();
+    assert_ne!(first_press, second_press);
+    open_meeting.send(()).unwrap();
+    starter.join().unwrap().unwrap();
+    until(|| !s.shared.lock().cleanup_notes.is_empty());
+    let recorded = s.shared.lock().cleanup_notes[0].recorded_ms;
+    assert_eq!(recorded, Some(first_press), "meeting 1's own press");
+    // Meeting 2's cleanup leaves nothing.
+    *s.meetings.cleanup.lock().unwrap() = None;
+    open_second.send(()).unwrap();
+    restarter.join().unwrap().unwrap();
+    stop_and_end(&s);
+}

@@ -394,6 +394,28 @@ struct CleanupNote {
     seen: bool,
 }
 
+/// Where the current generation's start is, as Record sees it. `taken_over`: Record took the
+/// start over after a Stop, so its caller has already answered and a later failure is shown in
+/// the view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pending {
+    /// No start of this generation runs (or it has settled).
+    None,
+    /// The start waits for its plan or the recorder: Record takes it over.
+    Waiting { taken_over: bool },
+    /// The recorder answered: the start goes on alone (no takeover).
+    Answered { taken_over: bool },
+}
+
+impl Pending {
+    fn taken_over(self) -> bool {
+        matches!(
+            self,
+            Self::Waiting { taken_over: true } | Self::Answered { taken_over: true }
+        )
+    }
+}
+
 #[derive(Debug)]
 struct Inner {
     state: ScreenState,
@@ -412,12 +434,8 @@ struct Inner {
     finishing: usize,
     /// Stop was pressed for the current recording.
     stop: bool,
-    /// A start of the current generation has not answered from the recorder yet (the screen
-    /// may have given it up); Record then takes it over.
-    start_pending: bool,
-    /// Record took over an abandoned start of the current generation: its caller has already
-    /// answered, so a later refusal is shown in the view.
-    taken_over: bool,
+    /// The current generation's start ([`Pending`]).
+    pending: Pending,
     /// The current recording's thread has run (it owns the meeting and the end).
     running: bool,
     /// The current recording's generation: only its start and its updates change the screen.
@@ -467,8 +485,63 @@ impl Inner {
     /// `generation`'s call to the recorder has answered: it is no longer pending, when the
     /// generation is still the screen's (a newer start owns its own).
     fn answered(&mut self, generation: u64) {
-        if self.generation == generation {
-            self.start_pending = false;
+        if self.generation == generation
+            && let Pending::Waiting { taken_over } = self.pending
+        {
+            self.pending = Pending::Answered { taken_over };
+        }
+    }
+
+    /// The one settling of a start of `generation` that ends without settling the screen itself
+    /// (it panicked, or its thread was lost): it is no longer pending whatever the screen shows
+    /// (after a Stop too, so the next Record starts afresh), and a screen still that start's
+    /// (starting, or recording or stopping with no thread run: its meeting went with it) is idle
+    /// again under a new generation, so anything of it answering late owns nothing and stops
+    /// what it began. Another generation, or 0 (a start that claimed nothing), is left alone.
+    fn settle_lost(&mut self, generation: u64) {
+        if generation == 0 || self.generation != generation {
+            return;
+        }
+        let taken_over = self.pending.taken_over();
+        self.pending = Pending::None;
+        let orphan =
+            matches!(self.state, ScreenState::Recording | ScreenState::Stopping) && !self.running;
+        if self.state == ScreenState::Starting || orphan {
+            if taken_over && self.state == ScreenState::Starting {
+                // The caller waiting is the takeover's, which already answered: it hears the
+                // failure from the screen.
+                end(self, Some(START_FAILED_COPY.to_owned()));
+            } else {
+                self.state = ScreenState::Idle;
+            }
+            self.stop = true;
+            self.generation += 1;
+        }
+    }
+}
+
+/// One start's claim on the screen, owned by the start for its whole life: dropped without
+/// being settled (a panic unwinding, a refusal path that forgot), it settles the screen through
+/// [`Inner::settle_lost`], so no separate repair is needed.
+struct OwnedStart {
+    shared: Arc<Shared>,
+    generation: u64,
+    settled: bool,
+}
+
+impl OwnedStart {
+    /// The start settled the screen itself; `answer` is what its caller hears.
+    fn settle<T>(mut self, answer: T) -> T {
+        self.settled = true;
+        answer
+    }
+}
+
+impl Drop for OwnedStart {
+    fn drop(&mut self) {
+        if !self.settled {
+            let generation = self.generation;
+            self.shared.update(|i| i.settle_lost(generation));
         }
     }
 }
@@ -558,8 +631,7 @@ impl<C: Capture, M: Meetings<Source = C::Source>> RecordScreen<C, M> {
                     started_ms: None,
                     finishing: 0,
                     stop: false,
-                    start_pending: false,
-                    taken_over: false,
+                    pending: Pending::None,
                     running: false,
                     generation: 0,
                 }),
@@ -607,49 +679,57 @@ impl<C: Capture, M: Meetings<Source = C::Source>> RecordScreen<C, M> {
                     inner.started_ms = (self.clock)();
                     inner.stop = false;
                     inner.running = false;
-                    if inner.start_pending {
+                    if let Pending::Waiting { .. } = inner.pending {
                         // An abandoned start of this generation still waits: it is this one now,
                         // its generation kept, and its caller has already answered.
-                        inner.taken_over = true;
+                        inner.pending = Pending::Waiting { taken_over: true };
                         claimed.store(inner.generation, Ordering::Release);
                         let view = inner.view();
                         drop(inner);
                         self.shared.changed.notify_all();
                         return Ok(view);
                     }
-                    inner.taken_over = false;
-                    inner.start_pending = true;
+                    inner.pending = Pending::Waiting { taken_over: false };
                     inner.generation += 1;
                     claimed.store(inner.generation, Ordering::Release);
-                    inner.generation
+                    (inner.generation, inner.started_ms)
                 }
             }
         };
+        let (generation, claimed_ms) = generation;
         self.shared.changed.notify_all();
-        let started =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.begin(generation)));
-        started.unwrap_or_else(|_| {
-            // Anything that panicked was dropped while unwinding, the source included.
-            self.start_lost(generation);
-            Err(start_error(StartError::Failed))
-        })
+        let owned = OwnedStart {
+            shared: Arc::clone(&self.shared),
+            generation,
+            settled: false,
+        };
+        let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.begin(owned, claimed_ms)
+        }));
+        // A panic dropped the start's claim while unwinding (settling the screen) and, with
+        // everything else it held, its source.
+        started.unwrap_or_else(|_| Err(start_error(StartError::Failed)))
     }
 
     /// A refused start of `generation`: when the screen is still that start's, it is idle again,
     /// or, when Record took the start over (its caller already answered), it ends with the
     /// refusal's copy so the current caller hears it.
-    fn refused(&self, generation: u64, e: PhoneError) -> Result<PhoneRecordingView, PhoneError> {
+    fn refused(&self, owned: OwnedStart, e: PhoneError) -> Result<PhoneRecordingView, PhoneError> {
+        let generation = owned.generation;
         self.shared.update(|i| {
-            i.answered(generation);
+            let taken_over = i.pending.taken_over();
+            if i.generation == generation {
+                i.pending = Pending::None;
+            }
             if i.owns(generation) {
-                if i.taken_over {
+                if taken_over {
                     end(i, Some(e.message.clone()));
                 } else {
                     i.state = ScreenState::Idle;
                 }
             }
         });
-        Err(e)
+        owned.settle(Err(e))
     }
 
     /// Whether `generation`'s start still owns the screen, deciding it under one lock: a start
@@ -672,15 +752,20 @@ impl<C: Capture, M: Meetings<Source = C::Source>> RecordScreen<C, M> {
     /// The start after the screen claimed it: plans the meeting, asks the recorder, starts the
     /// meeting, then starts its thread. After each blocking call it goes on only while it owns
     /// the screen ([`Inner::owns`]).
-    fn begin(&self, generation: u64) -> Result<PhoneRecordingView, PhoneError> {
+    fn begin(
+        &self,
+        owned: OwnedStart,
+        claimed_ms: Option<u64>,
+    ) -> Result<PhoneRecordingView, PhoneError> {
+        let generation = owned.generation;
         let ready = match self.meetings.prepare() {
             Ok(ready) => ready,
-            Err(e) => return self.refused(generation, e),
+            Err(e) => return self.refused(owned, e),
         };
         if let Some(view) = self.still_owned(generation, false) {
             // Stop came during the plan: the microphone is never asked for.
             drop(ready);
-            return Ok(view);
+            return owned.settle(Ok(view));
         }
         let capture = Arc::clone(&self.capture);
         let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| capture.start()))
@@ -688,32 +773,34 @@ impl<C: Capture, M: Meetings<Source = C::Source>> RecordScreen<C, M> {
         if let Some(view) = self.still_owned(generation, true) {
             // The source (if any) is dropped, stopping its session.
             drop(started);
-            return Ok(view);
+            return owned.settle(Ok(view));
         }
         let source = match started {
             Ok(source) => source,
-            Err(e) => return self.refused(generation, start_error(e)),
+            Err(e) => return self.refused(owned, start_error(e)),
         };
         let meeting = match self.meetings.start(ready, source) {
             Ok(meeting) => meeting,
-            Err(e) => return self.refused(generation, e),
+            Err(e) => return self.refused(owned, e),
         };
         let note = meeting.note();
-        let (view, forced) = {
+        let (view, forced, recorded_ms) = {
             let mut i = self.shared.lock();
-            let owned = i.owns(generation);
-            if owned {
+            let mine = i.owns(generation);
+            if mine {
                 i.state = ScreenState::Recording;
                 i.live_note = note;
             }
+            // The meeting's start: the press that now owns the screen (a takeover's included),
+            // else the one this start claimed with, never a later press's.
+            let recorded_ms = if mine { i.started_ms } else { claimed_ms };
             // A meeting that lost the screen while it started is stopped at once and still
             // finished (its recording kept, its cleanup run), changing nothing on screen.
-            (i.view(), !owned)
+            (i.view(), !mine, recorded_ms)
         };
         self.shared.changed.notify_all();
         let shared = Arc::clone(&self.shared);
         let spawn = self.spawn;
-        let recorded_ms = self.shared.lock().started_ms;
         let body = Box::new(move || {
             shared.update(|i| {
                 i.finishing += 1;
@@ -753,45 +840,25 @@ impl<C: Capture, M: Meetings<Source = C::Source>> RecordScreen<C, M> {
                     i.state = ScreenState::Idle;
                 }
             });
-            return Err(start_error(StartError::Failed));
+            return owned.settle(Err(start_error(StartError::Failed)));
         }
-        Ok(view)
+        owned.settle(Ok(view))
     }
 
-    /// The start of `generation` was lost (it panicked, or the thread running it was lost): it is
-    /// no longer pending whatever the screen shows (after a Stop too, so the next Record starts
-    /// afresh), and a screen still that start's (starting, or recording with no thread run: its
-    /// source went with the panic) is idle again under a new generation, so anything of the lost
-    /// start answering late owns nothing and stops what it began. Another generation's start is
-    /// left alone; 0 (a start that claimed nothing) changes nothing.
+    /// The start of `generation` was lost where its own claim could not settle the screen (the
+    /// command's thread lost before or after the start ran): the same settling a dropped claim
+    /// does ([`Inner::settle_lost`]).
     pub fn start_lost(&self, generation: u64) {
-        self.shared.update(|i| {
-            if generation == 0 || i.generation != generation {
-                return;
-            }
-            i.answered(generation);
-            let orphan = i.state == ScreenState::Recording && !i.running;
-            if i.state == ScreenState::Starting || orphan {
-                if i.taken_over && i.state == ScreenState::Starting {
-                    // The caller waiting is the takeover's, which already answered: it hears
-                    // the failure from the screen.
-                    end(i, Some(START_FAILED_COPY.to_owned()));
-                } else {
-                    i.state = ScreenState::Idle;
-                }
-                i.stop = true;
-                i.generation += 1;
-            }
-        });
+        self.shared.update(|i| i.settle_lost(generation));
     }
 
-    /// The Record screen has drawn the cleanup note `id`: it and every older one count as seen,
-    /// so the next Record drops them. Nothing else marks a note seen (a poll from another tab
-    /// draws nothing).
+    /// The Record screen has drawn the cleanup note `id`: that note, and only it, counts as seen,
+    /// so the next Record drops it. Nothing else marks a note seen (a poll from another tab draws
+    /// nothing, and an older note the screen has not drawn stays).
     pub fn note_seen(&self, id: u64) {
         self.shared.update(|i| {
             for n in &mut i.cleanup_notes {
-                if n.id <= id {
+                if n.id == id {
                     n.seen = true;
                 }
             }
