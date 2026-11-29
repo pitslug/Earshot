@@ -8,6 +8,7 @@ use std::time::Duration;
 use earshot_core::identity::EntityId;
 use earshot_runtime::Services;
 use earshot_runtime::sync::{MemoryVault, SyncVault, TickDamage};
+use earshot_views::damage::{DamageCountsView, Gate, Start};
 
 use super::*;
 use crate::testutil::{TempDir, services};
