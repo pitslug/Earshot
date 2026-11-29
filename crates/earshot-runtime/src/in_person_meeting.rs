@@ -228,33 +228,23 @@ fn rule_plan(
     let (chosen, source) = match source {
         ModelSource::ModelCheck => (checked, TranscriptionSource::ModelCheck),
         ModelSource::Requested => (checked, TranscriptionSource::Setting),
-        // No current check (the phone runs none yet): never the fallback model, which the phone
-        // does not offer. The installed recommendation, as `transcription_setup` takes it, else
-        // the most accurate installed model of the CPU ladder; with neither, the fallback stays
-        // and `require_plan` refuses it as missing (T10.4r).
-        ModelSource::Fallback(why) => {
-            match host::installed_recommendation(
-                models,
-                &build,
-                &crate::hardware(),
-                DEFAULT_LANGUAGES,
-                why,
-            ) {
-                Some(recommended) => recommended,
-                None => match installed_ladder(BackendKind::Cpu).first() {
-                    Some(model) => (
-                        ModelChoice {
-                            model: (*model).to_owned(),
-                            backend: None,
-                        },
-                        TranscriptionSource::Recommended(format!(
-                            "{why}; the most accurate English model installed for the processor"
-                        )),
-                    ),
-                    None => (checked, TranscriptionSource::Fallback(why)),
+        // No current check (the phone runs none yet): the most accurate installed model of the
+        // CPU English ladder, the list the phone's Models page offers, rather than the fallback
+        // model, which a phone may not have downloaded. The desktop's recommendation is not used:
+        // its thread and memory judgements were made on Windows machines (T10.4k). With no ladder
+        // model present the fallback stays and `require_plan` refuses it as missing (T10.4r).
+        ModelSource::Fallback(why) => match installed_ladder(BackendKind::Cpu).first() {
+            Some(model) => (
+                ModelChoice {
+                    model: (*model).to_owned(),
+                    backend: None,
                 },
-            }
-        }
+                TranscriptionSource::Recommended(format!(
+                    "{why}; the most accurate English model installed for the processor"
+                )),
+            ),
+            None => (checked, TranscriptionSource::Fallback(why)),
+        },
     };
     let order = chosen.order(&build);
     let backend = chosen.backend.unwrap_or(BackendKind::Cpu);

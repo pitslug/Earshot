@@ -872,9 +872,18 @@ pub fn transcription_setup_from(
                 (choice, TranscriptionSource::ModelCheck)
             }
             (fallback, ModelSource::Fallback(why)) => {
-                match installed_recommendation(models, build, hardware, &languages, why) {
-                    Some(recommended) => recommended,
-                    None => (fallback, TranscriptionSource::Fallback(why)),
+                let installed = |m: &str| {
+                    crate::catalogue::Catalogue::embedded().is_ok_and(|c| c.is_installed(models, m))
+                };
+                match crate::recommend::recommend_transcription(hardware, build, &languages) {
+                    Some(r) if installed(r.model) => (
+                        ModelChoice {
+                            model: r.model.to_owned(),
+                            backend: None,
+                        },
+                        TranscriptionSource::Recommended(format!("{why}; {}", r.reason)),
+                    ),
+                    _ => (fallback, TranscriptionSource::Fallback(why)),
                 }
             }
         },
@@ -897,32 +906,6 @@ pub fn transcription_setup_from(
         languages: settings.languages.clone(),
         notes,
         npu_note,
-    })
-}
-
-/// The recommendation for `languages` ([`crate::recommend::recommend_transcription`] over
-/// `hardware` and `build`) when it is installed in `models`: what a run without a current model
-/// check takes in place of [`FALLBACK_MODEL`] (`why` says why there is no check). The one rule
-/// for that step, used by [`transcription_setup`] and the in-person plan (T10.4r).
-#[must_use]
-pub fn installed_recommendation(
-    models: &ModelDir,
-    build: &[Accelerator],
-    hardware: &earshot_hardware::Hardware,
-    languages: &[&str],
-    why: &str,
-) -> Option<(ModelChoice, TranscriptionSource)> {
-    let r = crate::recommend::recommend_transcription(hardware, build, languages)?;
-    let installed =
-        crate::catalogue::Catalogue::embedded().is_ok_and(|c| c.is_installed(models, r.model));
-    installed.then(|| {
-        (
-            ModelChoice {
-                model: r.model.to_owned(),
-                backend: None,
-            },
-            TranscriptionSource::Recommended(format!("{why}; {}", r.reason)),
-        )
     })
 }
 
