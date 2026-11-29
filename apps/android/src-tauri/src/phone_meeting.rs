@@ -12,9 +12,11 @@
 //!   plan needs and does not find is [`crate::record_screen::models_missing`].
 //! - **Recording** ([`Meetings::start`], [`Meeting::run`]): the meeting takes its place in the
 //!   phone's queue, then `start_meeting` on the recorder's `AndroidSource` (behind a
-//!   [`ProblemTap`]) and `run_session` to `Ended`; the screen reads the session's events through
-//!   [`screen_update`], and the live transcript's lag is the backlog the next meeting's cleanup
-//!   reads. No live words reach the screen (the owner, 2026-11-28).
+//!   [`ProblemTap`]) with a hold over that place (T10.4o): it returns once the meeting's rows
+//!   and file exist, and the models load on the session's hold thread while the audio is kept
+//!   from frame 0. Then `run_session` to `Ended`; the screen reads the session's events through
+//!   [`screen_update`] (the hold's notes included), and the live transcript's lag is the backlog
+//!   the next meeting's cleanup reads. No live words reach the screen (the owner, 2026-11-28).
 //! - **Cleanup** (the [`CleanupFn`] the run hands over, run by the screen on a thread of its
 //!   own): `cleanup` with `production_work`, the only way outside the runtime to build its work,
 //!   which runs no summary writer (summaries on the phone are T10.4a), and a [`CleanupContext`]
@@ -44,11 +46,11 @@ use earshot_runtime::backends::{ANDROID_ONNX, ModelDir};
 use earshot_runtime::host::{self, ModelUse};
 use earshot_runtime::in_person_meeting::{
     CleanupClocks, CleanupContext, CleanupVerdict, DeviceReadings, FinishCheck, FinishPlan,
-    InPersonPlan, Readings, Retranscription, StartedMeeting, load_onnx_for, plan_for_finish,
-    plan_for_meeting, production_work, run_session, start_meeting, unfinished_outcome,
+    InPersonPlan, Readings, Retranscription, load_onnx_for, plan_for_finish, plan_for_meeting,
+    production_work, run_session, start_meeting, unfinished_outcome,
 };
-use earshot_runtime::live::{LiveConfig, LiveOutcome, RuntimeEvent};
-use earshot_runtime::meeting_queue::{MeetingQueue, QueueTicket};
+use earshot_runtime::live::{LiveConfig, LiveOutcome, LiveSession, RuntimeEvent};
+use earshot_runtime::meeting_queue::{MeetingQueue, TicketEnd};
 use earshot_runtime::model_names::HELPERS_MODEL;
 use earshot_runtime::{RuntimeError, Services};
 
@@ -59,8 +61,8 @@ use crate::finish_meeting::{
 use crate::models::ModelJobs;
 use crate::record_screen::{
     BacklogSlot, Backlogs, CleanupEnd, CleanupFn, Finished, LIBRARY_FALLBACK_COPY, LastProblem,
-    Meeting, Meetings, ProblemTap, RECORDING_NOT_FINISHED_COPY, START_FAILED_COPY, ScreenUpdate,
-    meeting_refusal, screen_update,
+    Meeting, Meetings, MicSource, ProblemTap, RECORDING_NOT_FINISHED_COPY, START_FAILED_COPY,
+    ScreenUpdate, meeting_refusal, screen_update,
 };
 use crate::{OPEN_WAIT, PhoneError, StoreSlot};
 
@@ -102,12 +104,15 @@ fn readings(backlogs: &Arc<Backlogs>) -> DeviceReadings<PhoneThermal, PhonePower
     )
 }
 
-/// How a cleanup's verdict reads to the screen.
-fn end_of(verdict: CleanupVerdict) -> CleanupEnd {
+/// How a cleanup's verdict reads to the screen; `replaced`: the final pass's load replaced a
+/// speech library with the processor's (said only when nothing worse is).
+fn end_of(verdict: CleanupVerdict, replaced: bool) -> CleanupEnd {
     match verdict {
+        CleanupVerdict::Done if replaced => CleanupEnd::LibraryReplaced,
         CleanupVerdict::Done => CleanupEnd::Done,
         CleanupVerdict::Stopped => CleanupEnd::Stopped,
         CleanupVerdict::Left => CleanupEnd::Left,
+        CleanupVerdict::LoadStalled => CleanupEnd::LoadStalled,
         CleanupVerdict::Failed => CleanupEnd::Failed,
     }
 }
@@ -218,12 +223,13 @@ struct CleanupParts {
 
 impl CleanupParts {
     /// The cleanup of `outcome` with `ready`'s plan, in `ticket`'s turn, stopped by the app's
-    /// exit (module docs); `claim` ends with it.
+    /// exit (module docs); `claim` ends with it. The cleanup owns `ticket`: run or dropped unrun,
+    /// it ends the meeting's place (T9.22, whatever a hold thread still holds).
     fn cleanup(
         self,
         ready: Ready,
         outcome: LiveOutcome,
-        ticket: QueueTicket,
+        ticket: TicketEnd,
         claim: Option<CleaningClaim>,
     ) -> CleanupFn {
         let Self {
@@ -248,14 +254,15 @@ impl CleanupParts {
                 &CleanupContext {
                     readings: &readings,
                     clocks: &clocks,
-                    ticket: &ticket,
+                    ticket: ticket.ticket(),
                     stop: &stop,
                 },
             );
             stops.remove(id);
             drop(uses);
             drop(claim);
-            end_of(report.verdict())
+            drop(ticket);
+            end_of(report.verdict(), !report.library_fallbacks.is_empty())
         })
     }
 }
@@ -268,7 +275,7 @@ pub struct Ready {
 }
 
 impl Meetings for PhoneMeetings {
-    type Source = AndroidSource;
+    type Source = MicSource<AndroidSource>;
     type Ready = Ready;
 
     fn prepare(&self) -> Result<Ready, PhoneError> {
@@ -281,22 +288,32 @@ impl Meetings for PhoneMeetings {
         })
     }
 
-    fn start(&self, ready: Ready, source: AndroidSource) -> Result<Box<dyn Meeting>, PhoneError> {
-        let ticket = self.queue.enter();
+    fn start(
+        &self,
+        ready: Ready,
+        source: MicSource<AndroidSource>,
+    ) -> Result<Box<dyn Meeting>, PhoneError> {
+        // Owned by the meeting, then its cleanup: whichever way it goes, its place ends.
+        let ticket = TicketEnd::new(Arc::new(self.queue.enter()));
         let source = ProblemTap::new(source);
         let problem = source.problem();
         let config = LiveConfig {
             clock_domain: ClockDomain::AndroidMonotonic,
             ..LiveConfig::default()
         };
-        let started = start_meeting(source, &ready.services, &self.models, &ready.plan, config)
-            .map_err(|e| meeting_refusal(&e))?;
+        let session = start_meeting(
+            source,
+            &ready.services,
+            &self.models,
+            &ready.plan,
+            config,
+            ticket.ticket(),
+        )
+        .map_err(|e| meeting_refusal(&e))?;
         // A new meeting: nothing else holds it, so the claim is always given.
-        let claim = self
-            .cleaning
-            .claim(started.session.meeting(), Phase::Recording);
+        let claim = self.cleaning.claim(session.meeting(), Phase::Recording);
         Ok(Box::new(PhoneMeeting {
-            started,
+            session,
             claim,
             ready,
             ticket,
@@ -334,9 +351,12 @@ impl Finisher for PhoneMeetings {
         let replaced = load_onnx_for(&self.models, &ready.plan).map_err(|e| finish_refusal(&e))?;
         // The claim is the caller's (`FinishJobs::start`), held until the cleanup ends.
         Ok(Prepared {
-            cleanup: self
-                .parts()
-                .cleanup(ready, outcome, self.queue.enter(), None),
+            cleanup: self.parts().cleanup(
+                ready,
+                outcome,
+                TicketEnd::new(Arc::new(self.queue.enter())),
+                None,
+            ),
             note: (!replaced.is_empty()).then_some(LIBRARY_FALLBACK_COPY),
         })
     }
@@ -344,11 +364,13 @@ impl Finisher for PhoneMeetings {
 
 /// A meeting recording on the phone.
 struct PhoneMeeting {
-    started: StartedMeeting,
+    session: LiveSession,
     /// The meeting's place in [`Cleaning`], to the end of its cleanup.
     claim: Option<CleaningClaim>,
     ready: Ready,
-    ticket: QueueTicket,
+    /// The meeting's place in the queue, ended when this meeting is given up (a session that
+    /// ended in an error, or a body dropped unrun) or passed to its cleanup.
+    ticket: TicketEnd,
     problem: LastProblem,
     /// This meeting's own lag, removed when its run ends.
     backlog: BacklogSlot,
@@ -356,13 +378,9 @@ struct PhoneMeeting {
 }
 
 impl Meeting for PhoneMeeting {
-    fn note(&self) -> Option<&'static str> {
-        (!self.started.library_fallbacks.is_empty()).then_some(LIBRARY_FALLBACK_COPY)
-    }
-
     fn run(self: Box<Self>, stop: &dyn Fn() -> bool, on: &mut dyn FnMut(ScreenUpdate)) -> Finished {
         let Self {
-            started,
+            session,
             claim,
             ready,
             ticket,
@@ -370,7 +388,7 @@ impl Meeting for PhoneMeeting {
             backlog,
             parts,
         } = *self;
-        let ran = run_session(started.session, stop, &mut |event| {
+        let ran = run_session(session, stop, &mut |event| {
             if let RuntimeEvent::TranscriptLag { behind, .. } = event {
                 backlog.set(*behind);
             }

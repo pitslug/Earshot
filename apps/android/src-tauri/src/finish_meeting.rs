@@ -25,7 +25,7 @@ use earshot_core::identity::EntityId;
 use earshot_runtime::RuntimeError;
 use serde::Serialize;
 
-use crate::record_screen::{CleanupEnd, CleanupFn, cleanup_note};
+use crate::record_screen::{CleanupEnd, CleanupFn, LIBRARY_FALLBACK_COPY, cleanup_note, once_said};
 use crate::{PhoneError, Spawn};
 
 /// What the phone says when a meeting is already finished or another job is on it.
@@ -273,8 +273,10 @@ impl FinishJobs {
                 .note = note;
         }
         let accounts = Arc::clone(&self.accounts);
+        // A replaced library is said once: the finish's note, when it said it, stands for both.
+        let library_said = note == Some(LIBRARY_FALLBACK_COPY);
         let ended = move |end: CleanupEnd| {
-            if let Some(text) = cleanup_note(end) {
+            if let Some(text) = cleanup_note(once_said(end, library_said)) {
                 accounts
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
