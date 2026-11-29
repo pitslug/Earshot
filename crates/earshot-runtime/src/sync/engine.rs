@@ -1875,3 +1875,7 @@ pub(crate) fn after_page(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "../sync_engine_tests.rs"]
+mod tests;
