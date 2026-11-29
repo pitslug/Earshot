@@ -763,45 +763,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// Lines of production code in `src` (items under `#[cfg(test)]` and test-only files
-    /// left out).
-    pub(crate) fn production_lines(src: &str) -> Vec<(usize, String)> {
-        let mut out = Vec::new();
-        let mut skipping = false;
-        let mut depth: i64 = 0;
-        let mut opened = false;
-        for (n, line) in src.lines().enumerate() {
-            let t = line.trim();
-            if !skipping && t == "#[cfg(test)]" {
-                skipping = true;
-                depth = 0;
-                opened = false;
-                continue;
-            }
-            if skipping {
-                if t.starts_with("#[") && !opened {
-                    continue;
-                }
-                for c in line.chars() {
-                    match c {
-                        '{' => {
-                            depth += 1;
-                            opened = true;
-                        }
-                        '}' => depth -= 1,
-                        _ => {}
-                    }
-                }
-                if (opened && depth <= 0) || (!opened && t.ends_with(';')) {
-                    skipping = false;
-                }
-                continue;
-            }
-            out.push((n + 1, line.to_owned()));
-        }
-        out
-    }
-
     /// Files of the modules `file` declares out of line (`mod name;`), each with whether the
     /// declaration is under `#[cfg(test)]`. `#[path]` is relative to `file`'s folder;
     /// otherwise children of `lib.rs`, `main.rs` and `mod.rs` sit beside it and children of
@@ -876,93 +837,13 @@ pub(crate) mod tests {
         out
     }
 
-    /// `src` with every comment, string, raw string, byte string and character literal blanked to
-    /// spaces (newlines kept, so offsets and line numbers stay), so SQL text or prose never counts.
-    pub(crate) fn blank(src: &str) -> String {
-        let b = src.as_bytes();
-        let mut out = b.to_vec();
-        let mut i = 0;
-        let wipe = |out: &mut Vec<u8>, from: usize, to: usize| {
-            for c in &mut out[from..to] {
-                if *c != b'\n' {
-                    *c = b' ';
-                }
-            }
-        };
-        while i < b.len() {
-            let rest = &b[i..];
-            if rest.starts_with(b"//") {
-                let end = rest
-                    .iter()
-                    .position(|&c| c == b'\n')
-                    .map_or(b.len(), |e| i + e);
-                wipe(&mut out, i, end);
-                i = end;
-            } else if rest.starts_with(b"/*") {
-                let mut depth = 0;
-                let mut j = i;
-                while j < b.len() {
-                    if b[j..].starts_with(b"/*") {
-                        depth += 1;
-                        j += 2;
-                    } else if b[j..].starts_with(b"*/") {
-                        depth -= 1;
-                        j += 2;
-                        if depth == 0 {
-                            break;
-                        }
-                    } else {
-                        j += 1;
-                    }
-                }
-                wipe(&mut out, i, j);
-                i = j;
-            } else if let Some(hashes) = raw_string_start(rest) {
-                // r"..", r#".."#, br#".."#: ends at a quote followed by the same hashes.
-                let open = rest.iter().position(|&c| c == b'"').unwrap() + 1;
-                let close = format!("\"{}", "#".repeat(hashes));
-                let end = b[i + open..]
-                    .windows(close.len())
-                    .position(|w| w == close.as_bytes())
-                    .map_or(b.len(), |e| i + open + e + close.len());
-                wipe(&mut out, i, end);
-                i = end;
-            } else if rest[0] == b'"' || rest.starts_with(b"b\"") {
-                let mut j = i + if rest[0] == b'"' { 1 } else { 2 };
-                while j < b.len() && b[j] != b'"' {
-                    j += if b[j] == b'\\' { 2 } else { 1 };
-                }
-                wipe(&mut out, i, (j + 1).min(b.len()));
-                i = j + 1;
-            } else if rest[0] == b'\'' {
-                // A character literal ('x', '\n', '\u{..}'), not a lifetime ('a).
-                let close = if rest.get(1) == Some(&b'\\') {
-                    rest[2..].iter().position(|&c| c == b'\'').map(|p| p + 3)
-                } else {
-                    let ch_len = src[i + 1..].chars().next().map_or(1, char::len_utf8);
-                    (rest.get(1 + ch_len) == Some(&b'\'')).then_some(2 + ch_len)
-                };
-                match close {
-                    Some(n) => {
-                        wipe(&mut out, i, i + n);
-                        i += n;
-                    }
-                    None => i += 1,
-                }
-            } else {
-                i += 1;
-            }
-        }
-        String::from_utf8(out).unwrap_or_default()
-    }
+    pub(crate) use crate::source_scan::{after_test_items, blank, without_test_items};
 
-    /// The number of `#` of a raw string starting at `rest` (`r"`, `r#"`, `br#"`), if it is one.
-    fn raw_string_start(rest: &[u8]) -> Option<usize> {
-        let body = rest
-            .strip_prefix(b"br")
-            .or_else(|| rest.strip_prefix(b"r"))?;
-        let hashes = body.iter().take_while(|&&c| c == b'#').count();
-        (body.get(hashes) == Some(&b'"')).then_some(hashes)
+    /// The shipped code of a source file: comments and literals blanked, then the items under
+    /// `#[cfg(test)]` dropped, lines and offsets kept. Every runtime source scan reads a file
+    /// through this (and its files through [`production_files`]).
+    pub(crate) fn shipped_code(text: &str) -> String {
+        without_test_items(&blank(text))
     }
 
     /// Workspace members (folder names, which are the package names) from the root
@@ -993,6 +874,29 @@ pub(crate) mod tests {
             .map(|m| m.trim().trim_matches('"').to_owned())
             .filter(|m| !m.is_empty())
             .collect()
+    }
+
+    /// The lines of `src`'s shipped code that write `local_state` directly, numbered from 1.
+    fn registry_bypass(src: &str) -> Vec<(usize, String)> {
+        shipped_code(src)
+            .lines()
+            .zip(src.lines())
+            .enumerate()
+            .filter(|(_, (code, _))| code.contains(concat!("set_local", "_value(")))
+            .map(|(n, (_, line))| (n + 1, line.to_owned()))
+            .collect()
+    }
+
+    /// The registry scan sees a direct write placed after each kind of test-only item, and not
+    /// one in a comment or a string.
+    #[test]
+    fn local_state_scan_finds_a_write_after_test_items() {
+        let write = concat!("store.set_local", "_value(key, value);");
+        for planted in after_test_items(write) {
+            assert_eq!(registry_bypass(&planted).len(), 1, "{planted}");
+        }
+        let prose = format!("// {write}\nlet s = \"{write}\";\n");
+        assert!(registry_bypass(&prose).is_empty(), "{prose}");
     }
 
     #[test]
@@ -1026,10 +930,8 @@ pub(crate) mod tests {
                 continue;
             }
             let src = std::fs::read_to_string(f).unwrap();
-            for (n, line) in production_lines(&src) {
-                if line.contains(concat!("set_local", "_value(")) {
-                    bypass.push(format!("{}:{n}: {}", f.display(), line.trim()));
-                }
+            for (n, line) in registry_bypass(&src) {
+                bypass.push(format!("{}:{n}: {}", f.display(), line.trim()));
             }
         }
         assert!(
@@ -1168,6 +1070,22 @@ pub(crate) mod tests {
         out
     }
 
+    /// The folds over no samples in `src`'s shipped code, numbered from 1.
+    fn shipped_folds(src: &str) -> Vec<(usize, String)> {
+        folds_over_nothing(&shipped_code(src))
+            .into_iter()
+            .map(|(n, _)| (n, src.lines().nth(n - 1).unwrap_or("").to_owned()))
+            .collect()
+    }
+
+    /// The fold scan sees a fold over nothing placed after each kind of test-only item.
+    #[test]
+    fn voiceprint_effective_scan_finds_a_fold_after_test_items() {
+        for planted in after_test_items("let e = voiceprint::effective(&v, &[]);") {
+            assert_eq!(shipped_folds(&planted).len(), 1, "{planted}");
+        }
+    }
+
     #[test]
     fn voiceprint_effective_is_never_folded_over_no_samples_in_shipped_code() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -1198,11 +1116,7 @@ pub(crate) mod tests {
         let mut found = Vec::new();
         for f in &files {
             let src = std::fs::read_to_string(f).unwrap();
-            let lines: String = production_lines(&src)
-                .into_iter()
-                .map(|(_, l)| l + "\n")
-                .collect();
-            for (n, line) in folds_over_nothing(&lines) {
+            for (n, line) in shipped_folds(&src) {
                 found.push(format!("{}:{n}: {}", f.display(), line.trim()));
             }
         }
@@ -1269,9 +1183,31 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn local_production_line_filter_skips_test_items_only() {
+    fn local_shipped_code_drops_test_items_only() {
         let src = "fn a() {}\n#[cfg(test)]\nfn t() {\n    x();\n}\nfn b() {}\n#[cfg(test)]\nmod tests;\nfn c() {}\n";
-        let lines: Vec<String> = production_lines(src).into_iter().map(|(_, l)| l).collect();
+        let code = shipped_code(src);
+        assert_eq!(
+            code.lines().count(),
+            src.lines().count(),
+            "lines kept in place"
+        );
+        let lines: Vec<&str> = code
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
         assert_eq!(lines, ["fn a() {}", "fn b() {}", "fn c() {}"]);
+        // A test-only struct field, initialiser or last parameter takes nothing after it, and
+        // a brace in a literal or comment counts for nothing.
+        let src = "struct S {\n    #[cfg(test)]\n    x: u8,\n    y: u8,\n}\nfn f(a: u8, #[cfg(test)] h: H) {\n    let s = \"}\"; // }\n    g(a);\n}\n";
+        let code = shipped_code(src);
+        assert!(code.contains("y: u8,") && code.contains("g(a);"), "{code}");
+        assert!(!code.contains("x: u8") && !code.contains("h: H"), "{code}");
+        // Without blanking first, the item is found the same way and literals stay.
+        let raw = without_test_items(src);
+        assert!(
+            raw.contains("let s = \"}\"; // }") && !raw.contains("h: H"),
+            "{raw}"
+        );
     }
 }

@@ -953,13 +953,43 @@ fn windows_text_leaks(src: &str) -> Vec<String> {
     leaks
 }
 
+// The runtime's source-scan reader, the same file compiled here (T10.8i): this crate cannot
+// depend on the runtime.
+#[path = "../../../earshot-runtime/src/source_scan.rs"]
+mod source_scan;
+
+/// What the scans of `wasapi.rs` read: its text with every `#[cfg(test)]` item blanked, and
+/// everything else (format strings and comments included) as it was.
+fn shipped_wasapi(source: &str) -> String {
+    source_scan::without_test_items(source)
+}
+
+/// Both scans of `wasapi.rs`, through their own matchers on what they read, see shipped code
+/// placed after each kind of test-only item (T10.8i).
+#[test]
+fn capture_loop_scans_find_shipped_code_after_test_items() {
+    for planted in source_scan::after_test_items("observer.note(&format!(\"open failed: {e}\"));") {
+        assert_eq!(
+            windows_text_leaks(&shipped_wasapi(&planted)).len(),
+            1,
+            "{planted}"
+        );
+    }
+    for planted in source_scan::after_test_items("let t = track.with_raw_fallback(r);") {
+        assert_eq!(
+            shipped_wasapi(&planted)
+                .matches(".with_raw_fallback(")
+                .count(),
+            1,
+            "{planted}"
+        );
+    }
+}
+
 #[test]
 fn capture_loop_logs_no_windows_message_text() {
     // Every error the capture crate keeps as text goes through `CaptureError::detail`.
-    let source = include_str!("../wasapi.rs");
-    let shipped = source
-        .split_once("\n#[cfg(test)]")
-        .map_or(source, |(code, _)| code);
+    let shipped = &shipped_wasapi(include_str!("../wasapi.rs"));
     assert!(
         shipped.contains("impl fmt::Display for CaptureError")
             && shipped.contains("    fn detail(&self) -> String {"),
@@ -2364,10 +2394,7 @@ fn raw_mic_is_named_only_by_the_capture_crate_and_the_cli() {
 /// source never asks for raw on its own, and only its mic falls back.
 #[test]
 fn raw_mic_is_made_only_by_the_raw_recorder() {
-    let source = include_str!("../wasapi.rs");
-    let shipped = source
-        .split_once("\n#[cfg(test)]")
-        .map_or(source, |(code, _)| code);
+    let shipped = &shipped_wasapi(include_str!("../wasapi.rs"));
     let between = |from: &str, to: &str| {
         let start = shipped.find(from).unwrap_or_else(|| panic!("no {from}"));
         let end = start

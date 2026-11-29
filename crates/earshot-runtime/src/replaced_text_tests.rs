@@ -592,58 +592,72 @@ fn edit_merge_speakers_writes_no_draft_row() {
 
 // ---- 15.2 "Writers of draft rows": the scan ----
 
-/// The shipped sources the scan reads: every `.rs` file of the crates that write segment rows
-/// (core, store, runtime, CLI, worker, desktop), test files and test modules left out.
+/// What the draft-writer scan reads of a source file: `local::tests::shipped_code` (comments,
+/// literals and the items under `#[cfg(test)]` blanked, everything else kept).
+fn draft_source(text: &str) -> String {
+    crate::local::tests::shipped_code(text)
+}
+
+/// The draft-writer scan, on what it reads of a file, sees a draft row made after each kind of
+/// test-only item (T10.8i).
+#[test]
+fn edit_draft_scan_finds_a_writer_after_test_items() {
+    let line = format!(
+        "let row = SegmentRow::new(m, {}, s, hlc, clock);",
+        concat!("TranscriptPass::", "Live")
+    );
+    for planted in crate::local::tests::after_test_items(&line) {
+        let sources = vec![(
+            "crates/earshot-runtime/src/somewhere.rs".to_owned(),
+            draft_source(&planted),
+        )];
+        assert_eq!(draft_writer_findings(&sources).len(), 1, "{planted}");
+    }
+}
+
+/// The shipped sources the scan reads: the production files (`local::tests::production_files`)
+/// of the crates that write segment rows (core, store, runtime, CLI, worker, desktop), each
+/// through [`draft_source`].
 fn shipped_sources() -> Vec<(String, String)> {
-    fn walk(dir: &std::path::Path, root: &std::path::Path, out: &mut Vec<(String, String)>) {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
-        };
-        for e in entries.flatten() {
-            let path = e.path();
-            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if path.is_dir() {
-                if name != "tests" {
-                    walk(&path, root, out);
-                }
-                continue;
-            }
-            if path.extension().is_none_or(|x| x != "rs")
-                || name.ends_with("tests.rs")
-                || matches!(name, "testutil.rs" | "repo_contract.rs")
-            {
-                continue;
-            }
-            let text = std::fs::read_to_string(&path).unwrap();
-            // A test module at the end of a file is not shipped.
-            let text = match text.find("#[cfg(test)]\nmod ") {
-                Some(at) => text[..at].to_owned(),
-                None => text,
-            };
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let root = root.canonicalize().unwrap();
+    // Core's shared repository checks (`pub mod repo_contract`, compiled into the library so
+    // every repository's tests can run them) build rows of every kind on purpose; no shipped
+    // code calls them. The scan has always left this one file out.
+    const REPO_CONTRACT: &str = "crates/earshot-core/src/model/repo_contract.rs";
+    let mut contract_seen = false;
+    let mut out = Vec::new();
+    for dir in [
+        "crates/earshot-core",
+        "crates/earshot-store",
+        "crates/earshot-runtime",
+        "crates/earshot-cli",
+        "crates/earshot-worker",
+        "apps/desktop/src-tauri",
+    ] {
+        let d = root.join(dir);
+        assert!(d.join("src").is_dir(), "{dir}");
+        for path in crate::local::tests::production_files(&d) {
             let rel = path
-                .strip_prefix(root)
+                .strip_prefix(&root)
                 .unwrap()
                 .to_string_lossy()
                 .replace('\\', "/");
+            if rel == REPO_CONTRACT {
+                contract_seen = true;
+                continue;
+            }
+            let text = draft_source(&std::fs::read_to_string(&path).unwrap());
             out.push((rel, text));
         }
     }
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let root = root.canonicalize().unwrap();
-    let mut out = Vec::new();
-    for dir in [
-        "crates/earshot-core/src",
-        "crates/earshot-store/src",
-        "crates/earshot-runtime/src",
-        "crates/earshot-cli/src",
-        "crates/earshot-worker/src",
-        "apps/desktop/src-tauri/src",
-    ] {
-        let d = root.join(dir);
-        assert!(d.is_dir(), "{dir}");
-        walk(&d, &root, &mut out);
-    }
+    assert!(contract_seen, "{REPO_CONTRACT} is still a module of core");
     assert!(out.len() > 100, "{} files read", out.len());
+    let main = "apps/desktop/src-tauri/src/main.rs";
+    assert!(
+        out.iter().any(|(p, _)| p == main),
+        "the scan reaches {main}"
+    );
     out
 }
 
