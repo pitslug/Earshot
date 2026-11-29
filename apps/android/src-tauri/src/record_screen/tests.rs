@@ -2106,7 +2106,7 @@ fn record_screen_load_and_held_copy_is_pinned() {
         ),
         (
             HELD_PREVIOUS_COPY,
-            "Audio is recording. Processing your previous meeting. Transcription will begin soon.",
+            "Audio is recording. Earshot is still finishing your previous meeting.",
         ),
     ];
     for (copy, words) in pinned {

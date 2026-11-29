@@ -106,7 +106,7 @@ pub const LOAD_STALLED_COPY: &str = "The recording is saved, but Earshot's speec
 /// The note while a meeting records and its live transcript waits for an older meeting's
 /// processing (T10.4o, the desktop's banner for a held transcript).
 pub const HELD_PREVIOUS_COPY: &str =
-    "Audio is recording. Processing your previous meeting. Transcription will begin soon.";
+    "Audio is recording. Earshot is still finishing your previous meeting.";
 /// The note when a meeting's cleanup could not run or failed (T10.4).
 pub const CLEANUP_FAILED_COPY: &str = "The recording is saved, but Earshot could not finish the \
      transcript or find the speakers.";
