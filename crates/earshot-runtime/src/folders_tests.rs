@@ -610,7 +610,12 @@ fn folders_delete_with_meetings_leaves_a_stuck_meeting_to_its_own_question() {
     let here = svc.store().device();
     let removed = || crate::delete::SyncFacts::Devices {
         here,
-        list: vec![(here, 0)],
+        now_unix_s: 1_800_000_000,
+        list: vec![crate::delete::Listed {
+            device: here,
+            seen_s_ago: 0,
+            joined_unix_s: 1_700_000_000,
+        }],
     };
     assert_eq!(
         svc.stuck_deletion(away, &removed).unwrap(),

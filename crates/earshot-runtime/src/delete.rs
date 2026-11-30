@@ -98,12 +98,28 @@ impl Services {
 /// the relay's clock.
 pub const STUCK_AFTER_S: u64 = 7 * 24 * 60 * 60;
 
-/// The most this device's own row in the relay's list may say it was last seen, in seconds:
-/// the relay records every call before answering it, so its own row reads about 0 right after
-/// the call that fetched the list. A larger value means the relay's ages cannot be trusted, and
-/// the whole list is [`SyncFacts::Unknown`] (T10.8t review). A judgement, with room for a slow
+/// The most this device's own row in the relay's list may say it was last seen, in seconds. The
+/// relay stamps the caller before it answers, so this device's own age is always about 0 in a
+/// list it has just fetched: the check guards only against a list that does not hold this
+/// device, or one fetched before a stamp (T10.8t review). A judgement, with room for a slow
 /// answer and a second boundary.
 pub const OWN_SEEN_BOUND_S: u64 = 60;
+
+/// How far the recording device's age may exceed the time since it registered before the age
+/// counts as implausible, in seconds (T10.8t re-review): a judgement, one day, for the gap
+/// between this device's clock and the relay's. An implausible age counts as seen.
+pub const REGISTERED_SLACK_S: u64 = 24 * 60 * 60;
+
+/// One device as the relay listed it (T10.8t).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Listed {
+    /// The device.
+    pub device: earshot_core::identity::DeviceId,
+    /// Seconds since it last called the relay (the relay's clock).
+    pub seen_s_ago: u64,
+    /// When it registered (Unix seconds, the relay's clock); 0 when unreadable.
+    pub joined_unix_s: u64,
+}
 
 /// What this device knows of sync for [`stuck_case`] (T10.8t), read by [`sync_facts`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,16 +127,17 @@ pub enum SyncFacts {
     /// Sync is off here, or this device is not set up for sync.
     Off,
     /// The vault's registered devices as the relay listed them (revoked ones are not listed),
-    /// each with the seconds since it last called the relay (the relay's clock: a presence
-    /// beat, a push or a pull), and this device's own id.
+    /// with this device's own id and its clock when the list was read.
     Devices {
         /// This device.
         here: earshot_core::identity::DeviceId,
-        /// Each listed device and its age.
-        list: Vec<(earshot_core::identity::DeviceId, u64)>,
+        /// This device's clock when the list was read (Unix seconds).
+        now_unix_s: u64,
+        /// Each listed device.
+        list: Vec<Listed>,
     },
-    /// The list could not be read (the relay did not answer, a store or vault error): no case
-    /// applies, so the refusal stays.
+    /// The list could not be read (the relay did not answer, it did not parse, a store or vault
+    /// error): no case applies, so the refusal stays.
     Unknown,
 }
 
@@ -137,12 +154,14 @@ pub enum StuckCase {
 }
 
 /// The rule (T10.8t), clock-free: `origin` is the meeting's recording device. A list is credible
-/// only when it holds this device with an age of at most [`OWN_SEEN_BOUND_S`] (the call that
-/// fetched it was just recorded); any other list is unknown. On a credible list a device missing
-/// from it was revoked, and one listed whose last call is at least [`STUCK_AFTER_S`] ago has not
-/// synced for a week; unknown is never either. A computer that was itself removed from sync
-/// cannot read the list, so it gets [`SyncFacts::Unknown`] and keeps the refusal until sync is
-/// turned off here.
+/// only when it holds this device with an age of at most [`OWN_SEEN_BOUND_S`]; any other list is
+/// unknown. On a credible list a device missing from it was revoked, and one listed whose last
+/// call is at least [`STUCK_AFTER_S`] ago has not synced for a week, unless that age is
+/// implausible: an unreadable (0) or future registration, or an age above the time since it
+/// registered plus [`REGISTERED_SLACK_S`], counts as seen (the coordinator's rule: an implausible
+/// age refuses the deletion; it only ever turns NotSeen into no case). Unknown is never a case.
+/// A computer that was itself removed from sync cannot read the list, so it gets
+/// [`SyncFacts::Unknown`] and keeps the refusal until sync is turned off here.
 #[must_use]
 pub fn stuck_case(
     origin: earshot_core::identity::DeviceId,
@@ -151,26 +170,41 @@ pub fn stuck_case(
     match facts {
         SyncFacts::Off => Some(StuckCase::SyncOff),
         SyncFacts::Unknown => None,
-        SyncFacts::Devices { here, list } => {
+        SyncFacts::Devices {
+            here,
+            now_unix_s,
+            list,
+        } => {
             let credible = list
                 .iter()
-                .any(|(d, seen)| d == here && *seen <= OWN_SEEN_BOUND_S);
+                .any(|d| d.device == *here && d.seen_s_ago <= OWN_SEEN_BOUND_S);
             if !credible {
                 return None;
             }
-            match list.iter().find(|(d, _)| *d == origin) {
+            match list.iter().find(|d| d.device == origin) {
                 None => Some(StuckCase::Removed),
-                Some((_, seen_s_ago)) if *seen_s_ago >= STUCK_AFTER_S => Some(StuckCase::NotSeen),
+                Some(d) if d.seen_s_ago >= STUCK_AFTER_S && plausible(d, *now_unix_s) => {
+                    Some(StuckCase::NotSeen)
+                }
                 Some(_) => None,
             }
         }
     }
 }
 
+/// Whether `d`'s age can be believed: registered at a readable time not after `now_unix_s`, and
+/// not seen longer ago than it has been registered, give or take [`REGISTERED_SLACK_S`].
+fn plausible(d: &Listed, now_unix_s: u64) -> bool {
+    d.joined_unix_s != 0
+        && d.joined_unix_s <= now_unix_s
+        && d.seen_s_ago <= (now_unix_s - d.joined_unix_s).saturating_add(REGISTERED_SLACK_S)
+}
+
 /// What sync says now, for [`stuck_case`]: [`SyncFacts::Off`] when sync is off or `vault` holds
 /// no secrets, else the relay's device list from `devices` (the host's
-/// `SyncHost::list_devices`); any error is [`SyncFacts::Unknown`] ([`facts_of`]). Takes the
-/// store lock briefly and holds none while `devices` asks the relay.
+/// `SyncHost::list_devices`) with this device's clock (the services clock, Unix seconds); any
+/// error is [`SyncFacts::Unknown`] ([`facts_of`]). Takes the store lock briefly and holds none
+/// while `devices` asks the relay.
 ///
 /// The host's `list_devices` (`SyncClient::vault_devices`) makes two requests to the relay, the
 /// device list and then presence, one after the other. Each is bounded by the sync client's
@@ -188,14 +222,17 @@ pub fn sync_facts(
         let db = services.store();
         (db.device(), crate::sync::sync_settings(&db).map(|s| s.on))
     };
-    facts_of(here, on, vault.has(), devices)
+    let now_unix_s = services.clock.now_unix_ms() / 1000;
+    facts_of(here, now_unix_s, on, vault.has(), devices)
 }
 
 /// [`sync_facts`]' decision over what it read (a seam for tests): sync off, or on with no
 /// secrets, is [`SyncFacts::Off`]; on and set up reads the list; any error, the switch's or
-/// the vault's or the list's, is [`SyncFacts::Unknown`], never [`SyncFacts::Off`].
+/// the vault's or the list's (one that does not parse included), is [`SyncFacts::Unknown`],
+/// never [`SyncFacts::Off`].
 pub fn facts_of<E1, E2>(
     here: earshot_core::identity::DeviceId,
+    now_unix_s: u64,
     on: Result<bool, E1>,
     has: Result<bool, E2>,
     devices: impl FnOnce() -> Result<Vec<crate::sync::SyncDevice>, crate::sync::SyncProblem>,
@@ -205,7 +242,15 @@ pub fn facts_of<E1, E2>(
         (Ok(true), Ok(true)) => match devices() {
             Ok(list) => SyncFacts::Devices {
                 here,
-                list: list.into_iter().map(|d| (d.device, d.seen_s_ago)).collect(),
+                now_unix_s,
+                list: list
+                    .into_iter()
+                    .map(|d| Listed {
+                        device: d.device,
+                        seen_s_ago: d.seen_s_ago,
+                        joined_unix_s: d.joined_unix_s,
+                    })
+                    .collect(),
             },
             Err(_) => SyncFacts::Unknown,
         },

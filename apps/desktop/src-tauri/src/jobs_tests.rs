@@ -534,7 +534,7 @@ fn jobs_a_meeting_not_finished_on_another_device_is_kept_and_takes_no_job() {
 #[test]
 fn jobs_a_stuck_meeting_is_asked_about_and_deleted_only_in_its_cases() {
     use crate::deletion::{Agreed, DeleteAsk, UNFINISHED_ELSEWHERE, ask, delete};
-    use earshot_runtime::delete::SyncFacts;
+    use earshot_runtime::delete::{Listed, SyncFacts};
     let dir = TempDir::new("jobs-stuck-delete");
     let svc = services(&dir);
     let driver = idle_driver();
@@ -542,6 +542,13 @@ fn jobs_a_stuck_meeting_is_asked_about_and_deleted_only_in_its_cases() {
     let (jobs, _rx) = runner(Arc::clone(&fake));
     let origin = earshot_core::identity::DeviceId::from_bytes([0x5a; 16]);
     let here = svc.store().device();
+    // Every device registered 60 days before this device's clock (T10.8t re-review).
+    const NOW_S: u64 = 1_800_000_000;
+    let listed = |device, seen_s_ago| Listed {
+        device,
+        seen_s_ago,
+        joined_unix_s: NOW_S - 60 * 24 * 60 * 60,
+    };
     let away = |seed: u64| {
         let m = meeting(&svc, seed);
         let mut db = svc.store();
@@ -556,7 +563,8 @@ fn jobs_a_stuck_meeting_is_asked_about_and_deleted_only_in_its_cases() {
     let seen = |s: u64| -> Box<dyn Fn() -> SyncFacts> {
         Box::new(move || SyncFacts::Devices {
             here,
-            list: vec![(here, 0), (origin, s)],
+            now_unix_s: NOW_S,
+            list: vec![listed(here, 0), listed(origin, s)],
         })
     };
     // The just-missed controls: refused, nothing deleted.
@@ -595,7 +603,8 @@ fn jobs_a_stuck_meeting_is_asked_about_and_deleted_only_in_its_cases() {
             32,
             Box::new(move || SyncFacts::Devices {
                 here,
-                list: vec![(here, 0)],
+                now_unix_s: NOW_S,
+                list: vec![listed(here, 0)],
             }),
             DeleteAsk::StuckRemoved,
         ),
