@@ -1439,3 +1439,60 @@ mod shared;
 /// T10.8vb: whether the background work is enqueued follows the phone's state.
 #[path = "phone_background_tests.rs"]
 mod background;
+
+impl Computer {
+    /// The name the computer's device list gives the phone (from the phone's presence).
+    fn phone_name(&self) -> Option<String> {
+        self.devices()
+            .into_iter()
+            .find(|d| !d.this_device)
+            .and_then(|d| d.name)
+    }
+}
+
+/// T10.8q: the phone renames itself through the desktop's rule and the runtime's own setting;
+/// the name is trimmed, shows in the phone's view and reaches the computer's device list with the
+/// next presence (as a computer's rename does).
+#[test]
+fn sync_phone_renames_itself_and_the_computer_lists_the_new_name() {
+    let (_env, computer, phone) = joined(quick());
+    let life = run_screen(&phone);
+    assert!(life.settled(SETTLE));
+    wait_for("the computer never saw the phone", || {
+        computer.phone_name().is_some()
+    });
+    let renamed = set_device_name(&phone.svc, &phone.sync, "  Invented pocket ").unwrap();
+    assert_eq!(renamed.device_name, "Invented pocket");
+    assert_eq!(
+        earshot_runtime::sync::sync_settings(&phone.svc.store())
+            .unwrap()
+            .device_name,
+        "Invented pocket"
+    );
+    wait_for("the computer never heard the new name", || {
+        computer.phone_name().as_deref() == Some("Invented pocket")
+    });
+    // Empty goes back to the device's own name (on a phone, "Phone").
+    let back = set_device_name(&phone.svc, &phone.sync, "   ").unwrap();
+    assert_eq!(back.device_name, earshot_runtime::sync::computer_name());
+    phone.sync.close(CLOSE_WAIT);
+}
+
+/// T10.8q: a name over the limit is refused with the desktop's copy and nothing is stored.
+#[test]
+fn sync_phone_rename_refuses_a_long_name_with_the_shared_copy() {
+    let phone = phone();
+    set_device_name(&phone.svc, &phone.sync, "Invented pocket").unwrap();
+    let long = "x".repeat(earshot_runtime::sync::MAX_DEVICE_NAME + 1);
+    let e = set_device_name(&phone.svc, &phone.sync, &long).unwrap_err();
+    assert_eq!(e.kind, INVALID_KIND);
+    assert_eq!(e.message, earshot_views::sync::DEVICE_NAME_TOO_LONG);
+    assert_eq!(
+        table()["device_name_too_long"].as_str(),
+        Some(e.message.as_str())
+    );
+    assert_eq!(
+        view(&phone.svc, &phone.sync).unwrap().device_name,
+        "Invented pocket"
+    );
+}

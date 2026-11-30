@@ -21,7 +21,7 @@ use earshot_runtime::sync::{
 };
 use earshot_views::sync::device_view;
 pub use earshot_views::sync::{
-    DEVICE_NAME_TOO_LONG, NOT_ANOTHER_DEVICE, SyncDeviceView, SyncView, command_copy, problem_copy,
+    NOT_ANOTHER_DEVICE, SyncDeviceView, SyncView, command_copy, problem_copy,
 };
 use serde::Serialize;
 use specta::Type;
@@ -295,22 +295,19 @@ pub fn set_offer_summaries(
     view(services, host)
 }
 
-/// The longest name the page accepts (characters), as presence keeps it.
-pub const MAX_DEVICE_NAME: usize = earshot_runtime::sync::MAX_DEVICE_NAME;
-
 /// Sets this computer's name as the other computers show it; empty goes back to the computer's
 /// own name.
 ///
 /// # Errors
-/// [`IpcError::invalid`] for a name over [`MAX_DEVICE_NAME`] characters; fixed copy of a store
-/// failure.
+/// [`IpcError::invalid`] for a name the shared rule refuses
+/// ([`earshot_views::sync::device_name_refusal`]); fixed copy of a store failure.
 pub fn set_device_name(
     services: &Services,
     host: &SyncHost,
     name: &str,
 ) -> Result<SyncView, IpcError> {
-    if name.trim().chars().count() > MAX_DEVICE_NAME {
-        return Err(IpcError::invalid(DEVICE_NAME_TOO_LONG));
+    if let Some(refused) = earshot_views::sync::device_name_refusal(name) {
+        return Err(IpcError::invalid(refused));
     }
     earshot_runtime::sync::set_device_name(services, name).map_err(sync_error)?;
     host.nudge();

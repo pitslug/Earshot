@@ -248,3 +248,30 @@ fn sync_phone_view_uses_the_phone_problem_copy_and_refused_note() {
     );
     assert_eq!(desktop.refused_note, refused_note(3));
 }
+
+/// T10.8q: the one length rule for a device's name, used by the desktop's and the phone's rename:
+/// the trimmed name counts in characters, up to the runtime's limit, and an empty name (back to
+/// the device's own name) is accepted.
+#[test]
+fn sync_device_name_refusal_is_the_runtimes_limit_on_the_trimmed_name() {
+    let max = earshot_runtime::sync::MAX_DEVICE_NAME;
+    for ok in [
+        String::new(),
+        "   ".to_owned(),
+        "Invented phone".to_owned(),
+        "\u{e9}".repeat(max),
+        format!("  {}  ", "x".repeat(max)),
+    ] {
+        assert_eq!(device_name_refusal(&ok), None, "{ok:?}");
+    }
+    for long in [
+        "x".repeat(max + 1),
+        format!(" {} ", "\u{e9}".repeat(max + 1)),
+    ] {
+        assert_eq!(
+            device_name_refusal(&long),
+            Some(DEVICE_NAME_TOO_LONG),
+            "{long:?}"
+        );
+    }
+}

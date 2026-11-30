@@ -626,9 +626,9 @@ fn offload_sync_page_offers_summaries_and_names_the_computer() {
     assert!(v.offers_summaries);
     let v = crate::sync_settings::set_device_name(&a.svc, &a.host, "  Invented laptop ").unwrap();
     assert_eq!(v.device_name, "Invented laptop");
-    let long = "x".repeat(crate::sync_settings::MAX_DEVICE_NAME + 1);
+    let long = "x".repeat(earshot_runtime::sync::MAX_DEVICE_NAME + 1);
     let refused = crate::sync_settings::set_device_name(&a.svc, &a.host, &long).unwrap_err();
-    assert_eq!(refused.message, crate::sync_settings::DEVICE_NAME_TOO_LONG);
+    assert_eq!(refused.message, earshot_views::sync::DEVICE_NAME_TOO_LONG);
     let v = crate::sync_settings::set_device_name(&a.svc, &a.host, "").unwrap();
     assert_eq!(
         v.device_name,
@@ -967,7 +967,7 @@ fn offload_device_name_refusal_is_the_shared_tables() {
         serde_json::from_str(include_str!("../../../../fixtures/ui/sync_copy_cases.json")).unwrap();
     assert_eq!(
         table["device_name_too_long"].as_str(),
-        Some(crate::sync_settings::DEVICE_NAME_TOO_LONG)
+        Some(earshot_views::sync::DEVICE_NAME_TOO_LONG)
     );
 }
 

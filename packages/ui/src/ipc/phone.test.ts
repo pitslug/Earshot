@@ -122,6 +122,7 @@ describe("phone ipc", () => {
     await ipc.syncDevices();
     await ipc.setSyncVoiceprints(true);
     await ipc.setSyncDictionary(false);
+    expect((await ipc.setSyncDeviceName("Invented pocket")).device_name).toBe("Invented pocket");
     await ipc.removeSyncDevice();
     // The Obsidian vault folder (T10.5bc) reaches the vault, not the base.
     await ipc.phoneVault();
@@ -189,10 +190,11 @@ describe("phone ipc", () => {
       "syncDevices",
       "setSyncVoiceprints",
       "setSyncDictionary",
+      "setSyncDeviceName",
       "removeSyncDevice",
       "stopWaitingSummary",
     ]);
-    expect([...PHONE_SYNC_COMMANDS].sort()).toEqual(seen.slice(-7, -1).sort());
+    expect([...PHONE_SYNC_COMMANDS].sort()).toEqual(seen.slice(-8, -1).sort());
 
     seen.length = 0;
     for (const name of others) {

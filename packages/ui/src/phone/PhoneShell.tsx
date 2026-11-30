@@ -15,6 +15,8 @@ import {
   Body1Strong,
   Button,
   Caption1,
+  Field,
+  Input,
   MessageBar,
   MessageBarActions,
   MessageBarBody,
@@ -2038,9 +2040,52 @@ export function phoneDeviceName(d: SyncDeviceView): string {
 
 const EMPTY_JOIN: SyncForm = { address: "", secret: "", error: null };
 
+/** This phone's name as its other devices show it (T10.8q), the desktop's name form: typed text
+ * saved with its own button, a refusal under the field, the value trimmed once saved. `save`
+ * answers the refusal's copy, or `null` once saved. */
+function PhoneNameForm({
+  view,
+  busy,
+  save,
+}: {
+  view: SyncView;
+  busy: boolean;
+  save: (name: string) => Promise<string | null>;
+}) {
+  const styles = useStyles();
+  const [name, setName] = useState(view.device_name);
+  const [error, setError] = useState<string | null>(null);
+  return (
+    <form
+      aria-label={PHONE_SYNC.name_label}
+      className={styles.syncForm}
+      onSubmit={(e) => {
+        e.preventDefault();
+        void save(name).then((refused) => {
+          setError(refused);
+          if (refused === null) setName((n) => n.trim());
+        });
+      }}
+    >
+      <Field label={PHONE_SYNC.name_label} hint={PHONE_SYNC.name_explained} validationMessage={error ?? undefined}>
+        <Input value={name} onChange={(_, d) => setName(d.value)} />
+      </Field>
+      <div className={styles.buttons}>
+        <Button
+          type="submit"
+          className={styles.touchButton}
+          disabled={busy || name.trim() === view.device_name}
+        >
+          Save name
+        </Button>
+      </div>
+    </form>
+  );
+}
+
 /** Sync (T10.8d): join a vault one of the person's computers set up, with its pairing code (the
- * desktop's own form), then the server, the devices, the Dictionary and voiceprint switches and
- * removing this phone, confirmed in place. The typed code is cleared after every attempt. Since
+ * desktop's own form), then the server, the devices, this phone's name (T10.8q), the Dictionary
+ * and voiceprint switches and removing this phone, confirmed in place. The typed code is cleared after every attempt. Since
  * T10.8e sync runs while Earshot is open, and the section says whether it runs now, read again
  * every `SYNC_VIEW_POLL_MS` while the phone is paired. Nothing is shown until it is read. */
 function SyncSection({ timer }: { timer: Timer }) {
@@ -2131,6 +2176,18 @@ function SyncSection({ timer }: { timer: Timer }) {
       }
     },
   };
+  const saveName = async (name: string): Promise<string | null> => {
+    setBusy(true);
+    setError(null);
+    try {
+      setView(await ipc.setSyncDeviceName(name));
+      return null;
+    } catch (e) {
+      return errorText(e);
+    } finally {
+      setBusy(false);
+    }
+  };
   const change = (step: () => Promise<SyncView>) => {
     if (busy) return;
     setBusy(true);
@@ -2199,6 +2256,7 @@ function SyncSection({ timer }: { timer: Timer }) {
               ))}
             </ul>
           )}
+          <PhoneNameForm view={view} busy={busy} save={saveName} />
           <Switch
             className={styles.radio}
             label="Sync Dictionary words"

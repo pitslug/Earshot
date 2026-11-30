@@ -339,6 +339,17 @@ pub const NOT_ANOTHER_DEVICE: &str =
 /// characters (the table's `device_name_too_long`, `fixtures/ui/sync_copy_cases.json`).
 pub const DEVICE_NAME_TOO_LONG: &str = "The name can have at most 64 characters.";
 
+/// The one length rule for a device's own name (T11.3db, shared with the phone since T10.8q):
+/// [`DEVICE_NAME_TOO_LONG`] when the trimmed name has more than
+/// [`MAX_DEVICE_NAME`](earshot_runtime::sync::MAX_DEVICE_NAME) characters, else `None` (an empty
+/// name is accepted: it goes back to the device's own name). The name itself is stored only
+/// through [`earshot_runtime::sync::set_device_name`].
+#[must_use]
+pub fn device_name_refusal(name: &str) -> Option<&'static str> {
+    (name.trim().chars().count() > earshot_runtime::sync::MAX_DEVICE_NAME)
+        .then_some(DEVICE_NAME_TOO_LONG)
+}
+
 #[cfg(test)]
 #[path = "sync_tests.rs"]
 mod tests;

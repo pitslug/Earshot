@@ -236,7 +236,8 @@ export const PHONE_ONLY_COMMANDS = [
 ] as const;
 
 /** The desktop's Sync page commands the phone registers (T10.8d): join with a pairing code, the
- * devices, the voiceprint and Dictionary switches and removing the phone. Setting up the first
+ * devices, the voiceprint and Dictionary switches, this phone's name (T10.8q) and removing the
+ * phone. Setting up the first
  * device, pairing codes for others and the rest stay on the desktop. */
 export const PHONE_SYNC_COMMANDS = [
   "syncView",
@@ -244,6 +245,7 @@ export const PHONE_SYNC_COMMANDS = [
   "joinSync",
   "setSyncVoiceprints",
   "setSyncDictionary",
+  "setSyncDeviceName",
   "removeSyncDevice",
 ] as const;
 
@@ -404,6 +406,7 @@ export function phoneIpc(
   ipc.joinSync = (address: string, code: string) => base.joinSync(address, code);
   ipc.setSyncVoiceprints = (on: boolean) => base.setSyncVoiceprints(on);
   ipc.setSyncDictionary = (on: boolean) => base.setSyncDictionary(on);
+  ipc.setSyncDeviceName = (name: string) => base.setSyncDeviceName(name);
   ipc.removeSyncDevice = () => base.removeSyncDevice();
   ipc.phoneVault = () => vault.phoneVault();
   ipc.choosePhoneVault = () => vault.choosePhoneVault();

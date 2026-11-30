@@ -96,7 +96,8 @@ use earshot_runtime::sync::{
 };
 use earshot_views::summary_order::{Named, StepContext, stop_copy};
 use earshot_views::sync::{
-    SyncDeviceView, SyncView, Wording, address_copy_in, command_copy_in, device_view, view_in,
+    SyncDeviceView, SyncView, Wording, address_copy_in, command_copy_in, device_name_refusal,
+    device_view, view_in,
 };
 use serde::Serialize;
 use zeroize::Zeroize;
@@ -971,6 +972,27 @@ pub fn join(
             false,
         )),
     }
+}
+
+/// Sets this phone's name as its other devices show it (T10.8q, the desktop's
+/// `sync_settings::set_device_name`): the shared length rule, the runtime's own setting (empty goes
+/// back to the phone's own name), then a tick, as the desktop's nudge; the next presence carries
+/// the name (within `PRESENCE_EVERY` while sync runs).
+///
+/// # Errors
+/// Kind [`INVALID_KIND`] with the shared copy for a name over the limit (nothing is stored);
+/// fixed copy of a store failure.
+pub fn set_device_name(
+    services: &Services,
+    sync: &PhoneSync,
+    name: &str,
+) -> Result<SyncView, PhoneError> {
+    if let Some(refused) = device_name_refusal(name) {
+        return Err(PhoneError::new(INVALID_KIND, refused, false));
+    }
+    earshot_runtime::sync::set_device_name(services, name).map_err(sync_error)?;
+    sync.tick_soon();
+    view(services, sync)
 }
 
 /// Turns voiceprint sync on or off (off by default: biometric).

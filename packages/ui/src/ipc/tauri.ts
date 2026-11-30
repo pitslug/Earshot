@@ -76,6 +76,8 @@ export function createAndroidIpc(): PhoneAppIpc {
     joinSync: async (address, code) => unwrap(await commands.joinSync(address, code)),
     setSyncVoiceprints: async (on) => unwrap(await commands.setSyncVoiceprints(on)),
     setSyncDictionary: async (on) => unwrap(await commands.setSyncDictionary(on)),
+    // This phone's name (T10.8q): the desktop's command, same argument.
+    setSyncDeviceName: async (name) => unwrap(await commands.setSyncDeviceName(name)),
     removeSyncDevice: async () => unwrap(await commands.removeSyncDevice()),
     // What a sync tick brought, by id (T10.8e).
     onSyncEvent: (handler) => events.syncEvent.listen((event) => handler(event.payload)),
