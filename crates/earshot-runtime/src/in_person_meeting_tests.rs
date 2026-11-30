@@ -2994,7 +2994,10 @@ fn in_person_asking_a_left_retranscription_asks_nothing_and_keeps_the_record() {
             run_done(HostPost::NothingToProcess)
         })
     });
-    let w = super::asking::asking_with(w, logging_ask(&log, None));
+    // The production step (its StepLeft arm keeps the record).
+    let writers =
+        crate::offload::ComputersOnly::new(Arc::new(crate::sync::MemoryVault::default()), None);
+    let w = super::asking::asking(w, writers);
     let awake = HandClock::default();
     let watch = CleanupClocks {
         awake: awake.awake(),
@@ -3022,7 +3025,12 @@ fn in_person_asking_a_left_retranscription_asks_nothing_and_keeps_the_record() {
     awake.advance(AfterBounds::default().load);
     let report = driver.recv_timeout(WAIT).expect("the cleanup ends");
     assert_eq!(report.retranscription_missing, Some(NoOutcome::Left));
-    assert_eq!(*log.lock().unwrap(), ["speakers", "skip StepLeft"]);
+    assert_eq!(
+        *log.lock().unwrap(),
+        ["speakers"],
+        "no re-transcription answer, no ask"
+    );
+    assert!(report.asked.is_none());
     assert!(crate::offload::ask_is_pending(&svc, outcome.meeting).unwrap());
     release.send(()).unwrap();
 }
