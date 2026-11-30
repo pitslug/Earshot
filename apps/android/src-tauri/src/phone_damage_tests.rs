@@ -316,26 +316,46 @@ fn damaged_phone_listener_is_set_before_the_first_start() {
             .flat_map(str::split_whitespace)
             .collect()
     }
-    fn wired(code: &str) -> bool {
-        let hear = code.find("sync.hear_damage(damage_listener(Arc::clone(&slot)));");
-        let start = code.find("sync.run_with_screen(");
-        let open = code.find("start_opening(&slot,root);start_damage_scan(&slot,spawn_named);");
-        matches!((hear, start), (Some(h), Some(s)) if h < s)
-            && code.matches("hear_damage(").count() == 1
-            && open.is_some()
+    // Since T10.8va the shared state (`phone_shared.rs`) makes the host and sets its listeners;
+    // the screen's lifecycle and the start-up scan come after, in `attach_screen`, which `run()`
+    // calls only once it has the state.
+    fn wired(lib: &str, shared: &str) -> bool {
+        let hear = shared.find("sync.hear_damage(crate::damage_listener(Arc::clone(&slot)));");
+        let open = shared.find("crate::start_opening_with(&slot,open(),spawn);");
+        let attach = shared.find("pub(crate)fnattach_screen(");
+        let start = shared.find("sync.run_with_screen(");
+        let scan = shared.find("crate::start_damage_scan(&shared.slot,spawn);");
+        let take = lib.find("phone_shared::SHARED.get_or_init(");
+        let screen = lib.find("phone_shared::attach_screen(");
+        matches!(
+            (hear, open, attach, start, scan),
+            (Some(h), Some(o), Some(a), Some(s), Some(d)) if h < o && o < a && a < s && s < d
+        ) && matches!((take, screen), (Some(t), Some(s)) if t < s)
+            && shared.matches("hear_damage(").count() == 1
+            && !lib.contains("hear_damage(")
     }
-    let code = squeezed(include_str!("lib.rs"));
-    assert!(wired(&code));
-    let swapped = code
-        .replace("sync.hear_damage(damage_listener(Arc::clone(&slot)));", "")
+    let lib = squeezed(include_str!("lib.rs"));
+    let shared = squeezed(include_str!("phone_shared.rs"));
+    assert!(wired(&lib, &shared));
+    let swapped = shared
+        .replace(
+            "sync.hear_damage(crate::damage_listener(Arc::clone(&slot)));",
+            "",
+        )
         .replace(
             "sync.run_with_screen(",
-            "sync.run_with_screen(;sync.hear_damage(damage_listener(Arc::clone(&slot)));",
+            "sync.run_with_screen(;sync.hear_damage(crate::damage_listener(Arc::clone(&slot)));",
         );
-    assert!(!wired(&swapped));
+    assert!(!wired(&lib, &swapped));
     assert!(!wired(
-        &code.replace("start_damage_scan(&slot,spawn_named);", "")
+        &lib,
+        &shared.replace("crate::start_damage_scan(&shared.slot,spawn);", "")
     ));
+    let late = lib.replace(
+        "phone_shared::attach_screen(",
+        "phone_shared::attach_screen_late(",
+    );
+    assert!(!wired(&late, &shared));
 }
 
 /// The listener over a store still opening makes no scans (it never waits for the open).

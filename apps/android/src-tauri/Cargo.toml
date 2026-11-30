@@ -59,6 +59,9 @@ zeroize = { version = "1", default-features = false }
 # own `libonnxruntime.so`, `earshot_onnx::android_library`) and llama.cpp (its `.so` set beside
 # this library in the APK). `cargo xtask android build` places those libraries.
 earshot-runtime = { path = "../../../crates/earshot-runtime", default-features = false, features = ["engines"] }
+# The background sync run's JNI entry (T10.8va, `background_jni.rs`): the adapter crates' version
+# and features.
+jni = { version = "0.21", default-features = false }
 
 [dev-dependencies]
 # The meeting written the way the runtime writes it, shared by the views' tests (T10.2b1b); a

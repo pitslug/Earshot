@@ -425,7 +425,7 @@ fn declared_modules(source: &str) -> Vec<Declared> {
 
 /// Every source file reached from `roots` through module declarations: (shipped, test-only),
 /// a file being test-only when its declaration or one above it is test-only.
-fn declared_files(roots: &[PathBuf]) -> (Vec<PathBuf>, Vec<PathBuf>) {
+pub(crate) fn declared_files(roots: &[PathBuf]) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let (mut shipped, mut tests) = (Vec::new(), Vec::new());
     // (file, whether its child modules live in its own folder: a crate root, `mod.rs` or a
     // `#[path]` file, and whether it is test-only)
