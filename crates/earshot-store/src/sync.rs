@@ -1226,7 +1226,7 @@ pub(crate) fn outbox_sent_in(
         if SYNCED_TABLES.contains(table) && g.updated_at_lenient(table, *id)? == Some(Some(*stamp))
         {
             let left = g.outbox_forget(table, *id)?;
-            if left > 0 && *table == SENT_AT_TABLE {
+            if left > 0 {
                 g.record_sent(table, *id, sent_ms)?;
             }
             gone += left;
@@ -1234,9 +1234,6 @@ pub(crate) fn outbox_sent_in(
     }
     Ok(gone)
 }
-
-/// The one table whose rows' sent-at is recorded (T10.9d: a phone's claim windows).
-const SENT_AT_TABLE: &str = "summary_request";
 
 /// Counts a sample a repair erased and names its meeting (read in the repair's own query), so
 /// a window showing that meeting reloads.
@@ -1442,24 +1439,19 @@ impl Store {
         Ok(u64::try_from(n).unwrap_or(0))
     }
 
-    /// Whether this device's latest change of the summary request `id` still waits to be sent.
-    ///
-    /// # Errors
-    /// Store errors.
-    pub fn summary_request_queued(&self, id: EntityId) -> Result<bool, StoreError> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT 1 FROM sync_outbox WHERE tbl = 'summary_request' AND id = ?1",
-        )?;
-        Ok(stmt.exists([&id.as_uuid().as_bytes()[..]])?)
-    }
-
     /// When the summary request `id` left this device's outbox (device clock, as the push
-    /// passed it to [`Store::outbox_sent`]), or `None` while it waits to be sent (T10.9d: a
-    /// phone's claim windows run from it). Queuing the row again forgets the reading in the
-    /// same statement (migration 12's trigger), so a reset, a join or a failed push can never
-    /// leave an older reading behind. A request out of the outbox with no reading (sent before
-    /// migration 12, or its waiting copy here replaced by a pulled one) gets `now_ms`, written
-    /// in this one transaction, so it reads the same at every later step.
+    /// passed it to [`Store::outbox_sent`]), or `None` while it waits to be sent or once it is
+    /// closed (T10.9d: a phone's claim windows run from it). Queuing the row again forgets the
+    /// reading in the same statement (migration 12's trigger), so a reset, a join or a failed
+    /// push can never leave an older reading behind; closing or tombstoning the request (a
+    /// meeting deletion included) forgets it too, so the table holds open requests only.
+    ///
+    /// An open request out of the outbox with no reading gets `now_ms`, written in this one
+    /// transaction, so it reads the same at every later step. That covers a copy here replaced
+    /// by a pulled one while it waited, and a request sent before migration 12 (accepted, the
+    /// coordinator 2026-12-01): such a request gets a fresh window from the first step after
+    /// the update, which only unreleased T10.9c builds can have left, and which errs towards
+    /// waiting longer, never towards moving on early.
     ///
     /// # Errors
     /// Store errors.
@@ -1468,28 +1460,9 @@ impl Store {
         id: EntityId,
         now_ms: u64,
     ) -> Result<Option<u64>, StoreError> {
-        let now = i64::try_from(now_ms)
-            .map_err(|_| StoreError::Corrupt("a device time past i64".into()))?;
         self.immediate(|tx| {
-            let key = &id.as_uuid().as_bytes()[..];
-            // Only out of the outbox: the insert's own condition, so it can never record a
-            // row that is queued.
-            tx.conn.execute(
-                "INSERT INTO sync_sent (tbl, id, sent_ms) SELECT ?1, ?2, ?3 \
-                 WHERE NOT EXISTS (SELECT 1 FROM sync_outbox WHERE tbl = ?1 AND id = ?2) \
-                 ON CONFLICT (tbl, id) DO NOTHING",
-                params![SENT_AT_TABLE, key, now],
-            )?;
-            let ms: Option<i64> = tx
-                .conn
-                .query_row(
-                    "SELECT s.sent_ms FROM sync_sent s WHERE s.tbl = ?1 AND s.id = ?2 \
-                     AND NOT EXISTS (SELECT 1 FROM sync_outbox o WHERE o.tbl = ?1 AND o.id = ?2)",
-                    params![SENT_AT_TABLE, key],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            Ok(ms.and_then(|ms| u64::try_from(ms).ok()))
+            crate::guarded::record_first(&tx.conn, id, now_ms)?;
+            crate::guarded::sent_kept(&tx.conn, crate::guarded::SENT_AT_TABLE, id)
         })
     }
 

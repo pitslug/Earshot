@@ -19,6 +19,17 @@ use super::*;
 
 const DAY: u64 = 24 * 60 * 60_000;
 
+/// Whether the phone's request still waits to be sent: it has no sent-at (the store's read,
+/// which gives an open request out of the outbox a reading if it has none).
+fn queued(a: &Device, request: EntityId) -> bool {
+    let now = a.svc.clock.now_unix_ms();
+    a.svc
+        .store()
+        .summary_request_sent_at(request, now)
+        .unwrap()
+        .is_none()
+}
+
 /// A third device, a laptop that offers to write summaries with its local model, joined to the
 /// phone's vault; it has sent its presence.
 fn third(relay: &TestRelay, a: &Device) -> Device {
@@ -557,11 +568,11 @@ fn offload_asking_time_offline_never_uses_up_a_window() {
     relay.down();
     a.clock.advance_ms(2 * ASKING_CLAIM_WITHIN_MS);
     let _ = pass(&a, &host);
-    assert!(a.svc.store().summary_request_queued(first).unwrap());
+    assert!(queued(&a, first));
     assert_eq!(a.request(first).state, RequestState::Requested);
     relay.up();
     assert!(matches!(pass(&a, &host), PassOutcome::Done(Ok(()))));
-    assert!(!a.svc.store().summary_request_queued(first).unwrap());
+    assert!(!queued(&a, first));
     a.clock.advance_ms(ASKING_CLAIM_WITHIN_MS - 1);
     let _ = pass(&a, &host);
     assert_eq!(
@@ -947,7 +958,7 @@ fn offload_asking_a_request_queued_again_starts_its_window_again() {
                 let (store, hlc) = db.parts();
                 store.queue_everything(hlc, &*clock).unwrap();
             }
-            assert!(a.svc.store().summary_request_queued(request).unwrap());
+            assert!(queued(&a, request));
             a.step(&host);
             reach(&a, &host);
         }
@@ -1045,7 +1056,7 @@ fn offload_asking_a_reset_sent_again_at_once_starts_the_window_again() {
             relay.up();
             a.client().tick().unwrap();
             a.client().tick().unwrap();
-            assert!(!a.svc.store().summary_request_queued(request).unwrap());
+            assert!(!queued(&a, request));
         }
         a.clock.advance_ms(2 * 60_000);
         let r = a.step(&host);
@@ -1132,14 +1143,10 @@ fn offload_asking_a_step_racing_a_vault_reset_leaves_no_stale_sent_at() {
             2,
             "the step looked at both requests"
         );
-        assert_eq!(
-            a.svc.store().summary_request_queued(first).unwrap(),
-            reset,
-            "reset {reset}"
-        );
+        assert_eq!(queued(&a, first), reset, "reset {reset}");
         a.clock.advance_ms(ASKING_CLAIM_WITHIN_MS - 60_000);
         a.client().tick().unwrap();
-        assert!(!a.svc.store().summary_request_queued(first).unwrap());
+        assert!(!queued(&a, first));
         a.clock.advance_ms(2 * 60_000);
         a.step(&phone);
         assert_eq!(
@@ -1182,7 +1189,7 @@ fn offload_asking_a_join_requeue_alone_forgets_the_sent_at() {
         }
         // Sent again before any step sees it queued.
         a.client().tick().unwrap();
-        assert!(!a.svc.store().summary_request_queued(request).unwrap());
+        assert!(!queued(&a, request));
         a.clock.advance_ms(2 * 60_000);
         let r = a.step(&host);
         assert_eq!(r.withdrawn, usize::from(!join), "join {join}: {r:?}");

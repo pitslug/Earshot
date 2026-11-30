@@ -114,12 +114,28 @@ const UNHOLD_SQL: &str =
     "DELETE FROM sync_pending WHERE key = ?1 AND (wall_ms, logical, node) <= (?2, ?3, ?4)";
 /// Removes a row's outbox entry.
 const OUTBOX_FORGET_SQL: &str = "DELETE FROM sync_outbox WHERE tbl = ?1 AND id = ?2";
-/// Records when a row left the outbox by a send (migration 12, T10.9d).
-const RECORD_SENT_SQL: &str = "INSERT INTO sync_sent (tbl, id, sent_ms) VALUES (?1, ?2, ?3) \
+/// Records when an open summary request left the outbox by a send (migration 12, T10.9d); a
+/// closed or tombstoned request, or one of a deleted meeting, gets no reading.
+const RECORD_SENT_SQL: &str = "INSERT INTO sync_sent (tbl, id, sent_ms) \
+     SELECT 'summary_request', ?1, ?2 WHERE EXISTS (SELECT 1 FROM summary_request r \
+     WHERE r.id = ?1 AND r.deleted = 0 AND r.state IN ('requested', 'claimed') \
+     AND NOT EXISTS (SELECT 1 FROM meeting m WHERE m.id = r.meeting_id AND m.deleted = 1)) \
      ON CONFLICT (tbl, id) DO UPDATE SET sent_ms = excluded.sent_ms";
-/// A row's sent-at, only while it is out of the outbox.
-const SENT_KEPT_SQL: &str = "SELECT s.sent_ms FROM sync_sent s WHERE s.tbl = ?1 AND s.id = ?2 \
-     AND NOT EXISTS (SELECT 1 FROM sync_outbox o WHERE o.tbl = ?1 AND o.id = ?2)";
+/// Records a first reading for an open summary request out of the outbox that has none.
+const RECORD_FIRST_SQL: &str = "INSERT INTO sync_sent (tbl, id, sent_ms) \
+     SELECT 'summary_request', ?1, ?2 \
+     WHERE NOT EXISTS (SELECT 1 FROM sync_outbox o WHERE o.tbl = 'summary_request' AND o.id = ?1) \
+     AND EXISTS (SELECT 1 FROM summary_request r \
+     WHERE r.id = ?1 AND r.deleted = 0 AND r.state IN ('requested', 'claimed') \
+     AND NOT EXISTS (SELECT 1 FROM meeting m WHERE m.id = r.meeting_id AND m.deleted = 1)) \
+     ON CONFLICT (tbl, id) DO NOTHING";
+/// A summary request's sent-at, only while it is out of the outbox.
+const SENT_KEPT_SQL: &str = "SELECT s.sent_ms FROM sync_sent s \
+     WHERE s.tbl = 'summary_request' AND s.id = ?1 \
+     AND NOT EXISTS (SELECT 1 FROM sync_outbox o WHERE o.tbl = 'summary_request' AND o.id = ?1)";
+
+/// The one table whose rows' sent-at is recorded (T10.9d: a phone's claim windows).
+pub(crate) const SENT_AT_TABLE: &str = "summary_request";
 
 /// Each SQL constant of this module and the one function allowed to use it (the scan test
 /// reads this list from the source).
@@ -149,6 +165,7 @@ pub const SQL_OWNERS: &[(&str, &str)] = &[
     ("UNHOLD_SQL", "unhold"),
     ("OUTBOX_FORGET_SQL", "outbox_forget"),
     ("RECORD_SENT_SQL", "record_sent"),
+    ("RECORD_FIRST_SQL", "record_first"),
     ("SENT_KEPT_SQL", "sent_kept"),
 ];
 
@@ -849,32 +866,51 @@ fn outbox_forget(c: &Connection, table: &str, id: EntityId) -> Result<usize, Sto
 }
 
 fn record_sent(c: &Connection, table: &str, id: EntityId, sent_ms: u64) -> Result<(), StoreError> {
-    c.prepare_cached(RECORD_SENT_SQL)?.execute(params![
-        table,
-        &id.as_uuid().as_bytes()[..],
-        i64_of(sent_ms)?
-    ])?;
+    if table != SENT_AT_TABLE {
+        return Ok(());
+    }
+    c.prepare_cached(RECORD_SENT_SQL)?
+        .execute(params![&id.as_uuid().as_bytes()[..], i64_of(sent_ms)?])?;
     Ok(())
 }
 
-/// A row's sent-at while it is out of the outbox; a stored value that does not read as a
-/// time counts as none (the step then records its own).
-fn sent_kept(c: &Connection, table: &str, id: EntityId) -> Result<Option<u64>, StoreError> {
-    use rusqlite::OptionalExtension;
-    let ms = c
-        .query_row(
-            SENT_KEPT_SQL,
-            params![table, &id.as_uuid().as_bytes()[..]],
-            |r| Ok(r.get_ref(0)?.as_i64().ok()),
-        )
-        .optional()?;
-    Ok(ms.flatten().and_then(|ms| u64::try_from(ms).ok()))
+/// Gives the summary request `id` the reading `now_ms` when it is open, out of the outbox and
+/// has none ([`crate::Store::summary_request_sent_at`]).
+pub(crate) fn record_first(c: &Connection, id: EntityId, now_ms: u64) -> Result<(), StoreError> {
+    c.prepare_cached(RECORD_FIRST_SQL)?
+        .execute(params![&id.as_uuid().as_bytes()[..], i64_of(now_ms)?])?;
+    Ok(())
+}
+
+/// A row's sent-at while it is out of the outbox: only a summary request can have one, so any
+/// other table reads none without a query. A stored value that does not read as a time counts
+/// as none (the step then records its own).
+pub(crate) fn sent_kept(
+    c: &Connection,
+    table: &str,
+    id: EntityId,
+) -> Result<Option<u64>, StoreError> {
+    if table != SENT_AT_TABLE {
+        return Ok(None);
+    }
+    let mut st = c.prepare_cached(SENT_KEPT_SQL)?;
+    let mut rows = st.query(params![&id.as_uuid().as_bytes()[..]])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    Ok(row
+        .get_ref(0)?
+        .as_i64()
+        .ok()
+        .and_then(|ms| u64::try_from(ms).ok()))
 }
 
 /// Writes a pulled row's outbox entry away while keeping its sent-at (T10.9d): the row's
 /// trigger queues it and this forgets it in one savepoint, which is no trip to the relay, so a
-/// row that was out of the outbox before keeps the reading migration 12's trigger dropped.
-/// `kept` is [`sent_kept`] read before the write.
+/// row that was out of the outbox before keeps the reading migration 12's trigger dropped
+/// (only while the request stays open: [`record_sent`]). `kept` is [`sent_kept`] read before
+/// the write. With [`GuardedTx::outbox_forget`] for a send, the only way a pulled row leaves the
+/// outbox (`guarded_outbox_forget_has_only_its_named_callers`).
 fn forget_pulled(
     c: &Connection,
     table: &str,
@@ -1641,7 +1677,8 @@ impl GuardedTx<'_, '_> {
         unhold(self.c(), inc)
     }
 
-    /// Removes a row's outbox entry.
+    /// Removes a row's outbox entry after a send ([`crate::sync::outbox_sent_in`] only; a pulled
+    /// row goes through [`GuardedTx::forget_pulled`], which keeps its sent-at).
     ///
     /// # Errors
     /// Store errors.
@@ -1660,18 +1697,6 @@ impl GuardedTx<'_, '_> {
         sent_ms: u64,
     ) -> Result<(), StoreError> {
         record_sent(self.c(), table, id, sent_ms)
-    }
-
-    /// The row's sent-at while it is out of the outbox ([`sent_kept`]).
-    ///
-    /// # Errors
-    /// Store errors.
-    pub(crate) fn sent_kept(
-        &mut self,
-        table: &str,
-        id: EntityId,
-    ) -> Result<Option<u64>, StoreError> {
-        sent_kept(self.c(), table, id)
     }
 
     /// [`forget_pulled`]: a pulled row's entry forgotten, its sent-at `kept`.
@@ -2104,10 +2129,10 @@ pub(crate) fn apply_page<C: Clock + ?Sized>(
                 Withdrawal::Lww => {}
                 Withdrawal::TakeIt => {
                     // Written as it came: only the asker writes a withdrawal, so this device
-                    // never stamps one of its own here.
-                    let kept = g.sent_kept(row.table(), row.id())?;
+                    // never stamps one of its own here. A withdrawal closes the request, so it
+                    // keeps no sent-at (migration 12's closing trigger).
                     g.put_synced(row)?;
-                    g.forget_pulled(row.table(), row.id(), kept)?;
+                    g.forget_pulled(row.table(), row.id(), None)?;
                     g.unhold(inc)?;
                     let _ = hlc.observe(inc.stamp, clock);
                     out.written += 1;
@@ -2741,5 +2766,101 @@ mod tests {
                 "{planted}"
             );
         }
+    }
+
+    /// Every call of `outbox_forget(` in the shipped text of `files`, as (file, the function it
+    /// is in): the enclosing function is the last `fn ` before the call.
+    fn outbox_forget_callers(files: &[(String, String)]) -> Vec<(String, String)> {
+        let mut found = Vec::new();
+        for (file, text) in files {
+            let code = shipped(text);
+            for (i, _) in code.match_indices("outbox_forget(") {
+                if code[..i].ends_with("fn ") {
+                    continue;
+                }
+                let name: String = code[..i]
+                    .rfind("fn ")
+                    .map(|f| {
+                        code[f + 3..]
+                            .chars()
+                            .take_while(|c| c.is_alphanumeric() || *c == '_')
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                found.push((file.clone(), name));
+            }
+        }
+        found.sort();
+        found
+    }
+
+    /// The store's own sources (`src/`, recursively).
+    fn store_sources() -> Vec<(String, String)> {
+        fn walk(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                    out.push((name, std::fs::read_to_string(&path).unwrap()));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut out,
+        );
+        assert!(
+            out.iter().any(|(f, _)| f == "sync.rs"),
+            "the scan reads the sources"
+        );
+        out
+    }
+
+    /// The callers allowed to drop a row's outbox entry (T10.9d review): the send's
+    /// `outbox_sent_in` (through the `GuardedTx::outbox_forget` wrapper) and `forget_pulled`,
+    /// which keeps a pulled row's sent-at. Any other caller, such as a new apply arm forgetting
+    /// a pulled row directly, would silently drop the phone's claim-window start.
+    const OUTBOX_FORGET_CALLERS: &[(&str, &str)] = &[
+        ("guarded.rs", "forget_pulled"),
+        ("guarded.rs", "outbox_forget"),
+        ("sync.rs", "outbox_sent_in"),
+    ];
+
+    /// The control's planted apply arm.
+    const PLANTED_ARM: &str = r"
+fn planted_arm(g: &mut GuardedTx<'_, '_>, row: &SyncedRow) {
+    let _ = g.outbox_forget(row.table(), row.id());
+}
+";
+
+    #[test]
+    fn guarded_outbox_forget_has_only_its_named_callers() {
+        let want: Vec<(String, String)> = OUTBOX_FORGET_CALLERS
+            .iter()
+            .map(|(f, n)| ((*f).to_owned(), (*n).to_owned()))
+            .collect();
+        let real = store_sources();
+        assert_eq!(outbox_forget_callers(&real), want);
+        // The control: a planted apply arm forgetting a pulled row directly is found.
+        let planted: Vec<(String, String)> = real
+            .iter()
+            .map(|(f, t)| {
+                let t = if f == "guarded.rs" {
+                    format!("{t}{PLANTED_ARM}")
+                } else {
+                    t.clone()
+                };
+                (f.clone(), t)
+            })
+            .collect();
+        let found = outbox_forget_callers(&planted);
+        assert!(
+            found.contains(&("guarded.rs".to_owned(), "planted_arm".to_owned())),
+            "{found:?}"
+        );
+        assert_ne!(found, want);
     }
 }
