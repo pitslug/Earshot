@@ -164,6 +164,9 @@ impl MessagesClient {
             .header("anthropic-version", ANTHROPIC_VERSION)
             .body(body)
             .timeout(self.config.request_timeout);
+        if let Some(left) = &self.config.time_left {
+            req = req.time_left(std::sync::Arc::clone(left));
+        }
         if let Some(key) = &self.config.api_key {
             req = req.header("x-api-key", key.expose());
         }

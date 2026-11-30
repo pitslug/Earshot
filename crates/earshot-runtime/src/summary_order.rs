@@ -622,6 +622,18 @@ pub fn online_service(store: &Store) -> Result<(Option<Service>, Vec<String>), R
     })
 }
 
+/// Whether online writer `step` is the one online service picked ([`online_service`],
+/// docs/summary-order.md 12.9a): a run tries an online step only then. Every writer that builds
+/// an online step asks it, under the same store guard as the settings it builds from (the
+/// desktop's `host::SettingsWriters`, the phone's `offload::ComputersAndOnline`).
+///
+/// # Errors
+/// Store errors.
+pub fn is_the_pick(store: &Store, step: WriterStep) -> Result<bool, RuntimeError> {
+    let (pick, _) = online_service(store)?;
+    Ok(pick.map(Service::step) == Some(step))
+}
+
 /// Checks `order` against `settings` (the endpoint fields when an endpoint step is present,
 /// wherever it sits) and this device `me` (when known).
 ///

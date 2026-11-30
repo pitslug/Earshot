@@ -71,6 +71,8 @@ earshot-views-testkit = { path = "../../../crates/earshot-views-testkit" }
 serde_json = "1.0.154"
 # The relay in process for the pairing tests (T10.8d); a dev edge only, as the desktop's.
 earshot-sync-server = { path = "../../../crates/earshot-sync-server" }
+# The summary endpoint's mock (T10.10a); a dev edge only (net guard TEST_SUPPORT_PACKAGES).
+earshot-llm-replay = { path = "../../../crates/earshot-llm-replay" }
 # Damage made by SQL in the damaged-items tests (T10.8e2b; same version and features as
 # earshot-store).
 rusqlite = { version = "0.40.2", features = ["bundled"] }
