@@ -192,9 +192,13 @@ function NameForm({ view, state }: { view: SyncView; state: SyncPageState }) {
       className={styles.form}
       onSubmit={(e) => {
         e.preventDefault();
-        void state.saveDeviceName(name).then((refused) => {
-          setError(refused);
-          if (refused === null) setName((n) => n.trim());
+        void state.saveDeviceName(name).then((answer) => {
+          if ("refused" in answer) {
+            setError(answer.refused);
+          } else {
+            setError(null);
+            setName(answer.saved);
+          }
         });
       }}
     >

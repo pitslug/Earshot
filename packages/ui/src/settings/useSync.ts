@@ -33,6 +33,11 @@ export interface SyncForm {
 const EMPTY_FORM: SyncForm = { address: "", secret: "", error: null };
 
 /** Everything the Sync page shows and does. */
+/** What saving a device's name answered (T10.8q): the refusal's copy, or the name now stored,
+ * which a name form shows so its Save turns off again (an empty name comes back as the device's
+ * own name). Shared by the desktop's and the phone's name forms. */
+export type NameSaved = { refused: string } | { saved: string };
+
 export interface SyncPageState {
   load: Load<SyncView>;
   busy: boolean;
@@ -57,8 +62,8 @@ export interface SyncPageState {
   setDictionary: (on: boolean) => Promise<void>;
   /** "Write summaries for my other computers" (T11.3db). */
   setOfferSummaries: (on: boolean) => Promise<void>;
-  /** Saves this computer's name; resolves with the refusal's copy, or null when saved. */
-  saveDeviceName: (name: string) => Promise<string | null>;
+  /** Saves this computer's name; resolves with the refusal's copy, or the name now stored. */
+  saveDeviceName: (name: string) => Promise<NameSaved>;
   syncNow: () => Promise<void>;
   showCode: () => Promise<void>;
   hideCode: () => void;
@@ -227,10 +232,11 @@ export function useSync(timer: Timer): SyncPageState {
     saveDeviceName: async (name) => {
       setBusy(true);
       try {
-        shown(await ipc.setSyncDeviceName(name));
-        return null;
+        const v = await ipc.setSyncDeviceName(name);
+        shown(v);
+        return { saved: v.device_name };
       } catch (e) {
-        return errorText(e);
+        return { refused: errorText(e) };
       } finally {
         setBusy(false);
       }

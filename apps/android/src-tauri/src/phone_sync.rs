@@ -856,7 +856,8 @@ impl PhoneSync {
         self.host.passing()
     }
 
-    /// After a kind switch: a running thread ticks now, so the change goes out at once.
+    /// After a local change that goes out through the outbox (a kind switch, a withdrawn
+    /// request): a running thread ticks soon, so it goes out at once. A tick sends no presence.
     fn tick_soon(&self) {
         self.host.nudge();
     }
@@ -975,24 +976,43 @@ pub fn join(
 }
 
 /// Sets this phone's name as its other devices show it (T10.8q, the desktop's
-/// `sync_settings::set_device_name`): the shared length rule, the runtime's own setting (empty goes
-/// back to the phone's own name), then a tick, as the desktop's nudge; the next presence carries
-/// the name (within `PRESENCE_EVERY` while sync runs).
+/// `sync_settings::set_device_name`): the shared length rule, then the runtime's own setting
+/// (empty goes back to the phone's own name, `PHONE_NAME`). The name reaches the other devices
+/// with the next presence beat (within `PRESENCE_EVERY` while sync runs); no tick is asked for,
+/// because a tick sends no presence and a rename puts nothing in the outbox.
+///
+/// A stored name answers success even when the read after it fails (the batch 31 rule): the view
+/// read before the write, carrying the stored name.
 ///
 /// # Errors
-/// Kind [`INVALID_KIND`] with the shared copy for a name over the limit (nothing is stored);
-/// fixed copy of a store failure.
+/// Kind [`INVALID_KIND`] with the shared copy for a name over the limit, or fixed copy of a store
+/// or vault failure before the write; nothing is stored either way.
 pub fn set_device_name(
     services: &Services,
     sync: &PhoneSync,
     name: &str,
 ) -> Result<SyncView, PhoneError> {
+    set_device_name_reading(services, name, || view(services, sync))
+}
+
+/// [`set_device_name`] with the view read by `read` (a test seam: the read after the write can
+/// fail on its own).
+fn set_device_name_reading(
+    services: &Services,
+    name: &str,
+    read: impl Fn() -> Result<SyncView, PhoneError>,
+) -> Result<SyncView, PhoneError> {
     if let Some(refused) = device_name_refusal(name) {
         return Err(PhoneError::new(INVALID_KIND, refused, false));
     }
+    let before = read()?;
     earshot_runtime::sync::set_device_name(services, name).map_err(sync_error)?;
-    sync.tick_soon();
-    view(services, sync)
+    Ok(read().unwrap_or_else(|_| SyncView {
+        // What `sync_settings` reads back for the name just stored.
+        device_name: earshot_runtime::sync::clean_name(name)
+            .unwrap_or_else(earshot_runtime::sync::computer_name),
+        ..before
+    }))
 }
 
 /// Turns voiceprint sync on or off (off by default: biometric).

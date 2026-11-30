@@ -113,7 +113,7 @@ import {
 } from "../ipc";
 import { EndpointForm, type RowControl, ServicePicker, WriterRow } from "../settings/SummariesPage";
 import { type JoinState, JoinWithCodeForm, deviceState } from "../settings/SyncPage";
-import type { SyncForm } from "../settings/useSync";
+import type { NameSaved, SyncForm } from "../settings/useSync";
 
 /** What the recording screen says of what it records (T10.4: meetings are kept on the phone;
  * replaces T10.4h's interim line). */
@@ -2041,8 +2041,8 @@ export function phoneDeviceName(d: SyncDeviceView): string {
 const EMPTY_JOIN: SyncForm = { address: "", secret: "", error: null };
 
 /** This phone's name as its other devices show it (T10.8q), the desktop's name form: typed text
- * saved with its own button, a refusal under the field, the value trimmed once saved. `save`
- * answers the refusal's copy, or `null` once saved. */
+ * saved with its own button, a refusal under the field, and once saved the name Rust stored (an
+ * empty field comes back as the phone's own name), so Save turns off again. */
 function PhoneNameForm({
   view,
   busy,
@@ -2050,7 +2050,7 @@ function PhoneNameForm({
 }: {
   view: SyncView;
   busy: boolean;
-  save: (name: string) => Promise<string | null>;
+  save: (name: string) => Promise<NameSaved>;
 }) {
   const styles = useStyles();
   const [name, setName] = useState(view.device_name);
@@ -2061,9 +2061,13 @@ function PhoneNameForm({
       className={styles.syncForm}
       onSubmit={(e) => {
         e.preventDefault();
-        void save(name).then((refused) => {
-          setError(refused);
-          if (refused === null) setName((n) => n.trim());
+        void save(name).then((answer) => {
+          if ("refused" in answer) {
+            setError(answer.refused);
+          } else {
+            setError(null);
+            setName(answer.saved);
+          }
         });
       }}
     >
@@ -2076,7 +2080,7 @@ function PhoneNameForm({
           className={styles.touchButton}
           disabled={busy || name.trim() === view.device_name}
         >
-          Save name
+          {PHONE_SYNC.name_save}
         </Button>
       </div>
     </form>
@@ -2176,14 +2180,15 @@ function SyncSection({ timer }: { timer: Timer }) {
       }
     },
   };
-  const saveName = async (name: string): Promise<string | null> => {
+  const saveName = async (name: string): Promise<NameSaved> => {
     setBusy(true);
     setError(null);
     try {
-      setView(await ipc.setSyncDeviceName(name));
-      return null;
+      const v = await ipc.setSyncDeviceName(name);
+      setView(v);
+      return { saved: v.device_name };
     } catch (e) {
-      return errorText(e);
+      return { refused: errorText(e) };
     } finally {
       setBusy(false);
     }

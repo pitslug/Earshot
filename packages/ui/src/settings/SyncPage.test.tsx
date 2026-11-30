@@ -639,6 +639,13 @@ describe("the Sync page", () => {
     await user.click(within(form).getByRole("button", { name: "Save name" }));
     await waitFor(() => expect(field).toHaveValue("Invented laptop"));
     expect(within(form).queryByText(DEVICE_NAME_TOO_LONG)).toBeNull();
-    expect(calls.filter((c) => c === "setSyncDeviceName")).toHaveLength(2);
+    expect(within(form).getByRole("button", { name: "Save name" })).toBeDisabled();
+    // Empty goes back to the computer's own name (the mock's "Desk"), shown in the field, and
+    // Save turns off again (T10.8q review).
+    await user.clear(field);
+    await user.click(within(form).getByRole("button", { name: "Save name" }));
+    await waitFor(() => expect(field).toHaveValue("Desk"));
+    expect(within(form).getByRole("button", { name: "Save name" })).toBeDisabled();
+    expect(calls.filter((c) => c === "setSyncDeviceName")).toHaveLength(3);
   });
 });

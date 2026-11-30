@@ -1472,9 +1472,86 @@ fn sync_phone_renames_itself_and_the_computer_lists_the_new_name() {
     wait_for("the computer never heard the new name", || {
         computer.phone_name().as_deref() == Some("Invented pocket")
     });
-    // Empty goes back to the device's own name (on a phone, "Phone").
+    // Empty goes back to the device's own name: on a phone `PHONE_NAME` ("Phone"), which the
+    // computer hears. On the build host the same rule gives the host's name, so the host run
+    // checks the rule (`own_name` for a phone) and the phone's run checks the word itself.
     let back = set_device_name(&phone.svc, &phone.sync, "   ").unwrap();
+    let own = earshot_runtime::sync::computer_name();
+    assert_eq!(back.device_name, own);
+    assert_eq!(
+        earshot_runtime::sync::own_name(true, Some("Invented desk".into())),
+        earshot_runtime::sync::PHONE_NAME
+    );
+    if cfg!(target_os = "android") {
+        assert_eq!(own, earshot_runtime::sync::PHONE_NAME);
+    }
+    wait_for("the computer never heard the phone's own name", || {
+        computer.phone_name().as_deref() == Some(own.as_str())
+    });
+    phone.sync.close(CLOSE_WAIT);
+}
+
+/// T10.8q review: a stored rename answers success even when the read after it fails, with the
+/// view read before and the stored name; a read that fails before the write refuses and stores
+/// nothing (the control).
+#[test]
+fn sync_phone_rename_answers_success_when_the_read_after_it_fails() {
+    let phone = phone();
+    let reads = std::cell::Cell::new(0);
+    let failing = || PhoneError::new(SYNC_ERROR_KIND, "invented read failure", false);
+    let second_fails = || {
+        reads.set(reads.get() + 1);
+        if reads.get() == 1 {
+            view(&phone.svc, &phone.sync)
+        } else {
+            Err(failing())
+        }
+    };
+    let saved = set_device_name_reading(&phone.svc, " Invented pocket ", second_fails).unwrap();
+    assert_eq!(reads.get(), 2, "read before and after the write");
+    assert_eq!(saved.device_name, "Invented pocket");
+    assert_eq!(
+        earshot_runtime::sync::sync_settings(&phone.svc.store())
+            .unwrap()
+            .device_name,
+        "Invented pocket"
+    );
+    // Empty: the view carries the name the setting reads back.
+    reads.set(0);
+    let back = set_device_name_reading(&phone.svc, "", second_fails).unwrap();
     assert_eq!(back.device_name, earshot_runtime::sync::computer_name());
+    // Control: the first read failing refuses before anything is stored.
+    let e = set_device_name_reading(&phone.svc, "Invented other", || Err(failing())).unwrap_err();
+    assert_eq!(e.message, "invented read failure");
+    assert_eq!(
+        view(&phone.svc, &phone.sync).unwrap().device_name,
+        earshot_runtime::sync::computer_name()
+    );
+}
+
+/// T10.8q review: the rename asks for no tick, because a tick sends no presence: with a long
+/// presence interval the computer still lists the old name after a rename while ticks run (the
+/// name waits for the next beat), so a nudge here could not be told apart by any test.
+#[test]
+fn sync_phone_rename_goes_out_with_the_next_presence_not_a_tick() {
+    let timing = SyncTiming {
+        tick: Duration::from_millis(50),
+        poll: Duration::from_millis(10),
+        presence: Duration::from_secs(600),
+    };
+    let (_env, computer, phone) = joined(timing);
+    let life = run_screen(&phone);
+    assert!(life.settled(SETTLE));
+    wait_for("the computer never saw the phone", || {
+        computer.phone_name().is_some()
+    });
+    let first = computer.phone_name();
+    set_device_name(&phone.svc, &phone.sync, "Invented pocket").unwrap();
+    let before = view(&phone.svc, &phone.sync).unwrap().last_success_unix_ms;
+    wait_for("no tick ran after the rename", || {
+        view(&phone.svc, &phone.sync).unwrap().last_success_unix_ms > before
+    });
+    assert_eq!(computer.phone_name(), first, "a tick carried the name");
     phone.sync.close(CLOSE_WAIT);
 }
 

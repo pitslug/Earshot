@@ -275,3 +275,23 @@ fn sync_device_name_refusal_is_the_runtimes_limit_on_the_trimmed_name() {
         );
     }
 }
+
+/// T10.8q: the name a phone gives itself is written once, `PHONE_NAME`: the table's `own_name`
+/// (the UI mock's phone default) is it, and the rename form's hint names it as the name an empty
+/// field goes back to.
+#[test]
+fn sync_phone_own_name_is_the_runtimes_phone_name() {
+    let table = table();
+    let phone = &table["phone"];
+    let own = earshot_runtime::sync::PHONE_NAME;
+    assert_eq!(phone["own_name"].as_str(), Some(own));
+    let hint = phone["screen"]["name_explained"].as_str().unwrap();
+    assert!(
+        hint.ends_with(&format!("Leave it empty to use {own}.")),
+        "{hint}"
+    );
+    assert_eq!(
+        earshot_runtime::sync::own_name(true, Some("Invented desk".into())),
+        own
+    );
+}

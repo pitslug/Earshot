@@ -58,6 +58,9 @@ describe("phone sync", () => {
     // The rename form (T10.8q, the owner's words, 2026-12-01).
     expect(PHONE_SYNC.name_label).toBe("This phone's name");
     expect(PHONE_SYNC.name_explained).toBe("How your other devices show this phone. Leave it empty to use Phone.");
+    expect(PHONE_SYNC.name_save).toBe("Save name");
+    // The mock's phone default is the table's own name (pinned to `PHONE_NAME` in Rust).
+    expect(table.phone.own_name).toBe("Phone");
     for (const text of Object.values(PHONE_SYNC)) expect(text.toLowerCase()).not.toContain("this computer");
   });
 
@@ -173,10 +176,11 @@ describe("phone sync", () => {
     await waitFor(() => expect(field).toHaveValue("Invented pocket"));
     expect(within(form).queryByText(table.device_name_too_long)).toBeNull();
     expect(within(form).getByRole("button", { name: "Save name" })).toBeDisabled();
-    // Empty goes back to the phone's own name.
+    // Empty goes back to the phone's own name, shown in the field, and Save turns off again.
     await user.clear(field);
     await user.click(within(form).getByRole("button", { name: "Save name" }));
-    await waitFor(() => expect(field).toHaveValue(""));
+    await waitFor(() => expect(field).toHaveValue("Phone"));
+    expect(within(form).getByRole("button", { name: "Save name" })).toBeDisabled();
     expect(calls.filter((c) => c === "setSyncDeviceName")).toHaveLength(3);
     // This phone's row in the list stays "This phone".
     const list = within(region).getByRole("list", { name: PHONE_SYNC.devices });

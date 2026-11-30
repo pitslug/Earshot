@@ -129,7 +129,8 @@ export interface SyncMockData {
   devices?: SyncDeviceView[];
   /** "Write summaries for my other computers" (default false). */
   offersSummaries?: boolean;
-  /** This device's name (default "Desk", on the phone "Phone": `PHONE_NAME`). */
+  /** This device's name (default "Desk", on the phone the table's `phone.own_name`, pinned to
+   * `PHONE_NAME` by earshot-views' tests). */
   deviceName?: string;
   /** The chosen helper's short id (default none). */
   helper?: string | null;
@@ -272,7 +273,7 @@ export function createSyncMock(data: SyncMockData = {}): SyncCommands {
   const now = data.now ?? Date.UTC(2026, 10, 2, 15, 0);
   let offersSummaries = data.offersSummaries ?? false;
   // What an empty name goes back to: the computer's own name, or `PHONE_NAME` on the phone.
-  const ownName = data.phone ? "Phone" : "Desk";
+  const ownName = data.phone ? table.phone.own_name : "Desk";
   let deviceName = data.deviceName ?? ownName;
   let helper: string | null = data.helper ?? null;
   // The computer each meeting was asked of (`offload::ask` keeps one open request per meeting).
