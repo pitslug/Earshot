@@ -12,6 +12,7 @@ import {
   MOCK_ANTHROPIC_URL,
 } from "../ipc/mockSummaries";
 import { openSettings, openSetup, renderApp, setupToggle } from "../test/app";
+import { KEY_UNREADABLE_MESSAGE } from "../ipc/mockSummaries";
 import { createManualTimer } from "../time";
 import {
   CLAUDE_CODE_PRIVACY,
@@ -259,13 +260,33 @@ describe("Settings, Summaries", () => {
     const t = await open({
       summaries: {
         settings: { writer: "OwnEndpoint", provider: "Anthropic", url: MOCK_ANTHROPIC_URL, model: "claude" },
-        keyStoreError: "access denied",
+        keyStoreError: 0x80070005,
       },
     });
     // A set-up endpoint whose key cannot be read: its section is opened to read why.
     await openSetup(t.user, ANTHROPIC_NAME);
     expect(await screen.findByText("Earshot cannot tell whether a key is saved")).toBeInTheDocument();
-    expect(screen.getByText("Windows Credential Manager failed: access denied.")).toBeInTheDocument();
+    // The owner's copy, word for word: the error number, never Windows' own message.
+    expect(screen.getByText("Windows Credential Manager failed (error 0x80070005). Try again.")).toBeInTheDocument();
+  });
+
+  it("offers Remove key when the stored key cannot be read, and removing it works", async () => {
+    const s = await open({
+      summaries: {
+        settings: { writer: "OwnEndpoint", provider: "Anthropic", url: MOCK_ANTHROPIC_URL, model: "claude" },
+        apiKeySaved: true,
+        keyUnreadable: true,
+      },
+    });
+    const form = await openSetup(s.user, ANTHROPIC_NAME);
+    expect(await screen.findByText("Earshot cannot tell whether a key is saved")).toBeInTheDocument();
+    expect(screen.getByText(KEY_UNREADABLE_MESSAGE)).toBeInTheDocument();
+    expect(within(form).queryByText("Key saved")).toBeNull();
+    await s.user.click(within(form).getByRole("button", { name: "Remove key" }));
+    await waitFor(() => expect(screen.queryByText("Earshot cannot tell whether a key is saved")).toBeNull());
+    expect(within(form).queryByRole("button", { name: "Remove key" })).toBeNull();
+    expect(within(form).getByLabelText("API key")).toHaveValue("");
+    expect(await s.ipc.hasApiKey()).toBe(false);
   });
 
   it("starts with a stored key as Key saved and shows the remote warning for the stored endpoint", async () => {

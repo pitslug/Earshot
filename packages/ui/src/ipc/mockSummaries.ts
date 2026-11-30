@@ -43,8 +43,11 @@ export interface SummariesMockData {
   /** The key stored at the start was saved before T14.31, with no recorded address: it counts
    * for the Anthropic API address only. */
   apiKeyFromBefore?: boolean;
-  /** Every key call fails with this Credential Manager error. */
-  keyStoreError?: string;
+  /** Every key call fails as Credential Manager failing with this HRESULT (`keyStoreFailed`). */
+  keyStoreError?: number;
+  /** A key is stored that cannot be read (damaged, or saved by a newer Earshot; T10.10c): asking
+   * whether one is saved fails until it is removed, and removing it works. */
+  keyUnreadable?: boolean;
   /** What `claudeCodeStatus` answers (default: the sample machine's, `CLAUDE_CODE_STATUS`). */
   claudeCode?: ClaudeCodeStatusView;
   /** What `codexStatus` answers (default: the sample machine's, `CODEX_STATUS`). */
@@ -58,6 +61,18 @@ export interface SummariesMockData {
   /** Stored Dictionary words not in use because the list joined by Dictionary sync passes a
    * limit (T11.3e; default 0). The mock runs no sync: this is fixture data. */
   notInUse?: number;
+}
+
+/** What the desktop says when the stored key cannot be read (`credentials.rs`, through
+ * `summaries::key_error`). */
+export const KEY_UNREADABLE_MESSAGE =
+  "Windows Credential Manager failed: the saved key cannot be read; remove it and save it again.";
+
+/** What the desktop says when a Credential Manager call fails with the HRESULT `code`
+ * (`credentials::store_failed`, the owner's copy word for word; `0x` and eight hex digits). */
+export function keyStoreFailed(code: number): string {
+  const hex = `0x${(code >>> 0).toString(16).padStart(8, "0")}`;
+  return `Windows Credential Manager failed (error ${hex}). Try again.`;
 }
 
 /** What the Dictionary page says about `n` words not in use (the app's copy,
@@ -378,6 +393,7 @@ export function createSummariesMock(
     ...data.settings,
   };
   let keySaved = data.apiKeySaved ?? false;
+  let keyUnreadable = data.keyUnreadable ?? false;
   const anthropicAddress = (): string | null =>
     keyAddressOf(settings.provider === "Anthropic" && settings.url !== "" ? settings.url : MOCK_ANTHROPIC_URL);
   // The host and port the key was saved for (T14.31, `summary_settings::bind_api_key`): a key
@@ -409,7 +425,7 @@ export function createSummariesMock(
   });
   const store = () => {
     if (data.keyStoreError !== undefined) {
-      fail("api_key", `Windows Credential Manager failed: ${data.keyStoreError}.`);
+      fail("api_key", keyStoreFailed(data.keyStoreError));
     }
   };
   return {
@@ -431,11 +447,15 @@ export function createSummariesMock(
     // A key saved for another address reads as none (T14.31, `summary_settings::api_key_bound`).
     hasApiKey: async () => {
       store();
+      if (keyUnreadable) {
+        fail("api_key", KEY_UNREADABLE_MESSAGE);
+      }
       const here = anthropicAddress();
       return keySaved && here !== null && here === (keyAddress ?? keyAddressOf(MOCK_ANTHROPIC_URL));
     },
     removeApiKey: async () => {
       store();
+      keyUnreadable = false;
       keySaved = false;
       keyAddress = null;
     },

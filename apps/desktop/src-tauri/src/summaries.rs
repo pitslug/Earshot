@@ -266,16 +266,18 @@ fn live_allowed(services: &Services) -> Result<bool, IpcError> {
     ))
 }
 
-/// The UI error of a key that could not be stored, read or removed (never the key).
+/// The UI error of a key that could not be stored, read or removed (never the key). A store
+/// failure's text is the whole fixed copy `credentials` made (`credentials::store_failed`,
+/// `credentials::KEY_UNREADABLE`), never Windows' own message.
 #[must_use]
 pub fn key_error(e: &ApiKeyError) -> IpcError {
-    IpcError::new(
-        match e {
-            ApiKeyError::Invalid(_) => "invalid_setting",
-            ApiKeyError::Missing | ApiKeyError::Unsupported | ApiKeyError::Store(_) => "api_key",
-        },
-        sentence(&e.to_string()),
-    )
+    match e {
+        ApiKeyError::Invalid(_) => IpcError::new("invalid_setting", sentence(&e.to_string())),
+        ApiKeyError::Store(copy) => IpcError::new("api_key", sentence(copy)),
+        ApiKeyError::Missing | ApiKeyError::Unsupported => {
+            IpcError::new("api_key", sentence(&e.to_string()))
+        }
+    }
 }
 
 /// Stores the Anthropic API key in `vault` (replacing an earlier one) as saved for the

@@ -66,9 +66,23 @@ pub fn wipe_string(s: String) {
 /// A blob that is not a key record (the wording from before T10.10c, which already asked for
 /// the key again).
 fn key_of(blob: &[u8]) -> Result<Option<SavedKey>, ApiKeyError> {
-    read_key_record(blob).map_err(|_| {
-        ApiKeyError::Store("the saved key cannot be read; remove it and save it again".into())
-    })
+    read_key_record(blob).map_err(|_| ApiKeyError::Store(KEY_UNREADABLE.to_owned()))
+}
+
+/// The window's words for a stored key that cannot be read (T10.10c review, the coordinator's
+/// ruling). Every [`ApiKeyError::Store`] this module makes holds the whole text the window shows
+/// (`summaries::key_error`), never Windows' own message.
+pub const KEY_UNREADABLE: &str =
+    "Windows Credential Manager failed: the saved key cannot be read; remove it and save it again";
+
+/// The window's words for a Credential Manager call that failed, on a read, a save or a
+/// removal (the owner's copy, word for word): `code` is the call's HRESULT, written as the
+/// capture copy writes one (`follow::windows_error_detail`: `0x` and eight hex digits).
+#[must_use]
+pub fn store_failed(code: i32) -> String {
+    // The HRESULT's bits as hex, as the capture copy does.
+    let bits = u32::from_ne_bytes(code.to_ne_bytes());
+    format!("Windows Credential Manager failed (error {bits:#010x}). Try again.")
 }
 
 /// Windows Credential Manager under one target name.
@@ -95,7 +109,8 @@ impl CredentialManager {
 
 #[cfg(windows)]
 fn store_error(e: &windows::core::Error) -> ApiKeyError {
-    ApiKeyError::Store(e.message())
+    // Fixed copy with the error number only: Windows' message text never reaches the window.
+    ApiKeyError::Store(store_failed(e.code().0))
 }
 
 impl ApiKeyStore for CredentialManager {
@@ -174,11 +189,11 @@ pub struct MemoryVault {
 
 #[cfg(test)]
 impl MemoryVault {
-    /// A vault whose every call fails with the store error `e`.
-    pub fn broken(e: &str) -> Self {
+    /// A vault whose every call fails as Credential Manager failing with the HRESULT `code`.
+    pub fn broken(code: i32) -> Self {
         Self {
             blob: std::sync::Mutex::new(None),
-            broken: Some(e.to_owned()),
+            broken: Some(store_failed(code)),
         }
     }
 
@@ -267,12 +282,7 @@ mod tests {
             b"\x01\0\0\0api.anthropic.com:443".to_vec(),
         ] {
             let e = key_of(&bad).unwrap_err();
-            assert_eq!(
-                e,
-                ApiKeyError::Store(
-                    "the saved key cannot be read; remove it and save it again".into()
-                )
-            );
+            assert_eq!(e, ApiKeyError::Store(KEY_UNREADABLE.into()));
         }
         // White space only (before T10.10c) was no key, and still is.
         assert_eq!(key_of(b"   ").unwrap(), None);

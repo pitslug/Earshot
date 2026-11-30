@@ -310,12 +310,17 @@ fn summaries_api_key_flow_never_returns_the_key() {
     responses.push(json(&remove_api_key(&svc, &vault)));
     assert!(!has_api_key(&svc, &vault).unwrap());
     // A failing store is told as it is, never with the key.
-    let broken = MemoryVault::broken("access denied");
+    // The owner's copy, word for word, with the HRESULT and no Windows message text.
+    let broken = MemoryVault::broken(-2_147_024_891); // 0x80070005, access denied
     let e = set_api_key(&svc, &broken, SECRET).unwrap_err();
     assert_eq!(e.kind, "api_key");
     assert_eq!(
         e.message,
-        "Windows Credential Manager failed: access denied."
+        "Windows Credential Manager failed (error 0x80070005). Try again."
+    );
+    assert_eq!(
+        remove_api_key(&svc, &broken).unwrap_err().message,
+        e.message
     );
     responses.push(json(&e));
     responses.push(json(&has_api_key(&svc, &broken)));
@@ -1702,4 +1707,33 @@ fn summaries_old_record_reads_bound_to_the_mirror_and_the_next_save_addresses_it
     let saved = vault.anthropic_key().unwrap().unwrap();
     assert_eq!(saved.address(), Some("api.anthropic.com:443"));
     assert!(summary_at(&svc, &models, &vault).0);
+}
+
+/// The window's text for a stored key that cannot be read, and for a Credential Manager
+/// failure, as the UI mock repeats them (`KEY_UNREADABLE_MESSAGE`, `keyStoreFailed`; T10.10c
+/// review).
+#[test]
+fn summaries_unreadable_key_text_is_the_mock_text() {
+    let e = key_error(&ApiKeyError::Store(
+        crate::credentials::KEY_UNREADABLE.into(),
+    ));
+    assert_eq!(e.kind, "api_key");
+    assert_eq!(
+        e.message,
+        "Windows Credential Manager failed: the saved key cannot be read; remove it and save it again."
+    );
+    let mock = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../packages/ui/src/ipc/mockSummaries.ts"),
+    )
+    .unwrap();
+    assert!(
+        mock.contains(&format!("\"{}\"", e.message)),
+        "the mock's text differs"
+    );
+    // The mock builds the failure text from its code: the template, then a literal pin there.
+    assert!(
+        mock.contains("`Windows Credential Manager failed (error ${hex}). Try again.`"),
+        "the mock's Credential Manager failure text differs"
+    );
 }
