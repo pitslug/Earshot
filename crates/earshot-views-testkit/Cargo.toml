@@ -17,6 +17,10 @@ earshot-store = { path = "../earshot-store" }
 # Seeded row ids (same versions as earshot-runtime).
 rand_chacha = { version = "0.10.0", default-features = false }
 rand_core = { version = "0.10.1", default-features = false }
+# The helper's mock endpoint (T10.9a, `fake_helper`): test support itself (net guard
+# TEST_SUPPORT_PACKAGES), already in xtask's graph, so no feature widening.
+earshot-llm-replay = { path = "../earshot-llm-replay" }
+serde_json = "1.0.154"
 
 [lints]
 workspace = true

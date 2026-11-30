@@ -933,6 +933,7 @@ fn sync_phone_pulls_a_meeting_recorded_on_another_device() {
         crate::meeting_detail(
             &phone.svc,
             meeting,
+            std::collections::BTreeMap::new(),
             &crate::phone_damage::PhoneDamage::default().reports(&phone.svc),
         )
         .unwrap()
@@ -1402,3 +1403,7 @@ fn sync_pass_after_cleanup_is_wired_to_the_recording_screens_cleanups() {
 // Damaged items on the phone (T10.8e2b), over these helpers.
 #[path = "phone_damage_tests.rs"]
 mod damage;
+
+// Summaries asked of a computer (T10.9a), over these helpers.
+#[path = "phone_summary_tests.rs"]
+mod summaries;

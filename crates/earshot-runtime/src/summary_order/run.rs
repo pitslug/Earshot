@@ -1088,6 +1088,11 @@ fn run_steps(
             }
             OrderStep::Computer(device) => {
                 let choice = plan.writers.computer(services, device);
+                // A cancel heard during the lookup (it can take a request's time): nothing is
+                // asked (T10.9a review).
+                if cancel.is_cancelled() {
+                    return stop(services, meeting, run, out, SummaryResult::Cancelled);
+                }
                 if out.offload.is_none() {
                     out.offload = Some(choice.clone());
                 }

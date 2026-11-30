@@ -16,10 +16,9 @@
 //! A host with no thread running can also ask for one bounded pass ([`SyncHost::pass_within`],
 //! T10.8g: the phone, once a meeting's cleanup ends): one tick on a client of its own, stopped
 //! at a limit on the awake clock, never a standing thread. The wire is bounded too, not only the
-//! wait: each request is given at most the time left, nothing is sent once the pass is told to
-//! stop, and a pulled page that arrives after the stop is not applied. A request still on the
-//! wire at the limit may finish: the worst case is the limit plus that request's further
-//! redirect hops, each given at most the time that was left when the request was sent.
+//! wait: every hop of a request, redirects included, is given at most the time left, read again
+//! before each hop (T10.9a review), so a request ends by the limit; nothing is sent once the pass
+//! is told to stop, and a pulled page that arrives after the stop is not applied.
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;

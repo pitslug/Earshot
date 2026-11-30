@@ -28,7 +28,7 @@ pub use audit::{AuditEntry, AuditLog, AuditOutcome, MAX_AUDIT_ENTRIES};
 pub use client::{
     CANCELLED_BEFORE_RESPONSE, DEFAULT_CONNECT_TIMEOUT, DEFAULT_MAX_BODY, DEFAULT_TIMEOUT,
     MAX_REDIRECTS, NetClient, NetConfig, NetError, NetRequest, NetResponse, NetStream,
-    STREAM_DROPPED, SystemClock, is_secret_header, redact,
+    STREAM_DROPPED, SystemClock, TimeLeft, is_secret_header, redact,
 };
 pub use reqwest::Method;
 pub use reqwest::header;

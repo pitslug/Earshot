@@ -1007,3 +1007,114 @@ async fn default_timeout_applies_when_the_request_sets_none() {
         AuditOutcome::Failed(_)
     ));
 }
+
+/// T10.9a review: a request's time left is read again before every hop, so it bounds the whole
+/// request, not each hop: once none is left the next hop is not sent (no audit entry for it) and
+/// the request ends `TimeUp`. Here the time runs out after the third hop the server answered.
+#[tokio::test]
+async fn time_left_is_read_again_for_every_hop() {
+    let server = TestServer::start(|_| redirect(302, "/again"));
+    let (c, audit, _) = client(&[&server]);
+    let hops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let reads = Arc::clone(&hops);
+    let seen = Arc::new(Mutex::new(Vec::<usize>::new()));
+    let log = Arc::clone(&seen);
+    // Each read is one hop about to go out: 60 s for the first three, then none.
+    let left: earshot_net::TimeLeft = Arc::new(move || {
+        let n = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        log.lock().unwrap().push(n);
+        if n < 3 {
+            Duration::from_secs(60)
+        } else {
+            Duration::ZERO
+        }
+    });
+    let err = c
+        .send(NetRequest::get(server.url("/")).time_left(left))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, NetError::TimeUp), "{err:?}");
+    assert_eq!(*seen.lock().unwrap(), [0, 1, 2, 3], "read once per hop");
+    assert_eq!(server.seen().len(), 3, "the fourth hop was not sent");
+    assert_eq!(audit.entries().len(), 3, "one entry per hop sent");
+    assert!(!err.to_string().contains("127.0.0.1"), "{err}");
+    // The control: with no time left from the start nothing is sent or recorded.
+    let (c, audit, _) = client(&[&server]);
+    let before = server.seen().len();
+    let none: earshot_net::TimeLeft = Arc::new(|| Duration::ZERO);
+    let err = c
+        .send(NetRequest::get(server.url("/")).time_left(none))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, NetError::TimeUp), "{err:?}");
+    assert_eq!(server.seen().len(), before);
+    assert!(audit.entries().is_empty());
+}
+
+/// The same against the clock: a slow server that redirects to itself (400 ms a hop, eleven
+/// hops: about 4.4 s without the bound) and a request with 1 s left in all ends well before the
+/// hops could. The bound is a margin (wide: a loaded host), and the error is the time's.
+#[tokio::test]
+async fn time_left_bounds_a_slow_self_redirecting_request() {
+    let server = TestServer::start(|_| {
+        thread::sleep(Duration::from_millis(400));
+        redirect(302, "/again")
+    });
+    let (c, audit, _) = client(&[&server]);
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(1);
+    let left: earshot_net::TimeLeft =
+        Arc::new(move || deadline.saturating_duration_since(Instant::now()));
+    let err = c
+        .send(
+            NetRequest::get(server.url("/"))
+                .timeout(Duration::from_secs(30))
+                .time_left(left),
+        )
+        .await
+        .unwrap_err();
+    let took = start.elapsed();
+    assert!(
+        matches!(err, NetError::TimeUp | NetError::Transport(_)),
+        "{err:?}"
+    );
+    assert!(took < Duration::from_millis(3_000), "took {took:?}");
+    assert!(audit.entries().len() < earshot_net::MAX_REDIRECTS + 1);
+}
+
+/// A hop's own timeout is cut to the time left: hop 0 redirects at once and hop 1 hangs far longer
+/// than the 1 s left (20 s, under a 60 s per-hop timeout), so the request ends near the limit on
+/// hop 1's cut timeout, with exactly the two hops recorded. The bound is a margin (a loaded host).
+#[tokio::test]
+async fn time_left_cuts_a_hanging_hops_timeout() {
+    let hops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = Arc::clone(&hops);
+    let server = TestServer::start(move |_| {
+        if seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            redirect(302, "/slow")
+        } else {
+            thread::sleep(Duration::from_secs(20));
+            ok("too late")
+        }
+    });
+    let (c, audit, _) = client(&[&server]);
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(1);
+    let left: earshot_net::TimeLeft =
+        Arc::new(move || deadline.saturating_duration_since(Instant::now()));
+    let err = c
+        .send(
+            NetRequest::get(server.url("/"))
+                .timeout(Duration::from_secs(60))
+                .time_left(left),
+        )
+        .await
+        .unwrap_err();
+    let took = start.elapsed();
+    assert!(
+        matches!(err, NetError::Transport(_) | NetError::TimeUp),
+        "{err:?}"
+    );
+    assert!(took < Duration::from_secs(5), "took {took:?}");
+    assert_eq!(audit.entries().len(), 2, "both hops recorded, once each");
+}

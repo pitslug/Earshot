@@ -392,9 +392,10 @@ fn recovered_seen_from(slot: &StoreSlot, meeting: &str, wait: Duration) -> Resul
         .map_err(|e| speaker_error(ViewError::Runtime(e), CHANGE_FAILED_COPY))
 }
 
-/// The meeting detail of `meeting` ([`earshot_views::detail::meeting_detail`]). The phone has
-/// heard of none of the user's other computers yet, so a waiting banner says "your other
-/// computer".
+/// The meeting detail of `meeting` ([`earshot_views::detail::meeting_detail`]), its waiting
+/// banner naming a computer from `names`, what the phone has heard its other devices call
+/// themselves (T10.9a, [`phone_sync::PhoneSync::names`]; an unheard one is "your other
+/// computer").
 ///
 /// # Errors
 /// [`earshot_views::MEETING_NOT_FOUND_KIND`] for an unknown or deleted meeting; fixed copy of a
@@ -402,13 +403,11 @@ fn recovered_seen_from(slot: &StoreSlot, meeting: &str, wait: Duration) -> Resul
 pub fn meeting_detail(
     services: &Services,
     meeting: EntityId,
+    names: BTreeMap<earshot_core::identity::DeviceId, earshot_views::summary_order::Named>,
     damage: &dyn DamageReport,
 ) -> Result<MeetingDetail, PhoneError> {
     Ok(earshot_views::detail::meeting_detail(
-        services,
-        meeting,
-        BTreeMap::new(),
-        damage,
+        services, meeting, names, damage,
     )?)
 }
 
@@ -423,10 +422,11 @@ fn detail_from(
     slot: &StoreSlot,
     meeting: &str,
     wait: Duration,
+    names: BTreeMap<earshot_core::identity::DeviceId, earshot_views::summary_order::Named>,
 ) -> Result<MeetingDetail, PhoneError> {
     let meeting = parse_id(meeting)?;
     let services = slot.services(wait)?;
-    meeting_detail(&services, meeting, &slot.damage.reports(&services))
+    meeting_detail(&services, meeting, names, &slot.damage.reports(&services))
 }
 
 // ---- the Speakers panel (T10.2c) ----
@@ -694,14 +694,20 @@ async fn phone_recovered_seen(
 }
 
 /// Everything the meeting detail screen shows of `meeting` (the desktop's `get_meeting`). Runs
-/// off the main thread; waits for the store when it is still opening.
+/// off the main thread; waits for the store when it is still opening. A waiting banner names the
+/// computer from the names the phone has heard (T10.9a): no request is made for them.
 #[tauri::command]
 async fn get_meeting(
+    app: tauri::AppHandle,
     state: State<'_, PhoneState>,
     meeting: String,
 ) -> Result<MeetingDetail, PhoneError> {
     let slot = Arc::clone(&state.slot);
-    tauri::async_runtime::spawn_blocking(move || detail_from(&slot, &meeting, OPEN_WAIT))
+    let names = app
+        .try_state::<Arc<phone_sync::PhoneSync>>()
+        .map(|s| s.names())
+        .unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || detail_from(&slot, &meeting, OPEN_WAIT, names))
         .await
         .map_err(|_| PhoneError::new("internal", READ_FAILED_COPY, false))?
 }
@@ -854,6 +860,43 @@ fn start_damage_scan(slot: &Arc<StoreSlot>, spawn: Spawn) {
             }
         }),
     );
+}
+
+/// The thread start-up recovery of summary asks runs on.
+pub const ASK_RECOVERY_THREAD: &str = "earshot-summary-ask-recover";
+
+/// Start-up recovery of the summary asks a meeting's cleanup did not reach (T10.9a: the app
+/// ended or the cleanup was stopped while the ask waited behind a re-transcription), once the
+/// store has opened (after recording recovery), on a thread started by `spawn`: the runtime's
+/// `offload::ask_pending` with the phone's asking writers. Nothing when the store cannot be
+/// opened. Returns whether the thread started.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn start_ask_recovery(
+    slot: &Arc<StoreSlot>,
+    writers: earshot_runtime::offload::ComputersOnly,
+    spawn: Spawn,
+) -> bool {
+    let slot = Arc::clone(slot);
+    spawn(
+        ASK_RECOVERY_THREAD,
+        Box::new(move || {
+            loop {
+                match store_ready(&slot) {
+                    phone_sync::StoreReady::Open(services) => {
+                        let _ = earshot_runtime::offload::ask_pending(
+                            &services,
+                            &writers,
+                            &earshot_core::asr::CancelToken::new(),
+                        );
+                        return;
+                    }
+                    phone_sync::StoreReady::StillOpening => {}
+                    phone_sync::StoreReady::Failed => return,
+                }
+            }
+        }),
+    )
+    .is_ok()
 }
 
 /// Runs `step` with the store's damage scans and the store once it has opened (waiting at most
@@ -1420,6 +1463,13 @@ pub fn run() {
                 // What a tick says of damaged rows, and the end of a Repair (T10.8e2b), heard
                 // before the first start, as on the desktop.
                 sync.hear_damage(damage_listener(Arc::clone(&slot)));
+                // Summaries (T10.9a): the phone writes none; it goes on with a run a computer
+                // handed back and declines anything asked of it. Set before the first start.
+                let open = Arc::clone(&slot);
+                sync.ask_computers(
+                    Arc::new(move || open.services(Duration::ZERO).ok()),
+                    spawn_named,
+                );
                 let open = Arc::clone(&slot);
                 sync.run_with_screen(Box::new(move || store_ready(&open)), spawn_named);
                 app.manage(Arc::clone(&sync));
@@ -1440,6 +1490,7 @@ pub fn run() {
                         earshot_runtime::backends::ModelDir::new(dir),
                         Arc::clone(&jobs),
                         Arc::clone(&cleaning),
+                        sync.computers_only(),
                     ));
                     app.manage(MeetingsHost(Arc::clone(&meetings)));
                     app.manage(FinishHost {
@@ -1471,6 +1522,9 @@ pub fn run() {
             }
             start_opening(&slot, root);
             start_damage_scan(&slot, spawn_named);
+            // Summary asks a cleanup did not reach (T10.9a), once the store has opened.
+            #[cfg(target_os = "android")]
+            start_ask_recovery(&slot, sync.computers_only(), spawn_named);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

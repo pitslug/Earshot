@@ -26,7 +26,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const PRESENCE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The time a bounded pass has left (T10.8g): each request it makes is given at most that.
-pub(crate) type TimeLeft = std::sync::Arc<dyn Fn() -> Duration + Send + Sync>;
+pub(crate) type TimeLeft = earshot_net::TimeLeft;
 
 /// The relay at one address.
 pub(crate) struct Relay {
@@ -43,7 +43,7 @@ pub(crate) struct Relay {
 fn problem_of_net(e: &NetError) -> SyncProblem {
     match e {
         NetError::NotAllowed { .. } => SyncProblem::Address,
-        NetError::Transport(_) => SyncProblem::Unreachable,
+        NetError::Transport(_) | NetError::TimeUp => SyncProblem::Unreachable,
         NetError::Build(_)
         | NetError::InvalidHeader(_)
         | NetError::TooManyRedirects
@@ -167,6 +167,10 @@ impl Relay {
         let mut req = NetRequest::new(method, url)
             .header(FORMAT_HEADER, self.format.to_string())
             .timeout(timeout);
+        // Every redirect hop reads the time left again, so the limit bounds the whole request.
+        if let Some(left) = &self.left {
+            req = req.time_left(std::sync::Arc::clone(left));
+        }
         if let Some(token) = token {
             req = req.header("Authorization", format!("Bearer {}", token.as_str()));
         }

@@ -772,6 +772,9 @@ pub struct CleanupWork {
     /// ONNX Runtime libraries the final pass's load replaced with the processor's, read into
     /// [`CleanupReport::library_fallbacks`] once the final pass answered.
     pub(crate) fallbacks: Arc<Mutex<Vec<Accelerator>>>,
+    /// The summary step that asks a computer (T10.9a, [`production_work_asking`]), run once the
+    /// scheduler is done; `None`: no summary.
+    pub(crate) ask: Option<Ask>,
 }
 
 /// Loads ONNX Runtime ([`host::init_onnx_for`]'s shape; [`production_work_on`]'s seam).
@@ -861,6 +864,7 @@ pub(crate) fn production_work_on(
         speakers,
         retranscribe,
         fallbacks,
+        ask: None,
     }
 }
 
@@ -953,6 +957,10 @@ pub struct CleanupReport {
     pub stopped: bool,
     /// The driver itself panicked: nothing more ran.
     pub panicked: bool,
+    /// What asking a computer for the summary did (T10.9a): `None` when it was not asked (no ask
+    /// in the work, an order with no computer step, a final pass that did not complete, or a
+    /// stop).
+    pub asked: Option<AskOutcome>,
     /// ONNX Runtime libraries the final pass's load replaced with the processor's (the phone has
     /// only the processor's, so normally empty): the host says so in its own copy.
     pub library_fallbacks: Vec<Accelerator>,
@@ -971,6 +979,7 @@ impl CleanupReport {
             retranscription: None,
             stopped: false,
             panicked: false,
+            asked: None,
             library_fallbacks: Vec::new(),
         }
     }
@@ -1171,6 +1180,7 @@ fn drive(
         speakers,
         retranscribe,
         fallbacks,
+        ask,
     } = work;
     let mut speakers = Some(speakers);
     let mut scheduler = CleanupScheduler::new(clocks.deadline.clone(), skipped.is_none());
@@ -1280,11 +1290,43 @@ fn drive(
             }
             CleanupAction::Done(done) => {
                 report.outcome = Some(done);
+                // The summary (T10.9a): its own step, after the re-transcription completed or
+                // was dropped, only after a final pass that completed and no step the watch
+                // left, and never once stopped. The queue place has already ended: the Wait arm
+                // ends it when the final pass answers, and no path reaches an ask without that
+                // answer (a final pass that never started is SpeakersFailed), so newer meetings
+                // never wait behind the ask. A left step or a stop keeps the pending ask for
+                // start-up recovery.
+                let left = Some(NoOutcome::Left);
+                let case =
+                    if report.speakers_missing == left || report.retranscription_missing == left {
+                        AskCase::StepLeft
+                    } else if done == CleanupOutcome::SpeakersFailed
+                        || report_of(report.speakers.as_ref()) != RunReport::Completed
+                    {
+                        AskCase::PassFailed
+                    } else {
+                        AskCase::Ask
+                    };
+                if let Some(ask) = ask
+                    && !stop.is_cancelled()
+                {
+                    report.asked = ask(services, outcome.meeting, stop, case);
+                }
+                report.stopped = stop.is_cancelled();
                 return report;
             }
         }
     }
 }
+
+// The cleanup whose summary step asks a computer (T10.9a), a path of its own: the work above
+// stays the one that runs no summary at all.
+#[path = "in_person_asking.rs"]
+mod asking;
+pub use asking::AskOutcome;
+pub use asking::production_work_asking;
+use asking::{Ask, AskCase};
 
 #[cfg(test)]
 #[path = "in_person_meeting_tests.rs"]

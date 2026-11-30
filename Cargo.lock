@@ -1609,10 +1609,12 @@ name = "earshot-views-testkit"
 version = "0.9.2"
 dependencies = [
  "earshot-core",
+ "earshot-llm-replay",
  "earshot-runtime",
  "earshot-store",
  "rand_chacha",
  "rand_core",
+ "serde_json",
 ]
 
 [[package]]

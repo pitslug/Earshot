@@ -205,7 +205,12 @@ fn damaged_phone_detail_reports_to_the_phones_scans() {
                 );
             },
             |slot, f| {
-                let read = crate::detail_from(slot, &f.meeting.to_string(), OPEN_WAIT);
+                let read = crate::detail_from(
+                    slot,
+                    &f.meeting.to_string(),
+                    OPEN_WAIT,
+                    std::collections::BTreeMap::new(),
+                );
                 assert_eq!(read.is_err(), damaged, "{read:?}");
             },
         );

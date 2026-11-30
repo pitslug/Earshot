@@ -121,6 +121,9 @@ meeting_records! {
     /// `summary-names/<meeting>`: per summary row, the speakers' earlier names it used (T12.82;
     /// content: names, erased with the meeting, [`crate::summary_names`]).
     SummaryNames => "summary-names/", meeting at 0;
+    /// `summary-ask-pending/<meeting>`: the meeting's cleanup will ask a computer for its summary
+    /// and has not yet (T10.9a; a version only, [`crate::offload::ask_pending`]).
+    SummaryAskPending => "summary-ask-pending/", meeting at 0;
 }
 
 impl MeetingRecord {
