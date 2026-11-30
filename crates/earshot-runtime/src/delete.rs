@@ -98,14 +98,27 @@ impl Services {
 /// the relay's clock.
 pub const STUCK_AFTER_S: u64 = 7 * 24 * 60 * 60;
 
+/// The most this device's own row in the relay's list may say it was last seen, in seconds:
+/// the relay records every call before answering it, so its own row reads about 0 right after
+/// the call that fetched the list. A larger value means the relay's ages cannot be trusted, and
+/// the whole list is [`SyncFacts::Unknown`] (T10.8t review). A judgement, with room for a slow
+/// answer and a second boundary.
+pub const OWN_SEEN_BOUND_S: u64 = 60;
+
 /// What this device knows of sync for [`stuck_case`] (T10.8t), read by [`sync_facts`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SyncFacts {
     /// Sync is off here, or this device is not set up for sync.
     Off,
-    /// The vault's registered devices (revoked ones are not listed), each with the seconds
-    /// since it last called the relay (the relay's clock: a presence beat, a push or a pull).
-    Devices(Vec<(earshot_core::identity::DeviceId, u64)>),
+    /// The vault's registered devices as the relay listed them (revoked ones are not listed),
+    /// each with the seconds since it last called the relay (the relay's clock: a presence
+    /// beat, a push or a pull), and this device's own id.
+    Devices {
+        /// This device.
+        here: earshot_core::identity::DeviceId,
+        /// Each listed device and its age.
+        list: Vec<(earshot_core::identity::DeviceId, u64)>,
+    },
     /// The list could not be read (the relay did not answer, a store or vault error): no case
     /// applies, so the refusal stays.
     Unknown,
@@ -123,9 +136,13 @@ pub enum StuckCase {
     SyncOff,
 }
 
-/// The rule (T10.8t), clock-free: `origin` is the meeting's recording device. A device missing
-/// from a list that was read was revoked; one listed whose last call is at least
-/// [`STUCK_AFTER_S`] ago has not synced for a week; unknown is never either.
+/// The rule (T10.8t), clock-free: `origin` is the meeting's recording device. A list is credible
+/// only when it holds this device with an age of at most [`OWN_SEEN_BOUND_S`] (the call that
+/// fetched it was just recorded); any other list is unknown. On a credible list a device missing
+/// from it was revoked, and one listed whose last call is at least [`STUCK_AFTER_S`] ago has not
+/// synced for a week; unknown is never either. A computer that was itself removed from sync
+/// cannot read the list, so it gets [`SyncFacts::Unknown`] and keeps the refusal until sync is
+/// turned off here.
 #[must_use]
 pub fn stuck_case(
     origin: earshot_core::identity::DeviceId,
@@ -134,42 +151,70 @@ pub fn stuck_case(
     match facts {
         SyncFacts::Off => Some(StuckCase::SyncOff),
         SyncFacts::Unknown => None,
-        SyncFacts::Devices(devices) => match devices.iter().find(|(d, _)| *d == origin) {
-            None => Some(StuckCase::Removed),
-            Some((_, seen_s_ago)) if *seen_s_ago >= STUCK_AFTER_S => Some(StuckCase::NotSeen),
-            Some(_) => None,
-        },
+        SyncFacts::Devices { here, list } => {
+            let credible = list
+                .iter()
+                .any(|(d, seen)| d == here && *seen <= OWN_SEEN_BOUND_S);
+            if !credible {
+                return None;
+            }
+            match list.iter().find(|(d, _)| *d == origin) {
+                None => Some(StuckCase::Removed),
+                Some((_, seen_s_ago)) if *seen_s_ago >= STUCK_AFTER_S => Some(StuckCase::NotSeen),
+                Some(_) => None,
+            }
+        }
     }
 }
 
 /// What sync says now, for [`stuck_case`]: [`SyncFacts::Off`] when sync is off or `vault` holds
 /// no secrets, else the relay's device list from `devices` (the host's
-/// `SyncHost::list_devices`); any error is [`SyncFacts::Unknown`]. Takes the store lock briefly
-/// and holds none while `devices` asks the relay.
+/// `SyncHost::list_devices`); any error is [`SyncFacts::Unknown`] ([`facts_of`]). Takes the
+/// store lock briefly and holds none while `devices` asks the relay.
+///
+/// The host's `list_devices` (`SyncClient::vault_devices`) makes two requests to the relay, the
+/// device list and then presence, one after the other. Each is bounded by the sync client's
+/// request timeout (60 s) per hop over at most earshot-net's `MAX_REDIRECTS + 1` (11) hops, so a
+/// relay that accepts connections and never answers can hold the deletion question for up to
+/// 2 x 11 x 60 s (22 minutes) in the worst case, about 2 minutes with no redirects; a relay
+/// that refuses connections, or a name that does not resolve, answers at once with
+/// [`SyncFacts::Unknown`].
 pub fn sync_facts(
     services: &Services,
     vault: &dyn crate::sync::SyncVault,
     devices: impl FnOnce() -> Result<Vec<crate::sync::SyncDevice>, crate::sync::SyncProblem>,
 ) -> SyncFacts {
-    let on = {
+    let (here, on) = {
         let db = services.store();
-        crate::sync::sync_settings(&db).map(|s| s.on)
+        (db.device(), crate::sync::sync_settings(&db).map(|s| s.on))
     };
-    match (on, vault.has()) {
+    facts_of(here, on, vault.has(), devices)
+}
+
+/// [`sync_facts`]' decision over what it read (a seam for tests): sync off, or on with no
+/// secrets, is [`SyncFacts::Off`]; on and set up reads the list; any error, the switch's or
+/// the vault's or the list's, is [`SyncFacts::Unknown`], never [`SyncFacts::Off`].
+pub fn facts_of<E1, E2>(
+    here: earshot_core::identity::DeviceId,
+    on: Result<bool, E1>,
+    has: Result<bool, E2>,
+    devices: impl FnOnce() -> Result<Vec<crate::sync::SyncDevice>, crate::sync::SyncProblem>,
+) -> SyncFacts {
+    match (on, has) {
         (Ok(false), _) | (Ok(true), Ok(false)) => SyncFacts::Off,
         (Ok(true), Ok(true)) => match devices() {
-            Ok(list) => {
-                SyncFacts::Devices(list.into_iter().map(|d| (d.device, d.seen_s_ago)).collect())
-            }
+            Ok(list) => SyncFacts::Devices {
+                here,
+                list: list.into_iter().map(|d| (d.device, d.seen_s_ago)).collect(),
+            },
             Err(_) => SyncFacts::Unknown,
         },
         _ => SyncFacts::Unknown,
     }
 }
-
 impl Services {
-    /// Whether `meeting` is not finished on another device yet may be deleted here (T10.8t), and
-    /// why: only for a meeting [`Services::deletion_activity`] reads as
+    /// Whether `meeting` is not finished on another device yet may be deleted here, through its own
+    /// question only (T10.8t; a folder's delete-with-meetings never asks this), and why: only for a meeting [`Services::deletion_activity`] reads as
     /// [`crate::MeetingActivity::UnfinishedElsewhere`], by [`stuck_case`] over its recording
     /// device and `facts` (asked only then, so no other deletion asks the relay).
     ///

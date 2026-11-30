@@ -24,6 +24,11 @@ export function stopsWork(ask: DeleteAsk): boolean {
   return ask === "StopsFinishing" || ask === "Retranscribing" || ask === "Resummarising";
 }
 
+/** Whether `ask` is a T10.8t question, whose "Delete" is the agreement `deleteMeeting` carries. */
+export function isStuck(ask: DeleteAsk): boolean {
+  return ask === "StuckRemoved" || ask === "StuckNotSeen" || ask === "StuckSyncOff";
+}
+
 /** The delete question for `ask`. */
 export function deleteQuestion(ask: DeleteAsk): DeleteQuestion {
   switch (ask) {

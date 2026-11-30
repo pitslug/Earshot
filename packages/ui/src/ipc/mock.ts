@@ -40,6 +40,7 @@ import {
 } from "./ipc";
 import { dictionaryWord, splitToken, tokensOf, withoutEndQuotes } from "../detail/dictionaryWord";
 import { DELETE_COPY } from "../shell/deleteCopy";
+import { isStuck } from "../shell/deleteQuestion";
 import { UNFINISHED_ELSEWHERE_COPY } from "../shell/unfinishedElsewhereCopy";
 import { marksAfterEdit, withWord, wordListOf, wordsToOffer } from "./mockWords";
 import {
@@ -1767,13 +1768,17 @@ export function createMockIpc(data: MockIpcData = {}): Ipc {
       call("meetingDeletion", meeting);
       return deletionAsk(meeting);
     },
-    deleteMeeting: async (meeting, stopFinishing) => {
-      if (stopFinishing === true) call("deleteMeeting", meeting, true);
+    deleteMeeting: async (meeting, stopFinishing, stuck) => {
+      if (stuck === true) call("deleteMeeting", meeting, stopFinishing === true, true);
+      else if (stopFinishing === true) call("deleteMeeting", meeting, true);
       else call("deleteMeeting", meeting);
       detailOf(meeting);
       const ask = deletionAsk(meeting);
       if (ask === "Recording") fail("meeting_recording", MOCK_DELETE_COPY.recording);
-      if (ask === "UnfinishedElsewhere") fail("meeting_unfinished_elsewhere", MOCK_DELETE_COPY.unfinished_elsewhere);
+      // T10.8t: a case without the agreement to its own question is refused as T10.8h refuses it.
+      if (ask === "UnfinishedElsewhere" || (isStuck(ask) && stuck !== true)) {
+        fail("meeting_unfinished_elsewhere", MOCK_DELETE_COPY.unfinished_elsewhere);
+      }
       if (ask === "Retranscribing" || ask === "Resummarising") {
         if (stopFinishing !== true) {
           fail(

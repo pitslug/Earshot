@@ -3414,7 +3414,10 @@ fn delete_now(
         d,
         &no_jobs(),
         id_of(meeting),
-        stop_finishing,
+        crate::deletion::Agreed {
+            stop_finishing,
+            stuck: false,
+        },
         wait,
         &|| earshot_runtime::delete::SyncFacts::Unknown,
     )

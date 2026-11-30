@@ -394,40 +394,44 @@ fn delete_meeting_export_skips_a_meeting_being_deleted() {
     drop(claim);
 }
 
+/// A credible list (T10.8t review): this device present, just seen, plus `others`.
+fn listed(here: DeviceId, others: &[(DeviceId, u64)]) -> SyncFacts {
+    let mut list = vec![(here, 0)];
+    list.extend_from_slice(others);
+    SyncFacts::Devices { here, list }
+}
+
 /// T10.8t: the rule over the vault's list, clock-free (ages in the relay's seconds). Each case
 /// with its just-missed control: a device still registered is not removed; one last seen 6 days
 /// ago is not a week, one second short of the limit is not, the limit itself is; unknown is
 /// never a case; sync off is.
 #[test]
 fn delete_stuck_case_follows_the_rule_on_a_clock_free_seam() {
+    let here = DeviceId::from_bytes([0x11; 16]);
     let origin = DeviceId::from_bytes([0x5a; 16]);
-    let other = DeviceId::from_bytes([0x11; 16]);
+    let other = DeviceId::from_bytes([0x22; 16]);
     let day = 24 * 60 * 60;
-    let listed = |seen: u64| SyncFacts::Devices(vec![(other, 0), (origin, seen)]);
+    let seen = |s: u64| listed(here, &[(other, 0), (origin, s)]);
     assert_eq!(STUCK_AFTER_S, 7 * day);
-    // Removed: not in a list that was read.
+    // Removed: not in a credible list that was read.
     assert_eq!(
-        stuck_case(origin, &SyncFacts::Devices(vec![(other, 0)])),
+        stuck_case(origin, &listed(here, &[(other, 0)])),
         Some(StuckCase::Removed)
     );
     assert_eq!(
-        stuck_case(origin, &listed(0)),
+        stuck_case(origin, &seen(0)),
         None,
         "control: still registered"
     );
     // Not seen for a week.
+    assert_eq!(stuck_case(origin, &seen(6 * day)), None, "control: 6 days");
+    assert_eq!(stuck_case(origin, &seen(STUCK_AFTER_S - 1)), None);
     assert_eq!(
-        stuck_case(origin, &listed(6 * day)),
-        None,
-        "control: 6 days"
-    );
-    assert_eq!(stuck_case(origin, &listed(STUCK_AFTER_S - 1)), None);
-    assert_eq!(
-        stuck_case(origin, &listed(STUCK_AFTER_S)),
+        stuck_case(origin, &seen(STUCK_AFTER_S)),
         Some(StuckCase::NotSeen)
     );
     assert_eq!(
-        stuck_case(origin, &listed(30 * day)),
+        stuck_case(origin, &seen(30 * day)),
         Some(StuckCase::NotSeen)
     );
     // Sync off or not set up; unknown never.
@@ -438,14 +442,55 @@ fn delete_stuck_case_follows_the_rule_on_a_clock_free_seam() {
     assert_eq!(stuck_case(origin, &SyncFacts::Unknown), None);
 }
 
+/// T10.8t review: a list is believed only when it holds this device, just seen. A list without
+/// this device is not credible (never Removed); one whose own row is older than
+/// [`OWN_SEEN_BOUND_S`] means the relay's ages cannot be trusted (never NotSeen). Controls: the
+/// same lists with this device just seen give the cases.
+#[test]
+fn delete_stuck_case_believes_only_a_list_that_holds_this_device_just_seen() {
+    let here = DeviceId::from_bytes([0x11; 16]);
+    let origin = DeviceId::from_bytes([0x5a; 16]);
+    let other = DeviceId::from_bytes([0x22; 16]);
+    let week = STUCK_AFTER_S;
+    // Without this device: not Removed, not NotSeen.
+    for list in [vec![], vec![(other, 0)], vec![(origin, 2 * week)]] {
+        assert_eq!(stuck_case(origin, &SyncFacts::Devices { here, list }), None);
+    }
+    // This device's own row says the relay's clock is off.
+    for own in [OWN_SEEN_BOUND_S + 1, week] {
+        let removed = SyncFacts::Devices {
+            here,
+            list: vec![(here, own), (other, 0)],
+        };
+        assert_eq!(stuck_case(origin, &removed), None, "own {own}");
+        let stale = SyncFacts::Devices {
+            here,
+            list: vec![(here, own), (origin, 2 * week)],
+        };
+        assert_eq!(stuck_case(origin, &stale), None, "own {own}");
+    }
+    // Controls.
+    let own_at_bound = SyncFacts::Devices {
+        here,
+        list: vec![(here, OWN_SEEN_BOUND_S), (other, 0)],
+    };
+    assert_eq!(stuck_case(origin, &own_at_bound), Some(StuckCase::Removed));
+    assert_eq!(
+        stuck_case(origin, &listed(here, &[(origin, 2 * week)])),
+        Some(StuckCase::NotSeen)
+    );
+}
+
 /// T10.8t: what sync says, from the store, the vault and the relay's list. Sync off or no
 /// secrets is Off without asking the relay; on and set up reads the list (each device and the
-/// seconds since it last called the relay); a list that cannot be read is Unknown.
+/// seconds since it last called the relay, with this device's id); a list that cannot be read
+/// is Unknown.
 #[test]
 fn delete_sync_facts_read_the_switch_the_vault_and_the_list() {
     use crate::sync::{MemoryVault, SyncDevice, SyncProblem, SyncVault};
     let dir = TempDir::new("delete-sync-facts");
     let (svc, _) = services(&dir);
+    let here = svc.store().device();
     let vault = MemoryVault::default();
     let asked = std::cell::Cell::new(0);
     let never = || -> Result<Vec<SyncDevice>, SyncProblem> {
@@ -472,22 +517,12 @@ fn delete_sync_facts_read_the_switch_the_vault_and_the_list() {
         .unwrap();
     assert!(vault.has().unwrap());
     let origin = DeviceId::from_bytes([0x5a; 16]);
-    let device = SyncDevice {
-        device: origin,
-        this_device: false,
-        name: None,
-        online: false,
-        recording: false,
-        offers_summaries: false,
-        writer_kind: None,
-        model_place: None,
-        short_id: "5a5a5a5a".into(),
-        joined_unix_s: 0,
-        seen_s_ago: 99,
-    };
     assert_eq!(
-        sync_facts(&svc, &vault, || Ok(vec![device])),
-        SyncFacts::Devices(vec![(origin, 99)])
+        sync_facts(&svc, &vault, || Ok(vec![device(origin, 99)])),
+        SyncFacts::Devices {
+            here,
+            list: vec![(origin, 99)]
+        }
     );
     assert_eq!(
         sync_facts(&svc, &vault, || Err(SyncProblem::Unreachable)),
@@ -501,12 +536,91 @@ fn delete_sync_facts_read_the_switch_the_vault_and_the_list() {
     );
 }
 
+fn device(id: DeviceId, seen_s_ago: u64) -> crate::sync::SyncDevice {
+    crate::sync::SyncDevice {
+        device: id,
+        this_device: false,
+        name: None,
+        online: false,
+        recording: false,
+        offers_summaries: false,
+        writer_kind: None,
+        model_place: None,
+        short_id: "5a5a5a5a".into(),
+        joined_unix_s: 0,
+        seen_s_ago,
+    }
+}
+
+/// A vault whose every answer is an error (T10.8t review).
+struct BrokenVault;
+
+impl crate::sync::SyncVault for BrokenVault {
+    fn save(
+        &self,
+        _: &crate::sync::VaultKey,
+        _: &crate::sync::DeviceToken,
+    ) -> Result<(), crate::sync::VaultError> {
+        Err(crate::sync::VaultError::Store)
+    }
+    fn has(&self) -> Result<bool, crate::sync::VaultError> {
+        Err(crate::sync::VaultError::Store)
+    }
+    fn remove(&self) -> Result<(), crate::sync::VaultError> {
+        Err(crate::sync::VaultError::Store)
+    }
+    fn load(&self) -> Result<Option<crate::sync::SyncSecrets>, crate::sync::VaultError> {
+        Err(crate::sync::VaultError::Store)
+    }
+}
+
+/// T10.8t review: an error reading the vault or the sync switch is Unknown, never Off, so the
+/// refusal stays (a vault that cannot answer is not "not set up"). The relay is not asked.
+/// Controls: the same reads succeeding give Off or the list.
+#[test]
+fn delete_sync_facts_errors_are_unknown_never_off() {
+    let dir = TempDir::new("delete-sync-facts-errors");
+    let (svc, _) = services(&dir);
+    crate::sync::set_sync_on(&svc, true).unwrap();
+    let asked = std::cell::Cell::new(0);
+    let list = || {
+        asked.set(asked.get() + 1);
+        Ok(vec![])
+    };
+    // A vault whose `has` errs, through the production reader.
+    assert_eq!(sync_facts(&svc, &BrokenVault, list), SyncFacts::Unknown);
+    // A failing settings read, on the seam the production reader calls.
+    let here = svc.store().device();
+    for has in [Ok(true), Ok(false), Err(())] {
+        assert_eq!(
+            facts_of::<(), ()>(here, Err(()), has, list),
+            SyncFacts::Unknown,
+            "{has:?}"
+        );
+    }
+    assert_eq!(
+        facts_of::<(), ()>(here, Ok(true), Err(()), list),
+        SyncFacts::Unknown
+    );
+    assert_eq!(asked.get(), 0, "the relay is not asked");
+    // Controls.
+    assert_eq!(
+        facts_of::<(), ()>(here, Ok(false), Ok(true), list),
+        SyncFacts::Off
+    );
+    assert_eq!(
+        facts_of::<(), ()>(here, Ok(true), Ok(true), list),
+        SyncFacts::Devices { here, list: vec![] }
+    );
+}
+
 /// T10.8t: only a meeting not finished on another device has a case, by its recording device;
 /// the facts are asked only for it.
 #[test]
 fn delete_stuck_deletion_asks_only_for_a_meeting_not_finished_elsewhere() {
     let dir = TempDir::new("delete-stuck");
     let (svc, _) = services(&dir);
+    let here_id = svc.store().device();
     let here = meeting(&svc, "Here", 1);
     let asked = std::cell::Cell::new(0);
     let off = || {
@@ -521,11 +635,11 @@ fn delete_stuck_deletion_asks_only_for_a_meeting_not_finished_elsewhere() {
         svc.stuck_deletion(away, &off).unwrap(),
         Some(StuckCase::SyncOff)
     );
-    let removed = || SyncFacts::Devices(vec![]);
+    let removed = || listed(here_id, &[]);
     assert_eq!(
         svc.stuck_deletion(away, &removed).unwrap(),
         Some(StuckCase::Removed)
     );
-    let seen = || SyncFacts::Devices(vec![(crate::testutil::OTHER_DEVICE, 60)]);
+    let seen = || listed(here_id, &[(crate::testutil::OTHER_DEVICE, 60)]);
     assert_eq!(svc.stuck_deletion(away, &seen).unwrap(), None, "control");
 }

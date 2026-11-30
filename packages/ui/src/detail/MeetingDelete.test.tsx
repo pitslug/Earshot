@@ -298,8 +298,28 @@ describe("MeetingDetailView", () => {
     dialog = await accessibleDialog();
     await user.click(within(dialog).getByRole("button", { name: "Delete" }));
     await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
-    expect(calls).toContainEqual(["deleteMeeting", ITEM.id]);
+    // The question's agreement goes with the deletion (T10.8t review).
+    expect(calls).toContainEqual(["deleteMeeting", ITEM.id, false, true]);
     await screen.findByRole("heading", { level: 1, name: OTHER.title });
+  });
+
+  it("never deletes a stuck meeting through the plain question shown when the ask fails (T10.8t review)", async () => {
+    const away = { ...ITEM, state: "UnfinishedElsewhere" as const, duration_ms: null };
+    const { user, calls, ipc } = await setup({ meetings: [away, OTHER], stuck: { [ITEM.id]: "StuckRemoved" } });
+    await screen.findByRole("heading", { level: 1, name: ITEM.title });
+    ipc.meetingDeletion = async () => {
+      throw new IpcFailure({ kind: "internal", message: "Something went wrong inside Earshot.", retryable: false });
+    };
+    await user.click(screen.getByRole("button", { name: trashName(ITEM) }));
+    const dialog = await accessibleDialog();
+    // The plain question, whose "Delete meeting" carries no agreement to a T10.8t question.
+    await user.click(within(dialog).getByRole("button", { name: "Delete meeting" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(calls).toContainEqual(["deleteMeeting", ITEM.id]);
+    expect(calls.some((c) => c[0] === "deleteMeeting" && c[3] === true)).toBe(false);
+    // Refused as T10.8h refuses it: the meeting stays.
+    expect(await screen.findByText(DELETE_COPY.unfinished_elsewhere)).toBeInTheDocument();
+    expect((await ipc.listMeetings()).meetings.map((m) => m.id)).toContain(ITEM.id);
   });
 
   it("asks before stopping a re-summary, then stops it and deletes the meeting (T12.41)", async () => {

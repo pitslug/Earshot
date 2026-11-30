@@ -607,7 +607,11 @@ fn folders_delete_with_meetings_leaves_a_stuck_meeting_to_its_own_question() {
     let f = create(&svc, "Stuck").unwrap();
     move_meeting(&svc, away, Some(f)).unwrap();
     let row = crate::testutil::unfinished_elsewhere(&svc, away);
-    let removed = || crate::delete::SyncFacts::Devices(vec![]);
+    let here = svc.store().device();
+    let removed = || crate::delete::SyncFacts::Devices {
+        here,
+        list: vec![(here, 0)],
+    };
     assert_eq!(
         svc.stuck_deletion(away, &removed).unwrap(),
         Some(crate::delete::StuckCase::Removed),

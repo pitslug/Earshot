@@ -163,8 +163,19 @@ fn refused(kind: &str, message: &str, retryable: bool) -> IpcError {
     }
 }
 
+/// What the user agreed to in the delete question, carried by the deletion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Agreed {
+    /// To stop the meeting's finishing or job first ("Stop and delete").
+    pub stop_finishing: bool,
+    /// To a T10.8t question's "Delete" (the meeting goes from every device).
+    pub stuck: bool,
+}
+
 /// Deletes `meeting`; when its finishing or a job on it runs and `stop_finishing` is set, cancels
-/// that first and waits up to `wait` for it to let go (production: [`STOP_WAIT`]).
+/// that first and waits up to `wait` for it to let go (production: [`STOP_WAIT`]). A meeting not
+/// finished on another device is deleted only in a T10.8t case and only with `agreed_stuck`
+/// (the user answered that case's own question); otherwise it is refused as T10.8h refuses it.
 ///
 /// # Errors
 /// `meeting_recording`, `meeting_unfinished_elsewhere` (T10.8h) and `meeting_needs_restart` as
@@ -177,21 +188,33 @@ pub fn delete(
     driver: &MeetingDriver,
     jobs: &JobRunner,
     meeting: EntityId,
-    stop_finishing: bool,
+    agreed: Agreed,
     wait: Duration,
     facts: &dyn Fn() -> SyncFacts,
 ) -> Result<(), IpcError> {
+    let Agreed {
+        stop_finishing,
+        stuck: agreed_stuck,
+    } = agreed;
     match ask(svc, driver, jobs, meeting, facts)? {
-        // A T10.8t case, decided again now: the user answered its question with "Delete".
-        DeleteAsk::Free
-        | DeleteAsk::StuckRemoved
-        | DeleteAsk::StuckNotSeen
-        | DeleteAsk::StuckSyncOff => {
+        // A T10.8t case, decided again now, deleted only when the user answered that case's own
+        // question with "Delete" (`agreed_stuck`): a plain question never deletes a meeting on
+        // every device (T10.8t review).
+        DeleteAsk::StuckRemoved | DeleteAsk::StuckNotSeen | DeleteAsk::StuckSyncOff
+            if agreed_stuck =>
+        {
+            svc.delete_meeting(meeting)?;
+            Ok(())
+        }
+        DeleteAsk::Free => {
             svc.delete_meeting(meeting)?;
             Ok(())
         }
         DeleteAsk::Recording => Err(refused("meeting_recording", RECORDING, false)),
-        DeleteAsk::UnfinishedElsewhere => Err(refused(
+        DeleteAsk::UnfinishedElsewhere
+        | DeleteAsk::StuckRemoved
+        | DeleteAsk::StuckNotSeen
+        | DeleteAsk::StuckSyncOff => Err(refused(
             earshot_views::speakers::UNFINISHED_ELSEWHERE_KIND,
             UNFINISHED_ELSEWHERE,
             false,
@@ -271,7 +294,8 @@ pub async fn meeting_deletion(
 /// pass, summary, re-transcription or re-summary that runs on it is stopped first
 /// (`meeting_finishing` or `meeting_job` without it). Refused while it records
 /// (`meeting_recording`), while it has not finished on another device
-/// (`meeting_unfinished_elsewhere`) and while work given up on still holds it (`meeting_needs_restart`).
+/// (`meeting_unfinished_elsewhere`, also for a T10.8t case without `stuck`, the agreement to that
+/// case's own question) and while work given up on still holds it (`meeting_needs_restart`).
 #[tauri::command]
 #[specta::specta]
 pub async fn delete_meeting(
@@ -281,6 +305,7 @@ pub async fn delete_meeting(
     sync: State<'_, Arc<SyncHost>>,
     meeting: String,
     stop_finishing: bool,
+    stuck: bool,
 ) -> Result<(), IpcError> {
     let services = state.services()?;
     let meeting = parse_id(&meeting)?;
@@ -292,7 +317,10 @@ pub async fn delete_meeting(
             &driver,
             &jobs,
             meeting,
-            stop_finishing,
+            Agreed {
+                stop_finishing,
+                stuck,
+            },
             STOP_WAIT,
             &|| sync_facts(&services, &host),
         )
