@@ -3,7 +3,7 @@
 //! ask with), its settings functions and the real `KeystoreApiKeys` over the fake Keystore. The
 //! endpoint is the earshot-llm-replay mock (a dev edge only). Every name holds `sync`.
 
-use earshot_core::model::MeetingRepo;
+use earshot_core::model::{MeetingRepo, SummaryRequestRepo};
 use earshot_keystore_android::{ApiKeyVault, KeystoreApiKeys};
 use earshot_llm_replay::mock::{MockResponse, MockServer};
 use earshot_runtime::summary_order::WriterStep;
@@ -54,7 +54,7 @@ fn ask_online(phone: &Phone, keys: &Arc<dyn ApiKeyVault>, meeting: EntityId) -> 
     earshot_runtime::offload::ask_computers(
         &phone.svc,
         meeting,
-        &crate::phone_summaries::writers(phone.sync.computers_only(), Arc::clone(keys)),
+        &crate::phone_summaries::writers(phone.sync.computers_only(), Arc::clone(keys), None),
         &CancelToken::new(),
     )
     .expect("a step to run")
@@ -113,6 +113,7 @@ fn sync_phone_online_writes_with_its_own_server_and_sends_only_there() {
     let reqs = server.requests();
     assert_eq!(reqs.len(), 1);
     assert_eq!(reqs[0].header("x-api-key"), None);
+    assert_eq!(reqs[0].header("authorization"), None);
     assert!(run.handovers.is_empty());
 }
 
@@ -290,7 +291,8 @@ fn sync_phone_online_key_never_appears_in_a_view_or_an_error() {
     assert_eq!(view.service, Some(PhoneService::AnthropicApi));
     let json = serde_json::to_string(&view).unwrap();
     assert_holds_no_secret(&json, &[KEY, "SECRET88"]);
-    let writers = crate::phone_summaries::writers(phone.sync.computers_only(), Arc::clone(&keys));
+    let writers =
+        crate::phone_summaries::writers(phone.sync.computers_only(), Arc::clone(&keys), None);
     assert_holds_no_secret(&format!("{writers:?}"), &["SECRET88"]);
     let pasted = format!("{KEY} and more");
     let refused = set_api_key(&phone.svc, &*keys, pasted).unwrap_err();
@@ -300,4 +302,88 @@ fn sync_phone_online_key_never_appears_in_a_view_or_an_error() {
     assert_holds_no_secret(&format!("{e} {refused:?}"), &["SECRET88", "and more"]);
     // The refused paste stored nothing: the saved key is still there.
     assert!(online_view(&phone.svc, &*keys).unwrap().key_saved);
+}
+
+/// The finished meeting's rows reach the computer before the online summary answers: with the
+/// production hook (`push_first`, the bounded pass after a meeting) the computer holds the
+/// meeting while the endpoint is still answering; the control without it does not.
+#[test]
+fn sync_phone_online_rows_reach_the_computer_before_a_slow_summary() {
+    let (_env, computer, phone) = joined(quick());
+    let helper = helper_of(&computer);
+    let keys = no_keys();
+    let (got_tx, got_rx) = std::sync::mpsc::channel::<()>();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let go_rx = std::sync::Mutex::new(go_rx);
+    let got_tx = std::sync::Mutex::new(got_tx);
+    let server = MockServer::start_with(move |_| {
+        let _ = got_tx.lock().unwrap().send(());
+        let _ = go_rx.lock().unwrap().recv_timeout(Duration::from_secs(120));
+        openai("Written slowly")
+    })
+    .unwrap();
+    page(
+        &phone,
+        PhoneService::OwnServer,
+        server.endpoint().as_str(),
+        vec![ENDPOINT],
+    );
+    // A host of the phone's own vault for the hook (the fixture holds its host by value).
+    let pusher = Arc::new(PhoneSync::new(
+        Arc::clone(&phone.vault) as Arc<dyn SyncVault>
+    ));
+    for (seed, first) in [(111, false), (112, true)] {
+        let f = earshot_views_testkit::call_meeting(&phone.svc, seed);
+        let before = first.then(|| crate::phone_summaries::push_first(&pusher));
+        let writers =
+            crate::phone_summaries::writers(phone.sync.computers_only(), Arc::clone(&keys), before);
+        let svc = phone.svc.clone();
+        let meeting = f.meeting;
+        let asking = std::thread::spawn(move || {
+            earshot_runtime::offload::ask_computers(&svc, meeting, &writers, &CancelToken::new())
+        });
+        got_rx
+            .recv_timeout(Duration::from_secs(120))
+            .expect("the endpoint was asked");
+        helper.sync();
+        let there = computer.svc.store().meeting(f.meeting).unwrap().is_some();
+        // Released before judging, so a failure never leaves the endpoint waiting.
+        go_tx.send(()).unwrap();
+        assert_eq!(
+            there, first,
+            "rows on the computer while the summary waits: {seed}"
+        );
+        let run = asking.join().unwrap().expect("a step to run");
+        assert!(stored(&run), "{:?}", run.summary);
+    }
+}
+
+/// Start-up recovery is stopped by the app's exit: with the exit's token cancelled it asks
+/// nothing and the meeting stays pending; the control asks it.
+#[test]
+fn sync_phone_online_start_up_recovery_stops_with_the_app() {
+    let (_env, computer, phone) = joined(quick());
+    let _helper = helper_of(&computer);
+    let desk = id_of(&computer.svc);
+    let f = earshot_views_testkit::call_meeting(&phone.svc, 113);
+    order_of(&phone.svc, vec![OrderStep::Computer(desk)]);
+    earshot_runtime::offload::mark_ask_pending(&phone.svc, f.meeting).unwrap();
+    let slot = Arc::new(crate::StoreSlot::default());
+    slot.fill(Ok(phone.svc.clone()));
+    let recover = |stop: CancelToken| {
+        crate::start_ask_recovery(
+            &slot,
+            crate::phone_summaries::writers(phone.sync.computers_only(), no_keys(), None),
+            stop,
+            run_inline,
+        )
+    };
+    let exited = CancelToken::new();
+    exited.cancel();
+    assert!(recover(exited));
+    assert!(phone.svc.store().summary_requests().unwrap().is_empty());
+    assert!(earshot_runtime::offload::ask_is_pending(&phone.svc, f.meeting).unwrap());
+    assert!(recover(CancelToken::new()));
+    let _ = the_request(&phone);
+    assert!(!earshot_runtime::offload::ask_is_pending(&phone.svc, f.meeting).unwrap());
 }

@@ -150,8 +150,9 @@ fn run_asking(phone: &Phone, spawn: earshot_runtime::offload::Spawn) -> &SyncLif
     let svc = phone.svc.clone();
     phone.sync.ask_computers(
         Arc::new(move || Some(svc.clone())),
-        crate::phone_summaries::writers(phone.sync.computers_only(), online::no_keys()),
+        crate::phone_summaries::writers(phone.sync.computers_only(), online::no_keys(), None),
         spawn,
+        CancelToken::new(),
     );
     run_screen(phone)
 }
@@ -342,13 +343,15 @@ fn sync_phone_start_up_asks_a_pending_meeting_once() {
     slot.fill(Ok(phone.svc.clone()));
     assert!(crate::start_ask_recovery(
         &slot,
-        crate::phone_summaries::writers(phone.sync.computers_only(), online::no_keys()),
+        crate::phone_summaries::writers(phone.sync.computers_only(), online::no_keys(), None),
+        CancelToken::new(),
         run_inline
     ));
     let request = the_request(&phone);
     assert!(crate::start_ask_recovery(
         &slot,
-        crate::phone_summaries::writers(phone.sync.computers_only(), online::no_keys()),
+        crate::phone_summaries::writers(phone.sync.computers_only(), online::no_keys(), None),
+        CancelToken::new(),
         run_inline
     ));
     assert_eq!(the_request(&phone), request, "asked once");

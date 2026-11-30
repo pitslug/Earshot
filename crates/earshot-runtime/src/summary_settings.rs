@@ -364,9 +364,53 @@ pub enum EndpointSetup {
     NoKey(ApiKeyError),
 }
 
+/// Whether the endpoint under `settings` needs the Anthropic key, judged with the store (the
+/// key's binding to its address, T14.31) but without reading the key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyNeed {
+    /// OpenAI-compatible: sent no key.
+    None,
+    /// Anthropic, and the saved key (if any) was saved for another address: never read or sent.
+    NotBound,
+    /// Anthropic with a key saved for this address: read it.
+    Bound,
+}
+
+/// The [`KeyNeed`] of `settings`.
+///
+/// # Errors
+/// Store errors.
+pub fn key_need(store: &Store, settings: &SummarySettings) -> Result<KeyNeed, RuntimeError> {
+    Ok(match settings.provider {
+        EndpointProvider::OpenAiCompatible => KeyNeed::None,
+        EndpointProvider::Anthropic if api_key_bound(store, settings)? => KeyNeed::Bound,
+        EndpointProvider::Anthropic => KeyNeed::NotBound,
+    })
+}
+
+/// The endpoint's configuration under `settings` with `need` ([`key_need`]): the key read from
+/// `keys` only for [`KeyNeed::Bound`], so a caller can read it with no store lock held.
+#[must_use]
+pub fn endpoint_with_key(
+    settings: &SummarySettings,
+    need: KeyNeed,
+    keys: &dyn ApiKeyStore,
+) -> EndpointSetup {
+    match need {
+        KeyNeed::None => EndpointSetup::Config(settings.endpoint_config(None)),
+        // A key saved for another address is never read or sent: it asks to be saved again.
+        KeyNeed::NotBound => EndpointSetup::NoKey(ApiKeyError::Missing),
+        KeyNeed::Bound => match keys.anthropic_key() {
+            Ok(Some(key)) => EndpointSetup::Config(settings.endpoint_config(Some(key))),
+            Ok(None) => EndpointSetup::NoKey(ApiKeyError::Missing),
+            Err(e) => EndpointSetup::NoKey(e),
+        },
+    }
+}
+
 /// The endpoint's configuration under `settings`: OpenAI-compatible with no key; Anthropic with
 /// the key from `keys`, read only when it was saved for this address ([`api_key_bound`]),
-/// else [`EndpointSetup::NoKey`].
+/// else [`EndpointSetup::NoKey`]. [`key_need`] then [`endpoint_with_key`].
 ///
 /// # Errors
 /// Store errors.
@@ -375,19 +419,11 @@ pub fn endpoint_setup(
     settings: &SummarySettings,
     keys: &dyn ApiKeyStore,
 ) -> Result<EndpointSetup, RuntimeError> {
-    Ok(match settings.provider {
-        EndpointProvider::OpenAiCompatible => EndpointSetup::Config(settings.endpoint_config(None)),
-        // A key saved for another address is never read or sent: it asks to be saved again
-        // (T14.31).
-        EndpointProvider::Anthropic if !api_key_bound(store, settings)? => {
-            EndpointSetup::NoKey(ApiKeyError::Missing)
-        }
-        EndpointProvider::Anthropic => match keys.anthropic_key() {
-            Ok(Some(key)) => EndpointSetup::Config(settings.endpoint_config(Some(key))),
-            Ok(None) => EndpointSetup::NoKey(ApiKeyError::Missing),
-            Err(e) => EndpointSetup::NoKey(e),
-        },
-    })
+    Ok(endpoint_with_key(
+        settings,
+        key_need(store, settings)?,
+        keys,
+    ))
 }
 
 /// No key anywhere (hosts without a credential store, and tests).

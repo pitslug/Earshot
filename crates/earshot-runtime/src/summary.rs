@@ -115,7 +115,7 @@ use crate::{RuntimeError, Services, SharedClock};
 pub use crate::model_names::writer_name;
 
 /// Where and how summaries are requested.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SummaryConfig {
     /// Which API the endpoint speaks.
     pub provider: Provider,
@@ -131,6 +131,23 @@ pub struct SummaryConfig {
     pub budget: Option<ContextBudget>,
     /// Per-request timeout (default: `earshot-llm`'s).
     pub request_timeout: Option<Duration>,
+    /// The time every request has left in all (T10.10a: the phone's online step); `None` for
+    /// none beyond [`SummaryConfig::request_timeout`].
+    pub time_left: Option<earshot_net::TimeLeft>,
+}
+
+impl fmt::Debug for SummaryConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SummaryConfig")
+            .field("provider", &self.provider)
+            .field("endpoint", &self.endpoint)
+            .field("model", &self.model)
+            .field("api_key", &self.api_key)
+            .field("budget", &self.budget)
+            .field("request_timeout", &self.request_timeout)
+            .field("time_left", &self.time_left.is_some())
+            .finish()
+    }
 }
 
 impl SummaryConfig {
@@ -166,6 +183,7 @@ impl SummaryConfig {
             api_key: None,
             budget: None,
             request_timeout: None,
+            time_left: None,
         }
     }
 }
@@ -689,6 +707,7 @@ fn endpoint_config(config: &SummaryConfig) -> Result<(LlmConfig, Allowlist), Run
     if let Some(timeout) = config.request_timeout {
         llm.request_timeout = timeout;
     }
+    llm.time_left.clone_from(&config.time_left);
     let mut allow = Allowlist::new();
     allow
         .allow_url(&llm.endpoint)

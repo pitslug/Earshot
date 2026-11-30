@@ -25,14 +25,16 @@
 //!   pass it, except that every public method of the sync host and every public function of the
 //!   runtime's sync module must be on a list (a call the phone makes, one it never makes, a
 //!   forbidden word, or one that opens no connection with its reason;
-//!   [`network_scan_classifies_every_sync_host_method_and_sync_function`], T10.8 closing review). A phone meeting (T10.4) runs no summary writer: its cleanup's work is built only by
-//!   `in_person_meeting::production_work_asking` (the runtime keeps `CleanupWork`'s fields to
-//!   itself, so the phone cannot hand it a writer; its final pass runs with no summary, pinned by
-//!   the runtime's `in_person_cleanup_work_runs_no_summary_writer`), and the runtime entry points
-//!   the phone's meetings call are a reviewed list
+//!   [`network_scan_classifies_every_sync_host_method_and_sync_function`], T10.8 closing review). A phone meeting's final pass (T10.4) runs no summary writer: its
+//!   cleanup's work is built only by `in_person_meeting::production_work_asking` (the runtime
+//!   keeps `CleanupWork`'s fields to itself, so the phone cannot hand it a writer; its final pass
+//!   runs with no summary, pinned by the runtime's `in_person_cleanup_work_runs_no_summary_writer`),
+//!   and the runtime entry points the phone's meetings call are a reviewed list
 //!   ([`phone_meetings_call_only_the_reviewed_runtime_entry_points`]). Since T10.9a that work
-//!   then asks the stored order's computers to write the summary (`offload::ComputersOnly`,
-//!   which builds no writer, pinned in the runtime): each lookup builds its own sync client,
+//!   then runs the stored order's summary step through the phone's writers, a sealed
+//!   `offload::AskWriters` (since T10.10a `offload::ComputersAndOnline`: its computer steps
+//!   through `offload::ComputersOnly`, which builds no writer, and the one online service, the
+//!   third user below): each lookup builds its own sync client,
 //!   whose allowlist is the paired relay only (the runtime's sync client, the same relay as
 //!   pairing), and its one request, redirect hops included, ends within `PEER_LOOKUP_LIMIT`. An
 //!   ask the cleanup did not reach is asked the same way at the next start (`lib.rs`'s
@@ -228,43 +230,57 @@ const ONLINE_TESTS_FILE: &str = "phone_online_tests.rs";
 const ENDPOINT_MOCK: &str = concat!("earshot_", "llm", "_replay");
 
 /// What the phone may name from the runtime's offload module, each with why (T10.9a, reviewed);
-/// the views' offload copy (`earshot_views::offload`) is not this module. None builds a summary
-/// writer: the asking path's own pins say so (`offload_asking_builds_no_writer` and the scan of
-/// its files, in the runtime).
+/// the views' offload copy (`earshot_views::offload`) is not this module. Only
+/// `ComputersAndOnline` builds a summary writer, the one online service's (T10.10a, the third
+/// network user, built only in [`ONLINE_WRITERS_FILE`]); `ComputersOnly` builds none
+/// (`offload_asking_builds_no_writer` and the scan of the asking path's files, in the runtime).
 const REVIEWED_OFFLOAD: &[(&str, &str)] = &[
     (
         "AskingHost",
-        "the phone's offload host: continues a handed-back run with computer steps only, \
-         declines every request asked of the phone",
+        "the phone's offload host: continues a handed-back run with the phone's writers \
+         (`ComputersAndOnline`, so a computer's hand-back may move on to the online service), \
+         each continuation cancelled by the app's exit; declines every request asked of the \
+         phone",
     ),
     (
         "ComputersOnly",
-        "the order's writers that build nothing: computer steps only, each peer lookup bounded \
-         (redirect hops included), on a sync client of its own whose allowlist is the paired \
-         relay only",
+        "the order's computer steps, building nothing: each peer lookup bounded (redirect hops \
+         included), on a sync client of its own whose allowlist is the paired relay only; the \
+         phone hands it to `ComputersAndOnline`",
     ),
     (
         "ComputersAndOnline",
-        "T10.10a: the phone's writers, built only in `phone_summaries.rs`          (`ONLINE_WRITERS_FILE`): computer steps through `ComputersOnly`; the endpoint step          builds one summary service whose allowlist is exactly the endpoint's address, only          while it is the online service picked and never for a kept meeting; Claude Code and          Codex refused as not installed; the local model never built",
+        "T10.10a: the phone's writers, built only in `phone_summaries.rs` \
+         (`ONLINE_WRITERS_FILE`): computer steps through `ComputersOnly`; the endpoint step \
+         builds one summary service whose allowlist is exactly the endpoint's address, only \
+         while it is the online service picked and never for a kept meeting, every request \
+         within `ONLINE_SUMMARY_LIMIT` in all, after the phone's bounded push of the meeting's \
+         rows; Claude Code and Codex refused as not installed; the local model never built",
     ),
     (
         "ask_computers",
         "the cleanup's summary step (its caller is `in_person_meeting::production_work_asking`), \
-         named by the phone's tests only: the order's computer steps through `ComputersOnly`",
+         named by the phone's tests only: the order's computer steps and online service through \
+         `ComputersAndOnline`",
     ),
     (
         "ask_pending",
-        "start-up recovery of asks a cleanup did not reach: the same computer steps through \
-         `ComputersOnly`, on a thread of its own once the store has opened",
+        "start-up recovery of asks a cleanup did not reach: the same steps through \
+         `ComputersAndOnline`, on a thread of its own once the store has opened, stopped by the \
+         app's exit",
     ),
     (
         "resume_continuations",
-        "start-up recovery of a continuation whose thread died: the run's own computer steps \
-         through `ComputersOnly`, on the same thread as `ask_pending`",
+        "start-up recovery of a continuation whose thread died: the run's own steps through \
+         `ComputersAndOnline`, on the same thread as `ask_pending`",
     ),
     (
         "mark_ask_pending",
         "named by the phone's tests only: a pending ask for start-up recovery to find",
+    ),
+    (
+        "ask_is_pending",
+        "named by the phone's tests only: reads whether a pending ask is still stored",
     ),
     ("Spawn", "how the host starts a thread, a type"),
     ("WriterKind", "a presence word, kept with a device's name"),
@@ -904,9 +920,10 @@ fn module_names(text: &str, module: &str, not_after: &[&str]) -> Vec<String> {
 /// itself (`StartedMeeting` is gone): its models, ONNX Runtime included, load on the session's
 /// hold thread, which connects nowhere. Since T10.9a the cleanup's work is
 /// `production_work_asking`: the production work (its final pass still runs no summary writer),
-/// then the stored order's computer steps asked through the sync writers that build nothing
-/// (`offload::ComputersOnly`, in [`REVIEWED_OFFLOAD`]; an order with no computer step asks
-/// nothing). A new entry point joins this list only through a reviewed change.
+/// then the stored order's summary step through the phone's writers (since T10.10a
+/// `offload::ComputersAndOnline`, in [`REVIEWED_OFFLOAD`]: its computers asked, or the one online
+/// service writing on the phone, built only in [`ONLINE_WRITERS_FILE`]; an order with neither
+/// asks nothing). A new entry point joins this list only through a reviewed change.
 const REVIEWED_IN_PERSON: &[&str] = &[
     "CleanupClocks",
     "CleanupContext",

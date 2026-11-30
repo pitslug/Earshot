@@ -7,13 +7,24 @@
 //!   user's endpoint (an OpenAI-compatible server or the Anthropic API), and only while it is the
 //!   one online service picked ([`crate::summary_order::is_the_pick`]); the address rule, the
 //!   key's binding to its address and the provider are the desktop's own
-//!   ([`crate::summary_settings::endpoint_setup`], [`crate::summary::endpoint_config`] through
-//!   [`SummaryService::new`], whose one client allowlists exactly that address). Claude Code and
-//!   Codex cannot run on Android: each is refused as not installed (their existing reasons, so
-//!   the run moves on and the run note needs no new copy), and nothing is probed or started. The
-//!   local model is never built (not chosen).
+//!   ([`crate::summary_settings::key_need`], [`crate::summary_settings::endpoint_with_key`],
+//!   [`crate::summary::endpoint_config`] through [`SummaryService::new`], whose one client
+//!   allowlists exactly that address). Claude Code and Codex cannot run on Android: each is
+//!   refused as not installed (their existing reasons, so the run moves on and the run note needs
+//!   no new copy), and nothing is probed or started. The local model is never built (not chosen).
 //! - [`phone_steps`] is the steps such a device runs: the order's computer steps and its online
 //!   writer, in the order's order. An order of the local model alone runs nothing, as T10.9a.
+//!
+//! The endpoint step (T10.10a review):
+//! - reads the pick, the settings and whether a key is needed under the store lock, then reads
+//!   the key with the lock free (the Keystore is a JNI call), then, when it read a key, checks
+//!   under the lock again that the pick, the settings and the key's binding are unchanged; any
+//!   change refuses the step as not chosen (nothing is sent, the run moves on);
+//! - runs its hook first ([`ComputersAndOnline::before_online`]: the phone's bounded push, so a
+//!   finished meeting's rows reach the user's other devices before the summary's requests);
+//! - gives every request of the summary, repairs and merges included, at most
+//!   [`ONLINE_SUMMARY_LIMIT`] of time awake in all, counted from the build; a request with none
+//!   left is not sent (`NetError::TimeUp`), so the step fails with a word that moves on.
 //!
 //! A meeting kept on its device never reaches the endpoint: the run drops every remote writer of
 //! a kept meeting before it is tried (`SummaryOrder::for_meeting`, recorded as skipped kept
@@ -26,22 +37,48 @@
 //! and the scan of this file (`offload_online_names_no_other_writer`).
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use earshot_core::identity::DeviceId;
 
+use super::asking::{sealed, time_left};
 use super::{AskWriters, ComputersOnly, OffloadChoice};
 use crate::Services;
 use crate::summary::SummaryService;
 use crate::summary_order::run::{Built, StepWriters};
 use crate::summary_order::{OrderStep, SummaryOrder, WriterStep};
-use crate::summary_settings::{ApiKeyStore, EndpointSetup, endpoint_setup, summary_settings};
+use crate::summary_settings::{
+    ApiKeyStore, EndpointSetup, KeyNeed, SummarySettings, endpoint_with_key, key_need,
+    summary_settings,
+};
 use crate::summary_step::{PreparedSummary, SkipReason};
+
+/// The most time awake every request of one online summary may take in all (a judgement: a
+/// one-hour meeting is about 15k tokens of transcript, one request to a hosted model or a
+/// two-level map and merge on a slow own server, each request also bounded by earshot-llm's own
+/// 300 s, with the repair rounds; 15 minutes leaves room for that and still frees the phone's
+/// summary step on an endpoint that keeps answering slowly).
+pub const ONLINE_SUMMARY_LIMIT: Duration = Duration::from_secs(15 * 60);
+
+/// What runs before the online step's requests (module docs).
+pub type BeforeOnline = Arc<dyn Fn(&Services) + Send + Sync>;
 
 /// The order's writers of the phone (module docs).
 #[derive(Clone)]
 pub struct ComputersAndOnline {
     computers: ComputersOnly,
     keys: Arc<dyn ApiKeyStore + Send + Sync>,
+    before: Option<BeforeOnline>,
+    clock: earshot_proc::AwakeClock,
+    limit: Duration,
+}
+
+impl sealed::Sealed for ComputersAndOnline {}
+
+/// What the endpoint step read under the store lock.
+struct Read {
+    settings: SummarySettings,
+    need: KeyNeed,
 }
 
 impl ComputersAndOnline {
@@ -49,28 +86,68 @@ impl ComputersAndOnline {
     /// only when its step is tried.
     #[must_use]
     pub fn new(computers: ComputersOnly, keys: Arc<dyn ApiKeyStore + Send + Sync>) -> Self {
-        Self { computers, keys }
+        Self {
+            computers,
+            keys,
+            before: None,
+            clock: earshot_proc::AwakeClock::system(),
+            limit: ONLINE_SUMMARY_LIMIT,
+        }
+    }
+
+    /// These writers with `before` run once the endpoint step is set up, before its first
+    /// request (the phone: its bounded push of the finished meeting's rows).
+    #[must_use]
+    pub fn before_online(mut self, before: BeforeOnline) -> Self {
+        self.before = Some(before);
+        self
+    }
+
+    /// These writers with the online summary bounded by `limit` on `clock` (tests move a hand
+    /// clock).
+    #[must_use]
+    pub fn bounded_by(mut self, limit: Duration, clock: earshot_proc::AwakeClock) -> Self {
+        self.limit = limit;
+        self.clock = clock;
+        self
+    }
+
+    /// The pick, the settings and the key need, read under one store lock; `Err` is the step.
+    fn read(services: &Services) -> Result<Read, Built> {
+        let db = services.store();
+        match crate::summary_order::is_the_pick(&db, WriterStep::Endpoint) {
+            Ok(true) => {}
+            Ok(false) => return Err(Built::Skip(SkipReason::NotChosen)),
+            Err(e) => return Err(Built::Stop(e)),
+        }
+        let settings = summary_settings(&db).map_err(Built::Stop)?.0;
+        let need = key_need(&db, &settings).map_err(Built::Stop)?;
+        Ok(Read { settings, need })
     }
 
     /// The endpoint step: the one service this path builds.
     fn endpoint(&self, services: &Services) -> Built {
-        let config = {
-            let db = services.store();
-            match crate::summary_order::is_the_pick(&db, WriterStep::Endpoint) {
-                Ok(true) => {}
-                Ok(false) => return Built::Skip(SkipReason::NotChosen),
-                Err(e) => return Built::Stop(e),
-            }
-            let settings = match summary_settings(&db) {
-                Ok((settings, _)) => settings,
-                Err(e) => return Built::Stop(e),
-            };
-            match endpoint_setup(&db, &settings, &*self.keys) {
-                Ok(EndpointSetup::Config(config)) => config,
-                Ok(EndpointSetup::NoKey(e)) => return Built::Skip(SkipReason::NoApiKey(e)),
-                Err(e) => return Built::Stop(e),
-            }
+        let read = match Self::read(services) {
+            Ok(read) => read,
+            Err(step) => return step,
         };
+        // The key is read with the store lock free.
+        let mut config = match endpoint_with_key(&read.settings, read.need, &*self.keys) {
+            EndpointSetup::Config(config) => config,
+            EndpointSetup::NoKey(e) => return Built::Skip(SkipReason::NoApiKey(e)),
+        };
+        if read.need == KeyNeed::Bound {
+            // What the key was read for must still hold: the same pick, settings and binding.
+            match Self::read(services) {
+                Ok(again) if again.settings == read.settings && again.need == KeyNeed::Bound => {}
+                Ok(_) => return Built::Skip(SkipReason::NotChosen),
+                Err(step) => return step,
+            }
+        }
+        if let Some(before) = &self.before {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| before(services)));
+        }
+        config.time_left = Some(time_left(self.limit, &self.clock));
         match SummaryService::new(&config, Arc::clone(&services.clock)) {
             Ok(service) => Built::Service(Box::new(PreparedSummary::off_this_computer(service))),
             Err(e) => Built::Stop(e),
@@ -82,6 +159,8 @@ impl std::fmt::Debug for ComputersAndOnline {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ComputersAndOnline")
             .field("computers", &self.computers)
+            .field("before", &self.before.is_some())
+            .field("limit", &self.limit)
             .finish_non_exhaustive()
     }
 }

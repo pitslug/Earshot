@@ -5,9 +5,12 @@
 //!   `network_scan`): its cleanup, its start-up recovery and its offload host ask the stored
 //!   order's computers and may write with the one online service when it is the endpoint (an
 //!   OpenAI-compatible server or the Anthropic API). That path, its pins and its rules (the pick,
-//!   the address rule, the key's binding to its address, a kept meeting never sent) are the
+//!   the address rule, the key's binding to its address read with no store lock held, a kept
+//!   meeting never sent, every request within `offload::ONLINE_SUMMARY_LIMIT` in all) are the
 //!   runtime's (`offload_online.rs`); its one client's allowlist is exactly the endpoint's
 //!   address. Claude Code and Codex cannot run on Android: the run refuses them as not installed.
+//!   Before the online step's first request the phone pushes the finished meeting's rows
+//!   ([`push_first`]), so they never wait for the summary.
 //! - The settings the phone's Summaries page (T10.10b) writes: the pick ([`pick_service`], the
 //!   two services the phone can run, so an agent CLI cannot be picked here), the order with the
 //!   endpoint's address and model ([`set_order`]: computers and the online service only), and
@@ -31,14 +34,42 @@ use earshot_runtime::summary_settings::{
     unbind_api_key,
 };
 use earshot_runtime::{RuntimeError, Services};
+
+use crate::phone_sync::PhoneSync;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
+/// What runs once before the online step's first request.
+pub type BeforeOnline = Arc<dyn Fn(&Services) + Send + Sync>;
+
 /// The writers the phone asks with: its computers through `computers`, the endpoint with the
-/// Anthropic key in `keys` (module docs).
+/// Anthropic key in `keys`, `before` run once the endpoint step is set up and before its first
+/// request (production: [`push_first`]) (module docs).
 #[must_use]
-pub fn writers(computers: ComputersOnly, keys: Arc<dyn ApiKeyVault>) -> ComputersAndOnline {
-    ComputersAndOnline::new(computers, keys)
+pub fn writers(
+    computers: ComputersOnly,
+    keys: Arc<dyn ApiKeyVault>,
+    before: Option<BeforeOnline>,
+) -> ComputersAndOnline {
+    let writers = ComputersAndOnline::new(computers, keys);
+    match before {
+        Some(before) => writers.before_online(before),
+        None => writers,
+    }
+}
+
+/// The phone's step before an online summary (T10.10a review): the bounded pass after a
+/// meeting (`PhoneSync::pass_after_cleanup`, the paired relay only, at most its own limit), so
+/// the finished meeting's rows reach the user's other devices before the summary's requests,
+/// however long the endpoint takes. Held weakly: the sync host owns these writers.
+#[must_use]
+pub fn push_first(sync: &Arc<PhoneSync>) -> BeforeOnline {
+    let sync = Arc::downgrade(sync);
+    Arc::new(move |services: &Services| {
+        if let Some(sync) = sync.upgrade() {
+            let _ = sync.pass_after_cleanup(services);
+        }
+    })
 }
 
 /// The phone's API key store: Android Keystore over JNI.

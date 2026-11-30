@@ -243,6 +243,7 @@ fn offload_online_an_online_order_writes_the_summary_here() {
     let reqs = server.requests();
     assert_eq!(reqs.len(), 1);
     assert_eq!(reqs[0].header("x-api-key"), None);
+    assert_eq!(reqs[0].header("authorization"), None);
     assert_eq!(
         reads(&keys),
         0,
@@ -462,4 +463,277 @@ fn offload_online_an_openai_endpoint_gets_no_key() {
         panic!("built");
     };
     assert_eq!(reads(&keys), 0);
+}
+
+// ---- the review's findings ----
+
+/// `impl <trait> for` occurrences of `name` in `text`, each as the type after `for`.
+fn impls_of(text: &str, name: &str) -> Vec<String> {
+    let needle = format!("{name} for ");
+    text.lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .filter_map(|l| {
+            let at = l.find(&needle)?;
+            l[..at].contains("impl").then(|| {
+                l[at + needle.len()..]
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned()
+            })
+        })
+        .collect()
+}
+
+/// `AskWriters` is sealed: in the whole workspace exactly `ComputersOnly` (in the asking path)
+/// and `ComputersAndOnline` (in the online path) implement it and its seal. Controls: the scan
+/// finds a plain, a path-qualified and a generic impl, and skips a comment.
+#[test]
+fn offload_online_ask_writers_has_exactly_two_impls() {
+    use std::path::{Path, PathBuf};
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                if !p
+                    .file_name()
+                    .is_some_and(|n| n == "target" || n == "node_modules")
+                {
+                    walk(&p, out);
+                }
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                out.push(p);
+            }
+        }
+    }
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut files = Vec::new();
+    for dir in ["crates", "apps", "xtask"] {
+        walk(&repo.join(dir), &mut files);
+    }
+    assert!(files.len() > 100, "found too few files: {}", files.len());
+    let (trait_name, seal) = (concat!("Ask", "Writers"), concat!("sealed::", "Sea", "led"));
+    let mut found: Vec<(String, String, String)> = Vec::new();
+    for path in &files {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        let file = path.file_name().unwrap().to_string_lossy().into_owned();
+        for name in [trait_name, seal] {
+            for ty in impls_of(&text, name) {
+                found.push((name.to_owned(), file.clone(), ty));
+            }
+        }
+    }
+    found.sort();
+    let want = |name: &str, file: &str, ty: &str| (name.to_owned(), file.to_owned(), ty.to_owned());
+    assert_eq!(
+        found,
+        [
+            want(trait_name, "offload_asking.rs", "ComputersOnly"),
+            want(trait_name, "offload_online.rs", "ComputersAndOnline"),
+            want(seal, "offload_asking.rs", "ComputersOnly"),
+            want(seal, "offload_online.rs", "ComputersAndOnline"),
+        ]
+    );
+    // Controls.
+    for (line, ty) in [
+        (format!("impl {trait_name} for Mine {{}}"), "Mine"),
+        (
+            format!("impl crate::offload::{trait_name} for Theirs {{"),
+            "Theirs",
+        ),
+        (format!("impl<T> {trait_name} for Wrap<T> {{"), "Wrap"),
+    ] {
+        assert_eq!(impls_of(&line, trait_name), [ty], "{line}");
+    }
+    assert!(impls_of(&format!("// impl {trait_name} for Mine"), trait_name).is_empty());
+}
+
+/// A key store that runs its hook while the key is read, then answers [`KEY`].
+struct HookKeys(Box<dyn Fn() + Send + Sync>);
+
+impl ApiKeyStore for HookKeys {
+    fn anthropic_key(&self) -> Result<Option<ApiKey>, ApiKeyError> {
+        (self.0)();
+        Ok(ApiKey::new(KEY))
+    }
+}
+
+/// Runs `f` on a thread, failing (not hanging) when it takes longer than a guard.
+fn guarded<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(Duration::from_secs(120))
+        .expect("finished (a store lock held across the key read deadlocks)")
+}
+
+/// The Anthropic key is read with the store lock free (the hook takes the lock: with it held
+/// this would deadlock), and what it was read for is checked again: a change to the settings
+/// during the read refuses the step as not chosen and sends nothing. The control: a read that
+/// changes nothing writes, with the key.
+#[test]
+fn offload_online_the_key_is_read_unlocked_and_checked_again() {
+    for change in [false, true] {
+        let a = Device::new("offload-online-unlocked");
+        let server = MockServer::start(vec![anthropic_reply("Written with the key")]).unwrap();
+        online(
+            &a.svc,
+            Service::AnthropicApi,
+            server.base_url().as_str(),
+            vec![ENDPOINT],
+        );
+        {
+            let mut db = a.svc.store();
+            let (settings, _) = crate::summary_settings::summary_settings(&db).unwrap();
+            bind_api_key(&mut db, &settings).unwrap();
+        }
+        let svc = a.svc.clone();
+        let keys = HookKeys(Box::new(move || {
+            let mut db = svc.store();
+            if change {
+                let (mut settings, _) = crate::summary_settings::summary_settings(&db).unwrap();
+                settings.model = "another-invented-model".into();
+                let (order, _) = crate::summary_order::summary_order(&db).unwrap();
+                set_summary_order(&mut db, &order, Some(&settings)).unwrap();
+            }
+        }));
+        let writers = ComputersAndOnline::new(
+            ComputersOnly::new(a.vault(), None),
+            Arc::new(keys) as Arc<dyn ApiKeyStore + Send + Sync>,
+        );
+        let m = meeting(&a.svc, "", 89);
+        let svc = a.svc.clone();
+        let run = guarded(move || ask_computers(&svc, m, &writers, &CancelToken::new()).unwrap());
+        if change {
+            assert!(
+                matches!(
+                    run.summary,
+                    SummaryResult::Skipped {
+                        reason: SkipReason::NotChosen
+                    }
+                ),
+                "{:?}",
+                run.summary
+            );
+            assert!(run.network.is_empty() && server.requests().is_empty());
+        } else {
+            assert!(
+                matches!(run.summary, SummaryResult::Stored { .. }),
+                "{:?}",
+                run.summary
+            );
+            assert_eq!(server.requests()[0].header("x-api-key"), Some(KEY));
+        }
+    }
+}
+
+/// Every request of one online summary ends within the limit in all, counted on time awake: a
+/// reply that needs a repair after the limit has passed sends no repair, and the step fails with
+/// a word that moves on. The control: with time left the repair is sent.
+#[test]
+fn offload_online_every_request_ends_within_the_limit() {
+    for over in [false, true] {
+        let a = Device::new("offload-online-limit");
+        let hand = earshot_proc::HandClock::default();
+        let advance = hand.clone();
+        let server = MockServer::start_with(move |_| {
+            if over {
+                advance.advance(crate::offload::ONLINE_SUMMARY_LIMIT);
+            }
+            MockResponse::completion("this is not a summary", "stop")
+        })
+        .unwrap();
+        online(
+            &a.svc,
+            Service::OwnServer,
+            server.endpoint().as_str(),
+            vec![ENDPOINT],
+        );
+        let writers = writers(&a, &Arc::new(Keys::default()))
+            .bounded_by(crate::offload::ONLINE_SUMMARY_LIMIT, hand.awake());
+        let m = meeting(&a.svc, "", 90);
+        let run = ask_computers(&a.svc, m, &writers, &CancelToken::new()).unwrap();
+        assert!(!matches!(run.summary, SummaryResult::Stored { .. }));
+        assert_eq!(run.steps[0].result, StepResult::Moved(OutcomeWord::Failed));
+        if over {
+            assert_eq!(server.requests().len(), 1, "no repair after the limit");
+            assert!(
+                matches!(
+                    &run.summary,
+                    SummaryResult::Failed {
+                        error: RuntimeError::Llm(earshot_llm::LlmError::Net(
+                            earshot_net::NetError::TimeUp
+                        )),
+                        ..
+                    }
+                ),
+                "{:?}",
+                run.summary
+            );
+        } else {
+            assert!(server.requests().len() > 1, "the repair was sent");
+        }
+    }
+}
+
+/// A computer's hand-back goes on to the online step on the phone's host and writes there; a
+/// continuation the app's exit cancelled sends nothing; a kept meeting's hand-back never reaches
+/// the endpoint.
+#[test]
+fn offload_online_a_hand_back_moves_on_to_the_online_service() {
+    let relay = relay();
+    let (a, b) = pair(&relay);
+    let (ca, cb) = (a.client(), b.client());
+    let server = MockServer::start(vec![reply("Written after the hand-back")]).unwrap();
+    online(
+        &a.svc,
+        Service::OwnServer,
+        server.endpoint().as_str(),
+        vec![OrderStep::Computer(b.id()), ENDPOINT],
+    );
+    let keys = Arc::new(Keys::default());
+    let host = |stop: CancelToken| {
+        let svc = a.svc.clone();
+        AskingHost::new(
+            Arc::new(move || Some(svc.clone())),
+            writers(&a, &keys),
+            inline,
+        )
+        .stopped_by(stop)
+    };
+    // `(seed, kept, stopped)`: the one that writes is last.
+    for (seed, kept, stopped) in [(101, false, true), (102, true, false), (103, false, false)] {
+        let m = meeting(&a.svc, "", seed);
+        if kept {
+            kept_local(&a.svc, m);
+        }
+        let run = ask_computers(&a.svc, m, &writers(&a, &keys), &CancelToken::new()).unwrap();
+        assert!(
+            matches!(run.summary, SummaryResult::Offloaded { .. }),
+            "{:?}",
+            run.summary
+        );
+        sync(&ca, &cb);
+        let word = if kept {
+            reason::KEPT_LOCAL_NO_MODEL
+        } else {
+            reason::FAILED
+        };
+        assert_eq!(
+            helper_writes(&b, &|_| HelperWriter::Decline(word)),
+            HelperOutcome::Declined(word)
+        );
+        sync(&cb, &ca);
+        let stop = CancelToken::new();
+        if stopped {
+            stop.cancel();
+        }
+        let before = inline_runs();
+        a.step(&host(stop));
+        assert_eq!(inline_runs(), before + 1, "handed back");
+        let wrote = !kept && !stopped;
+        assert_eq!(a.live_summaries(m), usize::from(wrote), "{seed}");
+        assert_eq!(server.requests().len(), usize::from(wrote), "{seed}");
+    }
 }

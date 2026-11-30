@@ -514,14 +514,16 @@ impl PhoneSync {
     /// Makes the phone an offload host that writes for no other device (T10.9a, module docs),
     /// before the first start: a hand-back goes on with `writers` (the phone's, T10.10a:
     /// `phone_summaries::writers`) on a thread `spawn` starts, over the store `services` gives
-    /// once open; a request addressed to the phone is declined.
+    /// once open, each cancelled by `stop` (the app's exit); a request addressed to the phone is
+    /// declined.
     pub fn ask_computers(
         &self,
         services: Arc<dyn Fn() -> Option<Services> + Send + Sync>,
         writers: ComputersAndOnline,
         spawn: earshot_runtime::offload::Spawn,
+        stop: earshot_core::asr::CancelToken,
     ) {
-        let host = AskingHost::new(services, writers, spawn);
+        let host = AskingHost::new(services, writers, spawn).stopped_by(stop);
         self.host.set_offload_host(Arc::new(host));
     }
 

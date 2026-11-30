@@ -1754,7 +1754,7 @@ pub use asking::{
 // The phone's one online service beside its computers (T10.10a): its own named path.
 #[path = "offload_online.rs"]
 mod online;
-pub use online::{ComputersAndOnline, phone_steps};
+pub use online::{BeforeOnline, ComputersAndOnline, ONLINE_SUMMARY_LIMIT, phone_steps};
 
 #[cfg(test)]
 #[path = "offload_tests.rs"]

@@ -1,12 +1,16 @@
-//! The phone's cleanup that asks a computer to write the meeting's summary (T10.9a): the work of
+//! The phone's cleanup that asks a computer to write the meeting's summary (T10.9a), or writes it
+//! with the one online service (T10.10a): the work of
 //! [`super::production_work`], whose final pass runs no summary writer, plus a summary step of
 //! its own, [`crate::offload::ask_computers`]. The cleanup runs it once its scheduler is done:
 //! after a re-transcription completed or was dropped (so the request counts the transcript the
 //! meeting keeps), only after a final pass that completed, never once stopped or after a step the
 //! watch left, and with the meeting's queue place already ended (a newer meeting's final pass
-//! never waits behind a peer lookup). The writers are [`crate::offload::ComputersOnly`]: they can build no local
-//! or online writer (pinned by `offload_asking_builds_no_writer` and a scan of this file).
-//! T10.10's online service is a path of its own.
+//! never waits behind a peer lookup). The writers are a sealed [`crate::offload::AskWriters`]:
+//! [`crate::offload::ComputersOnly`] asks computers and builds no writer (pinned by
+//! `offload_asking_builds_no_writer`); the phone passes [`crate::offload::ComputersAndOnline`]
+//! (T10.10a), whose endpoint step may write the summary on the phone with the one online
+//! service, bounded by `offload::ONLINE_SUMMARY_LIMIT`. This file names no writer itself (a scan
+//! of this file).
 //!
 //! The ask can wait a long time behind the re-transcription (up to `CLEANUP_DEADLINE`), so it is
 //! recorded as pending ([`crate::offload::mark_ask_pending`]) when the final pass starts, before

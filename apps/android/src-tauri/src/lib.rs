@@ -872,11 +872,13 @@ pub const ASK_RECOVERY_THREAD: &str = "earshot-summary-ask-recover";
 /// writers: continuations whose thread died with the process go on
 /// (`offload::resume_continuations`), then the asks a meeting's cleanup did not reach
 /// (`offload::ask_pending`: the app ended or the cleanup was stopped while the ask waited behind a
-/// re-transcription). Nothing when the store cannot be opened. Returns whether the thread started.
+/// re-transcription), both stopped by `stop` (the app's exit: either may be an online summary's
+/// requests, T10.10a). Nothing when the store cannot be opened. Returns whether the thread started.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 fn start_ask_recovery(
     slot: &Arc<StoreSlot>,
     writers: earshot_runtime::offload::ComputersAndOnline,
+    stop: earshot_core::asr::CancelToken,
     spawn: Spawn,
 ) -> bool {
     let slot = Arc::clone(slot);
@@ -886,7 +888,7 @@ fn start_ask_recovery(
             loop {
                 match store_ready(&slot) {
                     phone_sync::StoreReady::Open(services) => {
-                        let cancel = earshot_core::asr::CancelToken::new();
+                        let cancel = stop;
                         // A continuation whose thread died with the process goes on first;
                         // then the asks a cleanup did not reach.
                         let _ = earshot_runtime::offload::resume_continuations(
@@ -1378,6 +1380,10 @@ fn exiting(app: &tauri::AppHandle) {
     if let Some(control) = record_host(app) {
         control.stop();
     }
+    // Summary runs outside a cleanup (start-up recovery, continuations; T10.10a).
+    if let Some(stop) = app.try_state::<AppStop>() {
+        stop.0.cancel();
+    }
     #[cfg(target_os = "android")]
     if let Some(host) = app.try_state::<MeetingsHost>() {
         host.0.stop_cleanups();
@@ -1387,6 +1393,10 @@ fn exiting(app: &tauri::AppHandle) {
         sync.close(phone_sync::CLOSE_WAIT);
     }
 }
+
+/// The app's exit as a token (T10.10a review): start-up recovery's and every continuation's
+/// summary run is cancelled by it.
+struct AppStop(earshot_core::asr::CancelToken);
 
 /// The store for the sync lifecycle's start (T10.8e): waits at most `phone_sync::STORE_LOOK`, so
 /// a hide heard meanwhile is acted on soon; still opening is asked again, a failed open is not.
@@ -1439,6 +1449,9 @@ pub fn run() {
             app.manage(PhoneState {
                 slot: Arc::clone(&slot),
             });
+            // The app's exit, for summary runs outside a cleanup (T10.10a).
+            let app_stop = earshot_core::asr::CancelToken::new();
+            app.manage(AppStop(app_stop.clone()));
             let root = app
                 .path()
                 .app_data_dir()
@@ -1473,8 +1486,13 @@ pub fn run() {
                 let open = Arc::clone(&slot);
                 sync.ask_computers(
                     Arc::new(move || open.services(Duration::ZERO).ok()),
-                    phone_summaries::writers(sync.computers_only(), phone_summaries::phone_keys()),
+                    phone_summaries::writers(
+                        sync.computers_only(),
+                        phone_summaries::phone_keys(),
+                        Some(phone_summaries::push_first(&sync)),
+                    ),
                     spawn_named,
+                    app_stop.clone(),
                 );
                 let open = Arc::clone(&slot);
                 sync.run_with_screen(Box::new(move || store_ready(&open)), spawn_named);
@@ -1499,6 +1517,7 @@ pub fn run() {
                         phone_summaries::writers(
                             sync.computers_only(),
                             phone_summaries::phone_keys(),
+                            Some(phone_summaries::push_first(&sync)),
                         ),
                     ));
                     app.manage(MeetingsHost(Arc::clone(&meetings)));
@@ -1535,7 +1554,12 @@ pub fn run() {
             #[cfg(target_os = "android")]
             start_ask_recovery(
                 &slot,
-                phone_summaries::writers(sync.computers_only(), phone_summaries::phone_keys()),
+                phone_summaries::writers(
+                    sync.computers_only(),
+                    phone_summaries::phone_keys(),
+                    Some(phone_summaries::push_first(&sync)),
+                ),
+                app_stop.clone(),
                 spawn_named,
             );
             Ok(())
