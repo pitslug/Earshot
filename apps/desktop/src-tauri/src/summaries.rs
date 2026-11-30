@@ -189,18 +189,7 @@ pub struct SummarySettingsView {
 }
 
 /// `text` with its first letter upper-case and a full stop (runtime reasons are clauses).
-pub(crate) fn sentence(text: &str) -> String {
-    let mut c = text.chars();
-    let mut out: String = c
-        .next()
-        .map(|f| f.to_uppercase().collect())
-        .unwrap_or_default();
-    out.push_str(c.as_str());
-    if !out.ends_with('.') {
-        out.push('.');
-    }
-    out
-}
+pub(crate) use earshot_views::summary_order::sentence;
 
 fn view(s: &SummarySettings, unknown: Vec<String>, live_allowed: bool) -> SummarySettingsView {
     SummarySettingsView {

@@ -28,15 +28,18 @@ import {
   type PhoneRecordingState,
   type PhoneRecordingView,
   type PhoneRecoveryIpc,
+  type PhoneSummariesIpc,
   type PhoneVaultIpc,
   phoneIpc,
 } from "../ipc/phone";
+import { ORDER_COPY } from "../ipc/summaryOrder";
 import { MOCK_PICKED_FOLDER, createMockPhoneVault, mockNotePath } from "../ipc/mockPhoneVault";
 import { createMockPhoneRecorder } from "../ipc/mockPhoneRecorder";
 import { createMockPhoneModels } from "../ipc/mockPhoneModels";
 import { MOCK_NOTICES, createMockPhoneAbout } from "../ipc/mockPhoneAbout";
 import { MOCK_FINISH_MS, createMockPhoneFinish } from "../ipc/mockPhoneFinish";
 import { createMockPhoneRecovery } from "../ipc/mockPhoneRecovery";
+import { createMockPhoneSummaries } from "../ipc/mockPhoneSummaries";
 import { MOCK_SYNC_CODE } from "../ipc/mockSync";
 import { MOCK_REPAIR_STEP_MS } from "../ipc/mockDamage";
 import { DAMAGED_COPY, PHONE_DAMAGED_COPY } from "../ipc/damagedCopy";
@@ -103,6 +106,7 @@ function renderPhone(
     models?: PhoneModelsIpc;
     finish?: PhoneFinishIpc;
     recovery?: PhoneRecoveryIpc;
+    summaries?: PhoneSummariesIpc;
   } = {},
 ) {
   const {
@@ -112,9 +116,10 @@ function renderPhone(
     models = createMockPhoneModels({ now: timer.now }),
     finish = createMockPhoneFinish({ now: timer.now }),
     recovery = createMockPhoneRecovery(),
+    summaries = createMockPhoneSummaries(),
     ...rest
   } = props;
-  const { ipc, calls } = recordingIpc(phoneIpc(base, vault, recorder, { about, models, finish, recovery }));
+  const { ipc, calls } = recordingIpc(phoneIpc(base, vault, recorder, { about, models, finish, recovery, summaries }));
   const user = userEvent.setup();
   render(<PhoneRoot ipc={ipc} timer={timer} {...rest} />);
   return { calls, user, timer };
@@ -240,7 +245,7 @@ function busyMeetings(): [MeetingListItem, string][] {
   return [
     [{ ...a, started_at_ms: at(10, 2, 9, 5), state: "Recording", duration_ms: null, new_summary: true }, "09:05"],
     [
-      { ...b, started_at_ms: at(10, 2, 8, 0), duration_ms: 34 * 60_000, state: "Processing", summary_elsewhere: true },
+      { ...b, started_at_ms: at(10, 2, 8, 0), duration_ms: 34 * 60_000, state: "Processing", summary_elsewhere: false },
       "08:00 · 34 min",
     ],
     [{ ...c, started_at_ms: at(10, 1, 17, 30), state: "Interrupted", duration_ms: null }, "1 Nov 2026 17:30"],
@@ -779,6 +784,8 @@ describe("phone shell", () => {
     10: ["finishPhoneMeeting"],
     11: ["damagedItems", "repairFromSync"],
     12: ["damageBanner", "dismissDamageBanner"],
+    13: ["phoneSummaries", "setPhoneSummaryOrder", "pickPhoneService", "setPhoneApiKey", "removePhoneApiKey"],
+    14: ["stopWaitingSummary"],
   };
   /** The parts defined, by number (filled as the file is collected, filtered or not). */
   const tourParts = new Set<number>();
@@ -787,12 +794,13 @@ describe("phone shell", () => {
     sampleMeetings(SAMPLE_NOW).map((m, i) => (i === 2 ? { ...m, state: "Unprocessed" as const } : m));
   /** The phone for one part of the tour; with `failing` its first meeting read is refused, so the
    * tour walks a failed read and Try again too; with `synced` the phone already syncs. */
-  function renderTour(failing = false, damaged = false, synced = false) {
+  function renderTour(failing = false, damaged = false, synced = false, waiting = false) {
     const timer = createManualTimer(SAMPLE_NOW);
     const meetings = tourMeetings();
     const base = createMockIpc({
       now: SAMPLE_NOW,
       meetings,
+      waitingFor: waiting ? { [meetings[1].id]: "Waiting for Invented desk to write the summary." } : undefined,
       damaged: damaged ? { counts: { meetings: 1 }, syncOn: true } : undefined,
       sync: synced ? { phone: true, setUp: true } : undefined,
       // The mock's Repair steps on the tour's timer.
@@ -1001,6 +1009,34 @@ describe("phone shell", () => {
     const bar = (await within(main()).findByText(PHONE_DAMAGED_COPY.banner)).closest("[role=status]") as HTMLElement;
     await user.click(within(bar).getByRole("button", { name: PHONE_DAMAGED_COPY.dismiss }));
     await waitFor(() => expect(calls).toContain("dismissDamageBanner"));
+    return calls;
+  });
+
+  tourPart(13, "Settings: Summaries, a computer and the online service with its key", async () => {
+    const { calls, user } = renderTour();
+    await listLoaded();
+    await user.click(within(nav()).getByRole("button", { name: "Settings" }));
+    const region = within(main()).getByRole("region", { name: "Summaries" });
+    await user.click(await within(region).findByRole("checkbox", { name: "Use On Desk (local model)" }));
+    await within(region).findByRole("button", { name: "Move On Desk (local model) down" });
+    await user.selectOptions(within(region).getByRole("combobox", { name: ORDER_COPY.page.service_label }), "AnthropicApi");
+    await user.click(await within(region).findByRole("button", { name: "Set up anthropic api" }));
+    const form = await within(region).findByRole("group", { name: "Anthropic API" });
+    await user.type(within(form).getByRole("textbox", { name: "Model" }), "claude-invented");
+    await user.click(within(form).getByRole("button", { name: "Use this endpoint" }));
+    await user.type(await within(region).findByLabelText("API key"), "sk-ant-invented");
+    await user.click(within(region).getByRole("button", { name: "Save key" }));
+    await user.click(await within(region).findByRole("button", { name: "Remove key" }));
+    await within(region).findByRole("button", { name: "Save key" });
+    return calls;
+  });
+
+  tourPart(14, "a meeting's waiting banner and Stop", async () => {
+    const { calls, user, meetings } = renderTour(false, false, false, true);
+    await listLoaded();
+    await user.click(within(main()).getByRole("button", { name: new RegExp(`^${meetings[1].title}`) }));
+    await user.click(await screen.findByRole("button", { name: "Stop the summary on Invented desk" }));
+    await waitFor(() => expect(calls).toContain("stopWaitingSummary"));
     return calls;
   });
 

@@ -1,0 +1,354 @@
+//! T10.9b: the phone's Summaries section through its command bodies, on a fresh store with a
+//! fake key store (no relay: the computers offered are those in the order).
+
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use earshot_keystore_android::ApiKeyVault;
+use earshot_runtime::summary_order::run::{OutcomeWord, RunStepView, StepResult};
+use earshot_runtime::summary_order::{OrderStep, Service, WriterStep, set_online_service};
+use earshot_runtime::summary_settings::{ApiKey, ApiKeyError, ApiKeyStore};
+use earshot_views::summary_order::{COPY, Here, StepContext, steps_text};
+
+use super::*;
+
+const KEY: &str = "sk-ant-an-invented-page-key-SECRET47";
+
+/// The owner's words, 2026-11-30, pinned verbatim.
+const INTRO: &str = "This phone doesn't write summaries itself. Tick who writes them, in order: your computers or an online service.";
+const NOTHING: &str = "Nothing is chosen to write this phone's summaries.";
+const NO_WRITER: &str = "No summary: choose who writes summaries in Settings, Summaries.";
+const KEY_HINT: &str = "Kept in this phone's secure storage, never in Earshot's database. It is sent only to the Anthropic address above.";
+const AGENT_CLI: &str = "Claude Code and Codex run only on a computer. Choose the Anthropic API or your own server to write summaries on this phone.";
+const NOT_ON_PHONE: &str = "not on this phone";
+const UNREADABLE: &str = "This phone's secure storage could not be read. Try again.";
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "earshot-android-summaries-{tag}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A key store in memory; `failing` makes every call fail as Android Keystore can.
+#[derive(Default)]
+struct Keys {
+    key: Mutex<Option<String>>,
+    failing: Mutex<bool>,
+}
+
+impl Keys {
+    fn fail(&self) -> Result<(), ApiKeyError> {
+        if *self.failing.lock().unwrap() {
+            Err(ApiKeyError::Store("keystore said SECRET47 broke".into()))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl ApiKeyStore for Keys {
+    fn anthropic_key(&self) -> Result<Option<ApiKey>, ApiKeyError> {
+        self.fail()?;
+        Ok(self.key.lock().unwrap().clone().and_then(ApiKey::new))
+    }
+}
+
+impl ApiKeyVault for Keys {
+    fn save(&self, key: &str) -> Result<(), ApiKeyError> {
+        self.fail()?;
+        *self.key.lock().unwrap() = Some(key.trim().to_owned());
+        Ok(())
+    }
+    fn has(&self) -> Result<bool, ApiKeyError> {
+        self.fail()?;
+        Ok(self.key.lock().unwrap().is_some())
+    }
+    fn remove(&self) -> Result<(), ApiKeyError> {
+        self.fail()?;
+        *self.key.lock().unwrap() = None;
+        Ok(())
+    }
+}
+
+fn store(tag: &str) -> (TempDir, Services) {
+    let dir = TempDir::new(tag);
+    let svc = crate::open_services(&dir.0.join("data")).unwrap();
+    (dir, svc)
+}
+
+const DESK: &str = "0190f1a2-0000-7000-8000-00000000d35c";
+
+fn desk() -> StepChoice {
+    StepChoice::Computer {
+        device: DESK.to_owned(),
+    }
+}
+
+fn endpoint(url: &str) -> Option<Endpoint> {
+    Some(Endpoint {
+        url: url.to_owned(),
+        model: "invented-model".to_owned(),
+    })
+}
+
+/// The keys `value` holds at its top level, sorted.
+fn keys_of(value: &serde_json::Value) -> Vec<String> {
+    let mut keys: Vec<String> = value.as_object().unwrap().keys().cloned().collect();
+    keys.sort();
+    keys
+}
+
+#[test]
+fn summaries_page_copy_is_the_owners_words() {
+    let p = &COPY.phone;
+    assert_eq!(p.intro, INTRO);
+    assert_eq!(p.nothing_chosen, NOTHING);
+    assert_eq!(p.no_writer, NO_WRITER);
+    assert_eq!(p.key_hint, KEY_HINT);
+    assert_eq!(p.agent_cli, AGENT_CLI);
+    assert_eq!(p.not_on_this_phone, NOT_ON_PHONE);
+    assert_eq!(p.key_unreadable, UNREADABLE);
+    assert_eq!(key_unreadable(), UNREADABLE);
+    assert_eq!(agent_cli(), AGENT_CLI);
+}
+
+/// A fresh phone: nothing chosen, no service, no key; the shapes are the desktop's (key names
+/// of `StepView`, `OnlineRowView` and `StepChoice` in the shared bindings).
+#[test]
+fn summaries_page_starts_empty_in_the_desktops_shapes() {
+    let (_dir, svc) = store("empty");
+    let keys = Keys::default();
+    let view = page(&svc, None, &keys).unwrap();
+    assert!(view.steps.is_empty());
+    assert!(view.offered.is_empty());
+    assert_eq!(view.online.service, None);
+    assert_eq!(
+        view.online.reason.as_deref(),
+        Some(COPY.page.choose_service.as_str())
+    );
+    assert!(!view.key_saved);
+    assert_eq!(view.key_problem, None);
+    assert_eq!(view.agent_cli_note, None);
+    assert_eq!(view.anthropic_url, "https://api.anthropic.com");
+
+    let bindings = include_str!("../../../../packages/ui/src/ipc/bindings.ts");
+    let fields = |name: &str| -> Vec<String> {
+        let body = bindings
+            .split_once(&format!("export type {name} = {{"))
+            .and_then(|(_, rest)| rest.split_once("\n}"))
+            .map(|(b, _)| b)
+            .unwrap();
+        body.lines()
+            .map(str::trim)
+            .filter(|l| !l.starts_with('/') && !l.starts_with('*'))
+            .filter_map(|l| l.split_once(':').map(|(k, _)| k.to_owned()))
+            .collect::<Vec<_>>()
+    };
+    let fields = |name: &str| {
+        let mut f = fields(name);
+        f.sort();
+        f
+    };
+    let online = serde_json::to_value(&view.online).unwrap();
+    assert_eq!(keys_of(&online), fields("OnlineRowView"));
+    let shown = serde_json::to_value(step_view(
+        OrderStep::Computer(device_id(DESK).unwrap()),
+        &StepContext::of(&Default::default(), Default::default()),
+    ))
+    .unwrap();
+    assert_eq!(keys_of(&shown), fields("StepView"));
+    assert_eq!(shown["step"]["kind"], "Computer");
+    assert_eq!(shown["step"]["device"], DESK);
+    assert_eq!(
+        serde_json::to_value(StepChoice::Endpoint).unwrap()["kind"],
+        "Endpoint"
+    );
+    assert_eq!(
+        serde_json::to_value(ServiceChoice::OwnServer).unwrap(),
+        "OwnServer"
+    );
+}
+
+/// Ticking a computer and the online service in order: stored as ticked, labelled as on the
+/// desktop, the computer listed though the relay was not asked.
+#[test]
+fn summaries_page_ticks_computers_and_the_online_service_in_order() {
+    let (_dir, svc) = store("order");
+    let keys = Keys::default();
+    let picked = pick(&svc, None, &keys, ServiceChoice::OwnServer).unwrap();
+    assert_eq!(picked.online.service, Some(ServiceChoice::OwnServer));
+    assert_eq!(
+        picked.online.reason.as_deref(),
+        Some(COPY.page.not_set_up.as_str())
+    );
+    assert_eq!(picked.online.step, None);
+    let view = set_order(
+        &svc,
+        None,
+        &keys,
+        &[desk(), StepChoice::Endpoint],
+        endpoint("https://models.example.test/v1"),
+    )
+    .unwrap();
+    let steps: Vec<_> = view.steps.iter().map(|s| s.step.clone()).collect();
+    assert_eq!(steps, [desk(), StepChoice::Endpoint]);
+    assert_eq!(view.steps[1].label, "Model server (models.example.test)");
+    assert_eq!(view.online.step, Some(StepChoice::Endpoint));
+    assert_eq!(view.online.reason, None);
+    assert_eq!(view.endpoint.url, "https://models.example.test/v1");
+    assert_eq!(view.endpoint.provider, ProviderChoice::OpenAiCompatible);
+    assert_eq!(view.offered.len(), 1);
+    assert_eq!(view.offered[0].step, desk());
+    // Unticking everything: nothing chosen.
+    let none = set_order(&svc, None, &keys, &[], None).unwrap();
+    assert!(none.steps.is_empty());
+}
+
+/// Steps the phone cannot run are refused in fixed copy, nothing stored.
+#[test]
+fn summaries_page_refuses_steps_the_phone_cannot_run() {
+    let (_dir, svc) = store("refused");
+    let keys = Keys::default();
+    for step in [StepChoice::ClaudeCode, StepChoice::Codex] {
+        let e = set_order(&svc, None, &keys, &[step], None).unwrap_err();
+        assert_eq!(
+            (e.kind.as_str(), e.message.as_str()),
+            (INVALID_KIND, AGENT_CLI)
+        );
+    }
+    let e = set_order(&svc, None, &keys, &[StepChoice::Local], None).unwrap_err();
+    assert_eq!(e.message, crate::CHANGE_FAILED_COPY);
+    let e = set_order(
+        &svc,
+        None,
+        &keys,
+        &[StepChoice::Computer {
+            device: "not an id".into(),
+        }],
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(e.kind, crate::INVALID_ID_KIND);
+    // Too many steps: the desktop's refusal.
+    let many: Vec<StepChoice> = (0..4)
+        .map(|i| StepChoice::Computer {
+            device: format!("0190f1a2-0000-7000-8000-00000000d35{i}"),
+        })
+        .collect();
+    let e = set_order(&svc, None, &keys, &many, None).unwrap_err();
+    assert_eq!(e.message, COPY.refusals["too_many_steps"]);
+    assert!(
+        page(&svc, None, &keys).unwrap().steps.is_empty(),
+        "nothing stored"
+    );
+}
+
+/// A stored pick of Claude Code or Codex: the page says it runs only on a computer, and the row
+/// shows no service.
+#[test]
+fn summaries_page_says_an_agent_cli_pick_runs_only_on_a_computer() {
+    let (_dir, svc) = store("agent");
+    let keys = Keys::default();
+    set_online_service(&mut svc.store(), Service::ClaudeCode).unwrap();
+    let view = page(&svc, None, &keys).unwrap();
+    assert_eq!(view.agent_cli_note.as_deref(), Some(AGENT_CLI));
+    assert_eq!(view.online.service, None);
+    // Picking a service the phone runs clears it.
+    let view = pick(&svc, None, &keys, ServiceChoice::AnthropicApi).unwrap();
+    assert_eq!(view.agent_cli_note, None);
+    assert_eq!(
+        view.online.label.as_deref(),
+        Some(COPY.steps.endpoint_anthropic.as_str())
+    );
+}
+
+/// The key is saved, said to be saved and removed; it never appears in a view or an error.
+#[test]
+fn summaries_page_key_is_saved_and_removed_and_never_shown() {
+    let (_dir, svc) = store("key");
+    let keys = Keys::default();
+    pick(&svc, None, &keys, ServiceChoice::AnthropicApi).unwrap();
+    set_order(
+        &svc,
+        None,
+        &keys,
+        &[StepChoice::Endpoint],
+        endpoint("https://api.anthropic.com"),
+    )
+    .unwrap();
+    let saved = save_key(&svc, None, &keys, KEY.to_owned()).unwrap();
+    assert!(saved.key_saved);
+    let json = serde_json::to_string(&saved).unwrap();
+    assert!(!json.contains("SECRET47"), "{json}");
+    // A paste that is not a key: refused in the runtime's words, never quoting it.
+    let e = save_key(&svc, None, &keys, format!("{KEY} and more")).unwrap_err();
+    assert_eq!(e.kind, INVALID_KIND);
+    let text = serde_json::to_string(&e).unwrap();
+    assert!(
+        !text.contains("SECRET47") && !text.contains("and more"),
+        "{text}"
+    );
+    let removed = remove_key(&svc, None, &keys).unwrap();
+    assert!(!removed.key_saved);
+}
+
+/// Android Keystore failing: the page still shows, with the phone's words; a save says the same
+/// and never carries the store's own text.
+#[test]
+fn summaries_page_keystore_failing_is_said_in_fixed_words() {
+    let (_dir, svc) = store("keystore");
+    let keys = Keys::default();
+    *keys.failing.lock().unwrap() = true;
+    let view = page(&svc, None, &keys).unwrap();
+    assert_eq!(view.key_problem.as_deref(), Some(UNREADABLE));
+    assert!(!view.key_saved);
+    let e = save_key(&svc, None, &keys, KEY.to_owned()).unwrap_err();
+    assert_eq!(
+        (e.kind.as_str(), e.message.as_str()),
+        (API_KEY_KIND, UNREADABLE)
+    );
+    let e = remove_key(&svc, None, &keys).unwrap_err();
+    assert_eq!(e.message, UNREADABLE);
+    assert!(!serde_json::to_string(&e).unwrap().contains("SECRET47"));
+}
+
+/// The run note on the phone names a refused Claude Code or Codex step "not on this phone"; the
+/// desktop keeps "not installed".
+#[test]
+fn summaries_run_note_says_not_on_this_phone_only_on_the_phone() {
+    let views = [
+        RunStepView {
+            step: OrderStep::Writer(WriterStep::ClaudeCode),
+            result: StepResult::Moved(OutcomeWord::NotInstalled),
+        },
+        RunStepView {
+            step: OrderStep::Writer(WriterStep::Codex),
+            result: StepResult::Moved(OutcomeWord::NotInstalled),
+        },
+    ];
+    let cx = StepContext::of(&Default::default(), Default::default());
+    assert_eq!(
+        steps_text(&views, &cx.clone().on(Here::Phone)).unwrap(),
+        "No summary. Claude Code: not on this phone; Codex: not on this phone."
+    );
+    assert_eq!(
+        steps_text(&views, &cx).unwrap(),
+        "No summary. Claude Code: not installed; Codex: not installed."
+    );
+}

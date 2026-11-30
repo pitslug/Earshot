@@ -45,8 +45,8 @@ use crate::sync_settings::SyncHost;
 
 // The run's account and its copy, shared with the phone (T10.2b1b): one copy, in earshot-views.
 pub use earshot_views::summary_order::{
-    COPY, Named, StepContext, StepTexts, fill, steps_text, stop_copy, tried_steps, word,
-    writer_name,
+    COPY, Named, StepContext, destination, fill, step_label, steps_text, stop_copy, tried_steps,
+    word, writer_name,
 };
 
 /// [`StepContext::of`] with the computers this process has heard of
@@ -86,46 +86,6 @@ pub fn local_failure_copy(
 
 /// The banner key of a summary written by a later step, or of none.
 pub const STEPS_BANNER_KEY: &str = "summary-steps";
-
-fn texts_of(texts: &StepTexts, step: OrderStep, cx: &StepContext) -> String {
-    match step {
-        OrderStep::Writer(WriterStep::Local) => texts.local.clone(),
-        OrderStep::Writer(WriterStep::Endpoint) => match (cx.provider, &cx.host) {
-            (_, None) => texts.endpoint_unset.clone(),
-            (EndpointProvider::Anthropic, Some(_)) => texts.endpoint_anthropic.clone(),
-            (EndpointProvider::OpenAiCompatible, Some(host)) => {
-                fill(&texts.endpoint_server, &[("host", host)])
-            }
-        },
-        OrderStep::Writer(WriterStep::ClaudeCode) => texts.claude_code.clone(),
-        OrderStep::Writer(WriterStep::Codex) => texts.codex.clone(),
-        OrderStep::Computer(d) => match cx.writer_kind(d) {
-            Some(k) => fill(
-                &texts.computer,
-                &[
-                    ("device", &cx.device(d)),
-                    (
-                        "writer",
-                        crate::offload::computer_writer_label(k, cx.model_place(d)),
-                    ),
-                ],
-            ),
-            None => fill(&texts.computer_no_writer, &[("device", &cx.device(d))]),
-        },
-    }
-}
-
-/// A step's label (the Summaries page and the re-summarise menu).
-#[must_use]
-pub fn step_label(step: OrderStep, cx: &StepContext) -> String {
-    texts_of(&COPY.steps, step, cx)
-}
-
-/// Where a step sends the transcript.
-#[must_use]
-pub fn destination(step: OrderStep, cx: &StepContext) -> String {
-    texts_of(&COPY.destinations, step, cx)
-}
 
 // ---- banners ----
 

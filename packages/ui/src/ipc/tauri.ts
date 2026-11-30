@@ -89,6 +89,8 @@ export function createAndroidIpc(): PhoneAppIpc {
     dismissDamageBanner: async () => {
       unwrap(await commands.dismissDamageBanner());
     },
+    // The waiting banner's Stop (T10.9b).
+    stopWaitingSummary: async (meeting) => unwrap(await commands.stopWaitingSummary(meeting)),
   }, {
     // The Obsidian vault folder (T10.5bc).
     phoneVault: () => phoneCommand("phone_vault"),
@@ -121,6 +123,14 @@ export function createAndroidIpc(): PhoneAppIpc {
     recovery: {
       phoneRecoveredRecordings: () => phoneCommand("phone_recovered_recordings"),
       phoneRecoveredSeen: (meeting) => phoneCommand("phone_recovered_seen", { meeting }),
+    },
+    // The Summaries section (T10.9b).
+    summaries: {
+      phoneSummaries: (computers) => phoneCommand("phone_summaries", { computers }),
+      setPhoneSummaryOrder: (steps, endpoint) => phoneCommand("set_phone_summary_order", { steps, endpoint }),
+      pickPhoneService: (service) => phoneCommand("pick_phone_service", { service }),
+      setPhoneApiKey: (key) => phoneCommand("set_phone_api_key", { key }),
+      removePhoneApiKey: () => phoneCommand("remove_phone_api_key"),
     },
   });
 }

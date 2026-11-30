@@ -331,11 +331,25 @@ const NO_SUMMARY = "NoSummary";
 /** The value of "Write summaries" on the Summaries page. */
 const WRITE = "Write";
 
+/** What the endpoint form needs of the page's state (the desktop's `useSummaries`, or the
+ * phone's Summaries section, T10.9b). */
+export type EndpointFormState = Pick<SummariesPageState, "busy" | "keyError" | "saveKey" | "removeKey">;
+
+/** What the endpoint form reads of the stored settings. */
+export type EndpointFormSettings = Pick<SummarySettingsView, "anthropic_url" | "endpoint_host" | "endpoint_local"> & {
+  value: Pick<SummarySettingsValue, "provider" | "url" | "model">;
+};
+
+/** The desktop's API key hint. */
+const DESKTOP_KEY_HINT =
+  "Kept in Windows Credential Manager, never in Earshot's database. It is sent only to the Anthropic address above.";
+
 /** The endpoint form, the remote warning and the API key: the setup section of the service
  * picked when it is Anthropic API or your own server (T14.72: the picker is the provider, so the
  * form has no provider of its own). `inUse`: a step of the order is the endpoint; `onUse` stores
- * the fields with the endpoint in its step. */
-function EndpointForm({
+ * the fields with the endpoint in its step. The phone (T10.9b) gives its own key hint and shows
+ * no remote warning (its words are this computer's). */
+export function EndpointForm({
   state,
   settings,
   keySaved,
@@ -346,9 +360,11 @@ function EndpointForm({
   openRequest,
   revealRequest,
   saveOnNext,
+  keyHint = DESKTOP_KEY_HINT,
+  warnRemote = true,
 }: {
-  state: SummariesPageState;
-  settings: SummarySettingsView;
+  state: EndpointFormState;
+  settings: EndpointFormSettings;
   keySaved: boolean | null;
   inUse: boolean;
   /** A set-up endpoint that is not in the order: saving changes only its fields (T12.68). */
@@ -362,6 +378,10 @@ function EndpointForm({
    * focus stays where it is (docs/summary-order.md 12.6). */
   revealRequest: number;
   saveOnNext?: SaveOnNext;
+  /** The API key field's hint. */
+  keyHint?: string;
+  /** Whether the warning for an address off this computer shows. */
+  warnRemote?: boolean;
 }) {
   const styles = useStyles();
   const stored = settings.value;
@@ -395,8 +415,9 @@ function EndpointForm({
   // Where the transcript would go: in the wizard the address being typed, as soon as it is one
   // (T12.79 review), else what is stored and in use.
   const typed = wizard && edited ? endpointHost(url) : null;
-  const warnHost =
-    typed !== null
+  const warnHost = !warnRemote
+    ? null
+    : typed !== null
       ? typed.local
         ? null
         : typed.host
@@ -485,10 +506,7 @@ function EndpointForm({
               </Button>
             </div>
           ) : (
-            <Field
-              label="API key"
-              hint="Kept in Windows Credential Manager, never in Earshot's database. It is sent only to the Anthropic address above."
-            >
+            <Field label="API key" hint={keyHint}>
               <div className={styles.row}>
                 <Input
                   type="password"
@@ -986,13 +1004,13 @@ export const SET_UP = "Set up";
 
 /** Which control of a row keeps the keyboard focus after a change (T12.68; the Online service
  * row's picker, T14.72). */
-type RowControl = "tick" | "up" | "down" | "picker";
+export type RowControl = "tick" | "up" | "down" | "picker";
 
 /** One writer in the list: its rank while ticked ("Step n" to a screen reader), its tick box,
  * its name and kind, where it sends the transcript, what the writer does with the meeting (the
  * agent CLIs' privacy line, shown before it is ticked), why it cannot be ticked yet, the Online
  * service row's picker, and up and down while ticked. */
-function WriterRow({
+export function WriterRow({
   view,
   rowKey,
   kind,
@@ -1134,24 +1152,30 @@ function WriterRow({
 /** The Online service row's picker (T14.72, docs/summary-order.md 12.8): the four services by
  * their step names, applied at once. With no service picked it reads "Choose a service". Not
  * disabled while a save is in flight (a change then is ignored), so it keeps the focus. */
-function ServicePicker({
+export function ServicePicker<S extends ServiceChoice>({
   service,
   disabled,
   onPick,
+  services = SERVICES as readonly S[],
+  orientation = "horizontal",
 }: {
-  service: ServiceChoice | null;
+  service: S | null;
   disabled: boolean;
-  onPick(service: ServiceChoice): void;
+  onPick(service: S): void;
+  /** The services offered (the phone's two, T10.9b; default every one). */
+  services?: readonly S[];
+  /** Its label beside it (the desktop) or above it (the phone's narrow rows, T10.9b). */
+  orientation?: "horizontal" | "vertical";
 }) {
   const styles = useStyles();
   return (
-    <Field label={ORDER_COPY.page.service_label} orientation="horizontal" className={styles.picker}>
+    <Field label={ORDER_COPY.page.service_label} orientation={orientation} className={styles.picker}>
       <Select
         data-control="picker"
         value={service ?? ""}
         disabled={disabled}
         onChange={(_, d) => {
-          if (d.value !== "") onPick(d.value as ServiceChoice);
+          if (d.value !== "") onPick(d.value as S);
         }}
       >
         {service === null && (
@@ -1159,7 +1183,7 @@ function ServicePicker({
             {ORDER_COPY.page.choose_service}
           </option>
         )}
-        {SERVICES.map((s) => (
+        {services.map((s) => (
           <option key={s} value={s}>
             {serviceName(s)}
           </option>

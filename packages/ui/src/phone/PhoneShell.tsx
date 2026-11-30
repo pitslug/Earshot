@@ -69,7 +69,7 @@ import {
   type SyncView,
   errorText,
 } from "../ipc";
-import { ReadOnlySummary, ReadOnlyTranscript } from "../detail/MeetingDetailView";
+import { ReadOnlySummary, ReadOnlyTranscript, WAITING_TITLE } from "../detail/MeetingDetailView";
 import { SpeakersPanel } from "../detail/SpeakersPanel";
 import { choiceName, exportedText, headerLine, personNameOf, voiceKept } from "../detail/detail";
 import { ReexportQuestion } from "../detail/ReexportQuestion";
@@ -97,6 +97,19 @@ import {
   modelStateLine,
 } from "./models";
 import syncTable from "../../../../fixtures/ui/sync_copy_cases.json";
+import {
+  ORDER_COPY,
+  type OnlineRowView,
+  type PhoneServiceChoice,
+  type PhoneSummariesView,
+  type StepChoice,
+  type StepView,
+  type SummarySettingsValue,
+  fillCopy,
+  sameStep,
+  stepKey,
+} from "../ipc";
+import { EndpointForm, type RowControl, ServicePicker, WriterRow } from "../settings/SummariesPage";
 import { type JoinState, JoinWithCodeForm, deviceState } from "../settings/SyncPage";
 import type { SyncForm } from "../settings/useSync";
 
@@ -169,17 +182,17 @@ export function versionLine(version: string): string {
 /** What the list says when the phone holds no meeting. */
 export const NO_MEETINGS = "No meetings on this phone yet.";
 
-/** A list row's second line: the date and start time, and the length. No work state at all
- * (T10.2b2, review of T10.2b1a): `MeetingState`, `new_summary` and `summary_elsewhere` come from
- * this process's activity and this device's records, so for a meeting synced from another device
- * they would mislead (Interrupted while it records elsewhere, Unprocessed when its final pass
- * found no speech). The phone neither records nor syncs yet, so it shows the desktop's line for
- * a settled meeting and nothing more, except a meeting not finished on another device (T10.8h):
- * that comes from the synced rows alone (no duration yet, the meeting made by another device),
- * so it is said as on the desktop. */
+/** A list row's second line: the date and start time, and the length. No work state of this
+ * process (T10.2b2, review of T10.2b1a): `MeetingState` and `new_summary` come from this
+ * process's activity and this device's records, so for a meeting synced from another device they
+ * would mislead (Interrupted while it records elsewhere, Unprocessed when its final pass found no
+ * speech), and the phone shows the desktop's line for a settled meeting, except a meeting not
+ * finished on another device (T10.8h), said as on the desktop. Since T10.9 asks the phone's
+ * computers for its summaries, a summary being written on another computer is said as on the
+ * desktop too ("Summarising on another computer...", from this phone's own request, T10.9b). */
 export function phoneLine(m: MeetingListItem, timeOnly = false): string {
   const state = m.state === "UnfinishedElsewhere" ? m.state : "Ready";
-  return secondaryLine({ ...m, state, new_summary: false, summary_elsewhere: false }, undefined, timeOnly);
+  return secondaryLine({ ...m, state, new_summary: false }, undefined, timeOnly);
 }
 
 /** The groups whose heading already says the day, so their rows show only the time (T10.2d). */
@@ -532,6 +545,38 @@ const useStyles = makeStyles({
     },
     "& .fui-Combobox": {
       minHeight: TOUCH,
+    },
+  },
+  // The Summaries section (T10.9b): the desktop's writer rows and endpoint form at the phone's
+  // touch size. A tick box's input is already absolutely placed over it, so it is enlarged in
+  // place and centred; buttons and fields as the Speakers page's.
+  summaries: {
+    "& button": {
+      minHeight: TOUCH,
+      minWidth: TOUCH,
+    },
+    "& .fui-Select, & .fui-Input": {
+      minHeight: TOUCH,
+    },
+    // The online row's picker (its label above it here) shrinks with the row's text column, so
+    // it never runs under the row's up and down buttons on a narrow screen.
+    "& li[data-step] .fui-Select, & li[data-step] .fui-Select__select": {
+      minWidth: 0,
+    },
+    // The endpoint form's bars are the desktop's single-line ones: wrapped here, so a bar never
+    // widens the form past the screen.
+    "& .fui-MessageBarBody": {
+      whiteSpace: "normal",
+    },
+    "& .fui-Checkbox": {
+      position: "relative",
+    },
+    "& .fui-Checkbox__input": {
+      width: TOUCH,
+      height: TOUCH,
+      left: "50%",
+      top: "50%",
+      transform: "translate(-50%, -50%)",
     },
   },
 });
@@ -1069,6 +1114,37 @@ function PhoneMeeting({
   }, [backFirst, askingReexport]);
   // This page exported the meeting to a folder since its detail was read (T14.63).
   const [exportedHere, setExportedHere] = useState(false);
+  // Whether this phone's order chooses any writer (T10.9b): read once with the page, the order
+  // alone (no relay request); unknown until read, and while unknown nothing is said.
+  const [noWriter, setNoWriter] = useState(false);
+  useEffect(() => {
+    let live = true;
+    ipc.phoneSummaries(false).then(
+      (v) => live && setNoWriter(v.steps.length === 0),
+      () => {},
+    );
+    return () => {
+      live = false;
+    };
+  }, [ipc]);
+  // The waiting banner's Stop (T10.9b, the desktop's): stopped, the meeting is read again (its
+  // run note says so); otherwise the reason nothing was stopped.
+  const [stopNotice, setStopNotice] = useState<{ intent: "info" | "error"; text: string } | null>(null);
+  const stopping = useRef(false);
+  const stopWaiting = async () => {
+    if (stopping.current) return;
+    stopping.current = true;
+    setStopNotice(null);
+    try {
+      const why = await ipc.stopWaitingSummary(item.id);
+      if (why !== null) setStopNotice({ intent: "info", text: why });
+      await reload();
+    } catch {
+      setStopNotice({ intent: "error", text: ORDER_COPY.stop.failed });
+    } finally {
+      stopping.current = false;
+    }
+  };
   const runExport = async () => {
     running.current = true;
     setExporting(true);
@@ -1171,12 +1247,35 @@ function PhoneMeeting({
           <MessageBarBody>{exportNotice.text}</MessageBarBody>
         </MessageBar>
       )}
+      {/* The one banner for a summary written on another computer, on every tab (the desktop's). */}
+      {detail?.waiting_for != null && (
+        <MessageBar intent="info" role="status" layout="multiline" className={styles.note}>
+          <MessageBarBody>
+            <MessageBarTitle>{WAITING_TITLE}</MessageBarTitle>
+            {detail.waiting_for}
+          </MessageBarBody>
+          <MessageBarActions>
+            <Button
+              className={styles.touch}
+              aria-label={fillCopy(ORDER_COPY.stop.label, { device: detail.waiting_device ?? ORDER_COPY.unnamed })}
+              onClick={() => void stopWaiting()}
+            >
+              {ORDER_COPY.stop.button}
+            </Button>
+          </MessageBarActions>
+        </MessageBar>
+      )}
+      {stopNotice !== null && (
+        <MessageBar intent={stopNotice.intent} layout="multiline" className={styles.note}>
+          <MessageBarBody>{stopNotice.text}</MessageBarBody>
+        </MessageBar>
+      )}
       {detail === null && error === null && <Spinner label="Loading the meeting" />}
       {detail !== null && (
         <div className={styles.meetingBody}>
           {tab === "summary" ? (
             <>
-              <PhoneSummaryNotes detail={detail} />
+              <PhoneSummaryNotes detail={detail} noWriter={noWriter} />
               <ReadOnlySummary detail={detail} onCite={openCitation} />
             </>
           ) : tab === "transcript" ? (
@@ -1415,12 +1514,27 @@ function PhoneSpeakers({
 }
 
 /** The notes above the summary that apply on the phone, in its own words (T10.2d): out of
- * date (no Re-summarise here) and kept on the user's computers (no writer to allow here; not
- * while another computer writes the summary, as on the desktop). */
-function PhoneSummaryNotes({ detail }: { detail: MeetingDetail }) {
+ * date (no Re-summarise here), kept on the user's computers (no writer to allow here; not
+ * while another computer writes the summary, as on the desktop), the last run's account (the
+ * desktop's run note, in the phone's words, T10.9b) and, for a meeting this phone recorded with
+ * no summary and no run while its order chooses no writer, where to choose one (T10.9b). */
+function PhoneSummaryNotes({ detail, noWriter }: { detail: MeetingDetail; noWriter: boolean }) {
   const styles = useStyles();
+  const nothingChosen =
+    noWriter &&
+    detail.summary === null &&
+    detail.waiting_for === null &&
+    detail.summary_run === null &&
+    !detail.recorded_elsewhere &&
+    detail.state !== "Recording";
   return (
     <>
+      {detail.summary_run !== null && detail.waiting_for === null && (
+        <MessageBar intent="info" role="status" layout="multiline" className={styles.note}>
+          <MessageBarBody>{detail.summary_run}</MessageBarBody>
+        </MessageBar>
+      )}
+      {nothingChosen && <Body1>{ORDER_COPY.phone.no_writer}</Body1>}
       {detail.summary_stale && (
         <MessageBar intent="warning" layout="multiline" className={styles.note}>
           <MessageBarBody>{detail.summary_stale_names ? PHONE_STALE_NAMES : PHONE_STALE_TRANSCRIPT}</MessageBarBody>
@@ -1813,6 +1927,7 @@ function SettingsPage({ timer, onNotices }: { timer: Timer; onNotices(): void })
         <Caption1 className={styles.muted}>{PHONE_THEME_SYSTEM}</Caption1>
       </section>
       <VaultSection />
+      <SummariesSection />
       <SyncSection timer={timer} />
       <ModelsSection timer={timer} />
       <section className={styles.section} aria-label="About">
@@ -2213,6 +2328,292 @@ function VaultSection() {
             </Button>
           )}
         </div>
+      )}
+    </section>
+  );
+}
+
+/** The services the phone's online row offers, in the desktop picker's order: Claude Code and
+ * Codex run only on a computer (T10.10). */
+export const PHONE_SERVICES: readonly PhoneServiceChoice[] = ["AnthropicApi", "OwnServer"];
+
+/** The online row's key (the desktop's `ONLINE_ROW_KEY`). */
+const ONLINE_ROW = "online";
+
+/** A row of the phone's list: a computer, or the one online service row. */
+type PhoneRow = { type: "step"; view: StepView } | { type: "online" };
+
+/** Who writes this phone's summaries (T10.9b): the desktop's writer rows for the user's
+ * computers (from the vault's device list) and one online service row whose picker offers the
+ * Anthropic API or your own server, ticked in order, at most `max_steps`; nothing ticked is no
+ * summary. Under it, the picked service's setup (the desktop's endpoint form: address, model and
+ * the API key, kept in Android Keystore). Every change saves at once; a change while one is
+ * saving is ignored, and the keyboard focus goes back to the control used, on its row. */
+function SummariesSection() {
+  const styles = useStyles();
+  const ipc = usePhoneIpc();
+  const headingId = useId();
+  const listLabel = useId();
+  const list = useRef<HTMLUListElement>(null);
+  const focusNext = useRef<{ key: string; control: RowControl } | null>(null);
+  const [view, setView] = useState<PhoneSummariesView | null>(null);
+  const [readError, setReadError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const busyNow = useRef(false);
+  const [full, setFull] = useState(false);
+  const [endpointRequest, setEndpointRequest] = useState(0);
+  const [endpointReveal, setEndpointReveal] = useState(0);
+  useEffect(() => {
+    let live = true;
+    ipc.phoneSummaries(true).then(
+      (v) => live && setView(v),
+      (e: unknown) => live && setReadError(errorText(e)),
+    );
+    return () => {
+      live = false;
+    };
+  }, [ipc]);
+  // Back to the control used, on its row, once the change shows (the desktop's rule).
+  useEffect(() => {
+    const next = focusNext.current;
+    if (next === null || busy || list.current === null) return;
+    focusNext.current = null;
+    const row = [...list.current.querySelectorAll<HTMLElement>("li[data-step]")].find(
+      (r) => r.dataset.step === next.key,
+    );
+    const control = (c: RowControl) => row?.querySelector<HTMLElement>(`[data-control="${c}"]`) ?? null;
+    let target = control(next.control);
+    if ((next.control === "up" || next.control === "down") && (target === null || (target as HTMLButtonElement).disabled)) {
+      target = control(next.control === "up" ? "down" : "up");
+      if (target !== null && (target as HTMLButtonElement).disabled) target = null;
+    }
+    (target ?? control("tick"))?.focus();
+  });
+  // One change at a time: the section as stored, or the refusal (fixed copy) and nothing.
+  const apply = async (step: () => Promise<PhoneSummariesView>): Promise<PhoneSummariesView | null> => {
+    if (busyNow.current) return null;
+    busyNow.current = true;
+    setBusy(true);
+    setNotice(null);
+    try {
+      const v = await step();
+      setView(v);
+      return v;
+    } catch (e) {
+      setNotice(errorText(e));
+      return null;
+    } finally {
+      busyNow.current = false;
+      setBusy(false);
+    }
+  };
+  const locked = view === null;
+  const stored: StepChoice[] = view?.steps.map((s) => s.step) ?? [];
+  const maxSteps = view?.max_steps ?? 3;
+  const online: OnlineRowView = view?.online ?? { service: null, step: null, reason: null, label: null, destination: null };
+  const endpointAt = stored.findIndex((s) => s.kind === "Endpoint");
+  const endpointTicked = endpointAt >= 0;
+  const hasEndpoint = view !== null && view.endpoint.url !== "" && view.endpoint.model !== "";
+  const keyOf = (step: StepChoice) => (step.kind === "Endpoint" ? ONLINE_ROW : stepKey(step));
+  const save = (steps: StepChoice[], focus: { key: string; control: RowControl }) => {
+    if (locked || busyNow.current) return;
+    setFull(false);
+    focusNext.current = focus;
+    void apply(() => ipc.setPhoneSummaryOrder(steps, null));
+  };
+  const tickOne = (step: StepChoice, on: boolean) => {
+    const focus = { key: keyOf(step), control: "tick" as const };
+    if (!on) {
+      save(
+        stored.filter((s) => !sameStep(s, step)),
+        focus,
+      );
+      return;
+    }
+    if (stored.length >= maxSteps) {
+      setFull(true);
+      return;
+    }
+    save([...stored, step], focus);
+  };
+  const move = (index: number, by: -1 | 1, from: RowControl) => {
+    const to = index + by;
+    if (to < 0 || to >= stored.length) return;
+    const next = [...stored];
+    [next[index], next[to]] = [next[to], next[index]];
+    save(next, { key: keyOf(stored[index]), control: from });
+  };
+  // The picker: applied at once. A pick that left the endpoint unticked because it is not set up
+  // opens its setup, the focus staying on the picker (the desktop's rule).
+  const pick = (service: PhoneServiceChoice) => {
+    if (locked || busyNow.current || service === online.service) return;
+    setFull(false);
+    setEndpointRequest(0);
+    setEndpointReveal(0);
+    focusNext.current = { key: ONLINE_ROW, control: "picker" };
+    void apply(() => ipc.pickPhoneService(service)).then((v) => {
+      if (v !== null && endpointTicked && !v.steps.some((s) => s.step.kind === "Endpoint")) {
+        setEndpointReveal((n) => n + 1);
+      }
+    });
+  };
+  // The endpoint form's save: a set-up endpoint keeps its place; one set up now is ticked last.
+  const useEndpoint = async (change: Partial<SummarySettingsValue>): Promise<boolean> => {
+    if (view === null) return false;
+    const fields = { url: change.url ?? view.endpoint.url, model: change.model ?? view.endpoint.model };
+    setFull(false);
+    if (endpointTicked || hasEndpoint) return (await apply(() => ipc.setPhoneSummaryOrder(stored, fields))) !== null;
+    if (stored.length >= maxSteps) {
+      setFull(true);
+      return false;
+    }
+    return (await apply(() => ipc.setPhoneSummaryOrder([...stored, { kind: "Endpoint" }], fields))) !== null;
+  };
+  const viewOf = (step: StepChoice): StepView | undefined =>
+    view?.steps.find((v) => sameStep(v.step, step)) ?? view?.offered.find((v) => sameStep(v.step, step));
+  const rows: PhoneRow[] = [
+    ...stored.flatMap((s): PhoneRow[] => {
+      if (s.kind === "Endpoint") return [{ type: "online" }];
+      const v = viewOf(s);
+      return v === undefined ? [] : [{ type: "step", view: v }];
+    }),
+    ...(view?.offered ?? [])
+      .filter((o) => !stored.some((s) => sameStep(s, o.step)))
+      .map((v): PhoneRow => ({ type: "step", view: v })),
+    ...(endpointTicked ? [] : [{ type: "online" } as const]),
+  ];
+  const service = online.service as PhoneServiceChoice | null;
+  const onlineRow = () => {
+    const step: StepChoice | null = endpointTicked ? stored[endpointAt] : online.step;
+    return (
+      <WriterRow
+        key={ONLINE_ROW}
+        view={{
+          step: step ?? { kind: "Endpoint" },
+          label: online.label ?? ORDER_COPY.page.online_service,
+          destination: online.destination ?? "",
+        }}
+        rowKey={ONLINE_ROW}
+        rank={endpointTicked ? endpointAt + 1 : null}
+        first={endpointAt === 0}
+        last={endpointAt === stored.length - 1}
+        disabled={locked}
+        reason={endpointTicked ? null : online.reason}
+        // With no service picked the picker itself says "Choose a service": said once.
+        showReason={service !== null}
+        picker={(
+          <ServicePicker<PhoneServiceChoice>
+            service={service}
+            services={PHONE_SERVICES}
+            orientation="vertical"
+            disabled={locked}
+            onPick={pick}
+          />
+        )}
+        onTick={(on) => {
+          if (step !== null) tickOne(step, on);
+        }}
+        onMove={(by, from) => move(endpointAt, by, from)}
+        onSetUp={service !== null && online.step === null ? () => setEndpointRequest((n) => n + 1) : undefined}
+      />
+    );
+  };
+  return (
+    <section className={mergeClasses(styles.section, styles.summaries)} aria-labelledby={headingId}>
+      <Subtitle2 as="h2" id={headingId} className={styles.heading}>
+        Summaries
+      </Subtitle2>
+      <Caption1 className={styles.muted}>{ORDER_COPY.phone.intro}</Caption1>
+      {readError !== null && (
+        <MessageBar intent="error" layout="multiline" className={styles.note}>
+          <MessageBarBody>
+            <MessageBarTitle>{ORDER_COPY.page.not_read}</MessageBarTitle>
+            {readError}
+          </MessageBarBody>
+        </MessageBar>
+      )}
+      {view === null && readError === null && <Spinner size="tiny" label={ORDER_COPY.page.reading} />}
+      {view !== null && (
+        <>
+          <span id={listLabel} hidden>
+            {ORDER_COPY.page.list}
+          </span>
+          <ul ref={list} className={styles.modelList} aria-labelledby={listLabel}>
+            {rows.map((row) => {
+              if (row.type === "online") return onlineRow();
+              const at = stored.findIndex((s) => sameStep(s, row.view.step));
+              return (
+                <WriterRow
+                  key={stepKey(row.view.step)}
+                  view={row.view}
+                  rank={at < 0 ? null : at + 1}
+                  first={at === 0}
+                  last={at === stored.length - 1}
+                  disabled={locked}
+                  reason={null}
+                  onTick={(on) => tickOne(row.view.step, on)}
+                  onMove={(by, from) => move(at, by, from)}
+                />
+              );
+            })}
+          </ul>
+          {stored.length === 0 && <Body1>{ORDER_COPY.phone.nothing_chosen}</Body1>}
+          {full && (
+            <MessageBar intent="warning" layout="multiline" className={styles.note}>
+              <MessageBarBody>{fillCopy(ORDER_COPY.page.too_many, { n: String(maxSteps) })}</MessageBarBody>
+            </MessageBar>
+          )}
+          {view.agent_cli_note !== null && (
+            <MessageBar intent="info" layout="multiline" className={styles.note}>
+              <MessageBarBody>{view.agent_cli_note}</MessageBarBody>
+            </MessageBar>
+          )}
+          {view.devices_problem !== null && <Caption1 className={styles.muted}>{view.devices_problem}</Caption1>}
+          {view.notes.map((n) => (
+            <Caption1 key={n} className={styles.muted}>
+              {n}
+            </Caption1>
+          ))}
+        </>
+      )}
+      {notice !== null && (
+        <MessageBar intent="error" layout="multiline" className={styles.note}>
+          <MessageBarBody>{notice}</MessageBarBody>
+        </MessageBar>
+      )}
+      {/* Android Keystore could not be read: said here, whether the setup is open or folded. */}
+      {view?.key_problem != null && notice !== view.key_problem && (
+        <MessageBar intent="error" layout="multiline" className={styles.note}>
+          <MessageBarBody>{view.key_problem}</MessageBarBody>
+        </MessageBar>
+      )}
+      {view !== null && service !== null && (
+        <EndpointForm
+          state={{
+            busy,
+            keyError: null,
+            saveKey: async (key) => (await apply(() => ipc.setPhoneApiKey(key))) !== null,
+            removeKey: async () => {
+              await apply(() => ipc.removePhoneApiKey());
+            },
+          }}
+          settings={{
+            value: view.endpoint,
+            anthropic_url: view.anthropic_url,
+            endpoint_host: null,
+            endpoint_local: true,
+          }}
+          keySaved={view.key_problem !== null ? null : view.key_saved}
+          inUse={endpointTicked}
+          saveOnly={hasEndpoint && !endpointTicked}
+          onUse={useEndpoint}
+          locked={locked}
+          openRequest={endpointRequest}
+          revealRequest={endpointReveal}
+          keyHint={ORDER_COPY.phone.key_hint}
+          warnRemote={false}
+        />
       )}
     </section>
   );

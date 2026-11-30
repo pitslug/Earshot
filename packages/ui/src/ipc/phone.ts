@@ -4,6 +4,7 @@
 // about an unknown command.
 
 import { commands } from "./bindings";
+import type { OnlineRowView, ProviderChoice, StepChoice, StepView } from "./bindings";
 import { EVENT_METHODS, type Ipc, type IpcError, IpcFailure, type LinkChoice, type RecoveredRecording } from "./ipc";
 
 /** The Obsidian vault folder on the phone (T10.5bc): its name, `null` when none is chosen, and
@@ -161,9 +162,57 @@ export interface PhoneRecoveryIpc {
 /** The recovery commands, by their names in `PhoneRecoveryIpc`. */
 export const PHONE_RECOVERY_COMMANDS = ["phoneRecoveredRecordings", "phoneRecoveredSeen"] as const;
 
+/** The services the phone's online row can pick (T10.9b): Claude Code and Codex run only on a
+ * computer. */
+export type PhoneServiceChoice = "AnthropicApi" | "OwnServer";
+
+/** The phone's Summaries section (earshot-android's `PhoneSummariesView`, T10.9b): the order in
+ * the desktop's shapes, the one online row (only the two services the phone runs), the endpoint
+ * and whether an Anthropic key is saved for its address (never the key), and fixed copy for a
+ * Keystore that could not be read and for a stored pick of Claude Code or Codex. */
+export type PhoneSummariesView = {
+  steps: StepView[];
+  offered: StepView[];
+  online: OnlineRowView;
+  notes: string[];
+  max_steps: number;
+  devices_problem: string | null;
+  endpoint: { provider: ProviderChoice; url: string; model: string };
+  anthropic_url: string;
+  key_saved: boolean;
+  key_problem: string | null;
+  agent_cli_note: string | null;
+};
+
+/** Who writes the phone's summaries (earshot-android's `phone_summaries`,
+ * `set_phone_summary_order`, `pick_phone_service`, `set_phone_api_key`, `remove_phone_api_key`,
+ * T10.9b). Each answers the section as stored. */
+export interface PhoneSummariesIpc {
+  /** The section as it is now; the relay is asked for the computers (while sync is on) only
+   * when `computers` (a meeting's page reads the order alone). */
+  phoneSummaries(computers: boolean): Promise<PhoneSummariesView>;
+  /** Stores the order of `steps`, with the endpoint's address and model when given. */
+  setPhoneSummaryOrder(steps: StepChoice[], endpoint: { url: string; model: string } | null): Promise<PhoneSummariesView>;
+  /** Picks the one online service. */
+  pickPhoneService(service: PhoneServiceChoice): Promise<PhoneSummariesView>;
+  /** Stores the Anthropic API key in Android Keystore; it is never sent back. */
+  setPhoneApiKey(key: string): Promise<PhoneSummariesView>;
+  /** Removes the Anthropic API key. */
+  removePhoneApiKey(): Promise<PhoneSummariesView>;
+}
+
+/** The summaries commands, by their names in `PhoneSummariesIpc`. */
+export const PHONE_SUMMARY_COMMANDS = [
+  "phoneSummaries",
+  "setPhoneSummaryOrder",
+  "pickPhoneService",
+  "setPhoneApiKey",
+  "removePhoneApiKey",
+] as const;
+
 /** The commands only the phone registers, by their names in `PhoneVaultIpc`,
- * `PhoneRecordingIpc`, `PhoneAboutIpc`, `PhoneModelsIpc`, `PhoneFinishIpc` and
- * `PhoneRecoveryIpc`. */
+ * `PhoneRecordingIpc`, `PhoneAboutIpc`, `PhoneModelsIpc`, `PhoneFinishIpc`, `PhoneRecoveryIpc`
+ * and `PhoneSummariesIpc`. */
 export const PHONE_ONLY_COMMANDS = [
   "phoneVault",
   "choosePhoneVault",
@@ -174,6 +223,7 @@ export const PHONE_ONLY_COMMANDS = [
   ...PHONE_MODEL_COMMANDS,
   ...PHONE_FINISH_COMMANDS,
   ...PHONE_RECOVERY_COMMANDS,
+  ...PHONE_SUMMARY_COMMANDS,
 ] as const;
 
 /** The desktop's Sync page commands the phone registers (T10.8d): join with a pairing code, the
@@ -210,6 +260,8 @@ export const PHONE_COMMANDS = [
   "repairFromSync",
   "damageBanner",
   "dismissDamageBanner",
+  // The waiting banner's Stop (T10.9b).
+  "stopWaitingSummary",
   // The Obsidian vault folder (T10.5bc), the recording screen (T10.4h), the third-party
   // notices (T10.6d) and the models page (T10.4g).
   ...PHONE_ONLY_COMMANDS,
@@ -233,7 +285,8 @@ export type PhoneIpc = Pick<Ipc, SharedCommand | SharedEvent> &
   PhoneAboutIpc &
   PhoneModelsIpc &
   PhoneFinishIpc &
-  PhoneRecoveryIpc;
+  PhoneRecoveryIpc &
+  PhoneSummariesIpc;
 
 /** The whole `Ipc` the phone's app runs on: the desktop's, refused outside the phone's
  * commands, and the phone's own. */
@@ -243,7 +296,8 @@ export type PhoneAppIpc = Ipc &
   PhoneAboutIpc &
   PhoneModelsIpc &
   PhoneFinishIpc &
-  PhoneRecoveryIpc;
+  PhoneRecoveryIpc &
+  PhoneSummariesIpc;
 
 /** Every other command's answer on the phone: fixed copy in the app's error shape. */
 export const NOT_ON_PHONE: IpcError = {
@@ -273,15 +327,26 @@ export const NO_PHONE_RECOVERY: PhoneRecoveryIpc = {
   phoneRecoveredSeen: () => Promise.reject(new IpcFailure(NOT_ON_PHONE)),
 };
 
+/** The summaries commands where none were given to `phoneIpc`: each refused with `NOT_ON_PHONE`. */
+export const NO_PHONE_SUMMARIES: PhoneSummariesIpc = {
+  phoneSummaries: () => Promise.reject(new IpcFailure(NOT_ON_PHONE)),
+  setPhoneSummaryOrder: () => Promise.reject(new IpcFailure(NOT_ON_PHONE)),
+  pickPhoneService: () => Promise.reject(new IpcFailure(NOT_ON_PHONE)),
+  setPhoneApiKey: () => Promise.reject(new IpcFailure(NOT_ON_PHONE)),
+  removePhoneApiKey: () => Promise.reject(new IpcFailure(NOT_ON_PHONE)),
+};
+
 /** The phone's own commands `phoneIpc` may be given besides the vault and the recorder: the
  * third-party notices (T10.6d, `NO_ABOUT` when not given), the models page (T10.4g,
- * `NO_PHONE_MODELS` when not given), finishing a meeting (T10.4m, `NO_PHONE_FINISH`) and the
- * recovery notice (T10.4n, `NO_PHONE_RECOVERY`). */
+ * `NO_PHONE_MODELS` when not given), finishing a meeting (T10.4m, `NO_PHONE_FINISH`), the
+ * recovery notice (T10.4n, `NO_PHONE_RECOVERY`) and the Summaries section (T10.9b,
+ * `NO_PHONE_SUMMARIES`). */
 export type PhoneIpcExtras = {
   about?: PhoneAboutIpc;
   models?: PhoneModelsIpc;
   finish?: PhoneFinishIpc;
   recovery?: PhoneRecoveryIpc;
+  summaries?: PhoneSummariesIpc;
 };
 
 /** A whole `Ipc` that reaches `base` only for `PHONE_COMMANDS` and `PHONE_EVENTS`, and `vault`, `recording` and
@@ -298,6 +363,7 @@ export function phoneIpc(
     models = NO_PHONE_MODELS,
     finish = NO_PHONE_FINISH,
     recovery = NO_PHONE_RECOVERY,
+    summaries = NO_PHONE_SUMMARIES,
   }: PhoneIpcExtras = {},
 ): PhoneAppIpc {
   const ipc: Record<string, unknown> = {};
@@ -313,6 +379,7 @@ export function phoneIpc(
   ipc.repairFromSync = () => base.repairFromSync();
   ipc.damageBanner = () => base.damageBanner();
   ipc.dismissDamageBanner = () => base.dismissDamageBanner();
+  ipc.stopWaitingSummary = (meeting: string) => base.stopWaitingSummary(meeting);
   ipc.listMeetings = () => base.listMeetings();
   ipc.getMeeting = (meeting: string) => base.getMeeting(meeting);
   ipc.appInfo = () => base.appInfo();
@@ -346,5 +413,11 @@ export function phoneIpc(
   ipc.phoneMeetingFinish = (meeting: string) => finish.phoneMeetingFinish(meeting);
   ipc.phoneRecoveredRecordings = () => recovery.phoneRecoveredRecordings();
   ipc.phoneRecoveredSeen = (meeting: string) => recovery.phoneRecoveredSeen(meeting);
+  ipc.phoneSummaries = (computers: boolean) => summaries.phoneSummaries(computers);
+  ipc.setPhoneSummaryOrder = (steps: StepChoice[], endpoint: { url: string; model: string } | null) =>
+    summaries.setPhoneSummaryOrder(steps, endpoint);
+  ipc.pickPhoneService = (service: PhoneServiceChoice) => summaries.pickPhoneService(service);
+  ipc.setPhoneApiKey = (key: string) => summaries.setPhoneApiKey(key);
+  ipc.removePhoneApiKey = () => summaries.removePhoneApiKey();
   return ipc as unknown as PhoneAppIpc;
 }

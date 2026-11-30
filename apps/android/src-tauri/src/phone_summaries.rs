@@ -19,7 +19,8 @@
 //!   `bind_api_key`, `api_key_bound`). The key is never read back for a view ([`online_view`]
 //!   says only whether one is saved for this address) and never enters an error.
 //!
-//! No command is registered yet: each lands with the page that calls it (the phone tour).
+//! The commands that call these are registered with the Summaries section that calls them
+//! (T10.9b, `phone_summary_page`).
 
 use std::sync::Arc;
 
@@ -325,17 +326,25 @@ pub struct OnlineView {
     pub model: String,
     /// Whether an Anthropic key is saved for this address.
     pub key_saved: bool,
+    /// Whether Android Keystore could not say whether a key is saved (T10.9b: the page says
+    /// so; `key_saved` is then false).
+    pub key_unreadable: bool,
 }
 
-/// The phone's [`OnlineView`].
+/// The phone's [`OnlineView`]. The Keystore failing is [`OnlineView::key_unreadable`], so the
+/// rest of the page still shows (T10.9b).
 ///
 /// # Errors
-/// The Keystore failing; store errors.
+/// Store errors.
 pub fn online_view(
     services: &Services,
     vault: &dyn ApiKeyVault,
 ) -> Result<OnlineView, PhoneKeyError> {
-    let key_saved = has_api_key(services, vault)?;
+    let (key_saved, key_unreadable) = match has_api_key(services, vault) {
+        Ok(saved) => (saved, false),
+        Err(PhoneKeyError::Key(_)) => (false, true),
+        Err(e @ PhoneKeyError::Store(_)) => return Err(e),
+    };
     let db = services.store();
     let (pick, _) = online_service(&db)?;
     let (settings, _) = summary_settings(&db)?;
@@ -345,5 +354,6 @@ pub fn online_view(
         address: settings.url,
         model: settings.model,
         key_saved: key_saved && settings.provider == EndpointProvider::Anthropic,
+        key_unreadable,
     })
 }

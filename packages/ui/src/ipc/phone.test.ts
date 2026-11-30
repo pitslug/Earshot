@@ -26,6 +26,7 @@ import {
 import { MOCK_NOTICES, createMockPhoneAbout } from "./mockPhoneAbout";
 import { MOCK_FINISH_MS, createMockPhoneFinish } from "./mockPhoneFinish";
 import { createMockPhoneRecovery } from "./mockPhoneRecovery";
+import { createMockPhoneSummaries } from "./mockPhoneSummaries";
 import {
   NO_ABOUT,
   NOT_ON_PHONE,
@@ -37,6 +38,7 @@ import {
   PHONE_MODEL_COMMANDS,
   PHONE_ONLY_COMMANDS,
   PHONE_RECORDING_COMMANDS,
+  PHONE_SUMMARY_COMMANDS,
   PHONE_SYNC_COMMANDS,
   phoneIpc,
 } from "./phone";
@@ -97,7 +99,8 @@ describe("phone ipc", () => {
     const { ipc: models, calls: modelsSeen } = recordingIpc(createMockPhoneModels());
     const { ipc: finish, calls: finishSeen } = recordingIpc(createMockPhoneFinish());
     const { ipc: recovery, calls: recoverySeen } = recordingIpc(createMockPhoneRecovery());
-    const ipc = phoneIpc(base, vault, recorder, { about, models, finish, recovery });
+    const { ipc: summaries, calls: summariesSeen } = recordingIpc(createMockPhoneSummaries());
+    const ipc = phoneIpc(base, vault, recorder, { about, models, finish, recovery, summaries });
     const list = await ipc.listMeetings();
     expect(list.meetings.map((m) => m.id)).toEqual(sampleMeetings().map((m) => m.id));
     await ipc.getMeeting(list.meetings[0].id);
@@ -160,6 +163,15 @@ describe("phone ipc", () => {
     await ipc.phoneRecoveredSeen(m);
     expect(recoverySeen).toEqual(["phoneRecoveredRecordings", "phoneRecoveredSeen"]);
     expect([...PHONE_RECOVERY_COMMANDS]).toEqual(recoverySeen);
+    // The Summaries section (T10.9b) reaches the summaries part, not the base.
+    await ipc.phoneSummaries(true);
+    await ipc.setPhoneSummaryOrder([{ kind: "Computer", device: "d" }], null);
+    await ipc.pickPhoneService("OwnServer");
+    await ipc.setPhoneApiKey("sk-ant-invented");
+    await ipc.removePhoneApiKey();
+    expect(summariesSeen).toEqual([...PHONE_SUMMARY_COMMANDS]);
+    // The waiting banner's Stop (T10.9b) reaches the base.
+    await ipc.stopWaitingSummary(m);
     expect(seen).toEqual([
       "listMeetings",
       "getMeeting",
@@ -178,8 +190,9 @@ describe("phone ipc", () => {
       "setSyncVoiceprints",
       "setSyncDictionary",
       "removeSyncDevice",
+      "stopWaitingSummary",
     ]);
-    expect([...PHONE_SYNC_COMMANDS].sort()).toEqual(seen.slice(-6).sort());
+    expect([...PHONE_SYNC_COMMANDS].sort()).toEqual(seen.slice(-7, -1).sort());
 
     seen.length = 0;
     for (const name of others) {
@@ -269,6 +282,13 @@ describe("phone ipc", () => {
     await ipc.repairFromSync();
     await ipc.damageBanner();
     await ipc.dismissDamageBanner();
+    // The waiting banner's Stop and the Summaries section (T10.9b).
+    await ipc.stopWaitingSummary(m);
+    await ipc.phoneSummaries(false);
+    await ipc.setPhoneSummaryOrder([{ kind: "Endpoint" }], { url: "https://api.anthropic.com", model: "invented" });
+    await ipc.pickPhoneService("AnthropicApi");
+    await ipc.setPhoneApiKey("sk-ant-invented");
+    await ipc.removePhoneApiKey();
     for (const name of others) await expect(call(ipc, name)).rejects.toMatchObject({ error: NOT_ON_PHONE });
     for (const name of EVENT_METHODS) (await (call(ipc, name) as Promise<() => void>))();
     expect(invoked.mock.calls.map((c) => c[0])).toEqual([
@@ -302,7 +322,23 @@ describe("phone ipc", () => {
       "repair_from_sync",
       "damage_banner",
       "dismiss_damage_banner",
+      "stop_waiting_summary",
+      "phone_summaries",
+      "set_phone_summary_order",
+      "pick_phone_service",
+      "set_phone_api_key",
+      "remove_phone_api_key",
     ]);
+    // Their arguments, by the Rust commands' parameter names.
+    expect(invoked.mock.calls[30][1]).toEqual({ meeting: m });
+    expect(invoked.mock.calls[31][1]).toEqual({ computers: false });
+    expect(invoked.mock.calls[32][1]).toEqual({
+      steps: [{ kind: "Endpoint" }],
+      endpoint: { url: "https://api.anthropic.com", model: "invented" },
+    });
+    expect(invoked.mock.calls[33][1]).toEqual({ service: "AnthropicApi" });
+    expect(invoked.mock.calls[34][1]).toEqual({ key: "sk-ant-invented" });
+    expect(invoked.mock.calls[35]).toHaveLength(1);
     // The events the phone listens to: the desktop's sync event (T10.8e) and damage event
     // (T10.8e2b).
     expect(vi.mocked(listen).mock.calls.map((c) => c[0])).toEqual(["sync-event", "damage-event"]);

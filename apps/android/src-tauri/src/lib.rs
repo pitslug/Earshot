@@ -67,6 +67,8 @@ pub mod phone_meeting;
 pub mod phone_shared;
 /// The phone's summaries through the one online service (T10.10a).
 pub mod phone_summaries;
+// The phone's Summaries section and its commands' bodies (T10.9b).
+pub mod phone_summary_page;
 /// Pairing and the Sync screen (T10.8d), and sync while the screen is in front (T10.8e): the
 /// phone's second network user, the paired relay.
 pub mod phone_sync;
@@ -503,8 +505,13 @@ pub fn meeting_detail(
     names: BTreeMap<earshot_core::identity::DeviceId, earshot_views::summary_order::Named>,
     damage: &dyn DamageReport,
 ) -> Result<MeetingDetail, PhoneError> {
-    Ok(earshot_views::detail::meeting_detail(
-        services, meeting, names, damage,
+    // The run note in the phone's words (T10.9b: Claude Code and Codex "not on this phone").
+    Ok(earshot_views::detail::meeting_detail_on(
+        services,
+        meeting,
+        names,
+        earshot_views::summary_order::Here::Phone,
+        damage,
     )?)
 }
 
@@ -1207,6 +1214,114 @@ async fn remove_sync_device(
     with_sync(&app, &state, Job::Change, phone_sync::remove).await
 }
 
+// ---- summaries (T10.9b) ----
+
+/// The waiting banner's Stop (the desktop's `stop_waiting_summary`, T10.9a's
+/// `phone_sync::stop_waiting`): `None` when it stopped, else fixed copy saying why nothing was
+/// stopped. A running sync thread is asked for a tick at once.
+#[tauri::command]
+async fn stop_waiting_summary(
+    app: tauri::AppHandle,
+    state: State<'_, PhoneState>,
+    meeting: String,
+) -> Result<Option<String>, PhoneError> {
+    with_sync(&app, &state, Job::Change, move |s, sync| {
+        phone_sync::stop_waiting(s, sync, &meeting)
+    })
+    .await
+}
+
+/// Runs `step` with the store once it has opened, the phone's sync host when there is one (the
+/// computers are listed only through it) and the phone's API key store, off the main thread.
+async fn with_summaries<T: Send + 'static>(
+    app: &tauri::AppHandle,
+    state: &PhoneState,
+    kind: Job,
+    step: impl FnOnce(
+        &Services,
+        Option<&phone_sync::PhoneSync>,
+        &dyn keystore::ApiKeyVault,
+    ) -> Result<T, PhoneError>
+    + Send
+    + 'static,
+) -> Result<T, PhoneError> {
+    let sync = app
+        .try_state::<Arc<phone_sync::PhoneSync>>()
+        .map(|s| Arc::clone(&s));
+    off_main(state, kind, move |slot| {
+        let keys = phone_summaries::phone_keys();
+        step(&slot.services(OPEN_WAIT)?, sync.as_deref(), &*keys)
+    })
+    .await
+}
+
+/// The Summaries section: who writes this phone's summaries, in order, and the online service.
+/// The relay is asked for the computers only when `computers` (a meeting's page reads the order
+/// alone).
+#[tauri::command]
+async fn phone_summaries(
+    app: tauri::AppHandle,
+    state: State<'_, PhoneState>,
+    computers: bool,
+) -> Result<phone_summary_page::PhoneSummariesView, PhoneError> {
+    with_summaries(&app, &state, Job::Read, move |s, sync, keys| {
+        phone_summary_page::page_listing(s, sync, keys, computers)
+    })
+    .await
+}
+
+/// Stores the order of `steps` (computers and the online service), with the endpoint's address
+/// and model when `endpoint` is given.
+#[tauri::command]
+async fn set_phone_summary_order(
+    app: tauri::AppHandle,
+    state: State<'_, PhoneState>,
+    steps: Vec<phone_summary_page::StepChoice>,
+    endpoint: Option<phone_summaries::Endpoint>,
+) -> Result<phone_summary_page::PhoneSummariesView, PhoneError> {
+    with_summaries(&app, &state, Job::Change, move |s, sync, keys| {
+        phone_summary_page::set_order(s, sync, keys, &steps, endpoint)
+    })
+    .await
+}
+
+/// Picks the one online service (the Anthropic API or your own server).
+#[tauri::command]
+async fn pick_phone_service(
+    app: tauri::AppHandle,
+    state: State<'_, PhoneState>,
+    service: phone_summary_page::ServiceChoice,
+) -> Result<phone_summary_page::PhoneSummariesView, PhoneError> {
+    with_summaries(&app, &state, Job::Change, move |s, sync, keys| {
+        phone_summary_page::pick(s, sync, keys, service)
+    })
+    .await
+}
+
+/// Stores the Anthropic API key in Android Keystore. The argument is held wiped-on-drop from
+/// here and handed over without a copy, so every way out wipes it; the answer never holds it.
+#[tauri::command]
+async fn set_phone_api_key(
+    app: tauri::AppHandle,
+    state: State<'_, PhoneState>,
+    key: String,
+) -> Result<phone_summary_page::PhoneSummariesView, PhoneError> {
+    let mut key = zeroize::Zeroizing::new(key);
+    with_summaries(&app, &state, Job::Change, move |s, sync, keys| {
+        phone_summary_page::save_key(s, sync, keys, std::mem::take(&mut *key))
+    })
+    .await
+}
+
+/// Removes the Anthropic API key.
+#[tauri::command]
+async fn remove_phone_api_key(
+    app: tauri::AppHandle,
+    state: State<'_, PhoneState>,
+) -> Result<phone_summary_page::PhoneSummariesView, PhoneError> {
+    with_summaries(&app, &state, Job::Change, phone_summary_page::remove_key).await
+}
+
 // ---- the recording screen (T10.4h) ----
 
 /// The recording screen over the recorder and the phone's meetings, registered at start on
@@ -1665,7 +1780,13 @@ pub fn run() {
             damaged_items,
             repair_from_sync,
             damage_banner,
-            dismiss_damage_banner
+            dismiss_damage_banner,
+            stop_waiting_summary,
+            phone_summaries,
+            set_phone_summary_order,
+            pick_phone_service,
+            set_phone_api_key,
+            remove_phone_api_key
         ])
         .build(tauri::generate_context!());
     match built {
