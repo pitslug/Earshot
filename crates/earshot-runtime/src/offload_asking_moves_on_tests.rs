@@ -20,7 +20,9 @@ use super::*;
 const DAY: u64 = 24 * 60 * 60_000;
 
 /// Whether the phone's request still waits to be sent: it has no sent-at (the store's read,
-/// which gives an open request out of the outbox a reading if it has none).
+/// which gives an open request out of the outbox a reading if it has none). Valid only for an
+/// open request, and it writes that first reading as a side effect, so it never shows whether
+/// the send itself recorded one: `earshot-store`'s `tests/outbox_sent_at.rs` pins that.
 fn queued(a: &Device, request: EntityId) -> bool {
     let now = a.svc.clock.now_unix_ms();
     a.svc

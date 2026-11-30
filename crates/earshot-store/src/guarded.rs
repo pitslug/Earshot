@@ -2837,6 +2837,37 @@ fn planted_arm(g: &mut GuardedTx<'_, '_>, row: &SyncedRow) {
 ";
 
     #[test]
+    fn guarded_outbox_rows_are_deleted_only_by_the_one_statement() {
+        // T10.9d review: a raw delete of an outbox row elsewhere would skip `forget_pulled` and
+        // `outbox_sent_in` (and with them the sent-at rules); the one statement is
+        // `OUTBOX_FORGET_SQL`. The needle is written split so this test does not hold it whole.
+        let needle = concat!("DELETE FROM ", "sync_outbox");
+        let count = |sources: &[(String, String)]| -> Vec<(String, usize)> {
+            sources
+                .iter()
+                .map(|(f, t)| (f.clone(), t.matches(needle).count()))
+                .filter(|(_, n)| *n > 0)
+                .collect()
+        };
+        let real = store_sources();
+        assert_eq!(count(&real), vec![("guarded.rs".to_owned(), 1)]);
+        assert!(super::OUTBOX_FORGET_SQL.starts_with(needle));
+        // The control: a raw delete planted in another file is found.
+        let planted: Vec<(String, String)> = real
+            .iter()
+            .map(|(f, t)| {
+                let t = if f == "sync.rs" {
+                    format!("{t}\nconst PLANTED: &str = \"{needle} WHERE 1\";\n")
+                } else {
+                    t.clone()
+                };
+                (f.clone(), t)
+            })
+            .collect();
+        assert!(count(&planted).contains(&("sync.rs".to_owned(), 1)));
+    }
+
+    #[test]
     fn guarded_outbox_forget_has_only_its_named_callers() {
         let want: Vec<(String, String)> = OUTBOX_FORGET_CALLERS
             .iter()

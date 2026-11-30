@@ -339,7 +339,8 @@ fn store_sent_at_is_forgotten_when_the_request_closes_or_its_meeting_is_deleted(
     e.send(&withdrawn, 400);
     assert!(e.raw_sent().is_empty(), "a withdrawal sent records nothing");
 
-    // A meeting deletion tombstones its requests and so their readings.
+    // A meeting deletion forgets its requests' readings through the `meeting_sent_deleted`
+    // trigger (the request rows themselves are left as they are).
     let third = request(3, RequestState::Requested, at(T0 + 50, ASKER));
     e.store.put_summary_request(third.clone()).unwrap();
     e.send(&third, 500);

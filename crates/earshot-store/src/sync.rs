@@ -1443,8 +1443,10 @@ impl Store {
     /// passed it to [`Store::outbox_sent`]), or `None` while it waits to be sent or once it is
     /// closed (T10.9d: a phone's claim windows run from it). Queuing the row again forgets the
     /// reading in the same statement (migration 12's trigger), so a reset, a join or a failed
-    /// push can never leave an older reading behind; closing or tombstoning the request (a
-    /// meeting deletion included) forgets it too, so the table holds open requests only.
+    /// push can never leave an older reading behind; closing or tombstoning the request forgets
+    /// it too (its write queues the row), and deleting its meeting forgets it through migration
+    /// 12's `meeting_sent_deleted` trigger (a deletion leaves the request row itself as it is),
+    /// so the table holds open requests of live meetings only.
     ///
     /// An open request out of the outbox with no reading gets `now_ms`, written in this one
     /// transaction, so it reads the same at every later step. That covers a copy here replaced
