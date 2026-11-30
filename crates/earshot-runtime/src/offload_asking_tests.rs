@@ -732,3 +732,171 @@ fn offload_asking_pending_ask_of_a_deleted_meeting_is_swept() {
     assert_eq!(done.forgotten, 1);
     assert!(!ask_is_pending(&svc, m).unwrap());
 }
+
+/// Stores a current summary of `meeting` (as one written on another device and synced here).
+fn store_a_summary(svc: &Services, meeting: EntityId) {
+    use earshot_core::model::{Stamp, Summary};
+    use rand_core::SeedableRng;
+    let clock = Arc::clone(&svc.clock);
+    let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(7);
+    let mut db = svc.store();
+    let (store, hlc) = db.parts();
+    let mut stamp = Stamp {
+        clock: &*clock,
+        hlc,
+        rng: &mut rng,
+    };
+    let body = SummaryV1 {
+        title: "Written on the desk".into(),
+        tldr: "The team agreed to ship on Friday.".into(),
+        enhanced_notes: vec![],
+        decisions: vec![],
+        action_items: vec![],
+        open_questions: vec![],
+        topics: vec![],
+    };
+    let row = Summary::new(
+        meeting,
+        earshot_core::prompt::Template::General,
+        None,
+        body,
+        &mut stamp,
+    );
+    store.put_summary(row).unwrap();
+}
+
+/// A pending ask for a meeting that has a summary by now (a desktop wrote it while the phone's
+/// cleanup was stopped) asks nothing and is forgotten: the summary is never asked over. The
+/// control: a meeting without one is asked.
+#[test]
+fn offload_asking_pending_ask_of_a_meeting_with_a_summary_asks_nothing() {
+    let relay = relay();
+    let (a, b) = pair(&relay);
+    order_of(&a.svc, vec![OrderStep::Computer(b.id())]);
+    let writers = ComputersOnly::new(a.vault(), None);
+    let summarised = meeting(&a.svc, "Invented planning", 72);
+    store_a_summary(&a.svc, summarised);
+    mark_ask_pending(&a.svc, summarised).unwrap();
+    let done = ask_pending(&a.svc, &writers, &CancelToken::new()).unwrap();
+    assert_eq!(done.forgotten, 1, "{done:?}");
+    assert!(a.requests().is_empty(), "nothing asked over the summary");
+    assert!(!ask_is_pending(&a.svc, summarised).unwrap());
+    let plain = meeting(&a.svc, "Invented review", 73);
+    mark_ask_pending(&a.svc, plain).unwrap();
+    assert_eq!(
+        ask_pending(&a.svc, &writers, &CancelToken::new())
+            .unwrap()
+            .asked,
+        1
+    );
+    assert_eq!(a.requests().len(), 1);
+}
+
+/// Writers whose computer lookup dies (a panic standing in for the process ending inside the
+/// lookup): the run's record is written, its request never is.
+struct DyingLookup;
+
+impl StepWriters for DyingLookup {
+    fn writer(&self, _: &Services, _: WriterStep) -> Built {
+        Built::Skip(SkipReason::NotChosen)
+    }
+    fn computer(&self, _: &Services, _: DeviceId) -> OffloadChoice {
+        panic!("the process ended inside the lookup");
+    }
+}
+
+/// A run interrupted after its record and before its request is asked again by start-up
+/// recovery: its record reads running, which is no recorded end.
+#[test]
+fn offload_asking_a_run_that_died_before_its_request_is_asked_again() {
+    use crate::summary_order::run::{RunRecord, RunState, read};
+    let relay = relay();
+    let (a, b) = pair(&relay);
+    order_of(&a.svc, vec![OrderStep::Computer(b.id())]);
+    let m = meeting(&a.svc, "Invented standup", 74);
+    mark_ask_pending(&a.svc, m).unwrap();
+    let order = SummaryOrder::new(vec![OrderStep::Computer(b.id())]).unwrap();
+    let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_summary_order(
+            &a.svc,
+            m,
+            RunStart::Order(order),
+            &RunPlan {
+                writers: &DyingLookup,
+                local_not_now: &|| false,
+                order: None,
+            },
+            &CancelToken::new(),
+        )
+    }));
+    assert!(died.is_err());
+    assert!(matches!(
+        read(&a.svc.store(), m).unwrap(),
+        RunRecord::Read(run) if run.state == RunState::Running
+    ));
+    assert!(a.requests().is_empty(), "the request was never written");
+    let done = ask_pending(
+        &a.svc,
+        &ComputersOnly::new(a.vault(), None),
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(done.asked, 1, "{done:?}");
+    assert_eq!(a.requests().len(), 1);
+}
+
+/// A run the user stopped (its request withdrawn, the run ended `stopped`) is never asked again
+/// by start-up recovery.
+#[test]
+fn offload_asking_a_stopped_run_is_not_asked_again() {
+    let relay = relay();
+    let (a, b) = pair(&relay);
+    order_of(&a.svc, vec![OrderStep::Computer(b.id())]);
+    let m = meeting(&a.svc, "Invented review", 75);
+    let writers = ComputersOnly::new(a.vault(), None);
+    ask_computers(&a.svc, m, &writers, &CancelToken::new()).unwrap();
+    assert_eq!(
+        crate::summary_order::run::stop_waiting(&a.svc, m).unwrap(),
+        StopAnswer::Stopped { device: b.id() }
+    );
+    mark_ask_pending(&a.svc, m).unwrap();
+    let done = ask_pending(&a.svc, &writers, &CancelToken::new()).unwrap();
+    assert_eq!(done.forgotten, 1, "{done:?}");
+    let requests = a.requests();
+    assert_eq!(requests.len(), 1, "no new request");
+    assert_eq!(requests[0].state, RequestState::Withdrawn);
+}
+
+/// Start-up recovery racing a Finish's own ask: while one holds the meeting the other asks
+/// nothing (refused, busy, its record kept), and once the first has asked, the second finds its
+/// open request and asks nothing again. One request in all.
+#[test]
+fn offload_asking_two_askers_ask_once() {
+    let relay = relay();
+    let (a, b) = pair(&relay);
+    order_of(&a.svc, vec![OrderStep::Computer(b.id())]);
+    let m = meeting(&a.svc, "Invented planning", 76);
+    let writers = ComputersOnly::new(a.vault(), None);
+    mark_ask_pending(&a.svc, m).unwrap();
+    {
+        // The first asker holds the meeting while the second (recovery) decides.
+        let _first = a
+            .svc
+            .lease_meeting_alone(m, MeetingJob::Processing)
+            .unwrap();
+        let done = ask_pending(&a.svc, &writers, &CancelToken::new()).unwrap();
+        assert_eq!(done.kept, 1, "{done:?}");
+        assert!(a.requests().is_empty());
+        assert!(ask_is_pending(&a.svc, m).unwrap());
+    }
+    // The first asks; the second arrives after it.
+    assert!(matches!(
+        ask_computers(&a.svc, m, &writers, &CancelToken::new())
+            .unwrap()
+            .summary,
+        SummaryResult::Offloaded { .. }
+    ));
+    let done = ask_pending(&a.svc, &writers, &CancelToken::new()).unwrap();
+    assert_eq!(done.forgotten, 1, "{done:?}");
+    assert_eq!(a.requests().len(), 1, "asked once");
+}

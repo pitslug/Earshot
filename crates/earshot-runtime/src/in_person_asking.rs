@@ -15,7 +15,11 @@
 //! is forgotten once the ask ran, or when it will not happen (the final pass did not complete;
 //! a later Finish writes it again). It is kept when the cleanup is stopped (the app closing, or
 //! the user's stop of the cleanup's work, which is not a refusal of the summary), panics, or a
-//! step is left: start-up recovery asks then ([`crate::offload::ask_pending`]).
+//! step is left: start-up recovery asks then ([`crate::offload::ask_pending`]). The record only
+//! means "maybe ask": the ask itself is once per meeting ([`crate::offload::ask_computers`] asks
+//! nothing for a meeting with a summary, an open request of this device or an ended run, decided
+//! under the meeting's lease), so a death mid-ask asks again, an existing summary or a Stop is
+//! never asked over, and recovery racing a Finish asks once.
 
 use earshot_core::asr::CancelToken;
 use earshot_core::identity::EntityId;
@@ -63,10 +67,23 @@ pub(crate) fn asking(work: CleanupWork, writers: ComputersOnly) -> CleanupWork {
         work,
         Box::new(move |svc, meeting, cancel, case| match case {
             AskCase::Ask => {
+                // At most once per meeting ([`ask_computers`]): a summary, an open request or an
+                // ended run asks nothing. Busy means another asker (start-up recovery) holds the
+                // meeting now and settles the record itself.
                 let run = ask_computers(svc, meeting, &writers, cancel);
-                // Ran: its run record is the account from here (a stop during the ask itself
-                // ends that run cancelled, and says so).
-                let _ = clear_ask_pending(svc, meeting);
+                let busy = matches!(
+                    &run,
+                    Some(r) if matches!(
+                        &r.summary,
+                        crate::summary_step::SummaryResult::Failed {
+                            error: crate::RuntimeError::MeetingBusy(_),
+                            ..
+                        }
+                    )
+                );
+                if !busy {
+                    let _ = clear_ask_pending(svc, meeting);
+                }
                 run
             }
             AskCase::PassFailed => {

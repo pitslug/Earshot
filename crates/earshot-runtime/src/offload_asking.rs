@@ -154,7 +154,14 @@ pub fn computer_steps(order: &SummaryOrder) -> Option<SummaryOrder> {
 
 /// A run of `meeting`'s summary that only asks computers (module docs): the stored order, read
 /// now, its computer steps only, under the meeting's lease (taken here: the caller holds none).
-/// `None` when the order holds no computer step: nothing is written, asked or recorded.
+///
+/// It asks at most once per meeting (T10.9a review): under the lease, before the run starts, it
+/// asks nothing when the meeting already has a current summary (written here or synced from
+/// another device), when a request this device asked for it is still open, or when its run of the
+/// order ended (a Stop, a decline with no step left, or any other recorded end). A run record
+/// still running is a run that died before its request: it is asked again. A second asker meets
+/// the first's lease (refused, busy) or, after it, its open request. `None` when nothing was
+/// asked: no computer step, or one of those.
 #[must_use]
 pub fn ask_computers(
     services: &Services,
@@ -170,12 +177,43 @@ pub fn ask_computers(
         Ok(lease) => lease,
         Err(e) => return Some(RunOutcome::from_error(e)),
     };
+    match already_settled(services, meeting) {
+        Ok(true) => return None,
+        Ok(false) => {}
+        Err(e) => return Some(RunOutcome::from_error(e)),
+    }
     Some(run_summary_order(
         services,
         meeting,
         RunStart::Order(order),
         &plan(writers),
         cancel,
+    ))
+}
+
+/// Whether `meeting` needs no ask (see [`ask_computers`]): a current summary, an open request
+/// this device asked, or a run of the order that ended.
+fn already_settled(services: &Services, meeting: EntityId) -> Result<bool, RuntimeError> {
+    use crate::summary_order::run::{RunRecord, RunState};
+    use earshot_core::model::{MeetingRepo, SummaryRequestRepo};
+    let db = services.store();
+    if db.current_summary_id(meeting)?.is_some() {
+        return Ok(true);
+    }
+    let me = db.device();
+    let open = db.summary_requests()?.iter().any(|r| {
+        r.meeting_id == meeting
+            && r.asking_device == me
+            && !r.meta.deleted
+            && r.state.is_open()
+            && super::authored(r)
+    });
+    if open {
+        return Ok(true);
+    }
+    Ok(matches!(
+        crate::summary_order::run::read(&db, meeting)?,
+        RunRecord::Read(run) if run.state == RunState::Ended
     ))
 }
 
@@ -236,23 +274,24 @@ pub fn ask_is_pending(services: &Services, meeting: EntityId) -> Result<bool, Ru
 /// What [`ask_pending`] did, by meeting count.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PendingAsks {
-    /// Asked now, or found nothing to ask (the order holds no computer step): forgotten.
+    /// Asked now.
     pub asked: usize,
-    /// Forgotten without asking: the meeting is gone or already has a run of the order.
+    /// Forgotten without asking: the meeting is gone, or [`ask_computers`] found nothing to ask
+    /// (no computer step, a summary, an open request or an ended run).
     pub forgotten: usize,
     /// Kept for later: the meeting is in use here, has no final transcript yet, or was busy.
     pub kept: usize,
 }
 
 /// Start-up recovery of asks a cleanup did not reach (the process ended, the cleanup was
-/// stopped, or one of its steps was left): each pending meeting is asked through the same path
-/// as the cleanup ([`ask_computers`] with `writers`, under the meeting's lease), only when the
-/// meeting is live, reads [`crate::MeetingActivity::Ready`] here (nothing records or finishes
-/// it, and its final transcript is stored) and has no run record. A deleted meeting's record and
-/// one whose meeting already has a run are forgotten; anything else waits for the next start.
+/// stopped, or one of its steps was left): each pending meeting that is live and reads
+/// [`crate::MeetingActivity::Ready`] here (nothing records or finishes it, and its final
+/// transcript is stored) goes through [`ask_computers`] with `writers`, which asks at most once
+/// per meeting. A deleted meeting's record is forgotten; anything not Ready, or busy, waits for
+/// the next start.
 ///
 /// # Errors
-/// Store errors listing the records; a meeting's own errors keep its record and go on.
+/// Store errors listing the records or clearing one.
 pub fn ask_pending(
     services: &Services,
     writers: &ComputersOnly,
@@ -272,16 +311,11 @@ pub fn ask_pending(
         if cancel.is_cancelled() {
             break;
         }
-        let (live, has_run) = {
-            let db = services.store();
-            let live = db.meeting(meeting)?.is_some_and(|m| !m.meta.deleted);
-            let run = crate::summary_order::run::read(&db, meeting)?;
-            (
-                live,
-                !matches!(run, crate::summary_order::run::RunRecord::Absent),
-            )
-        };
-        if !live || has_run {
+        let live = services
+            .store()
+            .meeting(meeting)?
+            .is_some_and(|m| !m.meta.deleted);
+        if !live {
             clear_ask_pending(services, meeting)?;
             done.forgotten += 1;
             continue;
@@ -299,9 +333,13 @@ pub fn ask_pending(
                     },
                 ..
             }) => done.kept += 1,
-            _ => {
+            Some(_) => {
                 clear_ask_pending(services, meeting)?;
                 done.asked += 1;
+            }
+            None => {
+                clear_ask_pending(services, meeting)?;
+                done.forgotten += 1;
             }
         }
     }
