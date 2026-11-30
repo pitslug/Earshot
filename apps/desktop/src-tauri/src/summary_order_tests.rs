@@ -52,6 +52,7 @@ fn cx() -> StepContext {
         )]
         .into_iter()
         .collect(),
+        here: earshot_views::summary_order::Here::Computer,
     }
 }
 

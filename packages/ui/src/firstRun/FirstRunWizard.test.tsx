@@ -416,6 +416,22 @@ describe("First run wizard", () => {
       await waitFor(() => expect(screen.queryByText(remoteWarning("llm.example.com"))).toBeNull());
     });
 
+    it("names the stored address while a local one is typed over it, until it is saved", async () => {
+      const s = setup({
+        onlineService: "endpoint",
+        summaryOrder: [{ kind: "Endpoint" }],
+        summaries: { settings: { provider: "OpenAiCompatible", url: "https://llm.example.com/v1", model: "a-model" } },
+      });
+      const form = within(await screen.findByRole("group", { name: "Your own server" }));
+      expect(await screen.findByText(remoteWarning("llm.example.com"))).toBeInTheDocument();
+      const address = form.getByRole("textbox", { name: /^Address/ });
+      await s.user.clear(address);
+      await s.user.type(address, "http://192.168.1.20:8080/v1");
+      // Meetings still go to the stored host: still said.
+      expect(screen.getByText(remoteWarning("llm.example.com"))).toBeInTheDocument();
+      expect(screen.queryByText(remoteWarning("192.168.1.20"))).toBeNull();
+    });
+
     it("Next saves a typed API key with the endpoint", async () => {
       const s = setup();
       await pickService(s, "AnthropicApi");

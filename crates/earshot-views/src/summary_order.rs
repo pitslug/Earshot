@@ -254,6 +254,37 @@ pub struct Copy {
     /// A header button's tooltip while the meeting finishes (`{label}`; the UI's).
     #[allow(dead_code)]
     pub finishing_tip: String,
+    /// The phone's Summaries section, meeting page and run note (T10.9b).
+    pub phone: PhoneTexts,
+}
+
+/// The phone's copy for its order of summary writers (T10.9b, approved by the owner
+/// 2026-11-30).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PhoneTexts {
+    /// The Summaries section's intro.
+    pub intro: String,
+    /// Nothing is ticked.
+    pub nothing_chosen: String,
+    /// A meeting's page when no writer is chosen.
+    pub no_writer: String,
+    /// The API key field's hint.
+    pub key_hint: String,
+    /// The stored pick is Claude Code or Codex.
+    pub agent_cli: String,
+    /// The run note's word for a Claude Code or Codex step the phone refused.
+    pub not_on_this_phone: String,
+    /// Android Keystore could not be read.
+    pub key_unreadable: String,
+    /// The run note after Stop (`{device}`; the phone has no Re-summarise).
+    pub stopped_note: String,
+    /// The own server's address hint (the UI's).
+    pub server_hint: String,
+    /// The disclosure of an endpoint off the local network (`{host}`; the UI's).
+    pub remote_warning: String,
+    /// The refusal of the user's own server over plain http to the phone itself.
+    pub loopback_http: String,
 }
 
 /// The moved steps of `views` before `upto`, joined (`step_outcome`, `joiner`).
@@ -263,7 +294,10 @@ pub fn moved_text(views: &[RunStepView], upto: usize, cx: &StepContext) -> Strin
         .filter_map(|v| match v.result {
             StepResult::Moved(w) if w != OutcomeWord::SkippedKeptLocal => Some(fill(
                 &COPY.step_outcome,
-                &[("writer", &writer_name(v.step, cx)), ("word", &word(w))],
+                &[
+                    ("writer", &writer_name(v.step, cx)),
+                    ("word", &step_word(v.step, w, cx)),
+                ],
             )),
             _ => None,
         })
@@ -298,6 +332,23 @@ pub fn fill(template: &str, pairs: &[(&str, &str)]) -> String {
     })
 }
 
+/// `text` as a sentence: its first letter upper case, a full stop at the end (moved from the
+/// desktop for the phone's Summaries section, T10.9b: a runtime refusal shown as the desktop
+/// shows it).
+#[must_use]
+pub fn sentence(text: &str) -> String {
+    let mut c = text.chars();
+    let mut out: String = c
+        .next()
+        .map(|f| f.to_uppercase().collect())
+        .unwrap_or_default();
+    out.push_str(c.as_str());
+    if !out.ends_with('.') {
+        out.push('.');
+    }
+    out
+}
+
 /// The table key of `word` (its serialised name).
 #[must_use]
 pub fn word_key(word: OutcomeWord) -> String {
@@ -311,6 +362,21 @@ pub fn word_key(word: OutcomeWord) -> String {
 #[must_use]
 pub fn word(word: OutcomeWord) -> String {
     COPY.words.get(&word_key(word)).cloned().unwrap_or_default()
+}
+
+/// The words the user reads for `w` left by `step`, where `cx` is shown: on the phone a Claude
+/// Code or Codex step refused as not installed is "not on this phone" (T10.9b; the phone's run
+/// refuses them that way, T10.10a); everything else is [`word`].
+#[must_use]
+pub fn step_word(step: OrderStep, w: OutcomeWord, cx: &StepContext) -> String {
+    match (cx.here, step, w) {
+        (
+            Here::Phone,
+            OrderStep::Writer(WriterStep::ClaudeCode | WriterStep::Codex),
+            OutcomeWord::NotInstalled,
+        ) => COPY.phone.not_on_this_phone.clone(),
+        _ => word(w),
+    }
 }
 
 // ---- naming steps ----
@@ -327,7 +393,18 @@ pub struct Named {
     pub place: Option<earshot_runtime::sync::ModelPlace>,
 }
 
-/// What a step's copy needs: the endpoint's provider and host, and the computers' names.
+/// Which device the copy is for: a step's word can differ there (T10.9b).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Here {
+    /// One of the user's computers.
+    #[default]
+    Computer,
+    /// The phone, where Claude Code and Codex cannot run.
+    Phone,
+}
+
+/// What a step's copy needs: the endpoint's provider and host, the computers' names and the
+/// device the copy is shown on.
 #[derive(Debug, Clone)]
 pub struct StepContext {
     /// The endpoint's provider.
@@ -336,6 +413,8 @@ pub struct StepContext {
     pub host: Option<String>,
     /// The computers known now.
     pub names: BTreeMap<DeviceId, Named>,
+    /// The device the copy is shown on.
+    pub here: Here,
 }
 
 impl StepContext {
@@ -349,7 +428,14 @@ impl StepContext {
                 .then(|| settings.endpoint_host())
                 .flatten(),
             names,
+            here: Here::Computer,
         }
+    }
+
+    /// This context on `here`.
+    #[must_use]
+    pub fn on(self, here: Here) -> Self {
+        Self { here, ..self }
     }
 
     /// The context of the settings in `services`' store (defaults when they cannot be read) and
@@ -413,6 +499,47 @@ pub fn stop_copy(
     }
 }
 
+fn texts_of(texts: &StepTexts, step: OrderStep, cx: &StepContext) -> String {
+    match step {
+        OrderStep::Writer(WriterStep::Local) => texts.local.clone(),
+        OrderStep::Writer(WriterStep::Endpoint) => match (cx.provider, &cx.host) {
+            (_, None) => texts.endpoint_unset.clone(),
+            (EndpointProvider::Anthropic, Some(_)) => texts.endpoint_anthropic.clone(),
+            (EndpointProvider::OpenAiCompatible, Some(host)) => {
+                fill(&texts.endpoint_server, &[("host", host)])
+            }
+        },
+        OrderStep::Writer(WriterStep::ClaudeCode) => texts.claude_code.clone(),
+        OrderStep::Writer(WriterStep::Codex) => texts.codex.clone(),
+        OrderStep::Computer(d) => match cx.writer_kind(d) {
+            Some(k) => fill(
+                &texts.computer,
+                &[
+                    ("device", &cx.device(d)),
+                    (
+                        "writer",
+                        crate::offload::computer_writer_label(k, cx.model_place(d)),
+                    ),
+                ],
+            ),
+            None => fill(&texts.computer_no_writer, &[("device", &cx.device(d))]),
+        },
+    }
+}
+
+/// A step's label (the Summaries page and the re-summarise menu; moved from the desktop for the
+/// phone's Summaries section, T10.9b).
+#[must_use]
+pub fn step_label(step: OrderStep, cx: &StepContext) -> String {
+    texts_of(&COPY.steps, step, cx)
+}
+
+/// Where a step sends the transcript.
+#[must_use]
+pub fn destination(step: OrderStep, cx: &StepContext) -> String {
+    texts_of(&COPY.destinations, step, cx)
+}
+
 /// A step as a banner's subject.
 #[must_use]
 pub fn writer_name(step: OrderStep, cx: &StepContext) -> String {
@@ -457,7 +584,10 @@ pub fn steps_text(views: &[RunStepView], cx: &StepContext) -> Option<String> {
             .filter_map(|v| match v.result {
                 StepResult::Moved(w) => Some(fill(
                     &COPY.step_outcome,
-                    &[("writer", &writer_name(v.step, cx)), ("word", &word(w))],
+                    &[
+                        ("writer", &writer_name(v.step, cx)),
+                        ("word", &step_word(v.step, w, cx)),
+                    ],
                 )),
                 _ => None,
             })
@@ -549,8 +679,13 @@ pub fn run_note_stopped(
                     _ => None,
                 });
             // Mid-sentence: a computer not known is named in lower case.
+            // The phone's own words: it has no Re-summarise (T10.9b).
+            let template = match cx.here {
+                Here::Computer => &COPY.stopped_note,
+                Here::Phone => &COPY.phone.stopped_note,
+            };
             let mut note = fill(
-                &COPY.stopped_note,
+                template,
                 &[(
                     "device",
                     &device.map_or_else(

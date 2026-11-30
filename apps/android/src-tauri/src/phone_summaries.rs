@@ -20,7 +20,8 @@
 //!   read back for a view ([`online_view`] says only whether one is saved for this address)
 //!   and never enters an error.
 //!
-//! No command is registered yet: each lands with the page that calls it (the phone tour).
+//! The commands that call these are registered with the Summaries section that calls them
+//! (T10.9b, `phone_summary_page`).
 
 use std::sync::Arc;
 
@@ -207,6 +208,9 @@ pub struct Endpoint {
 pub enum PhoneOrderError {
     /// A step the phone cannot run: the local model, Claude Code or Codex.
     NotOnPhone(OrderStep),
+    /// The user's own server over plain http to this phone itself (localhost, 127/8, ::1):
+    /// refused on the phone only (the owner, 2026-11-30), where loopback is the phone.
+    PlainHttpToItself,
     /// The order's own refusal, or the store.
     Order(SummaryOrderError),
 }
@@ -236,15 +240,33 @@ pub fn set_order(
         Some(Endpoint { url, model }) => {
             let (stored, _) = summary_settings(&db)
                 .map_err(|e| PhoneOrderError::Order(SummaryOrderError::Store(e)))?;
-            Some(earshot_runtime::summary_settings::SummarySettings {
+            let settings = earshot_runtime::summary_settings::SummarySettings {
                 url,
                 model,
                 ..stored
-            })
+            };
+            if plain_http_to_itself(&settings) {
+                return Err(PhoneOrderError::PlainHttpToItself);
+            }
+            Some(settings)
         }
         None => None,
     };
     set_summary_order(&mut db, &order, settings.as_ref()).map_err(PhoneOrderError::Order)
+}
+
+/// Whether `settings` send to the user's own server over plain http on this phone itself
+/// (`localhost`, IPv4 127/8, IPv6 `::1` and its IPv4-mapped forms, as `is_loopback_url` reads
+/// them). The shared rule allows it (on a computer it is that computer); on the phone it is
+/// refused at every save of the address (this is the only one). The Anthropic API is not
+/// affected: its key over plain http only to itself stays allowed.
+#[must_use]
+pub fn plain_http_to_itself(settings: &earshot_runtime::summary_settings::SummarySettings) -> bool {
+    if settings.provider != EndpointProvider::OpenAiCompatible {
+        return false;
+    }
+    // Parsed once, as the address check and the client read it (T10.9b review).
+    earshot_runtime::summary_settings::plain_http_to_loopback(&settings.url)
 }
 
 /// Why the API key was not stored, read or removed. Never holds the key.
@@ -333,17 +355,25 @@ pub struct OnlineView {
     pub model: String,
     /// Whether an Anthropic key is saved for this address.
     pub key_saved: bool,
+    /// Whether Android Keystore could not say whether a key is saved (T10.9b: the page says
+    /// so; `key_saved` is then false).
+    pub key_unreadable: bool,
 }
 
-/// The phone's [`OnlineView`].
+/// The phone's [`OnlineView`]. The Keystore failing is [`OnlineView::key_unreadable`], so the
+/// rest of the page still shows (T10.9b).
 ///
 /// # Errors
-/// The Keystore failing; store errors.
+/// Store errors.
 pub fn online_view(
     services: &Services,
     vault: &dyn ApiKeyVault,
 ) -> Result<OnlineView, PhoneKeyError> {
-    let key_saved = has_api_key(services, vault)?;
+    let (key_saved, key_unreadable) = match has_api_key(services, vault) {
+        Ok(saved) => (saved, false),
+        Err(PhoneKeyError::Key(_)) => (false, true),
+        Err(e @ PhoneKeyError::Store(_)) => return Err(e),
+    };
     let db = services.store();
     let (pick, _) = online_service(&db)?;
     let (settings, _) = summary_settings(&db)?;
@@ -353,5 +383,6 @@ pub fn online_view(
         address: settings.url,
         model: settings.model,
         key_saved: key_saved && settings.provider == EndpointProvider::Anthropic,
+        key_unreadable,
     })
 }

@@ -22,7 +22,10 @@ import { createRoot } from "react-dom/client";
 // that finishes nothing; `?finishFails=1` makes it end with the phone's words for a failed one.
 // `?recovered=1` starts with a recovery notice for the second sample meeting on the list (T10.4n).
 // `?damaged=1` shows the damaged-items banner with a few damaged kinds and sync on, so Details
-// offers Repair (T10.8e2b, as the desktop preview's).
+// offers Repair (T10.8e2b, as the desktop preview's). The Summaries section (T10.9b) runs on a
+// mock with two invented computers and nothing chosen; `?waiting=1` shows the second sample
+// meeting waiting for a computer to write its summary (the banner with Stop), and
+// `?keystoreFails=1` makes the API key's secure storage unreadable.
 const params = new URLSearchParams(window.location.search);
 
 async function previewIpc(): Promise<PhoneAppIpc> {
@@ -33,6 +36,7 @@ async function previewIpc(): Promise<PhoneAppIpc> {
     createMockPhoneModels,
     createMockPhoneRecorder,
     createMockPhoneRecovery,
+    createMockPhoneSummaries,
     createMockPhoneVault,
     sampleDetail,
     sampleMeetings,
@@ -53,12 +57,14 @@ async function previewIpc(): Promise<PhoneAppIpc> {
   const item = samples[1];
   const notes = params.get("notes") === "1";
   const vault = params.get("vault");
+  const waiting = params.get("waiting") === "1";
   return phoneIpc(
     createMockIpc({
       now,
       meetings: [...samples, ...older],
       details: notes ? { [item.id]: { ...sampleDetail(item), summary_stale: true } } : {},
       keptLocal: notes ? [item.id] : [],
+      waitingFor: waiting ? { [item.id]: "Waiting for Invented desk to write the summary." } : {},
       // The phone's Sync section (T10.8d): its words, and a join that does not start sync.
       sync: { phone: true },
       ...(params.get("damaged") === "1"
@@ -96,6 +102,7 @@ async function previewIpc(): Promise<PhoneAppIpc> {
       recovery: createMockPhoneRecovery(
         params.get("recovered") === "1" ? { recovered: [{ meeting: item.id, saved_ms: 125_000 }] } : {},
       ),
+      summaries: createMockPhoneSummaries({ keystoreFails: params.get("keystoreFails") === "1" }),
     },
   );
 }

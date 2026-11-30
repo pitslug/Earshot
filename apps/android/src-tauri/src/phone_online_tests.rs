@@ -60,18 +60,45 @@ fn ask_online(phone: &Phone, keys: &Arc<dyn ApiKeyVault>, meeting: EntityId) -> 
     .expect("a step to run")
 }
 
-/// The phone's page: `service` picked, the order `steps` with the endpoint at `url`.
+/// The phone's page: `service` picked, the order `steps` with the endpoint at `url`. The mock
+/// endpoint listens on this machine, and since T10.9b the phone's save refuses the user's own
+/// server over plain http to itself (`PlainHttpToItself`): exactly that refusal is answered by
+/// storing the same settings through the runtime, so these tests still run the stored order.
 fn page(phone: &Phone, service: PhoneService, url: &str, steps: Vec<OrderStep>) {
-    pick_service(&phone.svc, service).unwrap();
-    set_order(
-        &phone.svc,
-        steps,
-        Some(Endpoint {
-            url: url.to_owned(),
-            model: "invented-model".to_owned(),
-        }),
-    )
-    .unwrap();
+    page_on(&phone.svc, service, url, steps);
+}
+
+/// [`page`] on the store `svc`.
+fn page_on(svc: &Services, service: PhoneService, url: &str, steps: Vec<OrderStep>) {
+    pick_service(svc, service).unwrap();
+    let endpoint = Endpoint {
+        url: url.to_owned(),
+        model: "invented-model".to_owned(),
+    };
+    match set_order(svc, steps.clone(), Some(endpoint.clone())) {
+        Ok(_) => {}
+        Err(PhoneOrderError::PlainHttpToItself) => {
+            assert_eq!(
+                service,
+                PhoneService::OwnServer,
+                "only your own server is refused"
+            );
+            let mut db = svc.store();
+            let (stored, _) = earshot_runtime::summary_settings::summary_settings(&db).unwrap();
+            let settings = earshot_runtime::summary_settings::SummarySettings {
+                url: endpoint.url,
+                model: endpoint.model,
+                ..stored
+            };
+            earshot_runtime::summary_order::set_summary_order(
+                &mut db,
+                &earshot_runtime::summary_order::SummaryOrder::new(steps).unwrap(),
+                Some(&settings),
+            )
+            .unwrap();
+        }
+        Err(e) => panic!("{e:?}"),
+    }
 }
 
 /// Every network entry of `run` went to `server`.
@@ -719,16 +746,12 @@ fn declined(seed: u64, spawn: crate::Spawn, server: &MockServer) -> Declined {
     let svc = shared.slot.services(STORE_WAIT).unwrap();
     join(&svc, &sync, &url, computer.code()).unwrap();
     let desk = id_of(&computer.svc);
-    pick_service(&svc, PhoneService::OwnServer).unwrap();
-    set_order(
+    page_on(
         &svc,
+        PhoneService::OwnServer,
+        server.endpoint().as_str(),
         vec![OrderStep::Computer(desk), ENDPOINT],
-        Some(Endpoint {
-            url: server.endpoint().as_str().to_owned(),
-            model: "invented-model".to_owned(),
-        }),
-    )
-    .unwrap();
+    );
     let meeting = earshot_views_testkit::call_meeting(&svc, seed).meeting;
     let writers = shared.writers.clone().unwrap();
     let run = earshot_runtime::offload::ask_computers(&svc, meeting, &writers, &CancelToken::new())

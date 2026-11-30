@@ -702,6 +702,17 @@ fn check_url(provider: EndpointProvider, url: &str) -> Result<(), String> {
 pub const KEY_OVER_PLAIN_HTTP: &str =
     "an API key is sent over plain http only to this computer; use https";
 
+/// Whether `url`, parsed as the address check and the clients parse it, is plain `http` to this
+/// machine only (`earshot_net::is_loopback_url`). A scheme written without its slashes
+/// (`http:127.0.0.1/v1`) or with backslashes is still http to that host, so the rule never reads
+/// the raw text. The phone refuses its own server at such an address (T10.9b); the shared rule
+/// does not use this.
+#[must_use]
+pub fn plain_http_to_loopback(url: &str) -> bool {
+    earshot_net::validate_url(url)
+        .is_ok_and(|u| u.scheme() == "http" && earshot_net::is_loopback_url(&u))
+}
+
 /// The host and port of `url` as a key is bound to them (`api.anthropic.com:443`,
 /// `[::1]:8080`), `None` when it is not a usable address.
 #[must_use]

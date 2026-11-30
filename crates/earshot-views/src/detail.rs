@@ -23,7 +23,7 @@ use earshot_runtime::{RuntimeError, Services};
 use serde::Serialize;
 use specta::Type;
 
-use crate::summary_order::Named;
+use crate::summary_order::{Here, Named};
 use crate::{
     CaptureMode, DamageReport, DamageScope, MeetingState, ViewError, backend_label, needs_name,
 };
@@ -572,7 +572,22 @@ pub fn meeting_detail(
     names: BTreeMap<DeviceId, Named>,
     damage: &dyn DamageReport,
 ) -> Result<MeetingDetail, ViewError> {
-    let read = meeting_detail_read(services, meeting, names);
+    meeting_detail_on(services, meeting, names, Here::Computer, damage)
+}
+
+/// [`meeting_detail`] with its run note worded for `here` (the phone passes
+/// [`Here::Phone`], T10.9b).
+///
+/// # Errors
+/// As [`meeting_detail`].
+pub fn meeting_detail_on(
+    services: &Services,
+    meeting: EntityId,
+    names: BTreeMap<DeviceId, Named>,
+    here: Here,
+    damage: &dyn DamageReport,
+) -> Result<MeetingDetail, ViewError> {
+    let read = meeting_detail_read(services, meeting, names, here);
     if read.is_err() {
         // A meeting page that meets rows that do not read reports them to the damage scans
         // (T14.65, docs/sync-spec.md 17.3): every damaged part of the meeting, the figure the
@@ -591,6 +606,7 @@ fn meeting_detail_read(
     services: &Services,
     meeting: EntityId,
     names: BTreeMap<DeviceId, Named>,
+    here: Here,
 ) -> Result<MeetingDetail, ViewError> {
     // The activity comes from this process's job leases, read before the store lock
     // (`meeting_activity` takes the activity lock, then the store lock, never nested); a job
@@ -714,7 +730,7 @@ fn meeting_detail_read(
         )
     };
     // Names of the user's computers and the endpoint, read with the store lock free.
-    let cx = crate::summary_order::StepContext::read(services, names);
+    let cx = crate::summary_order::StepContext::read(services, names).on(here);
     // The final pass's own rule, as the Speakers panel's offers use it.
     let in_room = earshot_runtime::edit::records_in_room(&view.tracks);
     let track_of = |segment: &Segment| match view
