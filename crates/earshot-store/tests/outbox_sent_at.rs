@@ -128,6 +128,11 @@ impl Env {
             .unwrap()
     }
 
+    /// Whether `id` waits in the outbox, read past the store (a second connection).
+    fn queued(&self, id: EntityId) -> bool {
+        queued_in(&rusqlite::Connection::open(&self.path).unwrap(), id)
+    }
+
     fn send(&mut self, r: &SummaryRequest, sent_ms: u64) {
         assert_eq!(
             self.store
@@ -136,6 +141,16 @@ impl Env {
             1
         );
     }
+}
+
+fn queued_in(c: &rusqlite::Connection, id: EntityId) -> bool {
+    c.query_row(
+        "SELECT count(*) FROM sync_outbox WHERE tbl = 'summary_request' AND id = ?1",
+        [&id.as_uuid().as_bytes()[..]],
+        |r| r.get::<_, i64>(0),
+    )
+    .unwrap()
+        == 1
 }
 
 /// A schema-11 database (the committed fixture: one request still queued, one already sent)
@@ -171,9 +186,9 @@ fn store_sent_at_schema_v11_database_gains_the_sent_table() {
         ])
     };
     assert_eq!(store.summary_requests().unwrap().len(), 2);
-    assert!(store.summary_request_queued(request(1)).unwrap());
-    assert!(!store.summary_request_queued(request(2)).unwrap());
     let c = rusqlite::Connection::open(&path).unwrap();
+    assert!(queued_in(&c, request(1)));
+    assert!(!queued_in(&c, request(2)));
     let rows: i64 = c
         .query_row("SELECT count(*) FROM sync_sent", [], |r| r.get(0))
         .unwrap();
@@ -255,7 +270,7 @@ fn store_sent_at_is_recorded_by_the_send_and_forgotten_by_every_requeue() {
 /// A pulled copy written over a request that was out of the outbox (the helper's claim) queues
 /// and forgets the row in one savepoint, which is no trip to the relay: the sent-at stays. Over
 /// a copy still waiting to be sent (queued again since its send) nothing is kept: the next
-/// reading is the step's own time.
+/// reading of the still-open request is the step's own time.
 #[test]
 fn store_sent_at_survives_a_pulled_copy_of_a_sent_request_only() {
     let mut e = env("sent-at-pulled");
@@ -266,7 +281,7 @@ fn store_sent_at_survives_a_pulled_copy_of_a_sent_request_only() {
     let applied = e.apply(&[incoming(1, SyncedRow::SummaryRequest(claimed.clone()))]);
     assert_eq!(applied.written, 1, "{applied:?}");
     assert_eq!(e.store.summary_request(mine.id).unwrap(), Some(claimed));
-    assert!(!e.store.summary_request_queued(mine.id).unwrap());
+    assert!(!e.queued(mine.id));
     assert_eq!(
         e.store.summary_request_sent_at(mine.id, 900).unwrap(),
         Some(200),
@@ -277,12 +292,70 @@ fn store_sent_at_survives_a_pulled_copy_of_a_sent_request_only() {
     e.store
         .transaction(|tx| tx.queue_every_row().map(|_| ()))
         .unwrap();
-    let declined = request(1, RequestState::Declined, at(T0 + 30, TARGET));
-    e.apply(&[incoming(2, SyncedRow::SummaryRequest(declined))]);
-    assert!(!e.store.summary_request_queued(mine.id).unwrap());
+    let again = request(1, RequestState::Claimed, at(T0 + 30, TARGET));
+    e.apply(&[incoming(2, SyncedRow::SummaryRequest(again))]);
+    assert!(!e.queued(mine.id));
     assert_eq!(
         e.store.summary_request_sent_at(mine.id, 900).unwrap(),
         Some(900),
         "no older reading comes back"
+    );
+}
+
+/// The table holds open requests only: a request that closes (pulled or written here) or is
+/// tombstoned by its meeting's deletion loses its reading in that same write, and a closed
+/// request out of the outbox is given none by the read. The controls: the open request keeps
+/// its reading until then.
+#[test]
+fn store_sent_at_is_forgotten_when_the_request_closes_or_its_meeting_is_deleted() {
+    let mut e = env("sent-at-closed");
+    let open = request(1, RequestState::Requested, at(T0 + 10, ASKER));
+    e.store.put_summary_request(open.clone()).unwrap();
+    e.send(&open, 200);
+    assert_eq!(e.raw_sent().len(), 1, "the control: open, sent");
+    // A pulled decline closes it.
+    let declined = request(1, RequestState::Declined, at(T0 + 20, TARGET));
+    e.apply(&[incoming(1, SyncedRow::SummaryRequest(declined))]);
+    assert!(!e.queued(open.id));
+    assert!(e.raw_sent().is_empty(), "closed by a pulled decline");
+    assert_eq!(e.store.summary_request_sent_at(open.id, 900).unwrap(), None);
+    assert!(
+        e.raw_sent().is_empty(),
+        "a closed request is given no reading"
+    );
+
+    // A withdrawal written here, then sent: no reading either.
+    let other = SummaryRequest {
+        id: id(2),
+        ..request(2, RequestState::Requested, at(T0 + 30, ASKER))
+    };
+    e.store.put_summary_request(other.clone()).unwrap();
+    e.send(&other, 300);
+    assert_eq!(e.raw_sent().len(), 1, "the control: open, sent");
+    let mut withdrawn = other.clone();
+    withdrawn.state = RequestState::Withdrawn;
+    withdrawn.meta.updated_at = at(T0 + 40, ASKER);
+    e.store.put_summary_request(withdrawn.clone()).unwrap();
+    e.send(&withdrawn, 400);
+    assert!(e.raw_sent().is_empty(), "a withdrawal sent records nothing");
+
+    // A meeting deletion tombstones its requests and so their readings.
+    let third = request(3, RequestState::Requested, at(T0 + 50, ASKER));
+    e.store.put_summary_request(third.clone()).unwrap();
+    e.send(&third, 500);
+    assert_eq!(
+        e.store.summary_request_sent_at(third.id, 900).unwrap(),
+        Some(500),
+        "the control"
+    );
+    let mut hlc = e.store.hlc(ASKER).unwrap();
+    let data = earshot_store::DataDir::new(e.path.parent().unwrap().join("data"));
+    e.store
+        .delete_meeting(&data, id(5), &mut hlc, &e.clock, &mut |_: &str| true)
+        .unwrap();
+    assert!(e.raw_sent().is_empty(), "deleted with its meeting");
+    assert_eq!(
+        e.store.summary_request_sent_at(third.id, 900).unwrap(),
+        None
     );
 }

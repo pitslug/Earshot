@@ -383,12 +383,16 @@ ALTER TABLE segment ADD COLUMN pass_run BLOB;
 
 /// Migration 12: when a row last left the outbox by a send (T10.9d), device-local like the
 /// outbox (no sync metadata). `sent_ms` is the device clock the caller of
-/// `Store::outbox_sent` passed; only summary requests are recorded (a phone's claim windows
-/// run from it). The trigger forgets the reading in the same statement that queues the row
-/// again (a vault reset, a join, a local write), so a reading is never older than the row's
-/// last trip to the relay; a pulled write, which queues and forgets the row in one savepoint,
-/// keeps it (`guarded::write_or_hold`). No backfill: a request sent before this migration has
-/// no reading until a step finds it out of the outbox.
+/// `Store::outbox_sent` passed; only open summary requests are recorded (a phone's claim
+/// windows run from it). The first trigger forgets the reading in the same statement that
+/// queues the row again (a vault reset, a join, a local write), so a reading is never older
+/// than the row's last trip to the relay; a pulled write, which queues and forgets the row in
+/// one savepoint, keeps it (`guarded::write_or_hold`) only while the request stays open. Every
+/// write of a request queues it, so a request that closes or is tombstoned loses its reading
+/// through the first trigger; the second forgets the readings of a deleted meeting's requests
+/// (a deletion leaves them as they are). The table so holds open requests of live meetings
+/// only. No backfill: a request sent before this migration has no reading until
+/// a step finds it out of the outbox.
 const V12: &str = "
 CREATE TABLE sync_sent (
     tbl TEXT NOT NULL,
@@ -399,6 +403,10 @@ CREATE TABLE sync_sent (
 
 CREATE TRIGGER sync_outbox_requeue AFTER INSERT ON sync_outbox BEGIN
     DELETE FROM sync_sent WHERE tbl = NEW.tbl AND id = NEW.id;
+END;
+CREATE TRIGGER meeting_sent_deleted AFTER UPDATE ON meeting WHEN NEW.deleted = 1 BEGIN
+    DELETE FROM sync_sent WHERE tbl = 'summary_request'
+        AND id IN (SELECT id FROM summary_request WHERE meeting_id = NEW.id);
 END;
 ";
 
@@ -445,7 +453,7 @@ mod tests {
         "f10864a9858e63a54c715b4f181c53658c756f8b247de4b70b5f4e46e2ab2af4",
         "b9b652e25dd0447600dd2f29d1352b13ba8ab739c2f329dde00852dd0cc25487",
         "abd6ccc41ec257a3fc516c01ccb806099824ad1442d4fac078dbf458af9fb51e",
-        "6e89736f4dde2df4d1f957620126835dca273b13660bace0dc11479fbe4630bf",
+        "eb8af34b08190026f1591d3b643fbf7c1403f891281dbe4dec77ac5ee339ed1e",
     ];
 
     /// `(type, name, tbl_name, sql)` of every schema object, sorted.
@@ -785,7 +793,24 @@ mod tests {
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap();
-        // Migration 12's one trigger on the outbox itself (T10.9d) feeds nothing.
+        // Migration 12's two triggers (T10.9d) feed nothing: one on the outbox itself, one
+        // forgetting the sent-at of a deleted meeting's requests.
+        let deleted = got
+            .iter()
+            .position(|(n, _, _)| n == "meeting_sent_deleted")
+            .map(|i| got.remove(i))
+            .expect("migration 12's deletion trigger");
+        assert_eq!(deleted.1, "meeting");
+        assert!(
+            deleted
+                .2
+                .contains("AFTER UPDATE ON meeting WHEN NEW.deleted = 1")
+                && deleted
+                    .2
+                    .contains("DELETE FROM sync_sent WHERE tbl = 'summary_request'"),
+            "{}",
+            deleted.2
+        );
         let requeue = got
             .iter()
             .position(|(n, _, _)| n == "sync_outbox_requeue")
