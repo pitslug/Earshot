@@ -182,7 +182,10 @@ fn inline_runs() -> usize {
 }
 
 fn inline(name: &'static str, body: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
-    assert_eq!(name, CONTINUE_THREAD);
+    assert!(
+        name == CONTINUE_THREAD || name == ASK_AGAIN_THREAD,
+        "{name}"
+    );
     INLINE_RUNS.with(|c| c.set(c.get() + 1));
     body();
     Ok(())
@@ -1046,6 +1049,9 @@ fn offload_asking_a_run_ended_with_every_request_closed_asks_again() {
     let m = meeting(&a.svc, "Invented review", 81);
     let writers = ComputersOnly::new(a.vault(), None);
     ask_computers(&a.svc, m, &writers, &CancelToken::new()).unwrap();
+    // The request reaches the relay; its window starts at the step after (T10.9c).
+    a.client().tick().unwrap();
+    a.step(&phone_host(&a, never));
     a.clock.advance_ms(crate::offload::ASKING_LAST_STEP_OPEN_MS);
     let before = inline_runs();
     a.step(&phone_host(&a, inline));

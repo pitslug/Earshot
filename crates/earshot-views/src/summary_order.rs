@@ -575,7 +575,14 @@ pub fn tried_steps(views: &[RunStepView]) -> usize {
 /// run that stopped before every step was tried.
 #[must_use]
 pub fn steps_text(views: &[RunStepView], cx: &StepContext) -> Option<String> {
-    if tried_steps(views) < 2 {
+    // The phone has no banner that says what became of a one-step run, so it shows the "No
+    // summary" note for one too (T10.9c ruling).
+    let one_step_on_phone = cx.here == Here::Phone
+        && tried_steps(views) == 1
+        && views
+            .iter()
+            .all(|v| matches!(v.result, StepResult::Moved(_)));
+    if tried_steps(views) < 2 && !one_step_on_phone {
         return None;
     }
     let moved = |upto: usize| -> String {

@@ -1,11 +1,23 @@
 //! T10.9c: the phone moves on from an unclaimed computer, against the in-process relay with a
 //! fake helper, on the phone's hand clock (its `offload-times` readings). Every name holds
 //! `offload`.
+//!
+//! Where each window starts: when the phone's step first finds its request no longer waiting to
+//! be sent (it reached the relay), never at the ask. When it acts: only in a step after a tick
+//! that ended with no problem and pulled to the end (in these tests either the production pass,
+//! or `Offload::step` after the test's own ticks).
 
-use crate::offload::{ASKING_CLAIM_WITHIN_MS, ASKING_LAST_STEP_OPEN_MS, CLAIM_WITHIN_MS};
-use crate::sync::{Peer, Presence};
+use std::time::Duration;
+
+use crate::offload::{
+    ASKING_CLAIM_WITHIN_MS, ASKING_LAST_STEP_OPEN_MS, ASKING_PRESENCE_MAX_AGE, CLAIM_WITHIN_MS,
+    STALE_AFTER_S,
+};
+use crate::sync::{PassOutcome, Peer, Presence, SyncHost};
 
 use super::*;
+
+const DAY: u64 = 24 * 60 * 60_000;
 
 /// A third device, a laptop that offers to write summaries with its local model, joined to the
 /// phone's vault; it has sent its presence.
@@ -37,11 +49,31 @@ fn asked(a: &Device, m: EntityId) -> (EntityId, DeviceId) {
     (request, device)
 }
 
+/// The phone's request reaches the relay (a tick) and its step records when: its window starts
+/// now.
+fn reach(a: &Device, host: &dyn OffloadHost) {
+    a.client().tick().unwrap();
+    assert_eq!(a.step(host).withdrawn, 0);
+}
+
 /// The phone's step with the relay's presence, as its sync thread runs it.
 fn step_with_peers(a: &Device, host: &dyn OffloadHost) -> StepReport {
     let client = a.client();
     a.offload
         .step(&a.svc, &mut || client.peers().ok(), host)
+        .unwrap()
+}
+
+/// The phone's step while the relay says `helper`'s presence is `age_s` old.
+fn step_hearing(a: &Device, host: &dyn OffloadHost, helper: DeviceId, age_s: u64) -> StepReport {
+    let peers = vec![Peer {
+        device: helper,
+        presence: Some(presence(true, Some("local"), false, false)),
+        age_s,
+        online: false,
+    }];
+    a.offload
+        .step(&a.svc, &mut || Some(peers.clone()), host)
         .unwrap()
 }
 
@@ -52,6 +84,13 @@ fn waiting(a: &Device, m: EntityId) -> crate::summary_order::run::SummaryRun {
     }
 }
 
+fn ended(a: &Device, m: EntityId) -> crate::summary_order::run::SummaryRun {
+    match run_view(&a.svc.store(), m).unwrap() {
+        RunView::Ended(run) => run,
+        other => panic!("ended: {other:?}"),
+    }
+}
+
 fn open_requests(a: &Device, m: EntityId) -> Vec<SummaryRequest> {
     a.requests()
         .into_iter()
@@ -59,10 +98,71 @@ fn open_requests(a: &Device, m: EntityId) -> Vec<SummaryRequest> {
         .collect()
 }
 
-/// The helper claims what it was asked (and is handed it to write, which it never does here).
-fn helper_claims(b: &Device) {
-    let r = b.step(&Helper::default());
+/// The helper claims what it was asked; the claimed request it was handed.
+fn helper_claims(b: &Device) -> SummaryRequest {
+    let helper = Helper::default();
+    let r = b.step(&helper);
     assert_eq!(r.claimed, 1, "{r:?}");
+    helper.for_others.lock().unwrap()[0].clone()
+}
+
+/// The phone's production sync host with its offload host, for passes.
+fn phone_sync(a: &Device, spawn: Spawn) -> SyncHost {
+    let host = SyncHost::new(a.vault());
+    host.set_offload_host(Arc::new(phone_host(a, spawn)));
+    host
+}
+
+/// One offloading pass, as the phone's background run makes it.
+fn pass(a: &Device, host: &SyncHost) -> PassOutcome {
+    host.pass_offloading_within(
+        &a.svc,
+        Duration::from_secs(120),
+        &earshot_proc::HandClock::default().awake(),
+    )
+}
+
+/// A relay taken down and brought back on its address with its data.
+struct Restartable {
+    relay: Option<LocalRelay>,
+    port: u16,
+    dir: TempDir,
+}
+
+impl Restartable {
+    fn of(relay: TestRelay) -> Self {
+        let TestRelay { relay, _dir: dir } = relay;
+        Self {
+            port: relay.addr().port(),
+            relay: Some(relay),
+            dir,
+        }
+    }
+    fn down(&mut self) {
+        drop(self.relay.take());
+    }
+    fn up(&mut self) {
+        let server = RelayServer::open(&Config {
+            setup_secret: SECRET.into(),
+            data: self.dir.0.join("relay"),
+            listen: "127.0.0.1:0".parse().unwrap(),
+        })
+        .unwrap();
+        self.relay = Some(LocalRelay::start_on(server, self.port).unwrap());
+    }
+}
+
+fn helper_service(svc: &Services, server: &MockServer) -> HelperWriter {
+    HelperWriter::Write(
+        Box::new(
+            SummaryService::new(
+                &SummaryConfig::new(server.endpoint().as_str(), "test-model"),
+                svc.clock.clone(),
+            )
+            .unwrap(),
+        ),
+        SummaryHold::OffThisComputer,
+    )
 }
 
 // ---- the lookup ----
@@ -83,18 +183,21 @@ fn presence(offers: bool, writer: Option<&str>, recording: bool, gone: bool) -> 
 }
 
 /// The phone asks a computer that looks offline when its last presence offers summaries with a
-/// writer (an asleep computer is the normal case), not reading its old recording flag; the
-/// desktop's [`decide`] moves on from it (its control). An online computer is decided as the
-/// desktop decides, and a computer whose presence does not read is not asked.
+/// writer and is at most `ASKING_PRESENCE_MAX_AGE` old (an asleep computer is the normal case),
+/// not reading its old recording flag; an older presence is not offering. The desktop's
+/// [`decide`] moves on from every offline computer (its control). An online computer is decided
+/// as the desktop decides, and a computer whose presence does not read is not asked.
 #[test]
 fn offload_asking_decides_to_ask_a_computer_that_looks_offline() {
     let desk = DeviceId::from_bytes([3; 16]);
-    let peer = |presence: Option<Presence>, online: bool| Peer {
+    let max = ASKING_PRESENCE_MAX_AGE.as_secs();
+    let peer = |presence: Option<Presence>, online: bool, age_s: u64| Peer {
         device: desk,
         presence,
-        age_s: if online { 1 } else { 3_600 },
+        age_s,
         online,
     };
+    let offering = |recording, gone| Some(presence(true, Some("local"), recording, gone));
     let ask = OffloadChoice::Ask {
         device: desk,
         name: "Invented desk".into(),
@@ -105,78 +208,65 @@ fn offload_asking_decides_to_ask_a_computer_that_looks_offline() {
         name: Some("Invented desk".into()),
         why,
     };
+    let unnamed = OffloadChoice::HereInstead {
+        device: desk,
+        name: None,
+        why: crate::offload::Unavailable::Offline,
+    };
     use crate::offload::Unavailable::{NoWriter, NotOffering, Offline, Recording};
     for (peers, phone, desktop) in [
         // Offline, offering: the phone asks; the desktop moves on.
         (
-            vec![peer(
-                Some(presence(true, Some("local"), false, true)),
-                false,
-            )],
+            vec![peer(offering(false, true), false, 3_600)],
             ask.clone(),
             not(Offline),
         ),
         // Offline with an old recording flag: still asked.
         (
-            vec![peer(
-                Some(presence(true, Some("local"), true, false)),
-                false,
-            )],
+            vec![peer(offering(true, false), false, 3_600)],
             ask.clone(),
+            not(Offline),
+        ),
+        // The presence age bound, both sides.
+        (
+            vec![peer(offering(false, true), false, max)],
+            ask.clone(),
+            not(Offline),
+        ),
+        (
+            vec![peer(offering(false, true), false, max + 1)],
+            not(NotOffering),
             not(Offline),
         ),
         // Offline and not offering, or with no writer: not asked.
         (
-            vec![peer(Some(presence(false, None, false, true)), false)],
+            vec![peer(Some(presence(false, None, false, true)), false, 3_600)],
             not(NotOffering),
             not(Offline),
         ),
         (
-            vec![peer(Some(presence(true, None, false, true)), false)],
+            vec![peer(Some(presence(true, None, false, true)), false, 3_600)],
             not(NoWriter),
             not(Offline),
         ),
         // Online: as the desktop decides.
         (
-            vec![peer(
-                Some(presence(true, Some("local"), false, false)),
-                true,
-            )],
+            vec![peer(offering(false, false), true, 1)],
             ask.clone(),
             ask.clone(),
         ),
         (
-            vec![peer(Some(presence(true, Some("local"), true, false)), true)],
+            vec![peer(offering(true, false), true, 1)],
             not(Recording),
             not(Recording),
         ),
         // No presence that reads, or not listed at all: not asked.
         (
-            vec![peer(None, false)],
-            OffloadChoice::HereInstead {
-                device: desk,
-                name: None,
-                why: Offline,
-            },
-            OffloadChoice::HereInstead {
-                device: desk,
-                name: None,
-                why: Offline,
-            },
+            vec![peer(None, false, 3_600)],
+            unnamed.clone(),
+            unnamed.clone(),
         ),
-        (
-            vec![],
-            OffloadChoice::HereInstead {
-                device: desk,
-                name: None,
-                why: Offline,
-            },
-            OffloadChoice::HereInstead {
-                device: desk,
-                name: None,
-                why: Offline,
-            },
-        ),
+        (vec![], unnamed.clone(), unnamed.clone()),
     ] {
         assert_eq!(decide_asking(desk, &peers), phone, "{peers:?}");
         assert_eq!(
@@ -210,9 +300,9 @@ fn offload_asking_a_computer_gone_to_sleep_is_asked() {
 
 // ---- the ten minutes ----
 
-/// A computer step that is not the last leaves its request open for ten minutes (past the
-/// desktop's 90 s), then withdraws it and asks the next computer; the run records the first as
-/// `no reply`. The next computer claims its own request.
+/// A computer step that is not the last leaves its request open for ten minutes from when it
+/// reached the relay (past the desktop's 90 s), then withdraws it and asks the next computer;
+/// the run records the first as `no reply`. The next computer claims its own request.
 #[test]
 fn offload_asking_an_unclaimed_computer_is_left_after_ten_minutes_for_the_next() {
     let relay = relay();
@@ -226,6 +316,7 @@ fn offload_asking_an_unclaimed_computer_is_left_after_ten_minutes_for_the_next()
     let (first, device) = asked(&a, m);
     assert_eq!(device, b.id());
     let host = phone_host(&a, inline);
+    reach(&a, &host);
     // Past the desktop's 90 s, and up to the last moment of the ten minutes: still open.
     a.clock.advance_ms(CLAIM_WITHIN_MS + 1);
     assert_eq!(a.step(&host).withdrawn, 0);
@@ -269,6 +360,7 @@ fn offload_asking_a_claim_inside_ten_minutes_is_never_timed_out() {
     let m = meeting(&a.svc, "Invented review", 93);
     let (request, _) = asked(&a, m);
     let host = phone_host(&a, never);
+    reach(&a, &host);
     a.clock.advance_ms(ASKING_CLAIM_WITHIN_MS - 60_000);
     assert_eq!(a.step(&host).withdrawn, 0);
     let (ca, cb) = (a.client(), b.client());
@@ -286,11 +378,96 @@ fn offload_asking_a_claim_inside_ten_minutes_is_never_timed_out() {
     }
 }
 
+/// A claimed earlier step whose helper goes quiet is withdrawn by the 5-minute stale-helper
+/// rule (ruling 1), and the run moves on to the next computer; up to the bound it is kept.
+#[test]
+fn offload_asking_a_claimed_earlier_step_gone_quiet_is_withdrawn_at_five_minutes() {
+    let relay = relay();
+    let (a, b) = pair(&relay);
+    let c = third(&relay, &a);
+    order_of(
+        &a.svc,
+        vec![OrderStep::Computer(b.id()), OrderStep::Computer(c.id())],
+    );
+    let m = meeting(&a.svc, "Invented review", 103);
+    let (request, _) = asked(&a, m);
+    let host = phone_host(&a, inline);
+    reach(&a, &host);
+    let (ca, cb) = (a.client(), b.client());
+    sync(&ca, &cb);
+    helper_claims(&b);
+    sync(&cb, &ca);
+    assert_eq!(
+        step_hearing(&a, &host, b.id(), STALE_AFTER_S - 1).withdrawn,
+        0
+    );
+    assert_eq!(a.request(request).state, RequestState::Claimed);
+    let r = step_hearing(&a, &host, b.id(), STALE_AFTER_S);
+    assert_eq!((r.withdrawn, r.written_here), (1, 1), "{r:?}");
+    let open = open_requests(&a, m);
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].target_device, c.id(), "moved on to the laptop");
+}
+
+/// An earlier-step computer withdrawn as stale that wakes and writes anyway: the laptop asked
+/// next writes too, and rule 7.2 leaves exactly one live summary everywhere.
+#[test]
+fn offload_asking_a_withdrawn_computer_that_writes_anyway_leaves_one_summary() {
+    let relay = relay();
+    let (a, b) = pair(&relay);
+    let c = third(&relay, &a);
+    order_of(
+        &a.svc,
+        vec![OrderStep::Computer(b.id()), OrderStep::Computer(c.id())],
+    );
+    let m = meeting(&a.svc, "Invented review", 104);
+    asked(&a, m);
+    let host = phone_host(&a, inline);
+    reach(&a, &host);
+    let (ca, cb, cc) = (a.client(), b.client(), c.client());
+    sync(&ca, &cb);
+    let handed = helper_claims(&b);
+    sync(&cb, &ca);
+    assert_eq!(step_hearing(&a, &host, b.id(), STALE_AFTER_S).withdrawn, 1);
+    // The desk wakes and writes before it hears of the withdrawal.
+    let desk_server = MockServer::start(vec![reply("Written on the desk")]).unwrap();
+    let done = write_for_request(
+        &b.svc,
+        &MeetingQueue::new(),
+        &handed,
+        &|_| helper_service(&b.svc, &desk_server),
+        &CancelToken::new(),
+    );
+    assert!(matches!(done, HelperOutcome::Done { .. }), "{done:?}");
+    assert_eq!(b.live_summaries(m), 1);
+    // The laptop, asked next, writes too.
+    sync(&ca, &cc);
+    let laptop_handed = helper_claims(&c);
+    let laptop_server = MockServer::start(vec![reply("Written on the laptop")]).unwrap();
+    let done = write_for_request(
+        &c.svc,
+        &MeetingQueue::new(),
+        &laptop_handed,
+        &|_| helper_service(&c.svc, &laptop_server),
+        &CancelToken::new(),
+    );
+    assert!(matches!(done, HelperOutcome::Done { .. }), "{done:?}");
+    for _ in 0..2 {
+        sync(&cb, &ca);
+        sync(&cc, &ca);
+        sync(&ca, &cb);
+        sync(&ca, &cc);
+    }
+    for (name, dev) in [("phone", &a), ("desk", &b), ("laptop", &c)] {
+        assert_eq!(dev.live_summaries(m), 1, "{name}: one summary");
+    }
+}
+
 // ---- the last step ----
 
 /// The run's last step (a computer) stays open past the ten minutes and up to the last moment of
-/// seven days; then it is withdrawn and the run ends with no summary (no writer, `no reply`, not
-/// stopped).
+/// seven days from when its request reached the relay; then it is withdrawn and the run ends
+/// with no summary (no writer, `no reply`, not stopped).
 #[test]
 fn offload_asking_the_last_computer_stays_open_seven_days_then_no_summary() {
     let relay = relay();
@@ -299,6 +476,7 @@ fn offload_asking_the_last_computer_stays_open_seven_days_then_no_summary() {
     let m = meeting(&a.svc, "Invented planning", 94);
     let (request, _) = asked(&a, m);
     let host = phone_host(&a, inline);
+    reach(&a, &host);
     a.clock.advance_ms(ASKING_CLAIM_WITHIN_MS + 1);
     assert_eq!(a.step(&host).withdrawn, 0, "past ten minutes: open");
     a.clock
@@ -312,42 +490,260 @@ fn offload_asking_the_last_computer_stays_open_seven_days_then_no_summary() {
     assert_eq!((r.withdrawn, r.written_here), (1, 1), "{r:?}");
     assert_eq!(inline_runs(), before + 1);
     assert_eq!(a.request(request).state, RequestState::Withdrawn);
-    let RunView::Ended(ended) = run_view(&a.svc.store(), m).unwrap() else {
-        panic!("ended");
-    };
-    assert_eq!(ended.writer, None);
-    assert_eq!(ended.stopped, None);
-    assert_eq!(ended.outcome_of(0), Some(OutcomeWord::NoReply));
+    let run = ended(&a, m);
+    assert_eq!((run.writer, run.stopped), (None, None));
+    assert_eq!(run.outcome_of(0), Some(OutcomeWord::NoReply));
     assert!(open_requests(&a, m).is_empty());
     assert_eq!(a.live_summaries(m), 0);
 }
 
-/// A claim on day six of the last step is kept past the seven days.
+/// Ruling 1: a last step claimed on day six whose helper then goes quiet is held to day seven
+/// from when the request reached the relay (not reset by the claim, whatever the presence
+/// says), then withdrawn, and the run ends with no summary. (The earlier step's control is
+/// `offload_asking_a_claimed_earlier_step_gone_quiet_is_withdrawn_at_five_minutes`.)
 #[test]
-fn offload_asking_a_claim_on_day_six_of_the_last_step_is_kept() {
-    const DAY: u64 = 24 * 60 * 60_000;
+fn offload_asking_a_claimed_last_step_gone_quiet_is_held_to_day_seven() {
     let relay = relay();
     let (a, b) = pair(&relay);
     order_of(&a.svc, vec![OrderStep::Computer(b.id())]);
     let m = meeting(&a.svc, "Invented retro", 95);
     let (request, _) = asked(&a, m);
-    let host = phone_host(&a, never);
+    let host = phone_host(&a, inline);
     let (ca, cb) = (a.client(), b.client());
-    // The request reaches the relay on day 0; the desk is asleep until day six.
-    ca.tick().unwrap();
+    reach(&a, &host);
+    // The desk is asleep until day six, then claims.
     a.clock.advance_ms(6 * DAY);
     assert_eq!(a.step(&host).withdrawn, 0);
     cb.tick().unwrap();
     helper_claims(&b);
-    b.client().send_presence(false).unwrap();
     cb.tick().unwrap();
     ca.tick().unwrap();
     assert_eq!(a.request(request).state, RequestState::Claimed);
-    a.clock.advance_ms(2 * DAY);
-    let r = step_with_peers(&a, &host);
-    assert_eq!(r.withdrawn, 0, "{r:?}");
+    // Quiet for far longer than five minutes: held up to the last moment of day seven.
+    a.clock.advance_ms(DAY - 1);
+    assert_eq!(
+        step_hearing(&a, &host, b.id(), 10 * STALE_AFTER_S).withdrawn,
+        0
+    );
     assert_eq!(a.request(request).state, RequestState::Claimed);
+    a.clock.advance_ms(1);
+    let r = step_hearing(&a, &host, b.id(), 10 * STALE_AFTER_S);
+    assert_eq!((r.withdrawn, r.written_here), (1, 1), "{r:?}");
+    let run = ended(&a, m);
+    assert_eq!((run.writer, run.stopped), (None, None));
+    assert_eq!(run.outcome_of(0), Some(OutcomeWord::NoReply));
+}
+
+/// The review's first finding: a kept-local meeting's implicit local step is no step the phone
+/// can run, so its computer is still the last step and gets the seven days, not ten minutes.
+#[test]
+fn offload_asking_a_kept_local_meetings_computer_is_the_last_step() {
+    let relay = relay();
+    let (a, b) = pair(&relay);
+    order_of(&a.svc, vec![OrderStep::Computer(b.id())]);
+    let m = meeting(&a.svc, "Invented private", 105);
+    {
+        let mut db = a.svc.store();
+        let clock = Arc::clone(&a.svc.clock);
+        let (store, hlc) = db.parts();
+        let mut row = store.meeting(m).unwrap().unwrap();
+        row.summary_kept_local = true;
+        row.meta.touch(hlc, &*clock);
+        store.put_meeting(row).unwrap();
+    }
+    let (request, _) = asked(&a, m);
+    assert!(
+        waiting(&a, m).steps.contains(&OrderStep::LOCAL),
+        "the implicit local step"
+    );
+    let host = phone_host(&a, inline);
+    reach(&a, &host);
+    a.clock.advance_ms(ASKING_CLAIM_WITHIN_MS + 1);
+    assert_eq!(a.step(&host).withdrawn, 0, "held past ten minutes");
+    a.clock
+        .advance_ms(ASKING_LAST_STEP_OPEN_MS - ASKING_CLAIM_WITHIN_MS - 1);
+    assert_eq!(a.step(&host).withdrawn, 1, "seven days");
+    assert_eq!(a.request(request).state, RequestState::Withdrawn);
+}
+
+// ---- offline ----
+
+/// Ruling 2: the relay is down for longer than ten minutes, then back up; the computer still gets
+/// its full ten minutes, counted from when the request reached the relay. Through the phone's
+/// production pass (its tick, step and ask-again).
+#[test]
+fn offload_asking_time_offline_never_uses_up_a_window() {
+    let relay = relay();
+    let (a, b) = pair(&relay);
+    let c = third(&relay, &a);
+    order_of(
+        &a.svc,
+        vec![OrderStep::Computer(b.id()), OrderStep::Computer(c.id())],
+    );
+    let m = meeting(&a.svc, "Invented handover", 106);
+    let (first, _) = asked(&a, m);
+    let host = phone_sync(&a, inline);
+    let mut relay = Restartable::of(relay);
+    relay.down();
+    a.clock.advance_ms(2 * ASKING_CLAIM_WITHIN_MS);
+    let _ = pass(&a, &host);
+    assert!(a.svc.store().summary_request_queued(first).unwrap());
+    assert_eq!(a.request(first).state, RequestState::Requested);
+    relay.up();
+    assert!(matches!(pass(&a, &host), PassOutcome::Done(Ok(()))));
+    assert!(!a.svc.store().summary_request_queued(first).unwrap());
+    a.clock.advance_ms(ASKING_CLAIM_WITHIN_MS - 1);
+    let _ = pass(&a, &host);
+    assert_eq!(
+        a.request(first).state,
+        RequestState::Requested,
+        "full window"
+    );
+    a.clock.advance_ms(1);
+    let _ = pass(&a, &host);
+    assert_eq!(a.request(first).state, RequestState::Withdrawn);
+    let open = open_requests(&a, m);
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].target_device, c.id());
+}
+
+/// The review's second finding: a claim made while the phone was offline is seen and kept. The
+/// phone's window ran out while it could not reach the relay, but a pass whose tick failed never
+/// acts on a window; the next pass pulls the claim first.
+#[test]
+fn offload_asking_a_claim_made_while_the_phone_was_offline_is_kept() {
+    let relay = relay();
+    let (a, b) = pair(&relay);
+    let c = third(&relay, &a);
+    order_of(
+        &a.svc,
+        vec![OrderStep::Computer(b.id()), OrderStep::Computer(c.id())],
+    );
+    let m = meeting(&a.svc, "Invented review", 107);
+    let (request, _) = asked(&a, m);
+    let host = phone_sync(&a, inline);
+    assert!(matches!(pass(&a, &host), PassOutcome::Done(Ok(()))));
+    // The desk claims; then the phone loses the relay for longer than its window.
+    let cb = b.client();
+    cb.tick().unwrap();
+    helper_claims(&b);
+    b.client().send_presence(false).unwrap();
+    cb.tick().unwrap();
+    let mut relay = Restartable::of(relay);
+    relay.down();
+    a.clock.advance_ms(ASKING_CLAIM_WITHIN_MS + 1);
+    let _ = pass(&a, &host);
+    assert_eq!(
+        a.request(request).state,
+        RequestState::Requested,
+        "a failed tick acted on no window"
+    );
+    relay.up();
+    b.client().send_presence(false).unwrap();
+    assert!(matches!(pass(&a, &host), PassOutcome::Done(Ok(()))));
+    assert_eq!(
+        a.request(request).state,
+        RequestState::Claimed,
+        "seen, kept"
+    );
     assert_eq!(waiting(&a, m).waiting_on, Some(request));
+}
+
+/// Ruling 2: a relay that cannot be reached when the ask is made neither ends the run nor moves
+/// it on: nothing is asked, the meeting's ask stays pending, and the next pass whose tick
+/// reaches the relay asks again.
+#[test]
+fn offload_asking_an_unreachable_relay_at_ask_time_asks_again_at_the_next_pass() {
+    let relay = relay();
+    let (a, b) = pair(&relay);
+    let c = third(&relay, &a);
+    order_of(
+        &a.svc,
+        vec![OrderStep::Computer(b.id()), OrderStep::Computer(c.id())],
+    );
+    let m = meeting(&a.svc, "Invented standup", 108);
+    mark_ask_pending(&a.svc, m).unwrap();
+    let hand = earshot_proc::HandClock::default();
+    let offline = ComputersOnly::new(a.vault(), None).bounded_by(Duration::ZERO, hand.awake());
+    let done = ask_pending(&a.svc, &offline, &CancelToken::new()).unwrap();
+    assert_eq!(done.kept, 1, "{done:?}");
+    assert!(ask_is_pending(&a.svc, m).unwrap());
+    assert!(a.requests().is_empty(), "nothing asked");
+    let run = ended(&a, m);
+    assert!(run.outcomes.is_empty(), "no step moved on: {run:?}");
+    // The next pass reaches the relay and asks the first computer.
+    let host = phone_sync(&a, inline);
+    assert!(matches!(pass(&a, &host), PassOutcome::Done(Ok(()))));
+    let open = open_requests(&a, m);
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].target_device, b.id());
+    assert!(!ask_is_pending(&a.svc, m).unwrap());
+}
+
+/// The desktop's rule is unchanged: writers that do not hold when offline (every writer but the
+/// phone's) move on from an unreachable relay with `offline`; the phone's writers hold (the
+/// control).
+#[test]
+fn offload_asking_only_the_phones_writers_hold_when_offline() {
+    struct Unreachable;
+    impl StepWriters for Unreachable {
+        fn writer(&self, _: &Services, _: WriterStep) -> Built {
+            Built::Skip(SkipReason::NotChosen)
+        }
+        fn computer(&self, _: &Services, device: DeviceId) -> OffloadChoice {
+            OffloadChoice::HereInstead {
+                device,
+                name: None,
+                why: crate::offload::Unavailable::Unreachable,
+            }
+        }
+    }
+    let dir = TempDir::new("offload-asking-offline-desktop");
+    let (svc, _) = services(&dir);
+    let desk = DeviceId::from_bytes([5; 16]);
+    let order = SummaryOrder::new(vec![OrderStep::Computer(desk)]).unwrap();
+    let run = |m, writers: &dyn StepWriters| {
+        run_summary_order(
+            &svc,
+            m,
+            RunStart::Order(order.clone()),
+            &RunPlan {
+                writers,
+                local_not_now: &|| false,
+                order: None,
+            },
+            &CancelToken::new(),
+        )
+    };
+    let desktop = run(meeting(&svc, "Invented sync", 109), &Unreachable);
+    assert!(!desktop.not_reached);
+    assert_eq!(
+        desktop.steps[0].result,
+        crate::summary_order::run::StepResult::Moved(OutcomeWord::Offline)
+    );
+    let hand = earshot_proc::HandClock::default();
+    let phone = ComputersOnly::new(Arc::new(MemoryVault::default()), None)
+        .bounded_by(Duration::ZERO, hand.awake());
+    // Sync is off on this store: the phone moves on too (nothing could ever reach the relay).
+    let off = run(meeting(&svc, "Invented sync", 110), &phone);
+    assert!(!off.not_reached);
+    // With sync set up and the relay out of reach, the phone holds.
+    let relay = relay();
+    let (a, b) = pair(&relay);
+    order_of(&a.svc, vec![OrderStep::Computer(b.id())]);
+    let m = meeting(&a.svc, "Invented sync", 111);
+    let held = ask_computers(
+        &a.svc,
+        m,
+        &ComputersOnly::new(a.vault(), None).bounded_by(Duration::ZERO, hand.awake()),
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert!(held.not_reached);
+    assert_eq!(
+        held.steps[0].result,
+        crate::summary_order::run::StepResult::NotTried
+    );
 }
 
 // ---- Stop ----
@@ -357,7 +753,6 @@ fn offload_asking_a_claim_on_day_six_of_the_last_step_is_kept() {
 /// later step of the phone continues it.
 #[test]
 fn offload_asking_stop_withdraws_at_any_point() {
-    const DAY: u64 = 24 * 60 * 60_000;
     #[derive(Debug, Clone, Copy)]
     enum When {
         FirstTenMinutes,
@@ -385,6 +780,7 @@ fn offload_asking_stop_withdraws_at_any_point() {
         }
         let m = meeting(&a.svc, "Invented sync", seed);
         asked(&a, m);
+        reach(&a, &phone_host(&a, never));
         let expected = match when {
             When::FirstTenMinutes => {
                 a.clock.advance_ms(5 * 60_000);
@@ -422,10 +818,8 @@ fn offload_asking_stop_withdraws_at_any_point() {
         // Past every window: the phone's step continues nothing and asks nothing more.
         a.clock.advance_ms(ASKING_LAST_STEP_OPEN_MS + 1);
         a.step(&phone_host(&a, never));
-        let RunView::Ended(ended) = run_view(&a.svc.store(), m).unwrap() else {
-            panic!("{when:?}: ended");
-        };
-        assert_eq!(ended.stopped, Some(open[0].id), "{when:?}");
+        let run = ended(&a, m);
+        assert_eq!(run.stopped, Some(open[0].id), "{when:?}");
         assert_eq!(a.requests().len(), requests, "{when:?}");
         assert_eq!(a.live_summaries(m), 0, "{when:?}");
     }
@@ -449,6 +843,7 @@ fn offload_asking_only_a_device_that_writes_nothing_waits_past_ninety_seconds() 
     let (request, _) = asked(&a, m);
     assert!(phone_host(&a, never).writes_no_summary_itself());
     assert!(!Helper::default().writes_no_summary_itself());
+    reach(&a, &phone_host(&a, never));
     a.clock.advance_ms(CLAIM_WITHIN_MS);
     assert_eq!(a.step(&phone_host(&a, never)).withdrawn, 0);
     assert_eq!(a.request(request).state, RequestState::Requested);
@@ -477,6 +872,7 @@ fn offload_asking_recovery_asks_nothing_while_a_run_moves_on() {
     );
     let m = meeting(&a.svc, "Invented handover", 101);
     let (first, _) = asked(&a, m);
+    reach(&a, &phone_host(&a, never));
     a.clock.advance_ms(ASKING_CLAIM_WITHIN_MS);
     let r = a.step(&phone_host(&a, lost));
     assert_eq!((r.withdrawn, r.written_here), (1, 1), "{r:?}");

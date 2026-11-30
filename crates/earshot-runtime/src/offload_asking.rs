@@ -15,15 +15,20 @@
 //!   device is declined [`reason::NO_WRITER`].
 //!
 //! The phone moves on from an unclaimed computer (T10.9c, docs/sync-spec.md 10.1): a computer
-//! step is asked even when the computer looks offline ([`decide_asking`]), and its request is
-//! left open for a claim for [`super::ASKING_CLAIM_WITHIN_MS`], or on the run's last step for
-//! [`super::ASKING_LAST_STEP_OPEN_MS`], by this device's clock from when it asked; unclaimed by
-//! then, the asker's offload step withdraws it and hands the run back (the next step, or the end
-//! with no summary), because [`AskingHost`] says it writes no summary itself
-//! ([`OffloadHost::writes_no_summary_itself`]). While the run is handed back its record still
-//! waits, so start-up recovery asks nothing meanwhile ([`RunStart::OrderOnce`]). The phone acts on
-//! these timers only when a pass runs (its screen's sync thread, or the background pass, which
-//! Android delays under Doze).
+//! step is asked even when the computer looks offline ([`decide_asking`], presence at most
+//! [`ASKING_PRESENCE_MAX_AGE`] old), and its request is left open for a claim for
+//! [`super::ASKING_CLAIM_WITHIN_MS`], or on the run's last step (no later step these writers
+//! could run, [`AskWriters::could_run`]) for [`super::ASKING_LAST_STEP_OPEN_MS`], by this
+//! device's clock from when the request reached the relay, acting only after a tick that pulled
+//! to the end; unclaimed by then, the asker's offload step withdraws it and hands the run back
+//! (the next step, or the end with no summary), because [`AskingHost`] says it writes no summary
+//! itself ([`OffloadHost::writes_no_summary_itself`]). A claimed last step is held to its 7 days
+//! whatever the helper's presence says. A relay or an online endpoint out of reach holds the run
+//! ([`StepWriters::holds_when_offline`]): it ends with that step not tried, the ask stays pending
+//! and [`AskingHost`] asks again after the next tick the relay answers. While the run is handed
+//! back its record still waits, so start-up recovery asks nothing meanwhile
+//! ([`RunStart::OrderOnce`]). The phone acts on these timers only when a pass runs (its screen's
+//! sync thread, or the background pass, which Android delays under Doze).
 //!
 //! A meeting kept on its device keeps today's rule: computer steps are asked, and a helper writes
 //! only with its own local model, else declines (`kept_local_no_model`).
@@ -51,6 +56,11 @@ use crate::summary_order::{OrderStep, SummaryOrder, WriterStep};
 use crate::summary_step::SkipReason;
 use crate::sync::{PresenceListener, SyncClient, SyncVault};
 use crate::{RuntimeError, Services};
+
+/// The oldest presence a device that writes no summary itself still asks a computer on when
+/// that computer looks offline (T10.9c review: 30 days, a judgement): a computer that turned
+/// sync off, was uninstalled or has not been seen for longer moves on at once, as not offering.
+pub const ASKING_PRESENCE_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 /// How long a computer step's peer lookup may take, at most, in time awake (a judgement: one
 /// small presence request, given at most the time left, each redirect hop the same).
@@ -100,8 +110,9 @@ pub fn choose_device_within(
 
 /// [`decide`] for a device that writes no summary itself (T10.9c): a computer whose presence
 /// reads but says it is offline (asleep, or not sent for a while) is asked all the same when that
-/// presence offers summaries with a writer, and its recording flag (from before it went quiet) is
-/// not read; the request then waits [`super::ASKING_CLAIM_WITHIN_MS`] (or, on the run's last
+/// presence offers summaries with a writer and is at most [`ASKING_PRESENCE_MAX_AGE`] old (an
+/// older one is not offering), and its recording flag (from before it went quiet) is not read;
+/// the request then waits [`super::ASKING_CLAIM_WITHIN_MS`] (or, on the run's last
 /// step, [`super::ASKING_LAST_STEP_OPEN_MS`]) for its claim. An online computer, and one with no
 /// presence that reads, are decided as [`decide`] does (a computer that never said it writes
 /// summaries is not asked).
@@ -111,12 +122,12 @@ pub(super) fn decide_asking(device: DeviceId, peers: &[crate::sync::Peer]) -> Of
         .iter()
         .find(|p| p.device == device)
         .filter(|p| !p.online)
-        .and_then(|p| p.presence.as_ref());
-    let Some(presence) = offline else {
+        .and_then(|p| p.presence.as_ref().map(|presence| (presence, p.age_s)));
+    let Some((presence, age_s)) = offline else {
         return decide(Some(device), Some(peers), false);
     };
     let name = Some(presence.name.clone()).filter(|n| !n.is_empty());
-    let why = if !presence.offers_summaries {
+    let why = if !presence.offers_summaries || age_s > ASKING_PRESENCE_MAX_AGE.as_secs() {
         super::Unavailable::NotOffering
     } else if let Some(writer) = presence
         .writer_kind
@@ -188,11 +199,19 @@ impl sealed::Sealed for ComputersOnly {}
 pub trait AskWriters: sealed::Sealed + StepWriters + Send + Sync {
     /// The steps of `order` this device runs, in order; `None` when none (nothing is asked).
     fn steps(&self, order: &SummaryOrder) -> Option<SummaryOrder>;
+    /// Whether `step` is one these writers could run now (T10.9c review: what makes a computer
+    /// step not the last). Asked with no store lock held; builds nothing that sends.
+    fn could_run(&self, services: &Services, step: OrderStep) -> bool;
 }
 
 impl AskWriters for ComputersOnly {
     fn steps(&self, order: &SummaryOrder) -> Option<SummaryOrder> {
         computer_steps(order)
+    }
+
+    /// Computers only.
+    fn could_run(&self, _services: &Services, step: OrderStep) -> bool {
+        matches!(step, OrderStep::Computer(_))
     }
 }
 
@@ -211,6 +230,11 @@ impl StepWriters for ComputersOnly {
             &self.clock,
             self.heard.as_ref(),
         )
+    }
+
+    /// The relay out of reach holds the run (T10.9c).
+    fn holds_when_offline(&self) -> bool {
+        true
     }
 }
 
@@ -347,6 +371,27 @@ pub fn ask_pending(
     writers: &dyn AskWriters,
     cancel: &CancelToken,
 ) -> Result<PendingAsks, RuntimeError> {
+    ask_pending_where(services, writers, cancel, false)
+}
+
+/// [`ask_pending`] at a later pass (T10.9c, [`OffloadHost::after_step`]): only the meetings
+/// whose run already ended without reaching anyone, so a cleanup that has not asked yet (its
+/// record is written as its final pass starts, before any run) is never overtaken.
+fn ask_again(
+    services: &Services,
+    writers: &dyn AskWriters,
+    cancel: &CancelToken,
+) -> Result<PendingAsks, RuntimeError> {
+    ask_pending_where(services, writers, cancel, true)
+}
+
+fn ask_pending_where(
+    services: &Services,
+    writers: &dyn AskWriters,
+    cancel: &CancelToken,
+    only_ended: bool,
+) -> Result<PendingAsks, RuntimeError> {
+    use crate::summary_order::run::{RunRecord, RunState, read};
     use earshot_core::model::MeetingRepo;
     let prefix = crate::local::MeetingRecord::SummaryAskPending.prefix();
     let meetings: Vec<EntityId> = services
@@ -374,6 +419,15 @@ pub fn ask_pending(
             done.kept += 1;
             continue;
         }
+        if only_ended
+            && !matches!(
+                read(&services.store(), meeting)?,
+                RunRecord::Read(run) if run.state == RunState::Ended && run.stopped.is_none()
+            )
+        {
+            done.kept += 1;
+            continue;
+        }
         match ask_computers(services, meeting, writers, cancel) {
             Some(RunOutcome {
                 summary:
@@ -383,6 +437,8 @@ pub fn ask_pending(
                     },
                 ..
             }) => done.kept += 1,
+            // T10.9c: nothing could be reached; asked again at a later pass.
+            Some(run) if run.not_reached => done.kept += 1,
             Some(_) => {
                 clear_ask_pending(services, meeting)?;
                 done.asked += 1;
@@ -477,12 +533,27 @@ pub type Spawn = fn(&'static str, Box<dyn FnOnce() + Send>) -> std::io::Result<(
 /// The name of a continuation's thread.
 pub const CONTINUE_THREAD: &str = "earshot-summary-continue";
 
+/// The name of the thread that asks again the meetings whose ask could not reach anyone
+/// ([`OffloadHost::after_step`], T10.9c).
+pub const ASK_AGAIN_THREAD: &str = "earshot-summary-ask-again";
+
+/// Whether any meeting's ask is pending ([`mark_ask_pending`]).
+fn any_ask_pending(services: &Services) -> bool {
+    let prefix = crate::local::MeetingRecord::SummaryAskPending.prefix();
+    services
+        .store()
+        .local_keys()
+        .is_ok_and(|keys| keys.iter().any(|k| k.starts_with(prefix)))
+}
+
 /// The offload host of a device that writes no summary itself (module docs).
 pub struct AskingHost {
     services: Arc<dyn Fn() -> Option<Services> + Send + Sync>,
     writers: Arc<dyn AskWriters>,
     spawn: Spawn,
     stop: CancelToken,
+    /// An ask-again thread runs ([`OffloadHost::after_step`]): no second one starts.
+    asking_again: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl AskingHost {
@@ -499,6 +570,7 @@ impl AskingHost {
             writers: Arc::new(writers),
             spawn,
             stop: CancelToken::new(),
+            asking_again: Arc::default(),
         }
     }
 
@@ -537,7 +609,7 @@ impl OffloadHost for AskingHost {
             CONTINUE_THREAD,
             Box::new(move || {
                 let _lease = lease;
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     run_summary_order(
                         &services,
                         job.meeting,
@@ -549,6 +621,10 @@ impl OffloadHost for AskingHost {
                         &stop,
                     )
                 }));
+                // T10.9c: the next step could not reach anyone; a later pass asks again.
+                if run.is_ok_and(|r| r.not_reached) {
+                    let _ = mark_ask_pending(&services, job.meeting);
+                }
             }),
         );
         if started.is_ok() {
@@ -570,6 +646,42 @@ impl OffloadHost for AskingHost {
     }
 
     fn cancel_writing(&self, _request: EntityId) {}
+
+    fn could_run(&self, services: &Services, step: OrderStep) -> bool {
+        self.writers.could_run(services, step)
+    }
+
+    /// After a tick the relay answered, the meetings whose ask could not reach anyone are asked
+    /// again ([`ask_pending`]) on a thread of its own, one at a time, unless the app is exiting.
+    fn after_step(&self, relay_answered: bool) {
+        use std::sync::atomic::Ordering;
+        if !relay_answered || self.stop.is_cancelled() {
+            return;
+        }
+        let Some(services) = (self.services)() else {
+            return;
+        };
+        if !any_ask_pending(&services) || self.asking_again.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let (writers, stop, running) = (
+            Arc::clone(&self.writers),
+            self.stop.clone(),
+            Arc::clone(&self.asking_again),
+        );
+        let started = (self.spawn)(
+            ASK_AGAIN_THREAD,
+            Box::new(move || {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    ask_again(&services, &*writers, &stop)
+                }));
+                running.store(false, Ordering::SeqCst);
+            }),
+        );
+        if started.is_err() {
+            self.asking_again.store(false, Ordering::SeqCst);
+        }
+    }
 
     /// This device writes no summary itself: its requests wait for a claim as T10.9c says.
     fn writes_no_summary_itself(&self) -> bool {

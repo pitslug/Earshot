@@ -608,6 +608,13 @@ pub trait StepWriters {
     fn writer(&self, services: &Services, step: WriterStep) -> Built;
     /// Whether to ask `device` now ([`crate::offload::decide`] over its presence).
     fn computer(&self, services: &Services, device: DeviceId) -> OffloadChoice;
+    /// Whether a step that could not reach anyone (the relay could not be asked, or an online
+    /// writer's request never left this device) holds the run for a later ask instead of moving
+    /// on (T10.9c: a device that writes no summary itself, whose being offline must never cost a
+    /// step). Never by default: the desktop moves on.
+    fn holds_when_offline(&self) -> bool {
+        false
+    }
 }
 
 /// What a run needs from its host.
@@ -698,6 +705,10 @@ pub struct RunOutcome {
     /// A continuation found nothing to continue (the record no longer waits on its request):
     /// nothing was run, written or sent.
     pub settled: bool,
+    /// The run stopped at a step that could not reach anyone while this device was offline
+    /// ([`StepWriters::holds_when_offline`], T10.9c): it ended with that step not tried, and the
+    /// meeting's ask is to be made again (its pending record kept or written).
+    pub not_reached: bool,
 }
 
 impl RunOutcome {
@@ -712,6 +723,7 @@ impl RunOutcome {
             claude_effort_unread: false,
             offload: None,
             settled: false,
+            not_reached: false,
         }
     }
 
@@ -1059,6 +1071,36 @@ fn ended(
     out.with_steps(&run)
 }
 
+/// Ends `run` at the step it is on, not tried and with no outcome, because this device could not
+/// reach anyone ([`RunOutcome::not_reached`]): settled again by a later ask
+/// ([`settled_tx`] reads an ended run that was not stopped as one to ask again).
+fn not_reached(
+    services: &Services,
+    meeting: EntityId,
+    run: SummaryRun,
+    mut out: RunOutcome,
+) -> RunOutcome {
+    out.not_reached = true;
+    out.summary = SummaryResult::Skipped {
+        reason: SkipReason::NotRequested,
+    };
+    ended(services, meeting, run, out)
+}
+
+/// Whether an online writer's failure left nothing sent: a connection that could not be made,
+/// with no request of the step answered before it (T10.9c: the phone is offline).
+fn nothing_sent(error: &RuntimeError, audit: &[earshot_net::AuditEntry]) -> bool {
+    let connect = matches!(
+        error,
+        RuntimeError::Llm(earshot_llm::LlmError::Net(earshot_net::NetError::Transport(e)))
+            if e.is_connect()
+    );
+    connect
+        && audit
+            .iter()
+            .all(|e| !matches!(e.outcome, earshot_net::AuditOutcome::Completed))
+}
+
 fn stop(
     services: &Services,
     meeting: EntityId,
@@ -1172,6 +1214,14 @@ fn run_steps(
                                 out.summary = result;
                                 return out.with_steps(&end);
                             }
+                            // T10.9c: nothing left this device (it is offline); the run holds
+                            // for a later ask.
+                            SummaryResult::Failed { error, .. }
+                                if plan.writers.holds_when_offline()
+                                    && nothing_sent(&error, &service.audit_log().entries()) =>
+                            {
+                                return not_reached(services, meeting, run, out);
+                            }
                             SummaryResult::Failed { error, retryable } => {
                                 match failure_word(w, &error) {
                                     Some(word) => {
@@ -1239,6 +1289,13 @@ fn run_steps(
                             }
                             Err(_) => run.push(i, unavailable_word(Unavailable::NotAsked)),
                         }
+                    }
+                    // T10.9c: this device is offline; the run holds for a later ask.
+                    OffloadChoice::HereInstead {
+                        why: Unavailable::Unreachable,
+                        ..
+                    } if plan.writers.holds_when_offline() => {
+                        return not_reached(services, meeting, run, out);
                     }
                     OffloadChoice::HereInstead { why, .. } => run.push(i, unavailable_word(why)),
                     OffloadChoice::Here => run.push(i, OutcomeWord::Offline),
@@ -1347,25 +1404,31 @@ pub(crate) fn waits_on(
     ))
 }
 
-/// Whether `meeting`'s record waits on `request` at its run's last step: no step after it is left
-/// to try (T10.9c: a device that writes no summary itself then leaves the request open for
-/// [`crate::offload::ASKING_LAST_STEP_OPEN_MS`]). A record that does not wait on it, or cannot
-/// be read, is not the last step.
+/// The steps left to try after the one `meeting`'s record waits on with `request` (T10.9c: a
+/// device that writes no summary itself leaves the request open for
+/// [`crate::offload::ASKING_LAST_STEP_OPEN_MS`] when none of them is one it could run); `None`
+/// when the record does not wait on it, or cannot be read.
 ///
 /// # Errors
 /// Store errors.
-pub(crate) fn waits_on_last_step(
+pub(crate) fn later_steps(
     store: &Store,
     meeting: EntityId,
     request: EntityId,
-) -> Result<bool, RuntimeError> {
-    Ok(matches!(
-        read(store, meeting)?,
+) -> Result<Option<Vec<OrderStep>>, RuntimeError> {
+    Ok(match read(store, meeting)? {
         RunRecord::Read(run)
-            if run.waiting_on == Some(request)
-                && run.state == RunState::Waiting
-                && run.next_step(run.cursor).is_none()
-    ))
+            if run.waiting_on == Some(request) && run.state == RunState::Waiting =>
+        {
+            Some(
+                (run.cursor..run.steps.len())
+                    .filter(|i| run.outcome_of(*i).is_none())
+                    .map(|i| run.steps[i])
+                    .collect(),
+            )
+        }
+        _ => None,
+    })
 }
 
 /// The computer stored the summary (its request is `Done`, arrived through sync): a record

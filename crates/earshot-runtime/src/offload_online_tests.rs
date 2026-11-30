@@ -435,6 +435,9 @@ fn offload_online_moves_from_an_unclaimed_computer_to_the_online_service() {
         writers(&a, &keys),
         inline,
     );
+    // The request reaches the relay: its window starts.
+    a.client().tick().unwrap();
+    a.step(&host);
     a.clock
         .advance_ms(crate::offload::ASKING_CLAIM_WITHIN_MS - 1);
     assert_eq!(a.step(&host).withdrawn, 0);
@@ -452,6 +455,99 @@ fn offload_online_moves_from_an_unclaimed_computer_to_the_online_service() {
     assert_eq!(ended.writer, Some(1), "the service wrote it");
     assert_eq!(server.requests().len(), 1);
     assert_eq!(a.live_summaries(m), 1);
+}
+
+/// A key store that holds no key.
+struct NoKeys;
+
+impl ApiKeyStore for NoKeys {
+    fn anthropic_key(&self) -> Result<Option<SavedKey>, ApiKeyError> {
+        Ok(None)
+    }
+}
+
+/// The review's first finding: a computer followed only by an online step this phone cannot run
+/// (the Anthropic API with no key saved) is the last step, held seven days, not ten minutes. The
+/// control: with the step usable (the own server, no key needed) it is not, and the ten minutes
+/// move the run on.
+#[test]
+fn offload_online_a_computer_before_an_unusable_online_step_is_the_last() {
+    for usable in [false, true] {
+        let relay = relay();
+        let (a, b) = pair(&relay);
+        let server = MockServer::start(vec![reply("Written after the desk")]).unwrap();
+        let (service, url) = if usable {
+            (Service::OwnServer, server.endpoint().to_string())
+        } else {
+            (Service::AnthropicApi, server.base_url().to_string())
+        };
+        online(
+            &a.svc,
+            service,
+            &url,
+            vec![OrderStep::Computer(b.id()), ENDPOINT],
+        );
+        let keys: Arc<dyn ApiKeyStore + Send + Sync> = Arc::new(NoKeys);
+        let phone = ComputersAndOnline::new(ComputersOnly::new(a.vault(), None), Arc::clone(&keys));
+        assert_eq!(phone.could_run(&a.svc, ENDPOINT), usable);
+        let m = meeting(&a.svc, "", 112);
+        let run = ask_computers(&a.svc, m, &phone, &CancelToken::new()).unwrap();
+        let SummaryResult::Offloaded { request, .. } = run.summary else {
+            panic!("{:?}", run.summary);
+        };
+        let svc = a.svc.clone();
+        let host = AskingHost::new(Arc::new(move || Some(svc.clone())), phone, inline);
+        a.client().tick().unwrap();
+        a.step(&host);
+        a.clock.advance_ms(crate::offload::ASKING_CLAIM_WITHIN_MS);
+        let r = a.step(&host);
+        assert_eq!(r.withdrawn, usize::from(usable), "usable {usable}: {r:?}");
+        let withdrawn = a.request(request).state == RequestState::Withdrawn;
+        assert_eq!(withdrawn, usable, "usable {usable}");
+    }
+}
+
+/// Ruling 2 for the online step: a connection that could not be made (the phone offline, the
+/// endpoint out of reach) before anything was sent neither ends the run as a failure nor moves
+/// it on; the ask stays pending, and the next pass, with the endpoint back at its address, writes.
+#[test]
+fn offload_online_a_connection_never_made_is_asked_again_at_the_next_pass() {
+    let relay = relay();
+    let (a, _b) = pair(&relay);
+    let port = {
+        let free = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        free.local_addr().unwrap().port()
+    };
+    let url = format!("http://127.0.0.1:{port}/v1");
+    online(&a.svc, Service::OwnServer, &url, vec![ENDPOINT]);
+    let keys = Arc::new(Keys::default());
+    let m = meeting(&a.svc, "", 113);
+    mark_ask_pending(&a.svc, m).unwrap();
+    let done = ask_pending(&a.svc, &writers(&a, &keys), &CancelToken::new()).unwrap();
+    assert_eq!(done.kept, 1, "{done:?}");
+    assert!(ask_is_pending(&a.svc, m).unwrap());
+    let RunView::Ended(ended) = run_view(&a.svc.store(), m).unwrap() else {
+        panic!("ended");
+    };
+    assert!(ended.outcomes.is_empty(), "no step moved on: {ended:?}");
+    assert_eq!(a.live_summaries(m), 0);
+    // The endpoint is back; the phone's next pass asks again and the service writes.
+    let server = MockServer::start_on(port, vec![reply("Written once back")]).unwrap();
+    let host = crate::sync::SyncHost::new(a.vault());
+    let svc = a.svc.clone();
+    host.set_offload_host(Arc::new(AskingHost::new(
+        Arc::new(move || Some(svc.clone())),
+        writers(&a, &keys),
+        inline,
+    )));
+    let _ = host.pass_offloading_within(
+        &a.svc,
+        Duration::from_secs(120),
+        &earshot_proc::HandClock::default().awake(),
+    );
+    assert_eq!(server.requests().len(), 1);
+    assert_eq!(a.live_summaries(m), 1);
+    assert!(!ask_is_pending(&a.svc, m).unwrap());
 }
 
 /// The provider a stored setting names reaches the key rule: an OpenAI-compatible endpoint is

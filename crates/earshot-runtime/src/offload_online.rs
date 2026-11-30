@@ -190,11 +190,40 @@ impl StepWriters for ComputersAndOnline {
     fn computer(&self, services: &Services, device: DeviceId) -> OffloadChoice {
         self.computers.computer(services, device)
     }
+
+    /// The relay or the endpoint out of reach holds the run (T10.9c).
+    fn holds_when_offline(&self) -> bool {
+        true
+    }
 }
 
 impl AskWriters for ComputersAndOnline {
     fn steps(&self, order: &SummaryOrder) -> Option<SummaryOrder> {
         phone_steps(order)
+    }
+
+    /// Computers, and the endpoint only while it is the pick and set up (its key read when one
+    /// is needed, its address passing the endpoint rule): nothing is built or sent.
+    fn could_run(&self, services: &Services, step: OrderStep) -> bool {
+        match step {
+            OrderStep::Computer(_) => true,
+            OrderStep::Writer(WriterStep::Endpoint) => self.endpoint_ready(services),
+            OrderStep::Writer(_) => false,
+        }
+    }
+}
+
+impl ComputersAndOnline {
+    /// Whether the endpoint step would build its service now (the pick, the settings, a key
+    /// where one is needed, an address the endpoint rule accepts), without the push before it.
+    fn endpoint_ready(&self, services: &Services) -> bool {
+        let Ok(read) = Self::read(services) else {
+            return false;
+        };
+        match endpoint_with_key(&read.settings, read.need, &*self.keys) {
+            EndpointSetup::Config(config) => crate::summary::summary_allowlist(&config).is_ok(),
+            EndpointSetup::NoKey(_) => false,
+        }
     }
 }
 

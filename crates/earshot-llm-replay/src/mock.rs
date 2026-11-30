@@ -174,10 +174,19 @@ impl MockServer {
     /// Starts a server answering with `script`, in order. A request after the script is
     /// used up gets a 500 and is counted in [`MockServer::unscripted`].
     pub fn start(script: Vec<MockResponse>) -> io::Result<Self> {
-        Self::spawn(State {
-            script,
-            ..State::default()
-        })
+        Self::start_on(0, script)
+    }
+
+    /// [`MockServer::start`] on `127.0.0.1:<port>` (0: a free port): a test that brings an
+    /// endpoint back at the address it had before uses this.
+    pub fn start_on(port: u16, script: Vec<MockResponse>) -> io::Result<Self> {
+        Self::spawn(
+            port,
+            State {
+                script,
+                ..State::default()
+            },
+        )
     }
 
     /// Starts a server that answers every request with `responder(request)` (for example
@@ -186,14 +195,17 @@ impl MockServer {
     pub fn start_with(
         responder: impl Fn(&RecordedRequest) -> MockResponse + Send + 'static,
     ) -> io::Result<Self> {
-        Self::spawn(State {
-            responder: Some(Box::new(responder)),
-            ..State::default()
-        })
+        Self::spawn(
+            0,
+            State {
+                responder: Some(Box::new(responder)),
+                ..State::default()
+            },
+        )
     }
 
-    fn spawn(state: State) -> io::Result<Self> {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    fn spawn(port: u16, state: State) -> io::Result<Self> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
         let addr = listener.local_addr()?;
         let state = Arc::new(Mutex::new(state));
         let stop = Arc::new(AtomicBool::new(false));

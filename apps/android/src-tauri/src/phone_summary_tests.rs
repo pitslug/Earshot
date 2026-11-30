@@ -437,8 +437,10 @@ fn sync_phone_waits_for_its_last_computer_then_ends_with_no_summary() {
     helper.sync();
     assert_eq!(helper.request(request).0, "requested", "still open");
     assert!(detail(&phone, f.meeting).waiting_for.is_some());
-    // Seven days after asking: withdrawn, and the run ends with no summary.
-    clock.advance_ms(ASKING_LAST_STEP_OPEN_MS - ASKING_CLAIM_WITHIN_MS - 1);
+    // Seven days after the request reached the relay: withdrawn, and the run ends with no
+    // summary.
+    // (The window started at the first pass, which the request reached the relay in.)
+    clock.advance_ms(ASKING_LAST_STEP_OPEN_MS);
     let _ = phone.sync.pass_in_background(&phone.svc, &cleaning);
     let Ok(RunView::Ended(ended)) = run_view(&phone.svc.store(), f.meeting) else {
         panic!("ended");

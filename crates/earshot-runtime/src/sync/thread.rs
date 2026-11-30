@@ -490,16 +490,21 @@ fn hand_back_until_started(
 /// `go_on` holds, read under that lock (a thread: not superseded; a pass: not told to stop), so a
 /// thread that took over steps after this one's last. What the step did goes into `report`,
 /// kept whatever the step ends with, as the tick's report is (T12.81).
+#[allow(clippy::too_many_arguments)] // The tick's state, read once and passed down.
 pub(super) fn step_after_tick(
     client: &SyncClient,
     services: &Services,
     offload: &(Arc<Offload>, Arc<dyn OffloadHost>),
     tick_report: Option<&super::TickReport>,
+    ticked_ok: bool,
     steps: &Mutex<()>,
     go_on: &dyn Fn() -> bool,
     report: &mut crate::offload::StepReport,
 ) {
     let (state, host) = offload;
+    // T10.9c: a claim window of a device that writes no summary itself acts only after a tick
+    // that ended with no problem and pulled to the end, so it has heard of any claim first.
+    let pulled_all = ticked_ok && tick_report.is_some_and(|r| r.pull_complete);
     let _stepping = steps.lock().unwrap_or_else(PoisonError::into_inner);
     if !go_on() {
         return;
@@ -523,9 +528,12 @@ pub(super) fn step_after_tick(
             },
             &**host,
             rows_changed,
+            pulled_all,
             report,
         )
     }));
+    // A device that writes no summary itself asks again what could not reach anyone (T10.9c).
+    let _ = catch_unwind(AssertUnwindSafe(|| host.after_step(ticked_ok)));
     // A meeting waiting for a computer that now has a name is read again by the window, so its
     // banner names the computer. A store failure here costs only that: the banner names it when
     // the meeting is next opened.
@@ -736,6 +744,7 @@ fn run(
                 &services,
                 pair,
                 tick_report.as_ref(),
+                matches!(&ticked, Ok(Ok(_))),
                 &steps,
                 &|| !superseded(signal),
                 &mut step_report,
