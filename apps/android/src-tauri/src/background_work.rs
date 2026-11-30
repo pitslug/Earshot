@@ -170,8 +170,20 @@ impl BackgroundWork {
         }
     }
 
-    /// The decider: decides, then again while more decisions were asked for meanwhile.
+    /// The decider: decides, then again while more decisions were asked for meanwhile. A panic in
+    /// a reading or a seam call still lets the next request start a decider: the guard clears
+    /// `running` on the way out (batch 29 review).
     fn decider(&self, wait: Duration) {
+        /// Clears `running` when the decider leaves by a panic.
+        struct Leaving<'a>(&'a BackgroundWork);
+        impl Drop for Leaving<'_> {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    self.0.lock_asked().running = false;
+                }
+            }
+        }
+        let _leaving = Leaving(self);
         loop {
             self.lock_asked().again = false;
             if self.decide_latest().is_none() && self.latest().is_some() {
@@ -382,6 +394,23 @@ pub(crate) mod tests {
         twice.attach(stuck.clone());
         joined(twice.refresh_soon(reader_of(&state), WAIT));
         assert_eq!(stuck.tried.load(Ordering::SeqCst), 2, "exactly one retry");
+    }
+
+    #[test]
+    fn background_work_a_decider_that_panics_does_not_stop_later_decisions() {
+        let work = Arc::new(BackgroundWork::default());
+        let seam = Arc::new(Recorded::default());
+        work.attach(seam.clone());
+        // A reading that panics ends the decider by a panic.
+        let panics: Reader = Arc::new(|| panic!("a reading that panics (test)"));
+        let thread = work
+            .refresh_soon(panics, WAIT)
+            .expect("the decider started");
+        assert!(thread.join().is_err(), "the decider panicked");
+        // The next decision still starts a decider and is made.
+        let state = Arc::new(AtomicU8::new(2));
+        joined(work.refresh_soon(reader_of(&state), WAIT));
+        assert_eq!(*seam.0.lock().unwrap(), vec![SCHEDULE_METHOD]);
     }
 
     /// A seam that records whether the decision lock was held at each call.
