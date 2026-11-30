@@ -148,9 +148,11 @@ fn continue_inline(_name: &'static str, body: Box<dyn FnOnce() + Send>) -> io::R
 /// The phone's sync thread with its offload host, as `run()` sets it up.
 fn run_asking(phone: &Phone, spawn: earshot_runtime::offload::Spawn) -> &SyncLifecycle {
     let svc = phone.svc.clone();
-    phone
-        .sync
-        .ask_computers(Arc::new(move || Some(svc.clone())), spawn);
+    phone.sync.ask_computers(
+        Arc::new(move || Some(svc.clone())),
+        crate::phone_summaries::writers(phone.sync.computers_only(), online::no_keys()),
+        spawn,
+    );
     run_screen(phone)
 }
 
@@ -340,15 +342,19 @@ fn sync_phone_start_up_asks_a_pending_meeting_once() {
     slot.fill(Ok(phone.svc.clone()));
     assert!(crate::start_ask_recovery(
         &slot,
-        phone.sync.computers_only(),
+        crate::phone_summaries::writers(phone.sync.computers_only(), online::no_keys()),
         run_inline
     ));
     let request = the_request(&phone);
     assert!(crate::start_ask_recovery(
         &slot,
-        phone.sync.computers_only(),
+        crate::phone_summaries::writers(phone.sync.computers_only(), online::no_keys()),
         run_inline
     ));
     assert_eq!(the_request(&phone), request, "asked once");
     assert!(detail(&phone, f.meeting).waiting_for.is_some());
 }
+
+// The one online service beside the computers (T10.10a), over these helpers.
+#[path = "phone_online_tests.rs"]
+mod online;

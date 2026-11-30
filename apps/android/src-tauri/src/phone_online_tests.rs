@@ -1,0 +1,303 @@
+//! T10.10a: the phone writes with the user's one online service, beside its computers, through
+//! the production pieces: `phone_summaries::writers` (what its cleanup, recovery and offload host
+//! ask with), its settings functions and the real `KeystoreApiKeys` over the fake Keystore. The
+//! endpoint is the earshot-llm-replay mock (a dev edge only). Every name holds `sync`.
+
+use earshot_core::model::MeetingRepo;
+use earshot_keystore_android::{ApiKeyVault, KeystoreApiKeys};
+use earshot_llm_replay::mock::{MockResponse, MockServer};
+use earshot_runtime::summary_order::WriterStep;
+use earshot_runtime::summary_order::run::{RunOutcome, StepResult};
+use earshot_runtime::summary_settings::ApiKeyError;
+use earshot_runtime::summary_step::{SkipReason, SummaryResult};
+
+use super::*;
+use crate::phone_summaries::{
+    Endpoint, PhoneKeyError, PhoneOrderError, PhoneService, has_api_key, online_view, pick_service,
+    remove_api_key, set_api_key, set_order,
+};
+
+const KEY: &str = "sk-ant-an-invented-phone-key-SECRET88";
+const ENDPOINT: OrderStep = OrderStep::Writer(WriterStep::Endpoint);
+
+/// The phone's real key store over the fake Keystore, empty.
+pub(super) fn no_keys() -> Arc<dyn ApiKeyVault> {
+    Arc::new(KeystoreApiKeys::new(
+        Secrets::new(MemoryKeystore::default()),
+    ))
+}
+
+fn summary_json(title: &str) -> String {
+    serde_json::json!({
+        "title": title,
+        "tldr": "The team agreed to ship on Friday.",
+        "enhanced_notes": [],
+        "decisions": [],
+        "action_items": [],
+        "open_questions": [],
+        "topics": ["release"],
+    })
+    .to_string()
+}
+
+fn openai(title: &str) -> MockResponse {
+    MockResponse::completion(&summary_json(title), "stop")
+}
+
+fn anthropic(title: &str) -> MockResponse {
+    MockResponse::anthropic_text(&summary_json(title), "end_turn")
+}
+
+/// What the phone's cleanup runs once its final pass is stored: the order asked with the
+/// phone's own writers.
+fn ask_online(phone: &Phone, keys: &Arc<dyn ApiKeyVault>, meeting: EntityId) -> RunOutcome {
+    earshot_runtime::offload::ask_computers(
+        &phone.svc,
+        meeting,
+        &crate::phone_summaries::writers(phone.sync.computers_only(), Arc::clone(keys)),
+        &CancelToken::new(),
+    )
+    .expect("a step to run")
+}
+
+/// The phone's page: `service` picked, the order `steps` with the endpoint at `url`.
+fn page(phone: &Phone, service: PhoneService, url: &str, steps: Vec<OrderStep>) {
+    pick_service(&phone.svc, service).unwrap();
+    set_order(
+        &phone.svc,
+        steps,
+        Some(Endpoint {
+            url: url.to_owned(),
+            model: "invented-model".to_owned(),
+        }),
+    )
+    .unwrap();
+}
+
+/// Every network entry of `run` went to `server`.
+fn all_to(run: &RunOutcome, server: &MockServer) {
+    let base = server.base_url();
+    assert!(!run.network.is_empty());
+    assert_eq!(run.network_dropped, 0);
+    for e in &run.network {
+        assert_eq!(
+            (e.host.as_str(), e.port),
+            (base.host_str().unwrap(), base.port().unwrap()),
+            "{e:?}"
+        );
+    }
+}
+
+fn stored(run: &RunOutcome) -> bool {
+    matches!(run.summary, SummaryResult::Stored { .. })
+}
+
+/// An order of the online service alone (the user's own server) writes the summary on the phone:
+/// one request, to that address only, with no API key though one is saved.
+#[test]
+fn sync_phone_online_writes_with_its_own_server_and_sends_only_there() {
+    let phone = phone();
+    let keys = no_keys();
+    let server = MockServer::start(vec![openai("Written on the phone")]).unwrap();
+    page(
+        &phone,
+        PhoneService::OwnServer,
+        server.endpoint().as_str(),
+        vec![ENDPOINT],
+    );
+    set_api_key(&phone.svc, &*keys, KEY.to_owned()).unwrap();
+    let f = earshot_views_testkit::call_meeting(&phone.svc, 91);
+    let run = ask_online(&phone, &keys, f.meeting);
+    assert!(stored(&run), "{:?}", run.summary);
+    all_to(&run, &server);
+    let reqs = server.requests();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].header("x-api-key"), None);
+    assert!(run.handovers.is_empty());
+}
+
+/// The Anthropic key is saved in the Keystore for one address and sent as `x-api-key` there; once
+/// the address changes it is never read or sent (no summary, the existing no-key reason) until it
+/// is saved again.
+#[test]
+fn sync_phone_online_key_goes_to_anthropic_at_its_saved_address_only() {
+    let phone = phone();
+    let keys = no_keys();
+    let first = MockServer::start(vec![anthropic("Written through Anthropic")]).unwrap();
+    page(
+        &phone,
+        PhoneService::AnthropicApi,
+        first.base_url().as_str(),
+        vec![ENDPOINT],
+    );
+    assert!(!has_api_key(&phone.svc, &*keys).unwrap());
+    set_api_key(&phone.svc, &*keys, format!("  {KEY}\n")).unwrap();
+    assert!(has_api_key(&phone.svc, &*keys).unwrap());
+    let f = earshot_views_testkit::call_meeting(&phone.svc, 92);
+    let run = ask_online(&phone, &keys, f.meeting);
+    assert!(stored(&run), "{:?}", run.summary);
+    all_to(&run, &first);
+    assert_eq!(first.requests()[0].header("x-api-key"), Some(KEY));
+    // Another address: the key is not for it.
+    let second = MockServer::start(vec![anthropic("Written after saving again")]).unwrap();
+    page(
+        &phone,
+        PhoneService::AnthropicApi,
+        second.base_url().as_str(),
+        vec![ENDPOINT],
+    );
+    assert!(!has_api_key(&phone.svc, &*keys).unwrap());
+    let g = earshot_views_testkit::call_meeting(&phone.svc, 93);
+    let run = ask_online(&phone, &keys, g.meeting);
+    assert!(
+        matches!(
+            run.summary,
+            SummaryResult::Skipped {
+                reason: SkipReason::NoApiKey(ApiKeyError::Missing)
+            }
+        ),
+        "{:?}",
+        run.summary
+    );
+    assert!(run.network.is_empty() && second.requests().is_empty());
+    // Saved again for this address: sent there (a new meeting: the first one's run asked once).
+    set_api_key(&phone.svc, &*keys, KEY.to_owned()).unwrap();
+    let h = earshot_views_testkit::call_meeting(&phone.svc, 94);
+    assert!(stored(&ask_online(&phone, &keys, h.meeting)));
+    assert_eq!(second.requests()[0].header("x-api-key"), Some(KEY));
+    // Removed: nothing is saved for any address.
+    remove_api_key(&phone.svc, &*keys).unwrap();
+    assert!(!has_api_key(&phone.svc, &*keys).unwrap());
+}
+
+/// Claude Code or Codex picked (only through another path: the phone's page cannot pick them):
+/// refused as not installed, nothing sent, nothing handed over. The phone's own settings refuse
+/// those steps and the local model.
+#[test]
+fn sync_phone_online_refuses_an_agent_cli_and_sends_nothing() {
+    for (service, step) in [
+        (
+            earshot_runtime::summary_order::Service::ClaudeCode,
+            WriterStep::ClaudeCode,
+        ),
+        (
+            earshot_runtime::summary_order::Service::Codex,
+            WriterStep::Codex,
+        ),
+    ] {
+        let phone = phone();
+        let keys = no_keys();
+        earshot_runtime::summary_order::set_online_service(&mut phone.svc.store(), service)
+            .unwrap();
+        order_of(&phone.svc, vec![OrderStep::Writer(step)]);
+        let f = earshot_views_testkit::call_meeting(&phone.svc, 95);
+        let run = ask_online(&phone, &keys, f.meeting);
+        assert!(
+            matches!(
+                &run.summary,
+                SummaryResult::Skipped {
+                    reason: SkipReason::ClaudeCodeUnavailable(_) | SkipReason::CodexUnavailable(_)
+                }
+            ),
+            "{:?}",
+            run.summary
+        );
+        assert!(run.network.is_empty() && run.handovers.is_empty());
+        assert!(online_view(&phone.svc, &*keys).unwrap().agent_cli_picked);
+        for refused in [OrderStep::Writer(step), OrderStep::LOCAL] {
+            assert!(matches!(
+                set_order(&phone.svc, vec![refused], None),
+                Err(PhoneOrderError::NotOnPhone(s)) if s == refused
+            ));
+        }
+    }
+}
+
+/// A meeting kept on the phone never calls the endpoint. The control: the same order on a meeting
+/// that is not kept sends one request.
+#[test]
+fn sync_phone_online_kept_meeting_never_calls_the_endpoint() {
+    let phone = phone();
+    let keys = no_keys();
+    let server = MockServer::start(vec![openai("Written for the open meeting")]).unwrap();
+    page(
+        &phone,
+        PhoneService::OwnServer,
+        server.endpoint().as_str(),
+        vec![ENDPOINT],
+    );
+    let kept = earshot_views_testkit::call_meeting(&phone.svc, 96).meeting;
+    {
+        let mut db = phone.svc.store();
+        let mut row = db.meeting(kept).unwrap().unwrap();
+        row.summary_kept_local = true;
+        db.put_meeting(row).unwrap();
+    }
+    let run = ask_online(&phone, &keys, kept);
+    assert!(!stored(&run));
+    assert!(run.network.is_empty() && server.requests().is_empty());
+    let open = earshot_views_testkit::call_meeting(&phone.svc, 97).meeting;
+    assert!(stored(&ask_online(&phone, &keys, open)));
+    assert_eq!(server.requests().len(), 1);
+}
+
+/// A computer then the online service: with the computer offline the phone moves on at once
+/// (T10.9c's ten minutes are not built yet) and writes with the service. The control: once the
+/// computer is online it is asked and the service is not called.
+#[test]
+fn sync_phone_online_moves_on_from_an_offline_computer() {
+    let (_env, computer, phone) = joined(quick());
+    let keys = no_keys();
+    let desk = id_of(&computer.svc);
+    let server = MockServer::start(vec![openai("Written after the desk")]).unwrap();
+    page(
+        &phone,
+        PhoneService::OwnServer,
+        server.endpoint().as_str(),
+        vec![OrderStep::Computer(desk), ENDPOINT],
+    );
+    // The desk has said nothing of itself: offline.
+    let f = earshot_views_testkit::call_meeting(&phone.svc, 98);
+    let run = ask_online(&phone, &keys, f.meeting);
+    assert!(stored(&run), "{:?}", run.summary);
+    assert!(matches!(run.steps[0].result, StepResult::Moved(_)));
+    assert_eq!(run.steps[1].result, StepResult::Wrote);
+    all_to(&run, &server);
+    // The control: the desk offers to write and is online, so it is asked.
+    let _helper = helper_of(&computer);
+    let g = earshot_views_testkit::call_meeting(&phone.svc, 99);
+    let run = ask_online(&phone, &keys, g.meeting);
+    assert_eq!(run.steps[0].result, StepResult::Asked);
+    assert!(run.network.is_empty());
+    assert_eq!(server.requests().len(), 1);
+}
+
+/// The key never appears in a view, an error or a writer's debug text; a refused key's reason
+/// never quotes it.
+#[test]
+fn sync_phone_online_key_never_appears_in_a_view_or_an_error() {
+    let phone = phone();
+    let keys = no_keys();
+    page(
+        &phone,
+        PhoneService::AnthropicApi,
+        "https://api.anthropic.com",
+        vec![ENDPOINT],
+    );
+    set_api_key(&phone.svc, &*keys, KEY.to_owned()).unwrap();
+    let view = online_view(&phone.svc, &*keys).unwrap();
+    assert!(view.key_saved);
+    assert_eq!(view.service, Some(PhoneService::AnthropicApi));
+    let json = serde_json::to_string(&view).unwrap();
+    assert_holds_no_secret(&json, &[KEY, "SECRET88"]);
+    let writers = crate::phone_summaries::writers(phone.sync.computers_only(), Arc::clone(&keys));
+    assert_holds_no_secret(&format!("{writers:?}"), &["SECRET88"]);
+    let pasted = format!("{KEY} and more");
+    let refused = set_api_key(&phone.svc, &*keys, pasted).unwrap_err();
+    let PhoneKeyError::Key(e) = &refused else {
+        panic!("{refused:?}");
+    };
+    assert_holds_no_secret(&format!("{e} {refused:?}"), &["SECRET88", "and more"]);
+    // The refused paste stored nothing: the saved key is still there.
+    assert!(online_view(&phone.svc, &*keys).unwrap().key_saved);
+}

@@ -1268,6 +1268,7 @@ dependencies = [
  "earshot-core",
  "earshot-device-android",
  "earshot-keystore-android",
+ "earshot-llm-replay",
  "earshot-proc",
  "earshot-runtime",
  "earshot-store",

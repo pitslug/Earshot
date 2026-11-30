@@ -1746,10 +1746,15 @@ mod asking;
 #[cfg(test)]
 pub(crate) use asking::pending_ask_key;
 pub use asking::{
-    AskingHost, CONTINUE_THREAD, ComputersOnly, PEER_LOOKUP_LIMIT, PendingAsks, Resumed, Spawn,
-    ask_computers, ask_is_pending, ask_pending, choose_device_within, clear_ask_pending,
-    computer_steps, mark_ask_pending, resume_continuations,
+    AskWriters, AskingHost, CONTINUE_THREAD, ComputersOnly, PEER_LOOKUP_LIMIT, PendingAsks,
+    Resumed, Spawn, ask_computers, ask_is_pending, ask_pending, choose_device_within,
+    clear_ask_pending, computer_steps, mark_ask_pending, resume_continuations,
 };
+
+// The phone's one online service beside its computers (T10.10a): its own named path.
+#[path = "offload_online.rs"]
+mod online;
+pub use online::{ComputersAndOnline, phone_steps};
 
 #[cfg(test)]
 #[path = "offload_tests.rs"]

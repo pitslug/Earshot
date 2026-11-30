@@ -55,7 +55,7 @@ use earshot_runtime::in_person_meeting::{
 use earshot_runtime::live::{LiveConfig, LiveOutcome, LiveSession, RuntimeEvent};
 use earshot_runtime::meeting_queue::{MeetingQueue, TicketEnd};
 use earshot_runtime::model_names::HELPERS_MODEL;
-use earshot_runtime::offload::ComputersOnly;
+use earshot_runtime::offload::ComputersAndOnline;
 use earshot_runtime::{RuntimeError, Services};
 
 use crate::finish_meeting::{
@@ -162,7 +162,7 @@ pub struct PhoneMeetings {
     /// The meetings a cleanup runs on now (shared with the finishes).
     cleaning: Arc<Cleaning>,
     /// The writers a cleanup asks its computers with (T10.9a).
-    asking: ComputersOnly,
+    asking: ComputersAndOnline,
 }
 
 impl PhoneMeetings {
@@ -174,7 +174,7 @@ impl PhoneMeetings {
         models: ModelDir,
         jobs: Arc<ModelJobs>,
         cleaning: Arc<Cleaning>,
-        asking: ComputersOnly,
+        asking: ComputersAndOnline,
     ) -> Self {
         Self {
             slot,
@@ -229,7 +229,7 @@ struct CleanupParts {
     models: ModelDir,
     backlogs: Arc<Backlogs>,
     stops: Arc<Stops>,
-    asking: ComputersOnly,
+    asking: ComputersAndOnline,
 }
 
 impl CleanupParts {

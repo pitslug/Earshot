@@ -56,6 +56,8 @@ pub mod phone_export;
 /// The phone's in-person meetings over the runtime's driver (T10.4).
 #[cfg(target_os = "android")]
 pub mod phone_meeting;
+/// The phone's summaries through the one online service (T10.10a).
+pub mod phone_summaries;
 /// Pairing and the Sync screen (T10.8d), and sync while the screen is in front (T10.8e): the
 /// phone's second network user, the paired relay.
 pub mod phone_sync;
@@ -874,7 +876,7 @@ pub const ASK_RECOVERY_THREAD: &str = "earshot-summary-ask-recover";
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 fn start_ask_recovery(
     slot: &Arc<StoreSlot>,
-    writers: earshot_runtime::offload::ComputersOnly,
+    writers: earshot_runtime::offload::ComputersAndOnline,
     spawn: Spawn,
 ) -> bool {
     let slot = Arc::clone(slot);
@@ -1471,6 +1473,7 @@ pub fn run() {
                 let open = Arc::clone(&slot);
                 sync.ask_computers(
                     Arc::new(move || open.services(Duration::ZERO).ok()),
+                    phone_summaries::writers(sync.computers_only(), phone_summaries::phone_keys()),
                     spawn_named,
                 );
                 let open = Arc::clone(&slot);
@@ -1493,7 +1496,10 @@ pub fn run() {
                         earshot_runtime::backends::ModelDir::new(dir),
                         Arc::clone(&jobs),
                         Arc::clone(&cleaning),
-                        sync.computers_only(),
+                        phone_summaries::writers(
+                            sync.computers_only(),
+                            phone_summaries::phone_keys(),
+                        ),
                     ));
                     app.manage(MeetingsHost(Arc::clone(&meetings)));
                     app.manage(FinishHost {
@@ -1527,7 +1533,11 @@ pub fn run() {
             start_damage_scan(&slot, spawn_named);
             // Summary asks a cleanup did not reach (T10.9a), once the store has opened.
             #[cfg(target_os = "android")]
-            start_ask_recovery(&slot, sync.computers_only(), spawn_named);
+            start_ask_recovery(
+                &slot,
+                phone_summaries::writers(sync.computers_only(), phone_summaries::phone_keys()),
+                spawn_named,
+            );
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

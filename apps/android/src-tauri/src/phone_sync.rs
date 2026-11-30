@@ -74,7 +74,7 @@ use std::time::{Duration, Instant};
 
 use earshot_core::identity::DeviceId;
 use earshot_runtime::Services;
-use earshot_runtime::offload::{AskingHost, ComputersOnly};
+use earshot_runtime::offload::{AskingHost, ComputersAndOnline, ComputersOnly};
 use earshot_runtime::sync::{
     Heard, Join, PassOutcome, PresenceListener, SyncChanges, SyncHost, SyncProblem, SyncTiming,
     SyncVault, check_address,
@@ -511,15 +511,17 @@ impl PhoneSync {
         ComputersOnly::new(self.host.vault(), Some(Self::listener_of(&self.known)))
     }
 
-    /// Makes the phone an offload host that writes nothing (T10.9a, module docs), before the
-    /// first start: a hand-back goes on with [`Self::computers_only`] on a thread `spawn` starts,
-    /// over the store `services` gives once open; a request addressed to the phone is declined.
+    /// Makes the phone an offload host that writes for no other device (T10.9a, module docs),
+    /// before the first start: a hand-back goes on with `writers` (the phone's, T10.10a:
+    /// `phone_summaries::writers`) on a thread `spawn` starts, over the store `services` gives
+    /// once open; a request addressed to the phone is declined.
     pub fn ask_computers(
         &self,
         services: Arc<dyn Fn() -> Option<Services> + Send + Sync>,
+        writers: ComputersAndOnline,
         spawn: earshot_runtime::offload::Spawn,
     ) {
-        let host = AskingHost::new(services, self.computers_only(), spawn);
+        let host = AskingHost::new(services, writers, spawn);
         self.host.set_offload_host(Arc::new(host));
     }
 

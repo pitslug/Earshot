@@ -329,6 +329,67 @@ pub trait ApiKeyStore {
     fn anthropic_key(&self) -> Result<Option<ApiKey>, ApiKeyError>;
 }
 
+/// Longest API key accepted, in bytes (Credential Manager allows 2560 for a generic blob; the
+/// phone's Keystore keeps the same limit).
+pub const MAX_KEY_BYTES: usize = 1024;
+
+/// `key` trimmed, or why it cannot be stored: empty, longer than [`MAX_KEY_BYTES`], or with
+/// spaces or control characters inside (a paste that took more than the key). The one rule of
+/// both apps (T10.10a moved it here from the desktop). The reason never quotes the key.
+///
+/// # Errors
+/// [`ApiKeyError::Invalid`].
+pub fn checked_key(key: &str) -> Result<&str, ApiKeyError> {
+    let key = key.trim();
+    if key.is_empty() {
+        return Err(ApiKeyError::Invalid("it is empty"));
+    }
+    if key.len() > MAX_KEY_BYTES {
+        return Err(ApiKeyError::Invalid("it is longer than an API key can be"));
+    }
+    if key.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(ApiKeyError::Invalid(
+            "it holds spaces or line breaks; paste only the key",
+        ));
+    }
+    Ok(key)
+}
+
+/// What the endpoint writer step gets from the stored settings (T10.10a: the one rule, used by
+/// the desktop's `host` and the phone's writers).
+pub enum EndpointSetup {
+    /// The service configuration to build (Anthropic: with the key).
+    Config(SummaryConfig),
+    /// Anthropic without a usable key: no summary, with why. Never another provider.
+    NoKey(ApiKeyError),
+}
+
+/// The endpoint's configuration under `settings`: OpenAI-compatible with no key; Anthropic with
+/// the key from `keys`, read only when it was saved for this address ([`api_key_bound`]),
+/// else [`EndpointSetup::NoKey`].
+///
+/// # Errors
+/// Store errors.
+pub fn endpoint_setup(
+    store: &Store,
+    settings: &SummarySettings,
+    keys: &dyn ApiKeyStore,
+) -> Result<EndpointSetup, RuntimeError> {
+    Ok(match settings.provider {
+        EndpointProvider::OpenAiCompatible => EndpointSetup::Config(settings.endpoint_config(None)),
+        // A key saved for another address is never read or sent: it asks to be saved again
+        // (T14.31).
+        EndpointProvider::Anthropic if !api_key_bound(store, settings)? => {
+            EndpointSetup::NoKey(ApiKeyError::Missing)
+        }
+        EndpointProvider::Anthropic => match keys.anthropic_key() {
+            Ok(Some(key)) => EndpointSetup::Config(settings.endpoint_config(Some(key))),
+            Ok(None) => EndpointSetup::NoKey(ApiKeyError::Missing),
+            Err(e) => EndpointSetup::NoKey(e),
+        },
+    })
+}
+
 /// No key anywhere (hosts without a credential store, and tests).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NoApiKeys;
