@@ -546,8 +546,20 @@ pub(super) fn step_after_tick(
     }
 }
 
-fn outbox_len(services: &Services) -> Option<u64> {
-    services.store().outbox_len().ok()
+/// The outbox's length and how many of its rows a push would send now (the push's own
+/// exclusions: recordings of this process, meetings recorded here with no duration (T10.8h2)
+/// and switched-off kinds). The thread watches both: a write adds to the first, and a
+/// recording's end changes only the second. The recording leases are read before the store
+/// lock (the activity lock is a leaf).
+fn outbox_len(services: &Services) -> Option<(u64, u64)> {
+    let recording = services.recording_meetings();
+    let db = services.store();
+    let all = db.outbox_len().ok()?;
+    let kinds = super::sync_settings(&db)
+        .map(|s| s.kinds())
+        .unwrap_or(earshot_store::SyncKinds::ALL);
+    let sendable = db.outbox_len_except(&recording, kinds).ok()?;
+    Some((all, sendable))
 }
 
 /// After a tick, the one-off copy of legacy ignores (T12.93, [`crate::ignore_copy`]) runs only
@@ -666,14 +678,16 @@ fn run(
             next = Instant::now();
             next_presence = None;
         }
-        // A local write: tick once the outbox stops changing (only between failures).
+        // A local write: tick once the outbox stops changing (only between failures). A change
+        // in what a push would send counts too: a meeting whose recording ends (T10.8h2) adds no
+        // outbox entry (its rows are already queued), only rows that may now go.
         let len = outbox_len(&services);
         if len != seen {
             seen = len;
             changed = true;
         } else if changed {
             changed = false;
-            if failures == 0 && len.is_some_and(|n| n > 0) {
+            if failures == 0 && len.is_some_and(|(_, sendable)| sendable > 0) {
                 next = next.min(Instant::now());
             }
         }

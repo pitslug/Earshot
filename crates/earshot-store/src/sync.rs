@@ -1768,3 +1768,73 @@ impl Store {
             .is_some())
     }
 }
+
+#[cfg(test)]
+mod unfinished_here_tests {
+    use super::{SYNCED_TABLES, meeting_filter};
+
+    /// The synced tables with a `meeting_id` column, by the schema itself (`PRAGMA table_info`
+    /// over every migration), plus `meeting`, for which `filter` gives no SQL: a table a meeting's
+    /// rows live in that the T10.8h2 hold would let through.
+    fn unfiltered(filter: impl Fn(&str) -> String) -> Vec<&'static str> {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        for m in crate::schema::migrations() {
+            conn.execute_batch(&m).unwrap();
+        }
+        SYNCED_TABLES
+            .into_iter()
+            .filter(|table| {
+                let mut st = conn
+                    .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))
+                    .unwrap();
+                let cols: Vec<String> = st
+                    .query_map([], |r| r.get(0))
+                    .unwrap()
+                    .collect::<Result<_, _>>()
+                    .unwrap();
+                assert!(!cols.is_empty(), "{table} has columns");
+                *table == "meeting" || cols.iter().any(|c| c == "meeting_id")
+            })
+            .filter(|table| filter(table).is_empty())
+            .collect()
+    }
+
+    /// Every synced table holding a meeting's rows gets the hold (T10.8h2): a new table with a
+    /// `meeting_id` column fails here until `meeting_filter` names it. Control: a filter that
+    /// forgets one table is caught, by name.
+    #[test]
+    fn store_sync_every_table_with_a_meeting_column_is_held_with_its_meeting() {
+        assert_eq!(
+            unfiltered(|t| meeting_filter(t, 0, "").0),
+            Vec::<&str>::new()
+        );
+        assert_eq!(
+            unfiltered(|t| if t == "segment" {
+                String::new()
+            } else {
+                meeting_filter(t, 0, "").0
+            }),
+            ["segment"]
+        );
+        // The tables the schema says hold a meeting's rows, written out: the pin above is not
+        // vacuous.
+        let mut held: Vec<&str> = SYNCED_TABLES
+            .into_iter()
+            .filter(|t| !meeting_filter(t, 0, "").0.is_empty())
+            .collect();
+        held.sort_unstable();
+        assert_eq!(
+            held,
+            [
+                "meeting",
+                "note",
+                "segment",
+                "speaker",
+                "summary",
+                "summary_request",
+                "track",
+                "voiceprint_sample"
+            ]
+        );
+    }
+}

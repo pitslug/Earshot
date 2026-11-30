@@ -3183,6 +3183,24 @@ mod order_steps {
             "the banner goes"
         );
         assert!(held(&a), "still held: nothing of it leaves this device");
+        // Without Stop, a computer's run moves on by itself: the request is never claimed, so
+        // the 90 s rule withdraws it and the run goes on (here, handed back to write here).
+        let other = meeting(&a.svc, "Invented retro", 607);
+        {
+            let clock = Arc::clone(&a.svc.clock);
+            let mut db = a.svc.store();
+            let (store, hlc) = db.parts();
+            let mut row = store.meeting(other).unwrap().unwrap();
+            row.duration_ms = None;
+            row.meta.touch(hlc, &*clock);
+            store.put_meeting(row).unwrap();
+        }
+        let asked = asked_of_desk(&a, other);
+        let host = Recorder::default();
+        hand_back(&a, &host);
+        assert_eq!(a.request(asked).state, RequestState::Withdrawn);
+        assert_eq!(host.here().len(), 1);
+        assert_eq!(host.here()[0].meeting, other);
     }
 
     #[test]

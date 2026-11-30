@@ -8,15 +8,16 @@
 mod common;
 
 use common::TempDir;
-use earshot_core::asr::MeetingTime;
+use earshot_core::asr::{MeetingTime, Segment};
 use earshot_core::capture::TrackId;
 use earshot_core::diar::{EmbeddingModelId, SpeakerRole};
 use earshot_core::identity::{DeviceId, EntityId, HlcTimestamp, ManualClock, SyncMeta};
 use earshot_core::model::{
-    ClockDomain, Meeting, MeetingRepo, Note, RequestState, Speaker, SummaryRequest,
-    SummaryRequestRepo, Track,
+    ClockDomain, Meeting, MeetingRepo, Note, RequestState, SegmentRow, Speaker, Summary,
+    SummaryRequest, SummaryRequestRepo, Track, TranscriptPass,
 };
 use earshot_core::prompt::Template;
+use earshot_core::summary::SummaryV1;
 use earshot_core::voiceprint::{SampleRecord, VoiceprintRepo, VoiceprintSample};
 use earshot_store::{Store, SyncKinds, SyncedRow};
 use rand_chacha::ChaCha8Rng;
@@ -67,7 +68,7 @@ fn open(dir: &TempDir) -> (Store, DeviceId) {
     (store, here)
 }
 
-/// The meeting `m` (with id `id(m)`) and one row of every child kind, ids `m + 1` to `m + 6`,
+/// The meeting `m` (with id `id(m)`) and one row of every child kind, ids `m + 1` to `m + 7`,
 /// all stamped by `node`.
 fn meeting_with_children(store: &mut Store, m: u8, node: DeviceId, duration: Option<u64>) {
     store.put_meeting(meeting(m, node, duration)).unwrap();
@@ -130,6 +131,44 @@ fn meeting_with_children(store: &mut Store, m: u8, node: DeviceId, duration: Opt
             .unwrap(),
         )
         .unwrap();
+    store
+        .put_segment(SegmentRow {
+            meta: at(6),
+            meeting_id: id(m),
+            pass: TranscriptPass::Live,
+            segment: Segment {
+                id: id(m + 6),
+                track: id(m + 1),
+                start: MeetingTime::from_millis(1_000),
+                end: MeetingTime::from_millis(2_000),
+                text: "invented words".into(),
+                words: Vec::new(),
+                confidence: 0.9,
+                speaker_id: None,
+            },
+            text_edited_at: None,
+            pass_run: None,
+        })
+        .unwrap();
+    store
+        .put_summary(Summary {
+            id: id(m + 7),
+            meta: at(7),
+            meeting_id: id(m),
+            schema_version: 1,
+            template: Template::General,
+            model: None,
+            summary: SummaryV1 {
+                title: "Invented stand-up".into(),
+                tldr: "Invented.".into(),
+                enhanced_notes: vec![],
+                decisions: vec![],
+                action_items: vec![],
+                open_questions: vec![],
+                topics: vec![],
+            },
+        })
+        .unwrap();
 }
 
 fn ids(store: &Store) -> Vec<EntityId> {
@@ -159,11 +198,11 @@ fn store_sync_a_meeting_recorded_here_without_a_duration_is_not_sent() {
     let (mut store, here) = open(&dir);
     meeting_with_children(&mut store, 10, here, None);
     meeting_with_children(&mut store, 20, here, Some(60_000));
-    let finished = of(&[20, 21, 22, 23, 24, 25]);
+    let finished = of(&[20, 21, 22, 23, 24, 25, 26, 27]);
     assert_eq!(ids(&store), finished, "only the finished meeting's rows");
-    assert_eq!(store.outbox_len_except(&[], SyncKinds::ALL).unwrap(), 6);
+    assert_eq!(store.outbox_len_except(&[], SyncKinds::ALL).unwrap(), 8);
     // Still queued, all of them.
-    assert_eq!(store.outbox_len().unwrap(), 12);
+    assert_eq!(store.outbox_len().unwrap(), 16);
     // The extra push's restriction (C1) keeps the hold.
     let set = of(&[10, 11, 15, 21]).into_iter().collect();
     let page = store
@@ -179,9 +218,11 @@ fn store_sync_a_meeting_recorded_here_without_a_duration_is_not_sent() {
     store.put_meeting(m).unwrap();
     assert_eq!(
         ids(&store),
-        of(&[10, 11, 12, 13, 14, 15, 20, 21, 22, 23, 24, 25])
+        of(&[
+            10, 11, 12, 13, 14, 15, 16, 17, 20, 21, 22, 23, 24, 25, 26, 27
+        ])
     );
-    assert_eq!(store.outbox_len_except(&[], SyncKinds::ALL).unwrap(), 12);
+    assert_eq!(store.outbox_len_except(&[], SyncKinds::ALL).unwrap(), 16);
 }
 
 /// Never held: a meeting another device recorded with no duration here (rows older builds
@@ -212,9 +253,9 @@ fn store_sync_tombstones_other_devices_meetings_and_samples_without_a_meeting_ar
             .unwrap(),
         )
         .unwrap();
-    let want = of(&[10, 11, 12, 13, 14, 15, 30, 60]);
+    let want = of(&[10, 11, 12, 13, 14, 15, 16, 17, 30, 60]);
     assert_eq!(ids(&store), want);
-    assert_eq!(store.outbox_len_except(&[], SyncKinds::ALL).unwrap(), 8);
+    assert_eq!(store.outbox_len_except(&[], SyncKinds::ALL).unwrap(), 10);
     // A meeting skipped by the caller's list (a recording) still leaves the meeting-less
     // sample alone.
     let page = store.outbox_page(1_000, &[id(10)], SyncKinds::ALL).unwrap();

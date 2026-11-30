@@ -52,13 +52,34 @@ fn sync_unfinished_here_a_meeting_without_a_duration_reaches_no_other_device_unt
         b.svc.store().meeting(live).unwrap().is_none(),
         "nothing of the unfinished one, not even a row"
     );
-    assert!(
-        b.svc.store().tracks(live).unwrap().is_empty()
-            && b.svc.store().segments(live).unwrap().is_empty()
-            && b.svc.store().speakers(live).unwrap().is_empty(),
-        "nor any child row"
+    // A child row that went would be held `parent` on B (its meeting row did not), so B's
+    // tables alone prove nothing: B holds nothing, and every row of the meeting is still queued
+    // on A while nothing else is.
+    assert_eq!(
+        b.svc
+            .store()
+            .held_count(&earshot_store::HoldReason::ALL)
+            .unwrap(),
+        0,
+        "nor any child row, applied or held"
     );
-    assert!(a.svc.store().outbox_len().unwrap() > 0, "its rows wait");
+    let rows_of_live = {
+        let db = a.svc.store();
+        1 + db.tracks(live).unwrap().len()
+            + db.speakers(live).unwrap().len()
+            + db.segments(live).unwrap().len()
+            + db.notes(live).unwrap().len()
+            + db.summaries(live).unwrap().len()
+    };
+    assert!(
+        rows_of_live > 5,
+        "a meeting with lines, speakers and a note"
+    );
+    assert_eq!(
+        a.svc.store().outbox_len().unwrap(),
+        rows_of_live as u64,
+        "every row of it waits, and only those"
+    );
     assert_eq!(waiting(&a), 0, "and are not behind");
     // The recording ends: its duration is written, and the next push sends everything.
     a.clock.advance_ms(1_000);
@@ -152,4 +173,47 @@ fn sync_unfinished_here_a_meeting_recorded_elsewhere_is_never_held() {
     ca.tick().unwrap();
     cb.tick().unwrap();
     assert_eq!(b.title(m).as_deref(), Some("Invented planning, renamed"));
+}
+
+/// The end of a recording brings a push forward (T10.8h2 review): writing the duration adds no
+/// outbox entry (the meeting row is already queued), so the thread also watches how many rows
+/// a push would send. With the regular tick an hour away, the released rows still leave A
+/// within the poll's debounce. Control: the same thread had nothing to send before the release
+/// (its first tick left only the held rows queued).
+#[test]
+fn sync_unfinished_here_the_end_of_a_recording_brings_the_push_forward() {
+    let relay = relay();
+    let (a, b) = pair(&relay);
+    let live = meeting(&a.svc, "Invented stand-up", 36);
+    unfinished_here(&a, live);
+    let held = a.svc.store().outbox_len().unwrap();
+    let thread = SyncThread::start(
+        a.client(),
+        SyncTiming {
+            tick: Duration::from_secs(3600),
+            poll: Duration::from_millis(10),
+            presence: Duration::from_secs(3600),
+        },
+    )
+    .unwrap();
+    wait_for("the first tick", || {
+        sync_status(&a.svc.store())
+            .unwrap()
+            .last_success_unix_ms
+            .is_some()
+    });
+    assert_eq!(
+        a.svc.store().outbox_len().unwrap(),
+        held,
+        "the first tick sent nothing of it"
+    );
+    a.clock.advance_ms(1_000);
+    set_duration(&a, live, Some(45_000));
+    wait_for(
+        "the released rows were pushed before the next regular tick",
+        || a.svc.store().outbox_len().unwrap() == 0,
+    );
+    thread.stop();
+    b.client().tick().unwrap();
+    assert_eq!(b.title(live).as_deref(), Some("Invented stand-up"));
 }
