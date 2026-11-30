@@ -24,6 +24,7 @@ const NOT_ON_PHONE: &str = "not on this phone";
 const UNREADABLE: &str = "This phone's secure storage could not be read. Try again.";
 const STOPPED: &str = "You stopped this summary and asked {device} to stop writing it.";
 const SERVER_HINT: &str = "The server's API address without /chat/completions, for example http://192.168.1.10:8080/v1 for a server on your local network. Plain http only to the local network.";
+const LOOPBACK: &str = "plain http is only allowed to the local network; use https";
 const REMOTE: &str = "The meeting's transcript, title, speaker names and notes are sent to {host}. Nothing else leaves this phone.";
 
 struct TempDir(PathBuf);
@@ -173,6 +174,7 @@ fn summaries_page_copy_is_the_owners_words() {
     assert_eq!(p.stopped_note, STOPPED);
     assert_eq!(p.server_hint, SERVER_HINT);
     assert_eq!(p.remote_warning, REMOTE);
+    assert_eq!(p.loopback_http, LOOPBACK);
     assert_eq!(key_unreadable(), UNREADABLE);
     assert_eq!(agent_cli(), AGENT_CLI);
 }
@@ -493,4 +495,61 @@ fn summaries_page_names_the_real_host_for_the_disclosure() {
     .unwrap();
     assert_eq!(local.endpoint_host.as_deref(), Some("192.168.1.10"));
     assert!(local.endpoint_local);
+}
+
+/// Your own server over plain http to the phone itself is refused (every form of loopback),
+/// nothing stored; local-network and https addresses are accepted; the Anthropic API to the
+/// phone itself over plain http stays allowed (the owner, 2026-11-30).
+#[test]
+fn summaries_page_refuses_plain_http_to_the_phone_itself() {
+    let table: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../fixtures/ui/phone_summaries_view_cases.json"
+    ))
+    .unwrap();
+    let list = |key: &str| -> Vec<String> {
+        table["own_server_plain_http"][key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect()
+    };
+    let refused = list("refused");
+    for form in ["localhost", "127.", "[::1]"] {
+        assert!(
+            refused.iter().any(|u| u.contains(form)),
+            "{form} is covered"
+        );
+    }
+    let (_dir, svc) = store("loopback");
+    let keys = Keys::default();
+    pick(&svc, None, &keys, ServiceChoice::OwnServer).unwrap();
+    for url in &refused {
+        let e = set_order(&svc, None, &keys, &[StepChoice::Endpoint], endpoint(url)).unwrap_err();
+        assert_eq!(
+            (e.kind.as_str(), e.message.as_str()),
+            (INVALID_KIND, LOOPBACK),
+            "{url}"
+        );
+        assert!(
+            page(&svc, None, &keys).unwrap().endpoint.url.is_empty(),
+            "{url}: nothing stored"
+        );
+    }
+    for url in list("accepted") {
+        let view = set_order(&svc, None, &keys, &[StepChoice::Endpoint], endpoint(&url))
+            .unwrap_or_else(|e| panic!("{url}: {e:?}"));
+        assert_eq!(view.endpoint.url, url);
+    }
+    // The Anthropic API to the phone itself over plain http: allowed.
+    pick(&svc, None, &keys, ServiceChoice::AnthropicApi).unwrap();
+    let anthropic = set_order(
+        &svc,
+        None,
+        &keys,
+        &[StepChoice::Endpoint],
+        endpoint("http://127.0.0.1:8080"),
+    )
+    .unwrap();
+    assert_eq!(anthropic.endpoint.url, "http://127.0.0.1:8080");
 }

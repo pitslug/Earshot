@@ -54,6 +54,24 @@ function host(url: string): string | null {
   }
 }
 
+/** Whether `url` is plain http to the phone itself (`localhost`, IPv4 127/8, IPv6 `::1` and
+ * its IPv4-mapped forms): earshot-android's `plain_http_to_itself`, pinned by
+ * `fixtures/ui/phone_summaries_view_cases.json` in both suites. */
+export function plainHttpToItself(url: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(url.trim());
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:") return false;
+  const h = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  if (h === "localhost") return true;
+  if (/^127\.\d+\.\d+\.\d+$/.test(h)) return true;
+  // WHATWG URLs print IPv6 compressed and IPv4-mapped forms in hex (::ffff:7f00:1).
+  return h === "::1" || /^::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(h);
+}
+
 /** The endpoint provider a phone service uses. */
 export function providerOf(service: PhoneServiceChoice): ProviderChoice {
   return service === "AnthropicApi" ? "Anthropic" : "OpenAiCompatible";
@@ -146,6 +164,9 @@ export function createMockPhoneSummaries(options: MockPhoneSummariesOptions = {}
       const fields = given ?? endpoint;
       if (next.some((s) => s.kind === "Endpoint") && (fields.url.trim() === "" || fields.model.trim() === "")) {
         refuse(ORDER_COPY.page.not_set_up);
+      }
+      if (given !== null && provider === "OpenAiCompatible" && plainHttpToItself(given.url)) {
+        refuse(ORDER_COPY.phone.loopback_http);
       }
       steps = [...next];
       if (given !== null) endpoint = { url: given.url.trim(), model: given.model.trim() };

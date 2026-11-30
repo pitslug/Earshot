@@ -460,6 +460,9 @@ pub fn phone_order_error(e: PhoneOrderError) -> PhoneError {
         PhoneOrderError::NotOnPhone(_) => {
             PhoneError::new(INVALID_KIND, crate::CHANGE_FAILED_COPY, false)
         }
+        PhoneOrderError::PlainHttpToItself => {
+            PhoneError::new(INVALID_KIND, &COPY.phone.loopback_http, false)
+        }
         PhoneOrderError::Order(e) => order_error(e),
     }
 }

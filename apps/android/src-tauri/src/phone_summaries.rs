@@ -207,6 +207,9 @@ pub struct Endpoint {
 pub enum PhoneOrderError {
     /// A step the phone cannot run: the local model, Claude Code or Codex.
     NotOnPhone(OrderStep),
+    /// The user's own server over plain http to this phone itself (localhost, 127/8, ::1):
+    /// refused on the phone only (the owner, 2026-11-30), where loopback is the phone.
+    PlainHttpToItself,
     /// The order's own refusal, or the store.
     Order(SummaryOrderError),
 }
@@ -236,15 +239,52 @@ pub fn set_order(
         Some(Endpoint { url, model }) => {
             let (stored, _) = summary_settings(&db)
                 .map_err(|e| PhoneOrderError::Order(SummaryOrderError::Store(e)))?;
-            Some(earshot_runtime::summary_settings::SummarySettings {
+            let settings = earshot_runtime::summary_settings::SummarySettings {
                 url,
                 model,
                 ..stored
-            })
+            };
+            if plain_http_to_itself(&settings) {
+                return Err(PhoneOrderError::PlainHttpToItself);
+            }
+            Some(settings)
         }
         None => None,
     };
     set_summary_order(&mut db, &order, settings.as_ref()).map_err(PhoneOrderError::Order)
+}
+
+/// Whether `settings` send to the user's own server over plain http on this phone itself
+/// (`localhost`, IPv4 127/8, IPv6 `::1` and its IPv4-mapped forms, as `is_loopback_url` reads
+/// them). The shared rule allows it (on a computer it is that computer); on the phone it is
+/// refused at every save of the address (this is the only one). The Anthropic API is not
+/// affected: its key over plain http only to itself stays allowed.
+#[must_use]
+pub fn plain_http_to_itself(settings: &earshot_runtime::summary_settings::SummarySettings) -> bool {
+    if settings.provider != EndpointProvider::OpenAiCompatible {
+        return false;
+    }
+    if !settings
+        .url
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("http://")
+    {
+        return false;
+    }
+    let Some(host) = settings.endpoint_host() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(a)) => a.is_loopback(),
+        Ok(std::net::IpAddr::V6(a)) => a
+            .to_ipv4_mapped()
+            .map_or(a.is_loopback(), |v4| v4.is_loopback()),
+        Err(_) => false,
+    }
 }
 
 /// Why the API key was not stored, read or removed. Never holds the key.

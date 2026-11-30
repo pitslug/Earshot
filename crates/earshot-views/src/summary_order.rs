@@ -283,6 +283,8 @@ pub struct PhoneTexts {
     pub server_hint: String,
     /// The disclosure of an endpoint off the local network (`{host}`; the UI's).
     pub remote_warning: String,
+    /// The refusal of the user's own server over plain http to the phone itself.
+    pub loopback_http: String,
 }
 
 /// The moved steps of `views` before `upto`, joined (`step_outcome`, `joiner`).

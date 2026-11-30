@@ -42,6 +42,8 @@ const SERVER_HINT =
 const REMOTE =
   "The meeting's transcript, title, speaker names and notes are sent to {host}. Nothing else leaves this phone.";
 
+const LOOPBACK = "plain http is only allowed to the local network; use https";
+
 const KEY = "sk-ant-an-invented-ui-key-SECRET93";
 const WAITING = "Waiting for Invented desk to write the summary.";
 
@@ -104,6 +106,7 @@ describe("phone summaries", () => {
       stopped_note: STOPPED,
       server_hint: SERVER_HINT,
       remote_warning: REMOTE,
+      loopback_http: LOOPBACK,
     });
     // The desktop keeps its own words.
     expect(ORDER_COPY.words.not_installed).toBe("not installed");
@@ -204,6 +207,18 @@ describe("phone summaries", () => {
     // Stored and ticked: still disclosed.
     expect(within(region).getByText(disclosure)).toBeInTheDocument();
     expect(calls).toContain("pickPhoneService");
+  });
+
+  it("phone summaries: your own server over plain http to this phone is refused in the owner's words", async () => {
+    const { user } = renderPhone(undefined, { pick: "OwnServer" });
+    const region = await openSummaries(user);
+    await user.click(within(region).getByRole("button", { name: "Set up your own server" }));
+    const form = within(region).getByRole("group", { name: ORDER_COPY.steps.endpoint_unset });
+    await user.type(within(form).getByRole("textbox", { name: "Address" }), "http://127.0.0.1:8080/v1");
+    await user.type(within(form).getByRole("textbox", { name: "Model" }), "invented-model");
+    await user.click(within(form).getByRole("button", { name: "Use this endpoint" }));
+    await untilShown(() => within(region).getByText(LOOPBACK));
+    expect(ticked(region)).toEqual([]);
   });
 
   it("phone summaries: an address on the local network needs no disclosure", async () => {

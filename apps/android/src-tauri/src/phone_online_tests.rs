@@ -60,18 +60,40 @@ fn ask_online(phone: &Phone, keys: &Arc<dyn ApiKeyVault>, meeting: EntityId) -> 
     .expect("a step to run")
 }
 
-/// The phone's page: `service` picked, the order `steps` with the endpoint at `url`.
+/// The phone's page: `service` picked, the order `steps` with the endpoint at `url`. The mock
+/// endpoint listens on this machine, and since T10.9b the phone's save refuses the user's own
+/// server over plain http to itself (`PlainHttpToItself`): exactly that refusal is answered by
+/// storing the same settings through the runtime, so these tests still run the stored order.
 fn page(phone: &Phone, service: PhoneService, url: &str, steps: Vec<OrderStep>) {
     pick_service(&phone.svc, service).unwrap();
-    set_order(
-        &phone.svc,
-        steps,
-        Some(Endpoint {
-            url: url.to_owned(),
-            model: "invented-model".to_owned(),
-        }),
-    )
-    .unwrap();
+    let endpoint = Endpoint {
+        url: url.to_owned(),
+        model: "invented-model".to_owned(),
+    };
+    match set_order(&phone.svc, steps.clone(), Some(endpoint.clone())) {
+        Ok(_) => {}
+        Err(PhoneOrderError::PlainHttpToItself) => {
+            assert_eq!(
+                service,
+                PhoneService::OwnServer,
+                "only your own server is refused"
+            );
+            let mut db = phone.svc.store();
+            let (stored, _) = earshot_runtime::summary_settings::summary_settings(&db).unwrap();
+            let settings = earshot_runtime::summary_settings::SummarySettings {
+                url: endpoint.url,
+                model: endpoint.model,
+                ..stored
+            };
+            earshot_runtime::summary_order::set_summary_order(
+                &mut db,
+                &earshot_runtime::summary_order::SummaryOrder::new(steps).unwrap(),
+                Some(&settings),
+            )
+            .unwrap();
+        }
+        Err(e) => panic!("{e:?}"),
+    }
 }
 
 /// Every network entry of `run` went to `server`.

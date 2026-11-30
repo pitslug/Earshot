@@ -8,7 +8,8 @@ import { describe, expect, it } from "vitest";
 import onlineCases from "../../../../fixtures/ui/online_service_cases.json";
 import viewCases from "../../../../fixtures/ui/phone_summaries_view_cases.json";
 import type { ProviderChoice, StepChoice } from "./bindings";
-import { createMockPhoneSummaries } from "./mockPhoneSummaries";
+import { createMockPhoneSummaries, plainHttpToItself } from "./mockPhoneSummaries";
+import { ORDER_COPY } from "./summaryOrder";
 import type { PhoneServiceChoice } from "./phone";
 
 const PHONE_SERVICES = ["AnthropicApi", "OwnServer"];
@@ -61,6 +62,27 @@ describe("phone summaries mock", () => {
         pick: c.after.pick,
       });
     }
+  });
+
+  it("phone summaries mock: your own server over plain http to the phone itself is refused, as earshot-android does", async () => {
+    const cases = viewCases.own_server_plain_http;
+    for (const url of cases.refused) expect(plainHttpToItself(url), url).toBe(true);
+    for (const url of cases.accepted) expect(plainHttpToItself(url), url).toBe(false);
+    for (const url of cases.refused) {
+      const mock = createMockPhoneSummaries({ pick: "OwnServer" });
+      await expect(mock.setPhoneSummaryOrder([{ kind: "Endpoint" }], { url, model: "invented" })).rejects.toMatchObject({
+        error: { message: ORDER_COPY.phone.loopback_http },
+      });
+    }
+    for (const url of cases.accepted) {
+      const mock = createMockPhoneSummaries({ pick: "OwnServer" });
+      const after = await mock.setPhoneSummaryOrder([{ kind: "Endpoint" }], { url, model: "invented" });
+      expect(after?.endpoint.url, url).toBe(url);
+    }
+    // The Anthropic API to the phone itself stays allowed.
+    const anthropic = createMockPhoneSummaries({ pick: "AnthropicApi" });
+    const ok = await anthropic.setPhoneSummaryOrder([{ kind: "Endpoint" }], { url: "http://127.0.0.1:8080", model: "invented" });
+    expect(ok?.endpoint.url).toBe("http://127.0.0.1:8080");
   });
 
   it("phone summaries mock: only the opening lists, and a failed read answers null", async () => {
