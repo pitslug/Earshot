@@ -524,6 +524,118 @@ fn sync_shared_background_data_folder_is_tauris_app_data_dir() {
     assert_eq!(app_data_dir_of(given), given);
 }
 
+/// The version of `name` in the workspace's `Cargo.lock` (exactly one entry).
+fn locked_version(name: &str) -> String {
+    let lock =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../Cargo.lock"))
+            .unwrap();
+    let header = format!("name = \"{name}\"\nversion = \"");
+    let found: Vec<&str> = lock
+        .match_indices(&header)
+        .map(|(at, _)| {
+            let rest = &lock[at + header.len()..];
+            &rest[..rest.find('"').unwrap()]
+        })
+        .collect();
+    assert_eq!(found.len(), 1, "one {name} in Cargo.lock: {found:?}");
+    found[0].to_owned()
+}
+
+/// `name-version`'s source in the cargo registry, holding `probe` (`cargo fetch` puts it there).
+fn registry_crate(name: &str, version: &str, probe: &str) -> PathBuf {
+    let home = std::env::var_os("CARGO_HOME").map_or_else(
+        || {
+            let user = std::env::var_os("USERPROFILE")
+                .or_else(|| std::env::var_os("HOME"))
+                .expect("a home folder");
+            PathBuf::from(user).join(".cargo")
+        },
+        PathBuf::from,
+    );
+    let registry = home.join("registry").join("src");
+    std::fs::read_dir(&registry)
+        .unwrap_or_else(|_| {
+            panic!(
+                "no cargo registry at {}: run `cargo fetch`",
+                registry.display()
+            )
+        })
+        .filter_map(|e| e.ok().map(|e| e.path().join(format!("{name}-{version}"))))
+        .find(|p| p.join(probe).is_file())
+        .unwrap_or_else(|| {
+            panic!(
+                "{name} {version}'s source is not under {}: run `cargo fetch`",
+                registry.display()
+            )
+        })
+}
+
+/// `text` with all white space removed.
+fn squeezed(text: &str) -> String {
+    text.split_whitespace().collect()
+}
+
+/// T10.8vc review: on Android the process ends right after the screen's `exiting()`, so the
+/// process's exit token (`Shared::stop`) is never renewed and no background run follows an exit
+/// in the same process. Read from the pinned sources: an Activity's `onDestroy` sends the window
+/// `Destroyed` only when it is not a configuration change (a rotation never reaches `exiting`);
+/// tauri-runtime-wry turns the last window's `Destroyed` into `ExitRequested` and, unless
+/// prevented (this app never prevents it), `ControlFlow::Exit`; tao's Android loop then sends
+/// `LoopDestroyed` and returns, which tauri-runtime-wry turns into `RunEvent::Exit` (our
+/// `exiting`), and tao's `run` ends the process with `std::process::exit`. Tauri's `App::run` is
+/// that runtime's `run`. The versions are asserted from `Cargo.lock`, so an upgrade fails here
+/// until these lines are read again.
+#[test]
+fn sync_shared_exit_ends_the_process_at_the_pinned_tao_and_tauri() {
+    let (tao_v, wry_v) = (locked_version("tao"), locked_version("tauri-runtime-wry"));
+    assert_eq!(tao_v, "0.37.2", "tao moved: re-read its Android exit path");
+    assert_eq!(
+        wry_v, "2.12.3",
+        "tauri-runtime-wry moved: re-read its exit path"
+    );
+    let tao = registry_crate("tao", &tao_v, "src/platform_impl/android/mod.rs");
+    let wry = registry_crate("tauri-runtime-wry", &wry_v, "src/lib.rs");
+    // tao 0.37.2 src/platform_impl/android/ndk_glue.rs, `onDestroy` (about lines 726-741).
+    let glue = squeezed(
+        &std::fs::read_to_string(tao.join("src/platform_impl/android/ndk_glue.rs")).unwrap(),
+    );
+    assert!(glue.contains(
+        "if!is_changing_configurations{wake(Event::WindowEvent{id:WindowId(super::WindowId(activity_id)),event:WindowEvent::Destroyed,});"
+    ));
+    assert_eq!(glue.matches("WindowEvent::Destroyed").count(), 1);
+    // tao 0.37.2 src/platform_impl/android/mod.rs: `run` (about 199-205) and `run_return`'s exit.
+    let android =
+        squeezed(&std::fs::read_to_string(tao.join("src/platform_impl/android/mod.rs")).unwrap());
+    assert!(android.contains(
+        "{letexit_code=self.run_return(event_handler);::std::process::exit(exit_code);}"
+    ));
+    assert!(android.contains(
+        "self.call_event_handler(event_handler,control_flow,event::Event::LoopDestroyed);returncode;"
+    ));
+    // tauri-runtime-wry 2.12.3 src/lib.rs: `run` (about 3091), `LoopDestroyed` (about 4131) and
+    // the last window's `Destroyed` (about 4256-4268).
+    let runtime = squeezed(&std::fs::read_to_string(wry.join("src/lib.rs")).unwrap());
+    assert!(runtime.contains(
+        "fnrun<F:FnMut(RunEvent<T>)+'static>(self,callback:F){letevent_handler=make_event_handler(self.context,callback);self.event_loop.run(event_handler)}"
+    ));
+    assert!(runtime.contains("Event::LoopDestroyed=>{callback(RunEvent::Exit);}"));
+    assert_eq!(runtime.matches("callback(RunEvent::Exit)").count(), 1);
+    assert!(runtime.contains(
+        "callback(RunEvent::ExitRequested{code:None,tx});letrecv=rx.try_recv();letshould_prevent=matches!(recv,Ok(ExitRequestedEventAction::Prevent));if!should_prevent{*control_flow=ControlFlow::Exit;}"
+    ));
+    // Tauri's `App::run` (the pinned tauri, src/app.rs) runs that runtime.
+    let app = squeezed(&std::fs::read_to_string(tauri_source().join("src/app.rs")).unwrap());
+    assert!(
+        app.contains(".runtime.take().unwrap().run(self.make_run_event_loop_callback(callback));")
+    );
+    // This app: `exiting` only on `RunEvent::Exit`, and it never prevents an exit.
+    let lib = squeezed(include_str!("lib.rs"));
+    assert!(lib.contains("tauri::RunEvent::Exit=>exiting(app),"));
+    assert_eq!(lib.matches("exiting(app)").count(), 1);
+    assert!(!lib.contains("prevent_exit"));
+    assert!(!lib.contains("ExitRequested"));
+}
+
 /// The pinned Tauri's source in the cargo registry (`cargo fetch` puts it there).
 fn tauri_source() -> PathBuf {
     let manifest =

@@ -94,10 +94,6 @@ pub struct SyncHost {
     /// The bounded pass on its way, if any ([`Self::pass_within`]). Taken alone, never with
     /// the slot or the store.
     pass: Mutex<Option<RunningPass>>,
-    /// The offload state the bounded passes that offload share ([`Self::pass_offloading_within`],
-    /// T10.8vc): one per host, so a request is handed to the offload host once per process
-    /// across passes, as one thread's steps hand it once.
-    pass_offload: Arc<Offload>,
     /// Tests: what runs inside a pass's tick, with the tick lock held.
     #[cfg(test)]
     pass_in_tick: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -157,7 +153,6 @@ impl SyncHost {
             spare: Mutex::new(None),
             spare_generation: std::sync::atomic::AtomicU64::new(0),
             pass: Mutex::new(None),
-            pass_offload: Arc::new(Offload::new()),
             #[cfg(test)]
             pass_in_tick: Mutex::new(None),
             #[cfg(test)]
@@ -822,7 +817,8 @@ impl SyncHost {
 
     /// [`Self::pass_within`] that also runs summary offload's step (T10.8vc: the phone's
     /// background run), with the offload host set by [`Self::set_offload_host`] (none set: no
-    /// step) and one offload state kept by this host across its passes. In the pass's own thread,
+    /// step) and an offload state of its own, as each sync thread has (so the next pass hands
+    /// again a hand-back whose continuation ended without settling). In the pass's own thread,
     /// in this order: the tick (push, then pull, so the step reads the claims, answers and
     /// hand-backs just pulled); the step, as a sync thread runs it after its tick (under the
     /// store's step lock, so it never steps beside a thread or another pass, and only while the
@@ -890,13 +886,16 @@ impl SyncHost {
             };
             let stop = client.stop_flag();
             let stopped = Arc::clone(&stop);
-            // Read now, under the lifecycle lock: a host set later serves the next pass.
+            // Read now, under the lifecycle lock: a host set later serves the next pass. Each pass
+            // steps with an offload state of its own, as each sync thread does: a hand-back whose
+            // continuation started and ended without settling is handed again by the next pass
+            // rather than never, which a state kept for the process would do.
             let offload = if offloading {
                 self.offload
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .clone()
-                    .map(|host| (Arc::clone(&self.pass_offload), host))
+                    .map(|host| (Arc::new(Offload::new()), host))
             } else {
                 None
             };

@@ -301,11 +301,6 @@ const REVIEWED_OFFLOAD: &[(&str, &str)] = &[
         "named by the phone's tests only: reads whether a pending ask is still stored",
     ),
     ("Spawn", "how the host starts a thread, a type"),
-    (
-        "StopSource",
-        "T10.8vc: where each continuation takes its stop token as it starts (the process's exit, \
-         renewed by a background run after an exit), a type",
-    ),
     ("WriterKind", "a presence word, kept with a device's name"),
 ];
 

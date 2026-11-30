@@ -1210,11 +1210,13 @@ fn sync_host_pass_limit_on_a_wall_clock_counts_a_sleep() {
 // ---- T10.8vc: a bounded pass that runs the offload step ----
 
 /// An offload host that counts the steps' scans (every scan asks it what it writes first) and the
-/// hand-backs it is given, refusing each.
+/// hand-backs it is given, refusing each, or with `starts` answering each started and then doing
+/// nothing (a continuation that ended without settling).
 #[derive(Default)]
 struct CountsSteps {
     scans: std::sync::atomic::AtomicUsize,
     handed: std::sync::atomic::AtomicUsize,
+    starts: bool,
 }
 
 impl CountsSteps {
@@ -1235,7 +1237,11 @@ impl crate::offload::OffloadHost for CountsSteps {
     fn continue_run(&self, _: crate::offload::WriteHere) -> crate::offload::ContinueAnswer {
         self.handed
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        crate::offload::ContinueAnswer::Refused
+        if self.starts {
+            crate::offload::ContinueAnswer::Started
+        } else {
+            crate::offload::ContinueAnswer::Refused
+        }
     }
     fn write_for(&self, _: earshot_core::model::SummaryRequest) {}
 }
@@ -1365,6 +1371,44 @@ fn sync_host_pass_offloading_hands_back_a_decline_it_pulled() {
     );
     assert!(declined(&b.svc), "the pass's tick pulled the decline");
     assert_eq!(host.handed(), 1, "the same pass's step handed the run back");
+}
+
+/// Each pass steps with an offload state of its own: a hand-back whose continuation answered
+/// started and then ended without settling the run is handed again by the next pass (with one
+/// state kept for the process it never would be, however long the phone stays in the
+/// background).
+#[test]
+fn sync_host_pass_offloading_hands_an_unsettled_run_back_again_at_the_next_pass() {
+    let env = relay();
+    let (a, b) = pair_for_pass(&env.relay.url(), "sync-pass-step-again");
+    let host = Arc::new(CountsSteps {
+        starts: true,
+        ..CountsSteps::default()
+    });
+    b.host
+        .set_offload_host(Arc::clone(&host) as Arc<dyn crate::offload::OffloadHost>);
+    let clock = earshot_proc::HandClock::default();
+    let m = crate::testutil::meeting(&b.svc, "Handed back and left", 83);
+    crate::offload::ask(&b.svc, m, a.svc.store().device())
+        .unwrap()
+        .expect("the request was written");
+    assert_eq!(
+        b.host.pass_within(&b.svc, PASS_LIMIT, &clock.awake()),
+        PassOutcome::Done(Ok(()))
+    );
+    pull_once(&a);
+    crate::offload::Offload::new()
+        .step(&a.svc, &mut || None, &CountsSteps::default())
+        .unwrap();
+    pull_once(&a);
+    for pass in 1..=2 {
+        assert_eq!(
+            b.host
+                .pass_offloading_within(&b.svc, PASS_LIMIT, &clock.awake()),
+            PassOutcome::Done(Ok(()))
+        );
+        assert_eq!(host.handed(), pass, "pass {pass} handed it back");
+    }
 }
 
 /// What the step writes goes out in the same pass: a request this device is asked, pulled by the
