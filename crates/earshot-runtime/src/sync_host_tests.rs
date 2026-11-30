@@ -952,14 +952,6 @@ fn sync_host_a_removal_says_gone_before_it_asks_the_relay() {
             "the other device saw it gone before the relay was asked (restart {restart})"
         );
         assert_eq!(b.host.running(), restart, "restart {restart}");
-        // The removed thread is remembered as retired (its gone may still be on its way), so
-        // the next start supersedes it and waits for that gone; the restart already has.
-        let retired = b.host.retired_for_test();
-        assert_eq!(retired.len(), usize::from(!restart), "restart {restart}");
-        if !restart {
-            b.host.start_if_on(&b.svc);
-            assert!(retired[0].is_superseded(), "the next start took it over");
-        }
         assert!(b.vault.has().unwrap(), "still set up");
         b.host.stop_thread_and_wait();
     }
@@ -972,64 +964,6 @@ fn sync_host_removal_gone_wait_is_one_and_a_half_seconds() {
     assert_eq!(REMOVAL_GONE_WAIT, Duration::from_millis(1500));
     let a = computer("sync-host-removal-wait");
     assert_eq!(a.host.removal_gone_wait(), REMOVAL_GONE_WAIT);
-}
-
-/// T10.8 third review: a start never lets its new thread begin while a gone of a thread it takes
-/// over from can still reach the relay. Here the old thread's gone is held behind its presence
-/// lock (as behind a beat in flight) when the start comes: the start waits, the gone gives way
-/// (the old thread was superseded), and nothing is sent after the new thread could beat.
-#[test]
-fn sync_host_a_start_waits_for_an_earlier_gone_to_settle() {
-    let env = relay();
-    let a = computer("sync-host-gone-settles");
-    crate::sync::set_up_first_device(&a.svc, &*a.vault, &env.relay.url(), SECRET).unwrap();
-    // Beats an hour apart: after the first announcement no beat of the old thread is due.
-    let host = SyncHost::with_timing(
-        Arc::clone(&a.vault) as Arc<dyn SyncVault>,
-        SyncTiming {
-            tick: Duration::from_millis(100),
-            poll: Duration::from_millis(10),
-            presence: Duration::from_secs(3600),
-        },
-    );
-    host.start_if_on(&a.svc);
-    let old = host.thread_client_for_test().expect("a thread runs");
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while presence_sends(&old) == 0 {
-        assert!(Instant::now() < deadline, "never announced");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let before = presence_sends(&old);
-    let beats = host.slot().as_ref().unwrap().beats_for_test();
-    let held = beats.lock().unwrap();
-    // The gone is on its way, held at the presence lock.
-    let rx = host.say_gone().expect("a gone is sent");
-    std::thread::scope(|scope| {
-        let start = scope.spawn(|| host.start_if_on(&a.svc));
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while host.gone_waits_for_test().0 < 2 {
-            assert!(
-                Instant::now() < deadline,
-                "the start never reached its wait"
-            );
-            std::thread::yield_now();
-        }
-        drop(held);
-        start.join().unwrap();
-    });
-    rx.recv_timeout(Duration::from_secs(30)).unwrap();
-    assert_eq!(
-        host.gone_waits_for_test().1,
-        0,
-        "no earlier gone could reach the relay once the new thread began"
-    );
-    assert_eq!(
-        presence_sends(&old),
-        before,
-        "the superseded thread's gone gave way"
-    );
-    assert!(host.running());
-    host.stop_thread_and_wait();
 }
 
 // ---- T10.8g: one bounded pass ----

@@ -16,7 +16,13 @@
 //! progress cannot hold it up) and stops the regular beats; [`SyncThread::back`] after a resume
 //! makes the thread tick at once and beat after the first tick that reaches the relay.
 //! [`super::presence::Beats`] decides what is sent, behind one lock held across every presence
-//! send, so a gone and a beat never overtake each other.
+//! send, so a gone and a beat of one thread never overtake each other.
+//!
+//! A known limit (T10.8 fourth review): that lock is per thread. A gone sent by an earlier
+//! thread, even one whose wait timed out, can reach the relay after a new thread's first beat,
+//! and the relay orders presence by arrival only, so the other devices then show this device
+//! offline until its next beat ([`super::PRESENCE_EVERY`], 60 s). A per-device presence sequence
+//! on the relay would close it; it is not done.
 //!
 //! Summary offload (T11.3da): a thread started with [`SyncThread::start_offloading`] runs
 //! [`crate::offload::Offload::step`] after every tick, whatever its outcome (an unclaimed
@@ -112,44 +118,6 @@ struct Signal {
 pub struct Superseder {
     signal: Arc<(Mutex<Signal>, Condvar)>,
     stop: Arc<AtomicBool>,
-    flight: Arc<GoneFlight>,
-}
-
-/// A thread's gone presence sends that may still reach the relay (T10.8 third review): each is
-/// counted from before it looks whether its thread was superseded until it has been sent or has
-/// given way. A superseded thread's gone that has not been sent never is, and one already on
-/// the wire ends at its request timeout, so a host that waits for the count to reach zero
-/// after superseding ([`Superseder::wait_gone_settled`]) knows no gone of the old thread can land
-/// after the new thread's first beat.
-#[derive(Default)]
-struct GoneFlight {
-    count: Mutex<usize>,
-    settled: Condvar,
-}
-
-impl GoneFlight {
-    fn begin(&self) {
-        *self.count.lock().unwrap_or_else(PoisonError::into_inner) += 1;
-    }
-
-    fn end(&self) {
-        let mut n = self.count.lock().unwrap_or_else(PoisonError::into_inner);
-        *n = n.saturating_sub(1);
-        drop(n);
-        self.settled.notify_all();
-    }
-
-    fn wait(&self) {
-        let mut n = self.count.lock().unwrap_or_else(PoisonError::into_inner);
-        while *n > 0 {
-            n = self.settled.wait(n).unwrap_or_else(PoisonError::into_inner);
-        }
-    }
-
-    #[cfg(test)]
-    fn pending(&self) -> usize {
-        *self.count.lock().unwrap_or_else(PoisonError::into_inner)
-    }
 }
 
 impl std::fmt::Debug for Superseder {
@@ -185,20 +153,6 @@ impl Superseder {
             .stop
     }
 
-    /// Waits until no gone presence of the thread can still reach the relay: each one in flight
-    /// has been sent or, after [`Self::supersede`], has given way. Bounded by a presence
-    /// request's own timeout; never call it before superseding, or a gone not yet sent is sent.
-    pub fn wait_gone_settled(&self) {
-        self.flight.wait();
-    }
-
-    /// How many of the thread's gone sends may still reach the relay (tests).
-    #[cfg(test)]
-    #[must_use]
-    pub fn gone_pending(&self) -> usize {
-        self.flight.pending()
-    }
-
     /// Whether [`Self::supersede`] was called.
     #[must_use]
     pub fn is_superseded(&self) -> bool {
@@ -230,8 +184,6 @@ pub struct SyncThread {
     /// Set by [`Self::say_gone`], cleared by [`Self::back`]: a gone thread sends only while it
     /// is still set, so a resume that overtook it is not undone.
     leaving: Arc<AtomicBool>,
-    /// Its gone sends that may still reach the relay ([`GoneFlight`]).
-    flight: Arc<GoneFlight>,
 }
 
 impl std::fmt::Debug for SyncThread {
@@ -312,12 +264,11 @@ impl SyncThread {
         let stop = client.stop_flag();
         let client = Arc::new(client);
         let beats = Arc::new(Mutex::new(Beats::default()));
-        let flight = Arc::new(GoneFlight::default());
         let theirs = Arc::clone(&signal);
-        let (c, b, f) = (Arc::clone(&client), Arc::clone(&beats), Arc::clone(&flight));
+        let (c, b) = (Arc::clone(&client), Arc::clone(&beats));
         let handle = std::thread::Builder::new()
             .name("earshot-sync".into())
-            .spawn(move || run(&c, timing, &theirs, &b, &f, offload.as_ref()))
+            .spawn(move || run(&c, timing, &theirs, &b, offload.as_ref()))
             .map_err(RuntimeError::Spawn)?;
         Ok(Self {
             signal,
@@ -326,7 +277,6 @@ impl SyncThread {
             client,
             beats,
             leaving: Arc::new(AtomicBool::new(false)),
-            flight,
         })
     }
 
@@ -341,35 +291,26 @@ impl SyncThread {
         if self.leaving.swap(true, Ordering::SeqCst) {
             return None;
         }
-        let (client, beats, leaving, signal, flight) = (
+        let (client, beats, leaving) = (
             Arc::clone(&self.client),
             Arc::clone(&self.beats),
             Arc::clone(&self.leaving),
-            Arc::clone(&self.signal),
-            Arc::clone(&self.flight),
         );
-        // Counted before it looks whether the thread was superseded ([`GoneFlight`]).
-        self.flight.begin();
         let (tx, rx) = sync_channel(1);
-        let spawned = std::thread::Builder::new()
+        std::thread::Builder::new()
             .name("earshot-sync-gone".into())
             .spawn(move || {
                 {
                     let mut b = beats_of(&beats);
-                    // A resume that came first wins: nothing to take back. A new thread that has
-                    // taken this one's place wins too: its announcement must not be undone.
-                    if leaving.load(Ordering::SeqCst) && !superseded(&signal) && b.go_away() {
+                    // A resume that came first wins: nothing to take back.
+                    if leaving.load(Ordering::SeqCst) && b.go_away() {
                         let _ = catch_unwind(AssertUnwindSafe(|| client.send_presence(true)));
                     }
                 }
-                flight.end();
                 let _ = tx.send(());
-            });
-        if spawned.is_err() {
-            self.flight.end();
-            return None;
-        }
-        Some(rx)
+            })
+            .ok()
+            .map(|_| rx)
     }
 
     /// This device is back (Windows resumed): the thread ticks at once whatever the back-off,
@@ -396,7 +337,6 @@ impl SyncThread {
         Superseder {
             signal: Arc::clone(&self.signal),
             stop: Arc::clone(&self.stop),
-            flight: Arc::clone(&self.flight),
         }
     }
 
@@ -572,7 +512,6 @@ fn run(
     timing: SyncTiming,
     signal: &(Mutex<Signal>, Condvar),
     beats: &Mutex<Beats>,
-    flight: &GoneFlight,
     offload: Option<&(Arc<Offload>, Arc<dyn OffloadHost>)>,
 ) {
     // Started held: nothing is read or done until the host says so, or stops this thread (the
@@ -622,18 +561,15 @@ fn run(
                 // says nothing here, and a thread another has taken the place of says nothing
                 // and hands nothing back: the new thread announces itself and owns the
                 // hand-backs ([`Superseder`]).
-                // Counted before it looks whether it was superseded ([`GoneFlight`]).
-                flight.begin();
                 let say_gone = s.gone && !s.superseded;
                 drop(s);
                 // Best effort: the other devices see this one go at once, not after the
-                // online window. Superseded meanwhile, it gives way.
+                // online window.
                 let b = beats_of(beats);
-                if b.announced() && say_gone && !superseded(signal) {
+                if b.announced() && say_gone {
                     let _ = catch_unwind(AssertUnwindSafe(|| client.send_presence(true)));
                 }
                 drop(b);
-                flight.end();
                 // Turned off: no step runs until it is turned on, so what this device asked is
                 // handed back now rather than left waiting (T11.6c).
                 if say_gone && let Some(pair) = offload {

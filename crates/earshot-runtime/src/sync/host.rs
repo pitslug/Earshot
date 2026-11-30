@@ -116,13 +116,6 @@ pub struct SyncHost {
     /// Tests: how long a removal waits for its thread's gone ([`REMOVAL_GONE_WAIT`] unless set).
     #[cfg(test)]
     removal_gone_wait: Mutex<Duration>,
-    /// Tests: how many starts reached the wait for earlier threads' gone sends.
-    #[cfg(test)]
-    gone_waits: std::sync::atomic::AtomicUsize,
-    /// Tests: the gone sends of the threads a start took over from that could still reach the
-    /// relay when it let its new thread begin (always 0 when the wait holds).
-    #[cfg(test)]
-    gone_pending_at_begin: std::sync::atomic::AtomicUsize,
 }
 
 /// Tests: what runs between building a page's client and keeping it.
@@ -174,10 +167,6 @@ impl SyncHost {
             before_removal: Mutex::new(None),
             #[cfg(test)]
             removal_gone_wait: Mutex::new(REMOVAL_GONE_WAIT),
-            #[cfg(test)]
-            gone_waits: std::sync::atomic::AtomicUsize::new(0),
-            #[cfg(test)]
-            gone_pending_at_begin: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -519,6 +508,8 @@ impl SyncHost {
             // summaries back. The next start tries again.
             return;
         };
+        // A gone an earlier thread sent may still land after this thread's first beat: an
+        // accepted limit, written at `say_gone`.
         // The new thread exists and has done nothing yet. Only now are the threads it takes
         // over from told: the running one (at once, not when the thread that joins it gets to
         // run) and any that was turned off and is still handing summaries back. Each starts no
@@ -526,36 +517,16 @@ impl SyncHost {
         // with the new thread, which owns the hand-backs from its first offload step (it hands
         // back what is still owed, as after a restart).
         let old = self.slot().take();
-        let mut taken_over = Vec::new();
         if let Some(t) = &old {
-            let s = t.superseder();
-            s.supersede();
-            taken_over.push(s);
+            t.superseder().supersede();
         }
         for earlier in self.retired().drain(..) {
             earlier.supersede();
-            taken_over.push(earlier);
         }
         // A bounded pass gives way to the thread too: told to stop, it ends at its next page,
         // and the new thread's first tick waits for its tick to end (ticks on one store are
         // exclusive).
         self.stop_pass();
-        // No gone of a thread it takes over from may land after the new thread's first beat
-        // (T10.8 third review): every thread that was stopped is in the slot or remembered as
-        // retired, whichever way it was stopped (sync off, a pause, a removal, a replacement),
-        // so each gone it may still send is waited for here or, superseded above, gives way.
-        // Bounded by a presence request's own timeout.
-        #[cfg(test)]
-        self.gone_waits
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        for t in &taken_over {
-            t.wait_gone_settled();
-        }
-        #[cfg(test)]
-        self.gone_pending_at_begin.store(
-            taken_over.iter().map(Superseder::gone_pending).sum(),
-            std::sync::atomic::Ordering::SeqCst,
-        );
         new.begin();
         retire(old);
         *self.slot() = Some(new);
@@ -643,8 +614,6 @@ impl SyncHost {
     fn stop_and_wait_locked(&self) {
         let old = self.slot().take();
         if let Some(t) = old {
-            // Its gone may still be on its way: the next start waits for it ([`Self::start_locked`]).
-            self.remember_retired(&t);
             t.stop();
         }
     }
@@ -711,17 +680,6 @@ impl SyncHost {
             .removal_gone_wait
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = wait;
-    }
-
-    /// Tests: how many starts reached the wait for earlier threads' gone sends, and how many of
-    /// those sends could still reach the relay when the last start let its thread begin.
-    #[cfg(test)]
-    pub fn gone_waits_for_test(&self) -> (usize, usize) {
-        (
-            self.gone_waits.load(std::sync::atomic::Ordering::SeqCst),
-            self.gone_pending_at_begin
-                .load(std::sync::atomic::Ordering::SeqCst),
-        )
     }
 
     /// A removal, starting the thread again after a failure when `restart` and one ran before.
@@ -1006,6 +964,12 @@ impl SyncHost {
 
     /// [`Self::say_gone_within`] without the wait: the receiver hears once the send has
     /// finished; `None` when nothing is sent (no thread, or never seen online).
+    ///
+    /// A known limit (T10.8 fourth review): a gone sent by an earlier thread, even one whose wait
+    /// timed out, can reach the relay after a new thread's first beat, and the relay orders
+    /// presence by arrival only, so the other devices then show this one offline until its next
+    /// beat ([`super::PRESENCE_EVERY`], 60 s). A per-device presence sequence on the relay would
+    /// close it; it is not done.
     #[must_use]
     pub fn say_gone(&self) -> Option<std::sync::mpsc::Receiver<()>> {
         self.slot().as_ref().and_then(SyncThread::say_gone)
