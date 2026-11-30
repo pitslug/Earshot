@@ -977,10 +977,16 @@ fn offload_asking_the_relay_check_is_bounded_by_the_steps_time() {
     let silent = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, relay.port)).unwrap();
     let begun = std::time::Instant::now();
     assert!(writers.relay_unreachable(&a.svc, Some(Duration::from_millis(300))));
+    let took = begun.elapsed();
+    // At least most of the step's bound: the request was really waiting on the silent relay
+    // (a refusal would come back at once and prove nothing about the bound).
     assert!(
-        begun.elapsed() < PEER_LOOKUP_LIMIT / 2,
-        "bounded by the step: {:?}",
-        begun.elapsed()
+        took >= Duration::from_millis(250),
+        "waited on the relay: {took:?}"
+    );
+    assert!(
+        took < PEER_LOOKUP_LIMIT / 2,
+        "bounded by the step: {took:?}"
     );
     drop(silent);
 }
