@@ -26,7 +26,8 @@
 //!   change refuses the step as not chosen (nothing is sent, the run moves on). A change that
 //!   returns to the same values during the key read (A, B, then A again) is not seen: the key
 //!   store and the settings are two stores with no common stamp, and the key is saved before its
-//!   address is bound, as on the desktop;
+//!   address is bound, as on the desktop (a known limit until PLAN T10.10c binds the address
+//!   inside the key record);
 //! - gives every request of the summary, repairs and merges included, at most
 //!   [`ONLINE_SUMMARY_LIMIT`] of time awake in all, counted from the build; a request with none
 //!   left is not sent (`NetError::TimeUp`), so the step fails with a word that moves on.
