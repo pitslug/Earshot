@@ -737,3 +737,40 @@ fn offload_online_a_hand_back_moves_on_to_the_online_service() {
         assert_eq!(server.requests().len(), usize::from(wrote), "{seed}");
     }
 }
+
+/// A change made during the push before the online step is honoured: the push runs before the
+/// settings are read, so a new address is the one sent to, and a pick moved off the endpoint
+/// refuses the step with nothing sent.
+#[test]
+fn offload_online_a_change_during_the_push_is_honoured() {
+    let a = Device::new("offload-online-push-change");
+    let keys = Arc::new(Keys::default());
+    let old = MockServer::start(vec![reply("Never written")]).unwrap();
+    let new = MockServer::start(vec![reply("Written at the new address")]).unwrap();
+    online(
+        &a.svc,
+        Service::OwnServer,
+        old.endpoint().as_str(),
+        vec![ENDPOINT],
+    );
+    let url = new.endpoint().to_string();
+    let moved = writers(&a, &keys).before_online(Arc::new(move |svc: &Services| {
+        online(svc, Service::OwnServer, &url, vec![ENDPOINT]);
+    }));
+    let m = meeting(&a.svc, "", 91);
+    let run = ask_computers(&a.svc, m, &moved, &CancelToken::new()).unwrap();
+    assert!(
+        matches!(run.summary, SummaryResult::Stored { .. }),
+        "{:?}",
+        run.summary
+    );
+    assert_eq!((old.requests().len(), new.requests().len()), (0, 1));
+    // The pick moved to Claude Code during the push: refused, nothing sent anywhere.
+    let unpicked = writers(&a, &keys).before_online(Arc::new(|svc: &Services| {
+        set_online_service(&mut svc.store(), Service::ClaudeCode).unwrap();
+    }));
+    let m2 = meeting(&a.svc, "", 92);
+    let run = ask_computers(&a.svc, m2, &unpicked, &CancelToken::new()).unwrap();
+    assert!(!matches!(run.summary, SummaryResult::Stored { .. }));
+    assert_eq!((old.requests().len(), new.requests().len()), (0, 1));
+}

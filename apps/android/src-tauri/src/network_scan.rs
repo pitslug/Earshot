@@ -226,8 +226,13 @@ const ONLINE_WRITERS_BUILD: &str = concat!("ComputersAndOnline", "::new(");
 /// The test file of the third network user, which alone may name the endpoint mock's crate.
 const ONLINE_TESTS_FILE: &str = "phone_online_tests.rs";
 
-/// The endpoint mock's crate: the one name holding a forbidden word that the online tests use.
+/// The endpoint mock's crate: one of the two names holding a forbidden word that the online
+/// tests use.
 const ENDPOINT_MOCK: &str = concat!("earshot_", "llm", "_replay");
+
+/// The other: one listener standing where the relay was, which accepts and never answers, so the
+/// push before the online step can be shown to stop with the app (T10.10a review). Once only.
+const BLACK_HOLE: &str = concat!("std::net::Tcp", "Listener::bind(");
 
 /// What the phone may name from the runtime's offload module, each with why (T10.9a, reviewed);
 /// the views' offload copy (`earshot_views::offload`) is not this module. Only
@@ -516,7 +521,11 @@ fn network_requests_go_only_through_the_models_download_and_the_sync_relay() {
                     && (sync.contains(&word) || computer_side.contains(&word)))
                 || (is(path, ONLINE_TESTS_FILE)
                     && ENDPOINT_MOCK.starts_with(word.as_str())
-                    && text.matches(word.as_str()).count() == text.matches(ENDPOINT_MOCK).count());
+                    && text.matches(word.as_str()).count() == text.matches(ENDPOINT_MOCK).count())
+                || (is(path, ONLINE_TESTS_FILE)
+                    && BLACK_HOLE.contains(word.as_str())
+                    && text.matches(word.as_str()).count() == 1
+                    && text.matches(BLACK_HOLE).count() == 1);
             if text.contains(&word) && !allowed {
                 found.push(format!("{} names {word}", path.display()));
             }

@@ -334,7 +334,7 @@ fn sync_phone_online_rows_reach_the_computer_before_a_slow_summary() {
     ));
     for (seed, first) in [(111, false), (112, true)] {
         let f = earshot_views_testkit::call_meeting(&phone.svc, seed);
-        let before = first.then(|| crate::phone_summaries::push_first(&pusher));
+        let before = first.then(|| crate::phone_summaries::push_first(&pusher, CancelToken::new()));
         let writers =
             crate::phone_summaries::writers(phone.sync.computers_only(), Arc::clone(&keys), before);
         let svc = phone.svc.clone();
@@ -386,4 +386,68 @@ fn sync_phone_online_start_up_recovery_stops_with_the_app() {
     assert!(recover(CancelToken::new()));
     let _ = the_request(&phone);
     assert!(!earshot_runtime::offload::ask_is_pending(&phone.svc, f.meeting).unwrap());
+}
+
+/// The push before the online step stops with the app: a pass waiting on a relay that never
+/// answers ends soon after the exit's token is cancelled, well inside the pass's own 60 s
+/// limit; and once cancelled no pass starts.
+#[test]
+fn sync_phone_online_push_stops_with_the_app() {
+    let (env, _computer, phone) = joined(quick());
+    let url = env.relay.url();
+    let addr = url
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .to_owned();
+    drop(env);
+    // The relay's address again, now a listener that accepts and never answers.
+    let hole = std::net::TcpListener::bind(&addr).expect("the relay's port again");
+    let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for stream in hole.incoming().flatten() {
+            held.push(stream);
+            let _ = seen_tx.send(());
+        }
+    });
+    let pusher = Arc::new(PhoneSync::new(
+        Arc::clone(&phone.vault) as Arc<dyn SyncVault>
+    ));
+    // Cancelled first: nothing starts.
+    let stopped = CancelToken::new();
+    stopped.cancel();
+    crate::phone_summaries::push_first(&pusher, stopped)(&phone.svc);
+    assert!(seen_rx.try_recv().is_err(), "no pass started");
+    // Cancelled while the pass waits on the relay.
+    let stop = CancelToken::new();
+    let hook = crate::phone_summaries::push_first(&pusher, stop.clone());
+    let svc = phone.svc.clone();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        hook(&svc);
+        let _ = done_tx.send(());
+    });
+    seen_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the pass reached the relay's address");
+    assert!(done_rx.try_recv().is_err(), "the pass is still waiting");
+    stop.cancel();
+    done_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the pass ended once the app stopped");
+}
+
+/// The stoppable clock never goes backwards and reads a whole pass limit ahead once stopped.
+#[test]
+fn sync_phone_online_stoppable_clock_jumps_ahead_once_stopped() {
+    let hand = earshot_proc::HandClock::default();
+    let stop = CancelToken::new();
+    let clock = crate::phone_summaries::stoppable_clock(hand.awake(), stop.clone());
+    hand.advance(Duration::from_secs(5));
+    assert_eq!(clock.now(), Duration::from_secs(5));
+    stop.cancel();
+    assert_eq!(
+        clock.now(),
+        Duration::from_secs(5) + crate::phone_sync::AFTER_MEETING_LIMIT
+    );
 }

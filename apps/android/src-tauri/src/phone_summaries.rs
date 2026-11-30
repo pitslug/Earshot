@@ -23,6 +23,7 @@
 
 use std::sync::Arc;
 
+use earshot_core::asr::CancelToken;
 use earshot_keystore_android::ApiKeyVault;
 use earshot_runtime::offload::{ComputersAndOnline, ComputersOnly};
 use earshot_runtime::summary_order::{
@@ -59,15 +60,49 @@ pub fn writers(
 }
 
 /// The phone's step before an online summary (T10.10a review): the bounded pass after a
-/// meeting (`PhoneSync::pass_after_cleanup`, the paired relay only, at most its own limit), so
-/// the finished meeting's rows reach the user's other devices before the summary's requests,
-/// however long the endpoint takes. Held weakly: the sync host owns these writers.
+/// meeting (`PhoneSync::pass_after_cleanup_on`, the paired relay only, at most its own limit),
+/// so the finished meeting's rows reach the user's other devices before the summary's requests,
+/// however long the endpoint takes. `stop` (the app's exit) ends it: nothing starts once it is
+/// cancelled, and a pass on its way ends within the host's look interval ([`stoppable_clock`]).
+/// Held weakly: the sync host owns these writers.
 #[must_use]
-pub fn push_first(sync: &Arc<PhoneSync>) -> BeforeOnline {
+pub fn push_first(sync: &Arc<PhoneSync>, stop: CancelToken) -> BeforeOnline {
+    push_first_on(sync, stop, earshot_proc::AwakeClock::system())
+}
+
+/// [`push_first`] on `clock` (tests).
+#[must_use]
+pub fn push_first_on(
+    sync: &Arc<PhoneSync>,
+    stop: CancelToken,
+    clock: earshot_proc::AwakeClock,
+) -> BeforeOnline {
     let sync = Arc::downgrade(sync);
+    let clock = stoppable_clock(clock, stop.clone());
     Arc::new(move |services: &Services| {
+        if stop.is_cancelled() {
+            return;
+        }
         if let Some(sync) = sync.upgrade() {
-            let _ = sync.pass_after_cleanup(services);
+            let _ = sync.pass_after_cleanup_on(services, &clock);
+        }
+    })
+}
+
+/// `clock`, read a whole pass limit ahead once `stop` is cancelled: the bounded pass reads it
+/// before every request and while it waits, so it gives its requests no more time and ends
+/// itself (`PassOutcome::LimitReached`). It still never goes backwards.
+#[must_use]
+pub fn stoppable_clock(
+    clock: earshot_proc::AwakeClock,
+    stop: CancelToken,
+) -> earshot_proc::AwakeClock {
+    earshot_proc::AwakeClock::from_fn(move || {
+        let now = clock.now();
+        if stop.is_cancelled() {
+            now.saturating_add(crate::phone_sync::AFTER_MEETING_LIMIT)
+        } else {
+            now
         }
     })
 }

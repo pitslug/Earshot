@@ -16,12 +16,17 @@
 //!   writer, in the order's order. An order of the local model alone runs nothing, as T10.9a.
 //!
 //! The endpoint step (T10.10a review):
-//! - reads the pick, the settings and whether a key is needed under the store lock, then reads
-//!   the key with the lock free (the Keystore is a JNI call), then, when it read a key, checks
-//!   under the lock again that the pick, the settings and the key's binding are unchanged; any
-//!   change refuses the step as not chosen (nothing is sent, the run moves on);
 //! - runs its hook first ([`ComputersAndOnline::before_online`]: the phone's bounded push, so a
-//!   finished meeting's rows reach the user's other devices before the summary's requests);
+//!   finished meeting's rows reach the user's other devices before the summary's requests),
+//!   before it reads anything, so a change to the pick, address or key during the push is
+//!   honoured;
+//! - then reads the pick, the settings and whether a key is needed under the store lock, reads
+//!   the key with the lock free (the Keystore is a JNI call) and, when it read a key, checks
+//!   under the lock again that the pick, the settings and the key's binding are unchanged; any
+//!   change refuses the step as not chosen (nothing is sent, the run moves on). A change that
+//!   returns to the same values during the key read (A, B, then A again) is not seen: the key
+//!   store and the settings are two stores with no common stamp, and the key is saved before its
+//!   address is bound, as on the desktop;
 //! - gives every request of the summary, repairs and merges included, at most
 //!   [`ONLINE_SUMMARY_LIMIT`] of time awake in all, counted from the build; a request with none
 //!   left is not sent (`NetError::TimeUp`), so the step fails with a word that moves on.
@@ -127,6 +132,11 @@ impl ComputersAndOnline {
 
     /// The endpoint step: the one service this path builds.
     fn endpoint(&self, services: &Services) -> Built {
+        // The push first (it can take up to its own limit): what it waits through is then read
+        // below, right before the first request, so a change made meanwhile is honoured.
+        if let Some(before) = &self.before {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| before(services)));
+        }
         let read = match Self::read(services) {
             Ok(read) => read,
             Err(step) => return step,
@@ -143,9 +153,6 @@ impl ComputersAndOnline {
                 Ok(_) => return Built::Skip(SkipReason::NotChosen),
                 Err(step) => return step,
             }
-        }
-        if let Some(before) = &self.before {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| before(services)));
         }
         config.time_left = Some(time_left(self.limit, &self.clock));
         match SummaryService::new(&config, Arc::clone(&services.clock)) {

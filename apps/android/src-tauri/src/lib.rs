@@ -1489,7 +1489,7 @@ pub fn run() {
                     phone_summaries::writers(
                         sync.computers_only(),
                         phone_summaries::phone_keys(),
-                        Some(phone_summaries::push_first(&sync)),
+                        Some(phone_summaries::push_first(&sync, app_stop.clone())),
                     ),
                     spawn_named,
                     app_stop.clone(),
@@ -1517,7 +1517,7 @@ pub fn run() {
                         phone_summaries::writers(
                             sync.computers_only(),
                             phone_summaries::phone_keys(),
-                            Some(phone_summaries::push_first(&sync)),
+                            Some(phone_summaries::push_first(&sync, app_stop.clone())),
                         ),
                     ));
                     app.manage(MeetingsHost(Arc::clone(&meetings)));
@@ -1557,7 +1557,7 @@ pub fn run() {
                 phone_summaries::writers(
                     sync.computers_only(),
                     phone_summaries::phone_keys(),
-                    Some(phone_summaries::push_first(&sync)),
+                    Some(phone_summaries::push_first(&sync, app_stop.clone())),
                 ),
                 app_stop.clone(),
                 spawn_named,
