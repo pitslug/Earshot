@@ -1454,6 +1454,24 @@ impl Store {
         })
     }
 
+    /// The live meetings this device recorded that have no duration yet, by id (T10.8h2): the
+    /// meetings whose rows the outbox reads leave out. One scan of the meeting table, whatever
+    /// the outbox holds, so the sync thread can watch it every poll: a meeting leaving this
+    /// list (its duration written, or deleted) releases rows without adding an outbox entry.
+    ///
+    /// # Errors
+    /// Store errors.
+    pub fn unfinished_here(&self) -> Result<Vec<EntityId>, StoreError> {
+        // An id that is not a 16-byte blob (a damaged row) is left out rather than failing the
+        // whole read.
+        let mut st = self.conn.prepare(&format!(
+            "SELECT id FROM ({UNFINISHED_HERE}) \
+             WHERE typeof(id) = 'blob' AND length(id) = 16 ORDER BY id"
+        ))?;
+        let ids: Vec<[u8; 16]> = st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        Ok(ids.into_iter().map(EntityId::from_bytes).collect())
+    }
+
     /// How many rows wait to be sent.
     ///
     /// # Errors

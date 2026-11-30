@@ -1197,3 +1197,58 @@ fn offload_asking_a_join_requeue_alone_forgets_the_sent_at() {
         assert_eq!(r.withdrawn, usize::from(!join), "join {join}: {r:?}");
     }
 }
+
+/// T10.8h2's limit on the phone: a request asked for a meeting recorded here that has no
+/// duration stays in the outbox with its meeting, so it never reaches the relay; no claim
+/// window passes, the helper never sees it, and the run keeps waiting until Stop ends it.
+/// Control: a finished meeting asked in the same ticks has its last step withdrawn once seven
+/// days have passed.
+#[test]
+fn offload_asking_a_request_held_with_its_meeting_waits_until_stop() {
+    let relay = relay();
+    let (a, b) = pair(&relay);
+    order_of(&a.svc, vec![OrderStep::Computer(b.id())]);
+    let held = meeting(&a.svc, "Invented stand-up", 96);
+    {
+        let clock = Arc::clone(&a.svc.clock);
+        let mut db = a.svc.store();
+        let (store, hlc) = db.parts();
+        let mut row = store.meeting(held).unwrap().unwrap();
+        row.duration_ms = None;
+        row.meta.touch(hlc, &*clock);
+        store.put_meeting(row).unwrap();
+    }
+    let finished = meeting(&a.svc, "Invented planning", 97);
+    let (request, device) = asked(&a, held);
+    let (control, _) = asked(&a, finished);
+    let host = phone_host(&a, inline);
+    reach(&a, &host);
+    assert!(queued(&a, request), "held: it never left the outbox");
+    assert!(
+        !queued(&a, control),
+        "the control's request reached the relay"
+    );
+    a.clock.advance_ms(2 * ASKING_LAST_STEP_OPEN_MS);
+    a.client().tick().unwrap();
+    let r = a.step(&host);
+    assert_eq!(r.withdrawn, 1, "only the control's window passed: {r:?}");
+    assert_eq!(a.request(control).state, RequestState::Withdrawn);
+    assert_eq!(a.request(request).state, RequestState::Requested);
+    assert_eq!(waiting(&a, held).waiting_on, Some(request));
+    // The helper never sees it (the control's withdrawal reaches it first).
+    a.client().tick().unwrap();
+    b.client().tick().unwrap();
+    let helper = Helper::default();
+    let seen = b.step(&helper);
+    assert_eq!((seen.claimed, seen.handed), (0, 0), "{seen:?}");
+    assert!(b.svc.store().summary_request(request).unwrap().is_none());
+    // Stop ends it.
+    assert_eq!(
+        crate::summary_order::run::stop_waiting(&a.svc, held).unwrap(),
+        StopAnswer::Stopped { device }
+    );
+    assert_eq!(a.request(request).state, RequestState::Withdrawn);
+    let run = ended(&a, held);
+    assert_eq!(run.stopped, Some(request));
+    assert!(open_requests(&a, held).is_empty());
+}

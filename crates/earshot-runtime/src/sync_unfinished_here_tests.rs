@@ -217,3 +217,40 @@ fn sync_unfinished_here_the_end_of_a_recording_brings_the_push_forward() {
     b.client().tick().unwrap();
     assert_eq!(b.title(live).as_deref(), Some("Invented stand-up"));
 }
+
+/// Deleting a held meeting releases its tombstones early too (T10.8h2 re-review): the deletion
+/// rewrites rows that are already queued, so the outbox's length may not change; the meeting
+/// leaving the held list does.
+#[test]
+fn sync_unfinished_here_deleting_a_held_meeting_brings_the_push_forward() {
+    let relay = relay();
+    let (a, b) = pair(&relay);
+    let live = meeting(&a.svc, "Invented stand-up", 37);
+    unfinished_here(&a, live);
+    let held = a.svc.store().outbox_len().unwrap();
+    let thread = SyncThread::start(
+        a.client(),
+        SyncTiming {
+            tick: Duration::from_secs(3600),
+            poll: Duration::from_millis(10),
+            presence: Duration::from_secs(3600),
+        },
+    )
+    .unwrap();
+    wait_for("the first tick", || {
+        sync_status(&a.svc.store())
+            .unwrap()
+            .last_success_unix_ms
+            .is_some()
+    });
+    assert_eq!(a.svc.store().outbox_len().unwrap(), held);
+    a.clock.advance_ms(1_000);
+    a.svc.delete_meeting(live).unwrap();
+    wait_for(
+        "the tombstones were pushed before the next regular tick",
+        || a.svc.store().outbox_len().unwrap() == 0,
+    );
+    thread.stop();
+    b.client().tick().unwrap();
+    assert!(b.svc.store().meeting(live).unwrap().unwrap().meta.deleted);
+}
