@@ -1385,15 +1385,22 @@ fn sync_pass_after_cleanup_is_wired_to_the_recording_screens_cleanups() {
     assert!(code.contains("let_=after_sync.pass_after_cleanup(&services);"));
     assert!(code.contains(".with_after_cleanup(after),"));
     assert_eq!(code.matches(".pass_after_cleanup(").count(), 1);
-    // The phone's one call of the host's pass is the pass after a meeting.
+    // The phone's one call of the host's pass (`PhoneSync::pass`) serves the pass after a meeting
+    // and, since T10.8va, the background run, each with its own limit.
     let phone_sync = squeezed(include_str!("phone_sync.rs"));
-    assert!(phone_sync.contains("self.host.pass_within(services,AFTER_MEETING_LIMIT,clock)"));
+    assert!(phone_sync.contains("self.host.pass_within(services,limit,clock)"));
+    assert_eq!(phone_sync.matches(".pass_within(").count(), 1);
+    assert!(phone_sync.contains("self.pass(services,AFTER_MEETING_LIMIT,clock)"));
+    assert!(phone_sync.contains("self.pass(services,BACKGROUND_LIMIT,clock)"));
     // On the awake clock (AGENTS M14), never a clock that counts a sleep.
     assert!(
         phone_sync
             .contains("self.pass_after_cleanup_on(services,&earshot_proc::AwakeClock::system())")
     );
-    assert_eq!(phone_sync.matches("AwakeClock::system()").count(), 1);
+    assert!(phone_sync.contains(
+        "self.pass_in_background_on(services,cleaning,&earshot_proc::AwakeClock::system())"
+    ));
+    assert_eq!(phone_sync.matches("AwakeClock::system()").count(), 2);
     // A Finish (T10.4m) runs with the app open, where the thread does the work: no pass.
     let finish = squeezed(include_str!("finish_meeting.rs"));
     assert!(!finish.contains("pass_after_cleanup"));
@@ -1407,3 +1414,7 @@ mod damage;
 // Summaries asked of a computer (T10.9a), over these helpers.
 #[path = "phone_summary_tests.rs"]
 mod summaries;
+
+// The process's shared state and the background pass (T10.8va), over these helpers.
+#[path = "phone_shared_tests.rs"]
+mod shared;

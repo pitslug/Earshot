@@ -43,6 +43,10 @@ pub mod android_models;
 /// The panic hook, installed first in `run()`: a panic prints its place, never its message.
 pub mod crash;
 
+/// The background sync run's JNI entry, `BackgroundSync.nativePass` (T10.8va; its worker is
+/// T10.8vb's).
+#[cfg(target_os = "android")]
+pub mod background_jni;
 /// Finishing a meeting whose cleanup did not complete (T10.4m).
 pub mod finish_meeting;
 /// The phone's models page: the folder, downloads, progress and removal (T10.4g).
@@ -56,6 +60,9 @@ pub mod phone_export;
 /// The phone's in-person meetings over the runtime's driver (T10.4).
 #[cfg(target_os = "android")]
 pub mod phone_meeting;
+/// The process's one store, sync host and cleanup claims, made by the screen's setup or a
+/// background sync run, whichever comes first (T10.8va).
+pub mod phone_shared;
 /// Pairing and the Sync screen (T10.8d), and sync while the screen is in front (T10.8e): the
 /// phone's second network user, the paired relay.
 pub mod phone_sync;
@@ -312,7 +319,9 @@ type Recover = fn(&Services) -> earshot_runtime::recover::RecoveryReport;
 /// The production [`Recover`]: the runtime's, as the desktop runs it at its start (T9.18).
 const RECOVER: Recover = earshot_runtime::recover::recover_interrupted;
 
-/// Opens the store in `root` on a thread of its own, recovers, and puts the result in `slot`.
+/// Opens the store in `root` on a thread of its own, recovers, and puts the result in `slot`
+/// (tests; the app opens through `phone_shared::production`).
+#[cfg(test)]
 fn start_opening(slot: &Arc<StoreSlot>, root: Result<PathBuf, PhoneError>) {
     start_opening_with(slot, opener(root, RECOVER), spawn_named);
 }
@@ -871,7 +880,6 @@ pub const ASK_RECOVERY_THREAD: &str = "earshot-summary-ask-recover";
 /// (`offload::resume_continuations`), then the asks a meeting's cleanup did not reach
 /// (`offload::ask_pending`: the app ended or the cleanup was stopped while the ask waited behind a
 /// re-transcription). Nothing when the store cannot be opened. Returns whether the thread started.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 fn start_ask_recovery(
     slot: &Arc<StoreSlot>,
     writers: earshot_runtime::offload::ComputersOnly,
@@ -1388,7 +1396,6 @@ fn exiting(app: &tauri::AppHandle) {
 
 /// The store for the sync lifecycle's start (T10.8e): waits at most `phone_sync::STORE_LOOK`, so
 /// a hide heard meanwhile is acted on soon; still opening is asked again, a failed open is not.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 fn store_ready(slot: &StoreSlot) -> phone_sync::StoreReady {
     store_ready_within(slot, phone_sync::STORE_LOOK)
 }
@@ -1423,7 +1430,18 @@ pub fn run() {
     let builder = builder.plugin(vault_plugin::plugin());
     let built = builder
         .setup(|app| {
-            let slot = Arc::new(StoreSlot::default());
+            let root = app
+                .path()
+                .app_data_dir()
+                .map_err(|_| data_folder_error(None));
+            let cache = app.path().app_cache_dir().ok();
+            // The process's state (T10.8va): the store (opened on its own thread, recovery
+            // first), the sync host over the Android Keystore vault (T10.8d) with its listeners
+            // and offload host, and the cleanup claims; made here, or already by a background
+            // sync run (WorkManager, no screen) that came first in this process.
+            let shared = phone_shared::SHARED
+                .get_or_init(|| phone_shared::production(root.clone(), cache.as_deref()));
+            let slot = Arc::clone(&shared.slot);
             // Damaged items (T10.8e2b): what the banner and Repair show goes to this app's own
             // web view, counts and flags only.
             {
@@ -1437,57 +1455,21 @@ pub fn run() {
             app.manage(PhoneState {
                 slot: Arc::clone(&slot),
             });
-            let root = app
-                .path()
-                .app_data_dir()
-                .map_err(|_| data_folder_error(None));
-            // The phone's sync host over its Android Keystore vault (T10.8d), run while the screen
-            // is in front (T10.8e): what a tick brought goes to this app's own web view as ids
-            // only, a pulled meeting deletion sweeps the shared notes, and the lifecycle's own
-            // thread starts sync once the store has opened.
+            if let Some(sync) = &shared.sync {
+                app.manage(Arc::clone(sync));
+            }
+            // The meetings (Android, where the sync host always exists).
             #[cfg(target_os = "android")]
-            let sync = {
-                let sync = Arc::new(phone_sync::PhoneSync::on_phone());
-                let handle = app.handle().clone();
-                let shared_notes = app
-                    .path()
-                    .app_cache_dir()
-                    .ok()
-                    .map(|cache| cache.join(vault_folder::SHARED_NOTES_DIR));
-                let open = Arc::clone(&slot);
-                sync.hear_changes(
-                    Arc::new(move |e: &phone_sync::SyncEvent| {
-                        use tauri::Emitter;
-                        let _ = handle.emit(phone_sync::SYNC_EVENT, e);
-                    }),
-                    shared_notes,
-                    Arc::new(move || open.services(Duration::ZERO).ok()),
-                );
-                // What a tick says of damaged rows, and the end of a Repair (T10.8e2b), heard
-                // before the first start, as on the desktop.
-                sync.hear_damage(damage_listener(Arc::clone(&slot)));
-                // Summaries (T10.9a): the phone writes none; it goes on with a run a computer
-                // handed back and declines anything asked of it. Set before the first start.
-                let open = Arc::clone(&slot);
-                sync.ask_computers(
-                    Arc::new(move || open.services(Duration::ZERO).ok()),
-                    spawn_named,
-                );
-                let open = Arc::clone(&slot);
-                sync.run_with_screen(Box::new(move || store_ready(&open)), spawn_named);
-                app.manage(Arc::clone(&sync));
-                sync
-            };
-            #[cfg(target_os = "android")]
-            if let Ok(root) = &root {
+            if let (Ok(root), Some(sync)) = (&root, &shared.sync) {
                 let dir = models::models_dir(root);
                 let files = android_models::PhoneModelFiles::new(dir.clone());
                 let jobs = models::ModelJobs::new(Arc::new(files), spawn_named);
                 // The recording screen (T10.4h) over the recorder plugin's recorder and the
                 // phone's in-person meetings (T10.4), whose models it takes through the jobs.
                 if let Some(recorder) = recorder::recorder(app.handle()) {
-                    // The meetings a cleanup runs on, a recording's or a finish's (T10.4m).
-                    let cleaning = Arc::new(finish_meeting::Cleaning::default());
+                    // The meetings a cleanup runs on, a recording's or a finish's (T10.4m): the
+                    // process's, which a background sync run reads too (T10.8va).
+                    let cleaning = Arc::clone(&shared.cleaning);
                     let meetings = Arc::new(phone_meeting::PhoneMeetings::new(
                         Arc::clone(&slot),
                         earshot_runtime::backends::ModelDir::new(dir),
@@ -1502,7 +1484,7 @@ pub fn run() {
                     });
                     // Once a meeting's cleanup ends, one bounded sync pass on its thread
                     // (T10.8g), once the store is open.
-                    let after_sync = Arc::clone(&sync);
+                    let after_sync = Arc::clone(sync);
                     let after_slot = Arc::clone(&slot);
                     let after: record_screen::AfterCleanup = Arc::new(move || {
                         if let Ok(services) = after_slot.services(Duration::ZERO) {
@@ -1523,11 +1505,19 @@ pub fn run() {
                 );
                 app.manage(ModelsHost(jobs));
             }
-            start_opening(&slot, root);
-            start_damage_scan(&slot, spawn_named);
-            // Summary asks a cleanup did not reach (T10.9a), once the store has opened.
-            #[cfg(target_os = "android")]
-            start_ask_recovery(&slot, sync.computers_only(), spawn_named);
+            // What only a screen adds (T10.8va): what a tick brought goes to this app's own web
+            // view as ids only; sync runs while the screen is in front (T10.8e), its lifecycle's
+            // own thread starting it once the store has opened; the start-up damage scan; and
+            // the summary asks a cleanup did not reach (T10.9a).
+            let handle = app.handle().clone();
+            phone_shared::attach_screen(
+                shared,
+                Arc::new(move |e: &phone_sync::SyncEvent| {
+                    use tauri::Emitter;
+                    let _ = handle.emit(phone_sync::SYNC_EVENT, e);
+                }),
+                spawn_named,
+            );
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

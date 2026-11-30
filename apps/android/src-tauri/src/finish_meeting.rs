@@ -82,6 +82,16 @@ impl Cleaning {
         self.phase(meeting).is_some()
     }
 
+    /// Whether any claim holds any meeting now: a meeting records or is cleaned up (T10.8va: the
+    /// background sync pass waits for the next run instead of competing with it).
+    pub fn any(&self) -> bool {
+        !self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+    }
+
     /// The phase of `meeting`'s claim, if any.
     pub fn phase(&self, meeting: EntityId) -> Option<Phase> {
         self.0

@@ -20,11 +20,11 @@
 //! in a [`TypedCode`] from the moment the command receives it and wiped whenever it is dropped,
 //! whatever happens.
 //!
-//! Since T10.8e sync runs while Earshot's screen is in front, never as a standing background job
-//! (D26): [`SyncLifecycle`] starts the host's thread when the screen comes to the front (Android's
-//! `onResume`) and sync is on and set up, and says gone and pauses it when the screen leaves
-//! (`onPause`) or the app closes. Window focus is not read: it comes and goes with dialogs and
-//! pickers, and a focus after an `onPause` could leave sync running behind a whole background
+//! Since T10.8e sync runs while Earshot's screen is in front (D26; since T10.8va also in background
+//! runs, below): [`SyncLifecycle`] starts the host's thread when the screen comes to the front
+//! (Android's `onResume`) and sync is on and set up, and says gone and pauses it when the screen
+//! leaves (`onPause`) or the app closes. Window focus is not read: it comes and goes with dialogs
+//! and pickers, and a focus after an `onPause` could leave sync running behind a whole background
 //! recording. Tauri drops only the first activity's first `onResume`, which the lifecycle covers by
 //! starting with the screen in front; an activity recreated by a configuration change keeps its id,
 //! so its `onResume` arrives. An activity created and never resumed (behind the lock screen) counts
@@ -32,11 +32,10 @@
 //! is all it reads: a recording's foreground service keeps the process alive with no screen, and
 //! the process alive is not a reason to sync. Every host call that takes its lifecycle lock (a join
 //! or a removal holds it across requests) runs on the lifecycle's own thread, never on Android's
-//! main thread, which only records what it heard. A hide is a pause ([`SyncHost::pause`]), not
-//! sync turned off: gone is said once and nothing this phone asked is handed back. The two kind
-//! switches ask a running thread for a tick now. What a tick brought reaches the screen as ids
-//! only ([`SyncEvent`]), and a pulled meeting deletion sweeps the shared notes
-//! ([`sweep_shared_notes`]).
+//! main thread, which only records what it heard. A hide is a pause ([`SyncHost::pause`]), not sync
+//! turned off: gone is said once and nothing this phone asked is handed back. The two kind switches
+//! ask a running thread for a tick now. What a tick brought reaches the screen as ids only
+//! ([`SyncEvent`]), and a pulled meeting deletion sweeps the shared notes ([`sweep_shared_notes`]).
 //!
 //! Summaries (T10.9a, PLAN D19): the phone writes none itself. The host's offload seam is set
 //! here, before the first start ([`PhoneSync::ask_computers`]): the runtime's
@@ -66,6 +65,16 @@
 //! limit has come, and a page pulled after it is not applied. What the pass pulls reaches
 //! [`PhoneSync::hear_changes`]'s listener as a thread's tick does. A Finish (T10.4m) runs no pass:
 //! it is started from the meeting page, so the app is open and its sync thread does the work.
+//!
+//! Background runs (T10.8va, the owner, 2026-11-30, overriding T10.8e's "never as a standing
+//! background job"): a WorkManager worker (T10.8vb) runs [`PhoneSync::pass_in_background`] about
+//! every 15 minutes, one bounded pass of at most [`BACKGROUND_LIMIT`] through the same one call of
+//! the host's pass as the pass after a meeting, in the process's shared state
+//! (`crate::phone_shared`), so a process WorkManager started with no screen has one store and one
+//! host too. It sends nothing while a meeting records or is cleaned up; with the screen's thread
+//! running it leaves the work to it; the screen coming to the front takes a run over. The pass
+//! after a meeting that finds a background run on its way waits for it within its own limit and
+//! then passes once more itself.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -104,6 +113,57 @@ pub const JOIN_START_WAIT: Duration = Duration::from_secs(5);
 /// owner's "about 60 s" (2026-11-30), against T10.8a's computed 5 s best and about 25 s worst for
 /// pushing a one-hour meeting.
 pub const AFTER_MEETING_LIMIT: Duration = Duration::from_secs(60);
+
+/// How long a background pass may take, at most, in time awake (T10.8va). A judgement: twice
+/// the pass after a meeting, so a backlog of a few meetings (T10.8a: about 25 s worst for pushing
+/// one hour) and a pull fit, and with the store's [`crate::OPEN_WAIT`] before it (180 s in all)
+/// it stays well inside WorkManager's ten minutes for one run. What it does not send waits for
+/// the next run (about 15 minutes) or the screen.
+pub const BACKGROUND_LIMIT: Duration = Duration::from_secs(120);
+
+/// How often the pass after a meeting looks whether a pass already on its way has ended.
+const PASS_WAIT_LOOK: Duration = Duration::from_millis(20);
+
+/// What a background pass tells its worker (T10.8va; the worker, T10.8vb, maps it to its result).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Background {
+    /// Nothing more to do this run: the pass ended, the screen's thread or another pass does the
+    /// work, or a meeting records or is cleaned up (the next run passes).
+    Done,
+    /// The store, the relay or the limit stopped it: run again later.
+    Retry,
+    /// Sync is off or the phone is not paired: the worker can stop asking.
+    Off,
+}
+
+impl Background {
+    /// The number the JNI entry answers with (`BackgroundSync.nativePass`).
+    #[must_use]
+    pub const fn code(self) -> i32 {
+        match self {
+            Self::Done => 0,
+            Self::Retry => 1,
+            Self::Off => 2,
+        }
+    }
+
+    /// What `outcome`, a pass's, tells the worker.
+    #[must_use]
+    pub const fn of(outcome: PassOutcome) -> Self {
+        match outcome {
+            PassOutcome::Off => Self::Off,
+            // The screen's thread, or the pass after a meeting, does the work; a thread started
+            // during the pass took it over.
+            PassOutcome::ThreadRunning
+            | PassOutcome::AlreadyPassing
+            | PassOutcome::TakenOver
+            | PassOutcome::Done(Ok(())) => Self::Done,
+            PassOutcome::Done(Err(_)) | PassOutcome::LimitReached | PassOutcome::NotStarted => {
+                Self::Retry
+            }
+        }
+    }
+}
 
 /// The name of the lifecycle's thread.
 pub const LIFECYCLE_THREAD: &str = "earshot-sync-screen";
@@ -426,6 +486,9 @@ pub struct PhoneSync {
     host: Arc<SyncHost>,
     life: OnceLock<SyncLifecycle>,
     known: Arc<Known>,
+    /// How many times the pass after a meeting found a pass on its way and waited (tests' witness).
+    #[cfg(test)]
+    waited: std::sync::atomic::AtomicU64,
 }
 
 /// What the phone has heard its other devices say of themselves (T10.9a, the desktop's
@@ -490,6 +553,8 @@ impl PhoneSync {
             host,
             life: OnceLock::new(),
             known,
+            #[cfg(test)]
+            waited: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -638,12 +703,78 @@ impl PhoneSync {
     }
 
     /// [`Self::pass_after_cleanup`] on `clock` (tests move a hand clock).
+    ///
+    /// A pass already on its way (a background run, T10.8va) would otherwise make this one send
+    /// nothing: it waits for that pass to end, within the same [`AFTER_MEETING_LIMIT`] of time
+    /// awake, then passes once more itself with the time left. A pass still on its way when the
+    /// limit comes leaves this one answering [`PassOutcome::AlreadyPassing`].
     pub fn pass_after_cleanup_on(
         &self,
         services: &Services,
         clock: &earshot_proc::AwakeClock,
     ) -> PassOutcome {
-        self.host.pass_within(services, AFTER_MEETING_LIMIT, clock)
+        let begun = clock.now();
+        let first = self.pass(services, AFTER_MEETING_LIMIT, clock);
+        if first != PassOutcome::AlreadyPassing {
+            return first;
+        }
+        #[cfg(test)]
+        self.waited
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        loop {
+            let left = AFTER_MEETING_LIMIT.saturating_sub(clock.since(begun));
+            if left.is_zero() {
+                return PassOutcome::AlreadyPassing;
+            }
+            if !self.host.passing() {
+                return self.pass(services, left, clock);
+            }
+            std::thread::sleep(PASS_WAIT_LOOK.min(left));
+        }
+    }
+
+    /// One bounded pass of the host's: the phone's one call of it.
+    fn pass(
+        &self,
+        services: &Services,
+        limit: Duration,
+        clock: &earshot_proc::AwakeClock,
+    ) -> PassOutcome {
+        self.host.pass_within(services, limit, clock)
+    }
+
+    /// A background run (T10.8va, the worker's): one bounded pass of at most
+    /// [`BACKGROUND_LIMIT`] of time awake, unless a meeting records or is cleaned up now
+    /// (`cleaning` holds a claim), when it does nothing and says [`Background::Done`]: the
+    /// recording and its cleanup are never competed with, and the cleanup's own pass sends what
+    /// the meeting made. A claim made after the look does not stop the pass; that meeting's pass
+    /// after its cleanup waits for this one ([`Self::pass_after_cleanup`]). The screen coming to
+    /// the front during the pass takes it over (its thread's start tells the pass to stop).
+    pub fn pass_in_background(
+        &self,
+        services: &Services,
+        cleaning: &crate::finish_meeting::Cleaning,
+    ) -> Background {
+        self.pass_in_background_on(services, cleaning, &earshot_proc::AwakeClock::system())
+    }
+
+    /// [`Self::pass_in_background`] on `clock` (tests move a hand clock).
+    pub fn pass_in_background_on(
+        &self,
+        services: &Services,
+        cleaning: &crate::finish_meeting::Cleaning,
+        clock: &earshot_proc::AwakeClock,
+    ) -> Background {
+        if cleaning.any() {
+            return Background::Done;
+        }
+        Background::of(self.pass(services, BACKGROUND_LIMIT, clock))
+    }
+
+    /// How many times the pass after a meeting waited for a pass on its way (tests).
+    #[cfg(test)]
+    pub fn waited_for_pass(&self) -> u64 {
+        self.waited.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Whether the pass after a meeting is still on its way (tests).
