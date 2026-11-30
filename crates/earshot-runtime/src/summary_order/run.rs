@@ -633,8 +633,13 @@ pub trait StepWriters {
     /// Whether this device cannot reach its relay now (T10.9c review: an online writer whose
     /// connection could not be made holds the run only when the device itself is offline; an
     /// endpoint down while the relay answers is a writer failure that moves on). Asked only
-    /// after such a failure, when [`Self::holds_when_offline`]. Never by default.
-    fn relay_unreachable(&self, _services: &Services) -> bool {
+    /// after such a failure, when [`Self::holds_when_offline`], with what is left of that
+    /// step's own time (`None`: no bound of its own). Never by default.
+    fn relay_unreachable(
+        &self,
+        _services: &Services,
+        _within: Option<std::time::Duration>,
+    ) -> bool {
         false
     }
 }
@@ -1268,7 +1273,9 @@ fn run_steps(
                             SummaryResult::Failed { error, .. }
                                 if plan.writers.holds_when_offline()
                                     && nothing_sent(&error, &service.audit_log().entries())
-                                    && plan.writers.relay_unreachable(services) =>
+                                    && plan
+                                        .writers
+                                        .relay_unreachable(services, service.time_left()) =>
                             {
                                 return not_reached(services, meeting, run, out);
                             }

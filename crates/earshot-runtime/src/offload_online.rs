@@ -197,8 +197,8 @@ impl StepWriters for ComputersAndOnline {
         true
     }
 
-    fn relay_unreachable(&self, services: &Services) -> bool {
-        self.computers.relay_unreachable(services)
+    fn relay_unreachable(&self, services: &Services, within: Option<Duration>) -> bool {
+        self.computers.relay_unreachable(services, within)
     }
 }
 

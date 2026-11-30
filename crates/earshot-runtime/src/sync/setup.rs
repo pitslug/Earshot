@@ -65,8 +65,17 @@ fn keep(
     {
         let clock = std::sync::Arc::clone(&services.clock);
         let mut db = services.store();
-        let (store, hlc) = db.parts();
-        store.queue_everything(hlc, &*clock)?;
+        {
+            let (store, hlc) = db.parts();
+            store.queue_everything(hlc, &*clock)?;
+        }
+        // Every request is to be sent again: a phone's claim windows start again then (T10.9c
+        // review). Under the same store lock; a crash between the two leaves readings the next
+        // offload step clears when it finds the request queued.
+        let times = db.local_value(crate::offload::OFFLOAD_TIMES_KEY)?;
+        if let Some(bytes) = crate::offload::times_without_reached(times.as_deref()) {
+            local::set(&mut db, &DeviceRecord::OffloadTimes.key(), &bytes)?;
+        }
     }
     crate::vocabulary::with_stamp(services, |tx, stamp| -> Result<(), SyncProblem> {
         local::set_tx(

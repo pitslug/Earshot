@@ -65,6 +65,18 @@ impl Restartable {
     fn down(&mut self) {
         drop(self.relay.take());
     }
+    /// A copy of the relay's data, taken while it is down.
+    fn snapshot(&self) -> TempDir {
+        let copy = TempDir::new("offload-asking-relay-copy");
+        copy_tree(&self.dir.0.join("relay"), &copy.0.join("relay"));
+        copy
+    }
+    /// The relay's data put back from `copy`, while it is down.
+    fn restore(&self, copy: &TempDir) {
+        let data = self.dir.0.join("relay");
+        std::fs::remove_dir_all(&data).unwrap();
+        copy_tree(&copy.0.join("relay"), &data);
+    }
     fn up(&mut self) {
         let server = RelayServer::open(&Config {
             setup_secret: SECRET.into(),
@@ -73,6 +85,20 @@ impl Restartable {
         })
         .unwrap();
         self.relay = Some(LocalRelay::start_on(server, self.port).unwrap());
+    }
+}
+
+/// Copies the folder `from` to `to`, recursively.
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), &target).unwrap();
+        }
     }
 }
 
