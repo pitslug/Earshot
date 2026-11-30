@@ -637,3 +637,42 @@ fn sync_phone_online_a_key_saved_for_another_address_during_the_read_is_not_sent
         }
     }
 }
+
+/// T10.10c review: a save whose mirror write failed leaves the Keystore record naming another
+/// address than the mirror; at the mirror's address the page says no key is saved, as the
+/// summary decides (nothing sent). The control: a record that names the mirror's address is
+/// saved on the page and sent there.
+#[test]
+fn sync_phone_online_key_page_agrees_with_the_summary_on_a_stale_mirror() {
+    for stale in [true, false] {
+        let phone = phone();
+        let keys = no_keys();
+        let server = MockServer::start(vec![anthropic("Written at the mirror's address")]).unwrap();
+        page(
+            &phone,
+            PhoneService::AnthropicApi,
+            server.base_url().as_str(),
+            vec![ENDPOINT],
+        );
+        let here =
+            earshot_runtime::summary_settings::key_address(server.base_url().as_str()).unwrap();
+        let record_for = if stale {
+            "elsewhere.example.invalid:443".to_owned()
+        } else {
+            here.clone()
+        };
+        keys.save(KEY, &record_for).unwrap();
+        earshot_runtime::summary_settings::bind_address(&mut phone.svc.store(), &here).unwrap();
+        let saved = has_api_key(&phone.svc, &*keys).unwrap();
+        let f = earshot_views_testkit::call_meeting(&phone.svc, 96);
+        let run = ask_online(&phone, &keys, f.meeting);
+        assert_eq!(saved, stored(&run), "the page and the summary agree");
+        if stale {
+            assert!(!saved);
+            assert!(server.requests().is_empty());
+        } else {
+            assert!(saved, "{:?}", run.summary);
+            assert_eq!(server.requests()[0].header("x-api-key"), Some(KEY));
+        }
+    }
+}

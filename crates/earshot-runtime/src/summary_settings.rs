@@ -379,6 +379,10 @@ impl SavedKey {
 /// The version of the key record [`KeyRecord`] writes (T10.10c).
 pub const KEY_RECORD_VERSION: u32 = 1;
 
+/// [`KeyRecord::new`] writes each version byte as one `char`, which is one UTF-8 byte only
+/// below 0x80, and the reader tells versioned records from old ones by a first byte below 0x20.
+const _: () = assert!(KEY_RECORD_VERSION > 0 && KEY_RECORD_VERSION < 0x20);
+
 /// The bytes a credential store keeps for the Anthropic API key (T10.10c): the key together
 /// with the address it was saved for, so a read can never pair a key with another save's
 /// address. The one format of both apps (Windows Credential Manager's blob; the phone's
@@ -404,8 +408,9 @@ impl KeyRecord {
             return Err(ApiKeyError::Store(KEY_ADDRESS_UNUSABLE.to_owned()));
         }
         let mut text = String::with_capacity(4 + address.len() + 1 + key.len());
-        // The version's bytes are ASCII (U+0001 and U+0000), so the record stays a `String`
-        // and is wiped with `earshot_net::wipe_string`.
+        // The version's bytes are ASCII (U+0001 and U+0000; a const assert beside `KEY_RECORD_VERSION`), so each is
+        // one UTF-8 byte, the record stays a `String` and is wiped with
+        // `earshot_net::wipe_string`.
         for b in KEY_RECORD_VERSION.to_le_bytes() {
             text.push(char::from(b));
         }
@@ -441,16 +446,22 @@ impl fmt::Debug for KeyRecord {
 pub struct UnreadableKeyRecord;
 
 /// The key and address `bytes` hold ([`KeyRecord`]): `None` for an empty record, a key with no
-/// address for a record from before T10.10c.
+/// address for a record from before T10.10c. A record of white space only reads as `None`, as
+/// such a blob did before T10.10c.
 ///
 /// # Errors
 /// [`UnreadableKeyRecord`]: not UTF-8, an unknown version, no address, a control character, or
-/// a blank key.
+/// a blank key in a versioned record.
 pub fn read_key_record(bytes: &[u8]) -> Result<Option<SavedKey>, UnreadableKeyRecord> {
     let Some(&first) = bytes.first() else {
         return Ok(None);
     };
     let text = std::str::from_utf8(bytes).map_err(|_| UnreadableKeyRecord)?;
+    // Before T10.10c a blank blob was no key (`ApiKey::new` gave `None`); it still is. A
+    // versioned record never is white space (U+0001 is not).
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
     if first >= 0x20 {
         // A record from before T10.10c: the key alone (`ApiKey::new` trims, as before).
         return ApiKey::new(text)
@@ -565,12 +576,38 @@ pub fn endpoint_with_key(
 /// record that names an address only to that address. A record from before T10.10c names
 /// none and goes by the binding [`key_need`] read, as before: every save of this version
 /// writes a record that names its address, so the bytes of an old record were not written by
-/// a save interleaved with this read.
+/// a save interleaved with this read. It is upgraded to an addressed record at the next save.
+///
+/// A known limit (the coordinator, 2026-11-30): an old record and the mirror can already
+/// disagree on disk, left by an older version's key-then-bind order (the key written, the
+/// address never bound, or bound to settings changed in between). Such a record is still read
+/// as saved for the mirror's address, as that version did, until the key is saved again.
 fn saved_for(saved: &SavedKey, settings: &SummarySettings) -> bool {
     match saved.address() {
         Some(address) => key_address(anthropic_address(settings)).is_some_and(|a| a == address),
         None => true,
     }
+}
+
+/// Whether the page may say a key is saved for the Anthropic address of `settings`: what a
+/// summary would decide ([`key_need`] then [`endpoint_with_key`]'s record check), with `bound`
+/// being [`api_key_bound`] read for the same `settings`. Reads the key store only when bound,
+/// so call it with no store lock held (one Credential Manager or Keystore read). The key read
+/// is dropped (and wiped) here; only the answer leaves.
+///
+/// # Errors
+/// The key store failing, as a summary's read would.
+pub fn key_saved(
+    settings: &SummarySettings,
+    bound: bool,
+    keys: &dyn ApiKeyStore,
+) -> Result<bool, ApiKeyError> {
+    if !bound {
+        return Ok(false);
+    }
+    Ok(keys
+        .anthropic_key()?
+        .is_some_and(|saved| saved_for(&saved, settings)))
 }
 
 /// The endpoint's configuration under `settings`: OpenAI-compatible with no key; Anthropic with

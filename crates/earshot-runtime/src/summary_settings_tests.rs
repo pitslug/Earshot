@@ -1260,9 +1260,13 @@ fn summary_settings_key_record_reads_old_and_new_and_refuses_the_rest() {
     assert_eq!(old.address(), None);
     assert_eq!(Some(old.into_key()), ApiKey::new(SECRET));
     assert_eq!(read_key_record(b"").unwrap(), None);
+    // White space only was no key before T10.10c, and still is.
+    for blank in [&b"   "[..], b" \n\t "] {
+        assert_eq!(read_key_record(blank).unwrap(), None, "{blank:?}");
+    }
     for bad in [
         &[0xff, 0xfe][..],
-        b"   ",
+        b"\x01\x00\x00\x00a\nb:443\x00sk-ant-invented",
         b"\x02\x00\x00\x00api.anthropic.com:443\x00sk-ant-newer",
         b"\x01\x00\x00",
         b"\x01\x00\x00\x00api.anthropic.com:443",

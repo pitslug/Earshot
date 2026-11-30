@@ -67,7 +67,7 @@ pub fn wipe_string(s: String) {
 /// the key again).
 fn key_of(blob: &[u8]) -> Result<Option<SavedKey>, ApiKeyError> {
     read_key_record(blob).map_err(|_| {
-        ApiKeyError::Store("the saved key is not text; remove it and save it again".into())
+        ApiKeyError::Store("the saved key cannot be read; remove it and save it again".into())
     })
 }
 
@@ -267,9 +267,15 @@ mod tests {
             b"\x01\0\0\0api.anthropic.com:443".to_vec(),
         ] {
             let e = key_of(&bad).unwrap_err();
-            assert!(matches!(e, ApiKeyError::Store(_)), "{e:?}");
-            assert!(!e.to_string().contains("sk-ant"), "{e}");
+            assert_eq!(
+                e,
+                ApiKeyError::Store(
+                    "the saved key cannot be read; remove it and save it again".into()
+                )
+            );
         }
+        // White space only (before T10.10c) was no key, and still is.
+        assert_eq!(key_of(b"   ").unwrap(), None);
     }
 
     #[test]

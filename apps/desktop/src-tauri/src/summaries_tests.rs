@@ -1608,3 +1608,98 @@ fn summaries_key_record_refuses_a_key_saved_for_another_address_during_a_read() 
         }
     }
 }
+
+/// The meeting's summary setup at the stored settings: whether it built and its skip reason.
+fn summary_at(
+    svc: &earshot_runtime::Services,
+    models: &earshot_runtime::backends::ModelDir,
+    keys: &dyn ApiKeyStore,
+) -> (bool, SkipReason) {
+    let s = summary_setup(
+        svc,
+        models,
+        keys,
+        &no_claude(),
+        &no_codex(),
+        earshot_runtime::host::SummaryPrivacy::Writer,
+    )
+    .unwrap();
+    (s.summary.is_some(), s.no_summary)
+}
+
+/// T10.10c review: a save whose mirror write failed leaves the record naming A and the mirror
+/// naming B; once the settings move to B, every summary skips for no key, and the page says so
+/// too (it decides as a summary would, from the record). The control: a record that names B is
+/// saved on the page and used by the summary.
+#[test]
+fn summaries_key_page_agrees_with_the_summary_on_a_stale_mirror() {
+    for record_for in ["a.example.invalid:443", "b.example.invalid:443"] {
+        let dir = TempDir::new("summaries-key-stale-mirror");
+        let svc = services(&dir);
+        let models = earshot_runtime::backends::ModelDir::new(dir.0.join("models"));
+        let at = |url: &str| {
+            value(
+                WriterChoice::OwnEndpoint,
+                ProviderChoice::Anthropic,
+                url,
+                "claude-sonnet-4-5",
+            )
+        };
+        save(&svc, &at("https://b.example.invalid")).unwrap();
+        let vault = MemoryVault::default();
+        KeyVault::save(&vault, SECRET, record_for).unwrap();
+        earshot_runtime::summary_settings::bind_address(&mut svc.store(), "b.example.invalid:443")
+            .unwrap();
+        let (built, reason) = summary_at(&svc, &models, &vault);
+        let saved = has_api_key(&svc, &vault).unwrap();
+        assert_eq!(
+            saved, built,
+            "the page and the summary agree ({record_for})"
+        );
+        if record_for.starts_with('a') {
+            assert!(!saved);
+            assert_eq!(reason, SkipReason::NoApiKey(ApiKeyError::Missing));
+        } else {
+            assert!(saved, "{reason:?}");
+        }
+    }
+}
+
+/// T10.10c review: a blob of white space only (saved before T10.10c) is no key, as it was: no
+/// key on the page and the summary skipped for no key, never a store error.
+#[test]
+fn summaries_blank_legacy_blob_reads_as_no_key() {
+    let dir = TempDir::new("summaries-key-blank-blob");
+    let svc = services(&dir);
+    let models = earshot_runtime::backends::ModelDir::new(dir.0.join("models"));
+    anthropic(&svc);
+    let vault = MemoryVault::default();
+    vault.put_blob(b"   ");
+    assert_eq!(vault.anthropic_key(), Ok(None));
+    assert!(!has_api_key(&svc, &vault).unwrap());
+    let (built, reason) = summary_at(&svc, &models, &vault);
+    assert!(!built);
+    assert_eq!(reason, SkipReason::NoApiKey(ApiKeyError::Missing));
+}
+
+/// T10.10c review (the coordinator's ruling 1): a record from before T10.10c (no address) is
+/// used under the mirror's address, as before, and the next save rewrites it as a record that
+/// names its address.
+#[test]
+fn summaries_old_record_reads_bound_to_the_mirror_and_the_next_save_addresses_it() {
+    let dir = TempDir::new("summaries-key-old-record");
+    let svc = services(&dir);
+    let models = earshot_runtime::backends::ModelDir::new(dir.0.join("models"));
+    anthropic(&svc);
+    let vault = MemoryVault::default();
+    vault.put_blob(SECRET.as_bytes());
+    earshot_runtime::summary_settings::bind_address(&mut svc.store(), "api.anthropic.com:443")
+        .unwrap();
+    assert_eq!(vault.anthropic_key().unwrap().unwrap().address(), None);
+    assert!(has_api_key(&svc, &vault).unwrap());
+    assert!(summary_at(&svc, &models, &vault).0);
+    set_api_key(&svc, &vault, SECRET).unwrap();
+    let saved = vault.anthropic_key().unwrap().unwrap();
+    assert_eq!(saved.address(), Some("api.anthropic.com:443"));
+    assert!(summary_at(&svc, &models, &vault).0);
+}

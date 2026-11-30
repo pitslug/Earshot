@@ -14,7 +14,7 @@ use earshot_runtime::host::LIVE_SUMMARIES_NEED_LOCAL;
 use earshot_runtime::summary_settings::{
     ANTHROPIC_DEFAULT_URL, ApiKeyError, Effort, EndpointProvider, SummarySettings,
     SummarySettingsError, SummaryWriter, anthropic_key_address, api_key_bound, bind_address,
-    set_summary_settings, summary_settings, unbind_api_key,
+    key_saved, set_summary_settings, summary_settings, unbind_api_key,
 };
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -297,17 +297,20 @@ pub fn set_api_key(services: &Services, vault: &dyn KeyVault, key: &str) -> Resu
 }
 
 /// Whether `vault` holds an API key saved for the Anthropic address of the stored settings
-/// (T14.31: a key saved for another address reads as none, so the page asks for it again).
+/// (T14.31: a key saved for another address reads as none, so the page asks for it again):
+/// the answer a summary would give (`summary_settings::key_saved`, T10.10c), so the page never
+/// says saved while summaries skip for no key. The key is read with no store lock held.
 ///
 /// # Errors
 /// `api_key` when the store fails; store errors.
 pub fn has_api_key(services: &Services, vault: &dyn KeyVault) -> Result<bool, IpcError> {
-    if !vault.has().map_err(|e| key_error(&e))? {
-        return Ok(false);
-    }
-    let db = services.store();
-    let (settings, _) = summary_settings(&db)?;
-    Ok(api_key_bound(&db, &settings)?)
+    let (settings, bound) = {
+        let db = services.store();
+        let (settings, _) = summary_settings(&db)?;
+        let bound = api_key_bound(&db, &settings)?;
+        (settings, bound)
+    };
+    key_saved(&settings, bound, vault).map_err(|e| key_error(&e))
 }
 
 /// Removes the API key from `vault` (no key is not an error), then the address it was saved

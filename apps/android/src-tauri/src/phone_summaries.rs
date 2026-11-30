@@ -33,7 +33,7 @@ use earshot_runtime::summary_order::{
 };
 use earshot_runtime::summary_settings::{
     ApiKeyError, EndpointProvider, anthropic_key_address, api_key_bound, bind_address, checked_key,
-    summary_settings, unbind_api_key,
+    key_saved, summary_settings, unbind_api_key,
 };
 use earshot_runtime::{RuntimeError, Services};
 
@@ -300,12 +300,14 @@ pub fn set_api_key(
 /// # Errors
 /// The Keystore failing; store errors.
 pub fn has_api_key(services: &Services, vault: &dyn ApiKeyVault) -> Result<bool, PhoneKeyError> {
-    if !vault.has()? {
-        return Ok(false);
-    }
-    let db = services.store();
-    let (settings, _) = summary_settings(&db)?;
-    Ok(api_key_bound(&db, &settings)?)
+    let (settings, bound) = {
+        let db = services.store();
+        let (settings, _) = summary_settings(&db)?;
+        let bound = api_key_bound(&db, &settings)?;
+        (settings, bound)
+    };
+    // What a summary would decide, the Keystore read with no store lock held (T10.10c).
+    Ok(key_saved(&settings, bound, vault)?)
 }
 
 /// Removes the key from `vault` (no key is not an error), then the address it was saved for.
