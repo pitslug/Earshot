@@ -805,13 +805,14 @@ impl PhoneSync {
         wanted_of(&self.host, services)
     }
 
-    /// A state change (`crate::background_work`): schedules or cancels the background sync work as
-    /// this phone's state now says, read with the store's lock free, and once more after
-    /// `background_work::RETRY_WAIT` when the reading fails.
-    pub fn refresh_background(&self, services: &Services) -> Option<bool> {
+    /// A state change (`crate::background_work`): on a thread of its own (the caller never waits),
+    /// schedules or cancels the background sync work as this phone's state then reads, and once
+    /// more after `background_work::RETRY_WAIT` when the reading fails. The thread, when it
+    /// started (tests join it).
+    pub fn refresh_background(&self, services: &Services) -> Option<std::thread::JoinHandle<()>> {
         let host = Arc::clone(&self.host);
         let services = services.clone();
-        self.work.refresh_retrying(
+        self.work.refresh_soon(
             Arc::new(move || wanted_of(&host, &services)),
             crate::background_work::RETRY_WAIT,
         )

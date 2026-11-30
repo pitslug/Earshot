@@ -4,35 +4,40 @@
 //! The work should be enqueued exactly while this phone is paired and sync is on. Each decision
 //! reads that state afresh through the latest [`Reader`] (made by
 //! [`crate::phone_sync::PhoneSync::refresh_background`] over the open store) and, under one lock
-//! with that reading, calls the Kotlin seam ([`WorkSeam`]). So whatever order two decisions run
-//! in, the last call made follows the last reading taken. The rules:
+//! with that reading, schedules or cancels through the Kotlin seam ([`WorkSeam`]). So whatever
+//! order two decisions run in, the last call made follows the last reading taken, and no decision
+//! acts on a stale reading. A decision is made:
 //!
-//! - **At a state change** ([`BackgroundWork::refresh`]): the store opening (by the screen's
-//!   setup or a background run, in whichever process; on a thread of its own after the store is
-//!   in its slot, so the slot never waits for the Keystore or JNI), the phone joining a vault, and
-//!   the phone leaving it, whether or not the removal worked. It schedules or cancels, in any
-//!   process, the worker's included (its store open): the state decides, never a pass's answer.
-//! - **When the seam arrives** ([`BackgroundWork::attach`], then [`BackgroundWork::after_attach`]
-//!   on the [`APPLY_THREAD`] thread, never Android's main thread: `nativeInit` only stores the
-//!   seam): the state is read afresh and the work scheduled if it should run. It never cancels:
-//!   cancelling follows a state change only. This covers a store opened before
-//!   `BackgroundSync.start`, and a reading that failed at the open (the Keystore not started
-//!   yet), each time the seam arrives in a process (once per process: the seam is kept for its
-//!   life).
-//! - **A reading that fails** (the store or the vault does not answer) calls nothing; the state
-//!   change's refresh is tried once more after [`RETRY_WAIT`] on a thread of its own
-//!   ([`BackgroundWork::refresh_retrying`]). If that fails too the work stays as it was until the
-//!   next decision. Harmless both ways: enqueued work on a phone that left runs passes that answer
-//!   Off and send nothing; work missing on a joined phone leaves the screen's own sync.
+//! - **at a state change** ([`BackgroundWork::refresh_soon`]): the store opening (by the screen's
+//!   setup or a background run, in whichever process, the worker's included), the phone joining a
+//!   vault, and the phone leaving it, whether or not the removal worked;
+//! - **when the seam arrives** ([`BackgroundWork::attach`], then
+//!   [`BackgroundWork::decide_soon`]): `nativeInit` only stores the seam, once per process, and the
+//!   state is read afresh. This covers a store opened before `BackgroundSync.start` (the screen:
+//!   the open's own decision found no seam and called nothing) and a reading that failed at the
+//!   open (the Keystore not started yet). It decides fully, cancelling too: the reading is fresh,
+//!   so a cancel here is what the state says, never a pass's stale answer, and it removes work an
+//!   earlier process left enqueued (a leave whose cancel failed).
+//!
+//! Every decision runs on an [`APPLY_THREAD`] thread of its own, so no caller waits for the
+//! decision lock, the store, the Keystore or JNI: the store's slot is filled without waiting,
+//! a join or leave command answers at once, and Android's main thread takes no lock. A decision
+//! whose reading fails (the store or the vault does not answer) is tried exactly once more, after
+//! [`RETRY_WAIT`], on the same thread; after that the work stays as it was until the next
+//! decision. Harmless both ways: enqueued work on a phone that left runs passes that answer Off and
+//! send nothing; work missing on a joined phone leaves the screen's own sync. A thread that cannot
+//! start decides nothing; the next decision does.
 //!
 //! The worker's own code never schedules or cancels: a pass that finds sync off is a success. So
 //! a worker that read "off" just before the phone joined cannot cancel the work the join
 //! scheduled.
 //!
-//! Locks: the decision lock, then the reader's leaf lock or the store's lock inside the reading. Nothing makes a decision
-//! with the store's lock held, and Android's main thread takes neither.
+//! Locks: the decision lock, then the reader's leaf lock or the store's lock inside the reading.
+//! Only the decision threads take the decision lock.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 /// The Kotlin object's static method Rust calls to enqueue the work.
@@ -41,7 +46,7 @@ pub const SCHEDULE_METHOD: &str = "schedule";
 pub const CANCEL_METHOD: &str = "cancel";
 /// Both methods' JNI signature: `(context: Context): Unit`.
 pub const WORK_SIGNATURE: &str = "(Landroid/content/Context;)V";
-/// The name of the threads that decide off the caller's thread (fixed text).
+/// The name of the threads that decide (fixed text).
 pub const APPLY_THREAD: &str = "earshot-sync-work";
 /// How long a failed reading waits before its one retry (a judgement: a Keystore or store busy for
 /// a moment).
@@ -66,41 +71,31 @@ pub struct BackgroundWork {
     seam: OnceLock<Arc<dyn WorkSeam>>,
     /// The latest reader (a leaf lock: never held across a reading).
     reader: Mutex<Option<Reader>>,
-    /// Held across each reading and the call it decides.
+    /// Held across each reading and the call it decides; taken only by decision threads.
     decide: Mutex<()>,
+    /// How many decision threads were started (a witness for tests).
+    started: AtomicUsize,
+    /// How many decision threads ended (a witness for tests).
+    finished: AtomicUsize,
 }
 
 impl BackgroundWork {
-    /// A state change (module docs): keeps `reader` as the latest, reads it and, under the same
-    /// lock, schedules or cancels. Returns the reading.
-    pub fn refresh(&self, reader: Reader) -> Option<bool> {
-        // The reader is made the latest under the decision lock, so whoever sees it can wait for
-        // this decision by taking the lock.
-        let _held = self.decide.lock().unwrap_or_else(PoisonError::into_inner);
-        *self.reader.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&reader));
-        self.call(&reader, true)
+    /// A state change (module docs): on a thread of its own, makes `reader` the latest and
+    /// decides with it, then once more after `wait` if the reading failed. The thread, when it
+    /// started.
+    pub fn refresh_soon(
+        self: &Arc<Self>,
+        reader: Reader,
+        wait: Duration,
+    ) -> Option<JoinHandle<()>> {
+        self.spawn(Some(reader), wait)
     }
 
-    /// [`Self::refresh`], and when its reading fails, one more decision with the latest reader
-    /// after `wait` on a thread of its own.
-    pub fn refresh_retrying(self: &Arc<Self>, reader: Reader, wait: Duration) -> Option<bool> {
-        let read = self.refresh(reader);
-        if read.is_none() {
-            let work = Arc::clone(self);
-            let _ = std::thread::Builder::new()
-                .name(APPLY_THREAD.to_owned())
-                .spawn(move || {
-                    std::thread::sleep(wait);
-                    work.refresh_latest();
-                });
-        }
-        read
-    }
-
-    /// A decision with the latest reader (a retry): schedules or cancels; `None` with no reader.
-    pub fn refresh_latest(&self) -> Option<bool> {
-        let reader = self.latest()?;
-        self.decide(&reader, true)
+    /// The seam arrived (module docs): on a thread of its own, decides with the latest reader,
+    /// then once more after `wait` if the reading failed. Nothing with no reader yet (the store's
+    /// open then decides). The thread, when it started.
+    pub fn decide_soon(self: &Arc<Self>, wait: Duration) -> Option<JoinHandle<()>> {
+        self.spawn(None, wait)
     }
 
     /// Takes the seam (the first one only; no lock is taken, so Android's main thread may call
@@ -109,12 +104,51 @@ impl BackgroundWork {
         self.seam.set(seam).is_ok()
     }
 
-    /// The seam arrived (module docs): reads the state afresh with the latest reader and
-    /// schedules if the work should run; never cancels. `None` with no reader yet (the store's
-    /// open then decides) or a failed reading.
-    pub fn after_attach(&self) -> Option<bool> {
+    /// How many decision threads were started (tests' witness that none was).
+    #[must_use]
+    pub fn decisions_started(&self) -> usize {
+        self.started.load(Ordering::SeqCst)
+    }
+
+    /// How many decision threads ended (tests' witness that the ones started are done).
+    #[must_use]
+    pub fn decisions_finished(&self) -> usize {
+        self.finished.load(Ordering::SeqCst)
+    }
+
+    fn spawn(self: &Arc<Self>, reader: Option<Reader>, wait: Duration) -> Option<JoinHandle<()>> {
+        let work = Arc::clone(self);
+        let thread = std::thread::Builder::new()
+            .name(APPLY_THREAD.to_owned())
+            .spawn(move || {
+                let first = match reader {
+                    Some(reader) => work.refresh(reader),
+                    None => work.decide_latest(),
+                };
+                if first.is_none() && work.latest().is_some() {
+                    std::thread::sleep(wait);
+                    work.decide_latest();
+                }
+                work.finished.fetch_add(1, Ordering::SeqCst);
+            })
+            .ok()?;
+        self.started.fetch_add(1, Ordering::SeqCst);
+        Some(thread)
+    }
+
+    /// Makes `reader` the latest and decides with it, under the decision lock (the reader is set
+    /// under it, so whoever sees it can wait for this decision by taking the lock).
+    fn refresh(&self, reader: Reader) -> Option<bool> {
+        let _held = self.decide.lock().unwrap_or_else(PoisonError::into_inner);
+        *self.reader.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&reader));
+        self.call(&reader)
+    }
+
+    /// Decides with the latest reader; `None` with no reader or a failed reading.
+    fn decide_latest(&self) -> Option<bool> {
         let reader = self.latest()?;
-        self.decide(&reader, false)
+        let _held = self.decide.lock().unwrap_or_else(PoisonError::into_inner);
+        self.call(&reader)
     }
 
     fn latest(&self) -> Option<Reader> {
@@ -124,18 +158,13 @@ impl BackgroundWork {
             .clone()
     }
 
-    fn decide(&self, reader: &Reader, may_cancel: bool) -> Option<bool> {
-        let _held = self.decide.lock().unwrap_or_else(PoisonError::into_inner);
-        self.call(reader, may_cancel)
-    }
-
     /// Reads with `reader` and calls the seam; the caller holds the decision lock.
-    fn call(&self, reader: &Reader, may_cancel: bool) -> Option<bool> {
+    fn call(&self, reader: &Reader) -> Option<bool> {
         let wanted = reader()?;
         if let Some(seam) = self.seam.get() {
             if wanted {
                 seam.schedule();
-            } else if may_cancel {
+            } else {
                 seam.cancel();
             }
         }
@@ -152,7 +181,7 @@ pub fn process() -> &'static Arc<BackgroundWork> {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::atomic::AtomicU8;
 
     use super::*;
 
@@ -175,6 +204,9 @@ pub(crate) mod tests {
         seam.0.lock().unwrap().clone()
     }
 
+    /// A short retry wait for tests.
+    const WAIT: Duration = Duration::from_millis(10);
+
     /// A reader answering what `state` holds: 0 unreadable, 1 off, 2 on.
     fn reader_of(state: &Arc<AtomicU8>) -> Reader {
         let state = Arc::clone(state);
@@ -185,88 +217,89 @@ pub(crate) mod tests {
         })
     }
 
+    /// A reader that fails its first `failures` readings, then answers on; counts its readings.
+    fn failing(failures: usize, reads: &Arc<AtomicUsize>) -> Reader {
+        let reads = Arc::clone(reads);
+        Arc::new(move || (reads.fetch_add(1, Ordering::SeqCst) >= failures).then_some(true))
+    }
+
+    fn joined(thread: Option<JoinHandle<()>>) {
+        thread.expect("the decision thread started").join().unwrap();
+    }
+
     #[test]
     fn background_work_a_failed_reading_at_open_is_read_afresh_when_the_seam_arrives() {
-        // The store opened before the Keystore started: the reading fails and nothing is kept.
+        // The store opened before the Keystore started: the open's reading fails twice (its retry
+        // too) and nothing is called or kept but the reader.
         let state = Arc::new(AtomicU8::new(0));
-        let work = BackgroundWork::default();
-        assert_eq!(work.refresh(reader_of(&state)), None);
+        let work = Arc::new(BackgroundWork::default());
+        joined(work.refresh_soon(reader_of(&state), WAIT));
         // The Keystore is ready by the time the seam arrives: the attach reads again and
         // schedules a paired phone with sync on.
         state.store(2, Ordering::SeqCst);
         let seam = Arc::new(Recorded::default());
         assert!(work.attach(seam.clone()));
-        assert_eq!(work.after_attach(), Some(true));
+        joined(work.decide_soon(WAIT));
         assert_eq!(calls(&seam), [SCHEDULE_METHOD]);
     }
 
     #[test]
-    fn background_work_attaching_never_cancels_and_state_changes_do() {
+    fn background_work_the_seams_arrival_decides_fully() {
+        // An open that read "off" before the seam arrived called nothing; the attach, reading
+        // afresh, cancels work an earlier process left enqueued.
         let state = Arc::new(AtomicU8::new(1));
-        let work = BackgroundWork::default();
+        let work = Arc::new(BackgroundWork::default());
+        joined(work.refresh_soon(reader_of(&state), WAIT));
         let seam = Arc::new(Recorded::default());
-        // No reader yet: the attach decides nothing (the store's open will).
         work.attach(seam.clone());
-        assert_eq!(work.after_attach(), None);
-        assert!(calls(&seam).is_empty());
-        // A state change reading off cancels; an attach reading off does not.
-        work.refresh(reader_of(&state));
+        joined(work.decide_soon(WAIT));
         assert_eq!(calls(&seam), [CANCEL_METHOD]);
-        assert_eq!(work.after_attach(), Some(false));
-        assert_eq!(calls(&seam), [CANCEL_METHOD]);
-        // A failed reading calls nothing.
-        state.store(0, Ordering::SeqCst);
-        assert_eq!(work.refresh(reader_of(&state)), None);
-        assert_eq!(calls(&seam), [CANCEL_METHOD]);
+        // And schedules when the state says on.
         state.store(2, Ordering::SeqCst);
-        work.refresh_latest();
+        joined(work.decide_soon(WAIT));
         assert_eq!(calls(&seam), [CANCEL_METHOD, SCHEDULE_METHOD]);
+        // With no reader yet nothing is decided (the store's open decides).
+        let early = Arc::new(BackgroundWork::default());
+        let none = Arc::new(Recorded::default());
+        early.attach(none.clone());
+        joined(early.decide_soon(WAIT));
+        assert!(calls(&none).is_empty());
         // A second seam does not replace the first.
-        let other = Arc::new(Recorded::default());
-        assert!(!work.attach(other.clone()));
-        work.refresh_latest();
-        assert!(calls(&other).is_empty());
-    }
-
-    /// A seam that tells a channel of each schedule.
-    struct Told(Mutex<std::sync::mpsc::Sender<()>>);
-
-    impl WorkSeam for Told {
-        fn schedule(&self) -> bool {
-            let _ = self.0.lock().unwrap().send(());
-            true
-        }
-        fn cancel(&self) -> bool {
-            true
-        }
+        assert!(!work.attach(Arc::new(Recorded::default())));
     }
 
     #[test]
-    fn background_work_a_failed_reading_is_retried_once() {
-        // The first reading fails, the retry reads the state now.
-        let state = Arc::new(AtomicU8::new(0));
+    fn background_work_a_failed_reading_is_retried_exactly_once() {
+        let seam = Arc::new(Recorded::default());
+        // Fails once: the one retry reads again and schedules.
         let work = Arc::new(BackgroundWork::default());
-        let (tx, rx) = std::sync::mpsc::channel();
-        work.attach(Arc::new(Told(Mutex::new(tx))));
-        let reads = Arc::new(AtomicU8::new(0));
-        let counted: Reader = {
-            let state = Arc::clone(&state);
-            let reads = Arc::clone(&reads);
-            Arc::new(move || {
-                // The second reading finds the store or vault answering again.
-                if reads.fetch_add(1, Ordering::SeqCst) == 1 {
-                    state.store(2, Ordering::SeqCst);
-                }
-                reader_of(&state)()
-            })
-        };
-        assert_eq!(
-            work.refresh_retrying(counted, Duration::from_millis(10)),
-            None
-        );
-        rx.recv_timeout(Duration::from_secs(30))
-            .expect("the retry scheduled");
+        work.attach(seam.clone());
+        let reads = Arc::new(AtomicUsize::new(0));
+        joined(work.refresh_soon(failing(1, &reads), WAIT));
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+        assert_eq!(calls(&seam), [SCHEDULE_METHOD]);
+        // Fails twice: the one retry fails too and no third reading follows (a chain of retries
+        // would read a third time and schedule).
+        let twice = Arc::new(BackgroundWork::default());
+        let none = Arc::new(Recorded::default());
+        twice.attach(none.clone());
+        let reads = Arc::new(AtomicUsize::new(0));
+        joined(twice.refresh_soon(failing(2, &reads), WAIT));
         assert_eq!(reads.load(Ordering::SeqCst), 2, "exactly one retry");
+        assert!(calls(&none).is_empty());
+        // The seam's arrival gets the same one retry.
+        let attach = Arc::new(BackgroundWork::default());
+        let reads = Arc::new(AtomicUsize::new(0));
+        joined(attach.refresh_soon(failing(3, &reads), WAIT));
+        let late = Arc::new(Recorded::default());
+        attach.attach(late.clone());
+        joined(attach.decide_soon(WAIT));
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            4,
+            "the attach read, then retried once"
+        );
+        assert_eq!(calls(&late), [SCHEDULE_METHOD]);
     }
 
     /// A seam that records whether the decision lock was held at each call.
@@ -298,39 +331,46 @@ pub(crate) mod tests {
         let work = Arc::new(BackgroundWork::default());
         let seam = Arc::new(Locked(Arc::clone(&work), Mutex::default()));
         work.attach(Arc::clone(&seam) as Arc<dyn WorkSeam>);
-        // Off then on, so the attach after them schedules (it never cancels).
         for wanted in [false, true] {
             let read_held = Arc::new(Mutex::new(None));
             let witness = Arc::clone(&read_held);
             let observed = Arc::clone(&work);
-            work.refresh(Arc::new(move || {
-                *witness.lock().unwrap() = Some(observed.decide.try_lock().is_err());
-                Some(wanted)
-            }));
+            joined(work.refresh_soon(
+                Arc::new(move || {
+                    *witness.lock().unwrap() = Some(observed.decide.try_lock().is_err());
+                    Some(wanted)
+                }),
+                WAIT,
+            ));
             assert_eq!(
                 *read_held.lock().unwrap(),
                 Some(true),
                 "read under the lock"
             );
         }
-        work.after_attach();
+        joined(work.decide_soon(WAIT));
         assert_eq!(
             *seam.1.lock().unwrap(),
             [true, true, true],
             "called under the lock"
         );
-        // The seam is taken without the decision lock (Android's main thread may attach).
+    }
+
+    #[test]
+    fn background_work_no_caller_takes_the_decision_lock() {
+        // With the decision lock held, attaching and starting decisions still return at once.
+        let work = Arc::new(BackgroundWork::default());
         let held = work.decide.lock().unwrap();
-        let fresh = BackgroundWork::default();
-        let _also_held = fresh.decide.lock().unwrap();
         assert!(
-            fresh.attach(Arc::new(Recorded::default())),
-            "set with its lock held"
+            work.attach(Arc::new(Recorded::default())),
+            "set with the lock held"
         );
-        assert!(
-            !work.attach(Arc::new(Recorded::default())),
-            "returns at once, lock held"
-        );
+        let state = Arc::new(AtomicU8::new(2));
+        let refreshing = work.refresh_soon(reader_of(&state), WAIT);
+        let deciding = work.decide_soon(WAIT);
+        assert_eq!(work.decisions_started(), 2);
         drop(held);
+        joined(refreshing);
+        joined(deciding);
     }
 }

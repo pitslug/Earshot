@@ -31,6 +31,48 @@ fn calls_after(seam: &Recorded, n: usize) -> Vec<&'static str> {
     calls(seam)
 }
 
+/// Waits (bounded) until `n` decision threads of `sync`'s work have ended, and no more started.
+fn decisions_done(sync: &PhoneSync, n: usize) {
+    let work = sync.background_work();
+    wait_for("the background decisions never ended", || {
+        work.decisions_finished() >= n && work.decisions_finished() == work.decisions_started()
+    });
+}
+
+/// A join or leave command answers while a decision holds the decision lock: its own decision
+/// runs on a thread of its own.
+#[test]
+fn sync_background_work_never_holds_a_command() {
+    let env = relay();
+    let url = env.relay.url();
+    let computer = Computer::set_up(&url);
+    let phone = phone();
+    let (entered_tx, entered) = std::sync::mpsc::channel();
+    let (release, gate) = std::sync::mpsc::channel();
+    assert!(phone.sync.background_work().attach(Arc::new(Gated {
+        entered: Mutex::new(entered_tx),
+        gate: Mutex::new(gate),
+    })));
+    join(&phone.svc, &phone.sync, &url, computer.code()).unwrap();
+    // The join's decision is held in the seam, the decision lock with it.
+    entered
+        .recv_timeout(STORE_WAIT)
+        .expect("the join's decision reached the seam");
+    let (done_tx, done) = std::sync::mpsc::channel();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let removed = remove(&phone.svc, &phone.sync).map(|_| ());
+            let _ = done_tx.send(removed);
+        });
+        let answered = done.recv_timeout(STORE_WAIT);
+        release.send(()).unwrap();
+        assert!(
+            matches!(answered, Ok(Ok(()))),
+            "the leave answered while a decision was held: {answered:?}"
+        );
+    });
+}
+
 /// The production open of the store in `data`, counting the opens made in `opens`.
 fn counted_open(data: PathBuf, opens: &Arc<AtomicUsize>) -> OpenWith {
     let opens = Arc::clone(opens);
@@ -61,10 +103,14 @@ fn sync_background_work_is_scheduled_by_joining_and_cancelled_by_leaving() {
     let phone = phone();
     let seam = recorded(&phone.sync);
     join(&phone.svc, &phone.sync, &url, computer.code()).unwrap();
-    assert_eq!(calls(&seam), [SCHEDULE_METHOD], "joining schedules at once");
+    assert_eq!(
+        calls_after(&seam, 1),
+        [SCHEDULE_METHOD],
+        "joining schedules"
+    );
     remove(&phone.svc, &phone.sync).unwrap();
     assert_eq!(
-        calls(&seam),
+        calls_after(&seam, 2),
         [SCHEDULE_METHOD, CANCEL_METHOD],
         "leaving cancels"
     );
@@ -81,7 +127,7 @@ fn sync_background_work_stays_scheduled_when_leaving_fails() {
     drop(env);
     assert!(remove(&phone.svc, &phone.sync).is_err());
     // Still paired with sync on: the refresh after the failed removal schedules (KEEP) again.
-    assert_eq!(calls(&seam), [SCHEDULE_METHOD, SCHEDULE_METHOD]);
+    assert_eq!(calls_after(&seam, 2), [SCHEDULE_METHOD, SCHEDULE_METHOD]);
 }
 
 /// `phone`'s store closed and a new process's sync host over the same paired vault (nothing
@@ -135,13 +181,17 @@ fn sync_background_work_is_decided_when_the_seam_arrives_after_the_open() {
     let (shared, opens) = shared_over(dir.0.join("data"), Arc::clone(&sync));
     shared.slot.services(STORE_WAIT).unwrap();
     assert_eq!(opens.load(Ordering::SeqCst), 1);
-    // The open's own decision found no seam and called nothing; wait until it has read.
-    wait_for("the open never read the state", || {
-        sync.background_work().after_attach().is_some()
-    });
+    // The open's own decision found no seam and called nothing; wait until it has ended.
+    decisions_done(&sync, 1);
     let seam = recorded(&sync);
     assert!(calls(&seam).is_empty());
-    assert_eq!(sync.background_work().after_attach(), Some(true));
+    let attach = sync
+        .background_work()
+        .decide_soon(Duration::from_millis(10));
+    attach
+        .expect("the attach's decision started")
+        .join()
+        .unwrap();
     assert_eq!(calls(&seam), [SCHEDULE_METHOD]);
 }
 
@@ -211,7 +261,13 @@ fn sync_background_work_is_decided_by_a_reopen() {
         crate::spawn_named,
     );
     assert!(shared.slot.services(STORE_WAIT).is_err());
-    assert!(calls(&seam).is_empty(), "a failed open decides nothing");
+    // A decision would have been started on the open's thread before the slot was filled.
+    assert_eq!(
+        sync.background_work().decisions_started(),
+        0,
+        "a failed open starts no decision"
+    );
+    assert!(calls(&seam).is_empty());
     assert!(shared.reopen_if_failed());
     shared.slot.services(STORE_WAIT).unwrap();
     assert_eq!(
@@ -240,13 +296,19 @@ fn sync_background_pass_that_reads_off_cancels_nothing() {
     let after_open = calls_after(&seam, 1);
     assert_eq!(after_open, [CANCEL_METHOD]);
     assert_eq!(background_pass(&shared, STORE_WAIT), Background::Off);
+    decisions_done(&sync, 1);
     assert_eq!(calls(&seam), after_open, "the pass made no call");
+    assert_eq!(
+        sync.background_work().decisions_started(),
+        1,
+        "the pass started no decision"
+    );
     // Joining then schedules, and a pass reading off from before the join changes nothing.
     let env = relay();
     let url = env.relay.url();
     let computer = Computer::set_up(&url);
     join(&svc, &sync, &url, computer.code()).unwrap();
-    assert_eq!(calls(&seam), [CANCEL_METHOD, SCHEDULE_METHOD]);
+    assert_eq!(calls_after(&seam, 2), [CANCEL_METHOD, SCHEDULE_METHOD]);
     let cleaning = crate::finish_meeting::Cleaning::default();
     let _ = sync.pass_in_background(&svc, &cleaning);
     assert_eq!(

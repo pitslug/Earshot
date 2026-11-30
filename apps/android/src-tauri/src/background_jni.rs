@@ -18,8 +18,8 @@
 //! context, the first time, as earshot-device-android keeps `DeviceReadings`' (`FindClass` on a
 //! thread Rust attached sees only system classes), and hands [`JniWork`] to
 //! `crate::background_work` without taking any lock; a thread of its own then reads the state
-//! afresh and schedules if the work should run (`after_attach`, which never cancels), never on
-//! Android's main thread. [`JniWork`] attaches the calling thread as a daemon and calls the
+//! afresh and decides, schedule or cancel, with one retry (`decide_soon`), never on Android's
+//! main thread. [`JniWork`] attaches the calling thread as a daemon and calls the
 //! static `schedule` or `cancel` with the context, glue only: what to call is
 //! `crate::background_work`'s decision.
 //!
@@ -42,9 +42,7 @@ use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
 use jni::sys::{JNI_FALSE, JNI_TRUE, jboolean, jint};
 use jni::{JNIEnv, JavaVM};
 
-use crate::background_work::{
-    self, APPLY_THREAD, CANCEL_METHOD, SCHEDULE_METHOD, WORK_SIGNATURE, WorkSeam,
-};
+use crate::background_work::{self, CANCEL_METHOD, SCHEDULE_METHOD, WORK_SIGNATURE, WorkSeam};
 
 use crate::phone_sync::Background;
 
@@ -124,7 +122,7 @@ static KEPT: OnceLock<Kept> = OnceLock::new();
 
 /// `BackgroundSync.nativeInit(context)`: keeps the VM, the class and the application context
 /// (the first time), hands [`JniWork`] to the process's background work and has a thread of its
-/// own read the state afresh and schedule if the work should run. Answers whether Rust is ready.
+/// own read the state afresh and decide. Answers whether Rust is ready.
 //
 // SAFETY: the JVM resolves the static `nativeInit` of `io.github.pitslug.earshot.BackgroundSync`
 // to exactly this symbol by JNI's `Java_<class>_<method>` mangling, and no other symbol of the
@@ -166,12 +164,7 @@ fn init(env: &mut JNIEnv<'_>, class: &JClass<'_>, context: &JObject<'_>) -> bool
     // decision to the next state change.
     let work = background_work::process();
     if work.attach(Arc::new(JniWork)) {
-        let work = Arc::clone(work);
-        let _ = std::thread::Builder::new()
-            .name(APPLY_THREAD.to_owned())
-            .spawn(move || {
-                work.after_attach();
-            });
+        let _ = work.decide_soon(background_work::RETRY_WAIT);
     }
     true
 }
