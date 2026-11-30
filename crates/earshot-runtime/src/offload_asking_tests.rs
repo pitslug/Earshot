@@ -911,7 +911,12 @@ fn offload_asking_a_summary_arriving_just_before_the_start_is_not_asked_over() {
     order_of(&a.svc, vec![OrderStep::Computer(b.id())]);
     let m = meeting(&a.svc, "Invented planning", 77);
     let svc = a.svc.clone();
-    crate::summary_order::run::fault::before_once(move || store_a_summary(&svc, m));
+    let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let witness = Arc::clone(&fired);
+    crate::summary_order::run::fault::before_once(move || {
+        store_a_summary(&svc, m);
+        witness.store(true, Ordering::SeqCst);
+    });
     let run = ask_computers(
         &a.svc,
         m,
@@ -919,6 +924,14 @@ fn offload_asking_a_summary_arriving_just_before_the_start_is_not_asked_over() {
         &CancelToken::new(),
     );
     assert!(run.is_none(), "nothing asked: {:?}", run.map(|r| r.summary));
+    assert!(
+        fired.load(Ordering::SeqCst),
+        "the summary landed just before the start"
+    );
+    assert!(
+        a.svc.store().current_summary_id(m).unwrap().is_some(),
+        "the meeting has the summary"
+    );
     assert!(a.requests().is_empty(), "no request over the summary");
     assert!(matches!(
         run_view(&a.svc.store(), m).unwrap(),
@@ -1016,4 +1029,146 @@ fn offload_asking_a_run_ended_without_a_request_is_asked_again() {
     ));
     let again = ask_computers(&a.svc, other, &writers, &CancelToken::new());
     assert!(again.is_some(), "asked again, not blocked by the ended run");
+}
+
+/// A run that ended with every request closed (withdrawn unclaimed after 90 s, and no step left),
+/// not by the user's Stop, is asked again: a closed request is no reason to stay unsummarised.
+#[test]
+fn offload_asking_a_run_ended_with_every_request_closed_asks_again() {
+    let relay = relay();
+    let (a, b) = pair(&relay);
+    order_of(&a.svc, vec![OrderStep::Computer(b.id())]);
+    let m = meeting(&a.svc, "Invented review", 81);
+    let writers = ComputersOnly::new(a.vault(), None);
+    ask_computers(&a.svc, m, &writers, &CancelToken::new()).unwrap();
+    a.clock.advance_ms(crate::offload::CLAIM_WITHIN_MS + 1);
+    let before = INLINE_RUNS.load(Ordering::SeqCst);
+    a.step(&phone_host(&a, inline));
+    assert_eq!(
+        INLINE_RUNS.load(Ordering::SeqCst),
+        before + 1,
+        "handed back"
+    );
+    let RunView::Ended(ended) = run_view(&a.svc.store(), m).unwrap() else {
+        panic!("ended");
+    };
+    assert!(ended.stopped.is_none(), "not by Stop");
+    let requests = a.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].state, RequestState::Withdrawn);
+    mark_ask_pending(&a.svc, m).unwrap();
+    let done = ask_pending(&a.svc, &writers, &CancelToken::new()).unwrap();
+    assert_eq!(done.asked, 1, "{done:?}");
+    assert_eq!(a.requests().len(), 2, "asked again");
+}
+
+/// A continuation that never ran (its thread ended before writing anything, the process died):
+/// after a restart the offload step hands the run back again, because the record still waits on
+/// the request. Nothing else is needed for this case.
+#[test]
+fn offload_asking_a_continuation_that_never_ran_is_handed_back_after_a_restart() {
+    fn lost(_: &'static str, _: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+        Ok(())
+    }
+    let relay = relay();
+    let (a, b) = pair(&relay);
+    let (ca, cb) = (a.client(), b.client());
+    order_of(&a.svc, vec![OrderStep::Computer(b.id())]);
+    let m = meeting(&a.svc, "Invented planning", 82);
+    let writers = ComputersOnly::new(a.vault(), None);
+    ask_computers(&a.svc, m, &writers, &CancelToken::new()).unwrap();
+    sync(&ca, &cb);
+    helper_writes(&b, &|_| HelperWriter::Decline(reason::FAILED));
+    sync(&cb, &ca);
+    // The hand-back's thread is lost with the process.
+    let r = a.step(&phone_host(&a, lost));
+    assert_eq!(r.written_here, 1);
+    assert!(matches!(
+        run_view(&a.svc.store(), m).unwrap(),
+        RunView::Waiting(_)
+    ));
+    // A restart: a new process's offload step.
+    let restarted = Offload::new();
+    let before = INLINE_RUNS.load(Ordering::SeqCst);
+    restarted
+        .step(&a.svc, &mut || None, &phone_host(&a, inline))
+        .unwrap();
+    assert_eq!(
+        INLINE_RUNS.load(Ordering::SeqCst),
+        before + 1,
+        "handed back again"
+    );
+    assert!(matches!(
+        run_view(&a.svc.store(), m).unwrap(),
+        RunView::Ended(_)
+    ));
+}
+
+/// A continuation whose thread died after recording `continuing` and before anything else (its
+/// next lookup): nothing hands it back (the request no longer has a run waiting on it), so
+/// start-up recovery resumes it once from its own steps; a second start does nothing.
+#[test]
+fn offload_asking_a_dead_continuation_is_resumed_once_at_start_up() {
+    use crate::summary_order::run::{RunRecord, RunState, read};
+    let relay = relay();
+    let (a, b) = pair(&relay);
+    let (ca, cb) = (a.client(), b.client());
+    let ghost = DeviceId::from_bytes([9; 16]);
+    order_of(
+        &a.svc,
+        vec![OrderStep::Computer(b.id()), OrderStep::Computer(ghost)],
+    );
+    let m = meeting(&a.svc, "Invented standup", 83);
+    let writers = ComputersOnly::new(a.vault(), None);
+    ask_computers(&a.svc, m, &writers, &CancelToken::new()).unwrap();
+    let request = a.requests()[0].id;
+    sync(&ca, &cb);
+    helper_writes(&b, &|_| HelperWriter::Decline(reason::FAILED));
+    sync(&cb, &ca);
+    // The continuation records `continuing`, then dies in its next lookup.
+    let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_summary_order(
+            &a.svc,
+            m,
+            RunStart::Continue {
+                request,
+                word: OutcomeWord::Declined,
+            },
+            &RunPlan {
+                writers: &DyingLookup,
+                local_not_now: &|| false,
+                order: None,
+            },
+            &CancelToken::new(),
+        )
+    }));
+    assert!(died.is_err());
+    assert!(matches!(
+        read(&a.svc.store(), m).unwrap(),
+        RunRecord::Read(run) if run.state == RunState::Continuing
+    ));
+    // The offload step after a restart settles it: nothing else would resume it.
+    let restarted = Offload::new();
+    restarted
+        .step(&a.svc, &mut || None, &phone_host(&a, never))
+        .unwrap();
+    assert!(matches!(
+        read(&a.svc.store(), m).unwrap(),
+        RunRecord::Read(run) if run.state == RunState::Continuing
+    ));
+    assert_eq!(
+        resume_continuations(&a.svc, &writers, &CancelToken::new()).unwrap(),
+        1
+    );
+    let RunView::Ended(ended) = run_view(&a.svc.store(), m).unwrap() else {
+        panic!("ended");
+    };
+    assert_eq!(ended.outcome_of(0), Some(OutcomeWord::Declined));
+    assert!(ended.outcome_of(1).is_some(), "the next computer was tried");
+    assert_eq!(
+        resume_continuations(&a.svc, &writers, &CancelToken::new()).unwrap(),
+        0,
+        "once"
+    );
+    assert_eq!(a.requests().len(), 1);
 }

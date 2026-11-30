@@ -318,6 +318,59 @@ pub fn ask_pending(
     Ok(done)
 }
 
+/// Start-up recovery of continuations whose thread ended before them (T10.9a review: the process
+/// died inside [`AskingHost::continue_run`]'s thread after the hand-back recorded the run
+/// `continuing`). Nothing else resumes one: the asker's offload step settles a request whose run
+/// no longer waits on it. Each live meeting whose run reads `continuing` goes on from its own
+/// steps with `writers` ([`RunStart::Resume`]) under the meeting's lease; a run that moved on (it
+/// asked its next computer or ended) is no longer `continuing`, so a later start does nothing. A
+/// busy meeting waits for the next start. Returns how many runs went on.
+///
+/// # Errors
+/// Store errors listing or reading the records; a meeting's own errors go on to the next.
+pub fn resume_continuations(
+    services: &Services,
+    writers: &ComputersOnly,
+    cancel: &CancelToken,
+) -> Result<usize, RuntimeError> {
+    use crate::summary_order::run::{RunOrigin, RunRecord, RunState, read};
+    use earshot_core::model::MeetingRepo;
+    let prefix = crate::local::MeetingRecord::SummaryRun.prefix();
+    let meetings: Vec<EntityId> = services
+        .store()
+        .local_keys()?
+        .iter()
+        .filter(|k| k.starts_with(prefix))
+        .filter_map(|k| crate::local::meeting_of(k))
+        .collect();
+    let mut resumed = 0;
+    for meeting in meetings {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let waiting = {
+            let db = services.store();
+            let live = db.meeting(meeting)?.is_some_and(|m| !m.meta.deleted);
+            live && matches!(
+                read(&db, meeting)?,
+                RunRecord::Read(run)
+                    if run.state == RunState::Continuing && run.origin == RunOrigin::Order
+            )
+        };
+        if !waiting {
+            continue;
+        }
+        let Ok(_lease) = services.lease_meeting_alone(meeting, MeetingJob::Processing) else {
+            continue;
+        };
+        let run = run_summary_order(services, meeting, RunStart::Resume, &plan(writers), cancel);
+        if !run.settled {
+            resumed += 1;
+        }
+    }
+    Ok(resumed)
+}
+
 /// How the host starts a thread (a seam: tests make it fail).
 pub type Spawn = fn(&'static str, Box<dyn FnOnce() + Send>) -> std::io::Result<()>;
 

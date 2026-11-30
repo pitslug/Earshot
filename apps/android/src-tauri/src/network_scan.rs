@@ -232,6 +232,11 @@ const REVIEWED_OFFLOAD: &[(&str, &str)] = &[
          `ComputersOnly`, on a thread of its own once the store has opened",
     ),
     (
+        "resume_continuations",
+        "start-up recovery of a continuation whose thread died: the run's own computer steps \
+         through `ComputersOnly`, on the same thread as `ask_pending`",
+    ),
+    (
         "mark_ask_pending",
         "named by the phone's tests only: a pending ask for start-up recovery to find",
     ),
