@@ -2477,8 +2477,9 @@ mod tests {
              assets/licences/, each carried file with the expected bytes",
             "xtask android: the merged manifest turns backup off (allowBackup=\"false\"); the \
              linked resource package holds the rule files only as res/xml/",
-            "xtask android: the merged manifest holds exactly the 20 permissions and components \
-             of android::MANIFEST_ALLOWED",
+            "xtask android: the merged manifest holds exactly the 21 permissions and components \
+             of android::MANIFEST_ALLOWED (WorkManager's foreground service and diagnostics \
+             receiver removed) and no tools: attribute",
             "xtask android: the library exports all 12 JNI entry points",
             "xtask android: one libc++ (libc++_shared.so) and no ggml or gguf export outside \
              llama.cpp's set",

@@ -802,23 +802,20 @@ impl PhoneSync {
     /// (T10.8vb): `Some(false)` when sync reads off or the phone reads as not paired, `Some(true)`
     /// when both read as on, `None` when either could not be read.
     pub fn background_wanted(&self, services: &Services) -> Option<bool> {
-        let settings = {
-            let db = services.store();
-            earshot_runtime::sync::sync_settings(&db)
-        };
-        match settings {
-            Ok(s) if !s.on => Some(false),
-            Ok(_) => self.host.vault().has().ok(),
-            Err(_) => None,
-        }
+        wanted_of(&self.host, services)
     }
 
-    /// Schedules or cancels the background sync work as this phone's state now says
-    /// (`crate::background_work`): called after every change of it, with the store's lock free.
+    /// A state change (`crate::background_work`): schedules or cancels the background sync work as
+    /// this phone's state now says, read with the store's lock free, and once more after
+    /// `background_work::RETRY_WAIT` when the reading fails.
     pub fn refresh_background(&self, services: &Services) -> Option<bool> {
-        self.work.refresh(|| self.background_wanted(services))
+        let host = Arc::clone(&self.host);
+        let services = services.clone();
+        self.work.refresh_retrying(
+            Arc::new(move || wanted_of(&host, &services)),
+            crate::background_work::RETRY_WAIT,
+        )
     }
-
     /// The decisions this host's refreshes go through (tests attach a fake seam).
     #[must_use]
     pub fn background_work(&self) -> &Arc<crate::background_work::BackgroundWork> {
@@ -851,6 +848,18 @@ pub(crate) fn sync_error(problem: SyncProblem) -> PhoneError {
     )
 }
 
+/// [`PhoneSync::background_wanted`] over `host`'s vault.
+fn wanted_of(host: &SyncHost, services: &Services) -> Option<bool> {
+    let settings = {
+        let db = services.store();
+        earshot_runtime::sync::sync_settings(&db)
+    };
+    match settings {
+        Ok(s) if !s.on => Some(false),
+        Ok(_) => host.vault().has().ok(),
+        Err(_) => None,
+    }
+}
 /// The Sync screen's view now.
 ///
 /// # Errors

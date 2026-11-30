@@ -17,8 +17,9 @@
 //! before its pass) keeps the Java VM, a global reference to the class and one to the application
 //! context, the first time, as earshot-device-android keeps `DeviceReadings`' (`FindClass` on a
 //! thread Rust attached sees only system classes), and hands [`JniWork`] to
-//! `crate::background_work`. A reading kept until then is applied on a thread of its own, never
-//! on Android's main thread. [`JniWork`] attaches the calling thread as a daemon and calls the
+//! `crate::background_work` without taking any lock; a thread of its own then reads the state
+//! afresh and schedules if the work should run (`after_attach`, which never cancels), never on
+//! Android's main thread. [`JniWork`] attaches the calling thread as a daemon and calls the
 //! static `schedule` or `cancel` with the context, glue only: what to call is
 //! `crate::background_work`'s decision.
 //!
@@ -122,8 +123,8 @@ struct Kept {
 static KEPT: OnceLock<Kept> = OnceLock::new();
 
 /// `BackgroundSync.nativeInit(context)`: keeps the VM, the class and the application context
-/// (the first time), hands [`JniWork`] to the process's background work and applies a reading
-/// kept until now on a thread of its own. Answers whether Rust is ready.
+/// (the first time), hands [`JniWork`] to the process's background work and has a thread of its
+/// own read the state afresh and schedule if the work should run. Answers whether Rust is ready.
 //
 // SAFETY: the JVM resolves the static `nativeInit` of `io.github.pitslug.earshot.BackgroundSync`
 // to exactly this symbol by JNI's `Java_<class>_<method>` mangling, and no other symbol of the
@@ -160,14 +161,17 @@ fn init(env: &mut JNIEnv<'_>, class: &JClass<'_>, context: &JObject<'_>) -> bool
         };
         let _ = KEPT.set(Kept { vm, class, context });
     }
+    // Only the seam is stored here (no lock is taken on Android's main thread); the fresh
+    // reading and any call happen on a thread of its own. One that cannot start leaves the
+    // decision to the next state change.
     let work = background_work::process();
     if work.attach(Arc::new(JniWork)) {
         let work = Arc::clone(work);
-        // Off Android's main thread; a thread that cannot start leaves the reading to the next
-        // refresh.
         let _ = std::thread::Builder::new()
             .name(APPLY_THREAD.to_owned())
-            .spawn(move || work.apply_pending());
+            .spawn(move || {
+                work.after_attach();
+            });
     }
     true
 }
