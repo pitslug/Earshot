@@ -333,7 +333,10 @@ const WRITE = "Write";
 
 /** What the endpoint form needs of the page's state (the desktop's `useSummaries`, or the
  * phone's Summaries section, T10.9b). */
-export type EndpointFormState = Pick<SummariesPageState, "busy" | "keyError" | "saveKey" | "removeKey">;
+export type EndpointFormState = Pick<
+  SummariesPageState,
+  "busy" | "keyError" | "keyUnreadable" | "saveKey" | "removeKey"
+>;
 
 /** What the endpoint form reads of the stored settings. */
 export type EndpointFormSettings = Pick<SummarySettingsView, "anthropic_url" | "endpoint_host" | "endpoint_local"> & {
@@ -540,12 +543,23 @@ export function EndpointForm({
             </Field>
           )}
           {state.keyError !== null && (
-            <MessageBar intent="error">
-              <MessageBarBody>
-                <MessageBarTitle>Earshot cannot tell whether a key is saved</MessageBarTitle>
-                {state.keyError}
-              </MessageBarBody>
-            </MessageBar>
+            <>
+              <MessageBar intent="error" layout="multiline">
+                <MessageBarBody>
+                  <MessageBarTitle>Earshot cannot tell whether a key is saved</MessageBarTitle>
+                  {state.keyError}
+                </MessageBarBody>
+              </MessageBar>
+              {keySaved !== true && state.keyUnreadable && (
+                // A key that cannot be read asks to be removed, and removing works though reading
+                // does not; when Credential Manager itself fails, removing cannot work (T10.10c).
+                <div className={styles.row}>
+                  <Button disabled={state.busy} onClick={() => void state.removeKey()}>
+                    Remove key
+                  </Button>
+                </div>
+              )}
+            </>
           )}
           {inUse && stored.provider === "Anthropic" && keySaved === false && (
             <MessageBar intent="warning">

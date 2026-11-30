@@ -9,7 +9,7 @@ use super::*;
 use crate::backends::{Accelerator, ModelDir};
 use crate::host::{self, SkipReason, SummaryPlan, SummaryRequest};
 use crate::summary_settings::{
-    ApiKey, ApiKeyError, ApiKeyStore, EndpointProvider, SummarySettings, SummaryWriter,
+    ApiKey, ApiKeyError, ApiKeyStore, EndpointProvider, SavedKey, SummarySettings, SummaryWriter,
 };
 use crate::testutil::{TempDir, meeting, services};
 
@@ -31,9 +31,9 @@ fn machine() -> Hardware {
 struct CountingKeys(Cell<u32>);
 
 impl ApiKeyStore for CountingKeys {
-    fn anthropic_key(&self) -> Result<Option<ApiKey>, ApiKeyError> {
+    fn anthropic_key(&self) -> Result<Option<SavedKey>, ApiKeyError> {
         self.0.set(self.0.get() + 1);
-        Ok(ApiKey::new("sk-ant-test-key-0123456789"))
+        Ok(ApiKey::new("sk-ant-test-key-0123456789").map(SavedKey::unaddressed))
     }
 }
 

@@ -14,7 +14,7 @@ use crate::host::{SettingsWriters, SkipReason, SummaryResult};
 use crate::keep_local::SummaryPrivacy;
 use crate::summary_order::{Service, SummaryOrder, set_online_service};
 use crate::summary_settings::{
-    ApiKey, ApiKeyError, ApiKeyStore, EndpointProvider, SummarySettings,
+    ApiKey, ApiKeyError, ApiKeyStore, EndpointProvider, SavedKey, SummarySettings,
 };
 use crate::testutil::{TempDir, meeting, services, store_order};
 
@@ -29,9 +29,9 @@ const CODEX: OrderStep = OrderStep::Writer(WriterStep::Codex);
 struct CountedKeys(AtomicU32);
 
 impl ApiKeyStore for CountedKeys {
-    fn anthropic_key(&self) -> Result<Option<ApiKey>, ApiKeyError> {
+    fn anthropic_key(&self) -> Result<Option<SavedKey>, ApiKeyError> {
         self.0.fetch_add(1, Ordering::SeqCst);
-        Ok(ApiKey::new("sk-ant-an-invented-test-key-0123456789"))
+        Ok(ApiKey::new("sk-ant-an-invented-test-key-0123456789").map(SavedKey::unaddressed))
     }
 }
 

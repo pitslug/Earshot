@@ -13,8 +13,8 @@ use earshot_runtime::codex::{CodexProbe, CodexSignIn, CodexStatus};
 use earshot_runtime::host::LIVE_SUMMARIES_NEED_LOCAL;
 use earshot_runtime::summary_settings::{
     ANTHROPIC_DEFAULT_URL, ApiKeyError, Effort, EndpointProvider, SummarySettings,
-    SummarySettingsError, SummaryWriter, api_key_bound, bind_api_key, set_summary_settings,
-    summary_settings, unbind_api_key,
+    SummarySettingsError, SummaryWriter, anthropic_key_address, api_key_bound, bind_address,
+    key_saved, set_summary_settings, summary_settings, unbind_api_key,
 };
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -255,46 +255,61 @@ fn live_allowed(services: &Services) -> Result<bool, IpcError> {
     ))
 }
 
-/// The UI error of a key that could not be stored, read or removed (never the key).
+/// The IPC error kind of a stored key that cannot be read (the UI's `KEY_UNREADABLE_KIND`).
+pub const KEY_UNREADABLE_KIND: &str = "api_key_unreadable";
+
+/// The UI error of a key that could not be stored, read or removed (never the key). A store
+/// failure's text is the whole fixed copy `credentials` made (`credentials::store_failed`,
+/// `credentials::KEY_UNREADABLE`), never Windows' own message.
 #[must_use]
 pub fn key_error(e: &ApiKeyError) -> IpcError {
-    IpcError::new(
-        match e {
-            ApiKeyError::Invalid(_) => "invalid_setting",
-            ApiKeyError::Missing | ApiKeyError::Unsupported | ApiKeyError::Store(_) => "api_key",
-        },
-        sentence(&e.to_string()),
-    )
+    match e {
+        ApiKeyError::Invalid(_) => IpcError::new("invalid_setting", sentence(&e.to_string())),
+        // A key that cannot be read is told apart: the page offers Remove key for it, which
+        // works, and not for a Credential Manager failure, where it cannot (T10.10c review).
+        ApiKeyError::Store(copy) if copy == crate::credentials::KEY_UNREADABLE => {
+            IpcError::new(KEY_UNREADABLE_KIND, sentence(copy))
+        }
+        ApiKeyError::Store(copy) => IpcError::new("api_key", sentence(copy)),
+        ApiKeyError::Missing | ApiKeyError::Unsupported => {
+            IpcError::new("api_key", sentence(&e.to_string()))
+        }
+    }
 }
 
-/// Stores the Anthropic API key in `vault` (replacing an earlier one), then records the
-/// Anthropic address of the stored settings as the one it was saved for (T14.31,
-/// `summary_settings::bind_api_key`; in that order, so a failed record never binds an older key
+/// Stores the Anthropic API key in `vault` (replacing an earlier one) as saved for the
+/// Anthropic address of the stored settings, read once before the save: the address goes into
+/// the key's own record (T10.10c), then the same address is mirrored for the page (T14.31,
+/// `summary_settings::bind_address`; in that order, so a failed write never binds an older key
 /// to a new address).
 ///
 /// # Errors
 /// `invalid_setting` for something that is not a key (nothing stored); `api_key` when the
 /// store fails; store errors.
 pub fn set_api_key(services: &Services, vault: &dyn KeyVault, key: &str) -> Result<(), IpcError> {
-    vault.save(key).map_err(|e| key_error(&e))?;
     let (settings, _) = summary_settings(&services.store())?;
+    let address = anthropic_key_address(&settings)?;
+    vault.save(key, &address).map_err(|e| key_error(&e))?;
     let mut db = services.store();
-    bind_api_key(&mut db, &settings)?;
+    bind_address(&mut db, &address)?;
     Ok(())
 }
 
 /// Whether `vault` holds an API key saved for the Anthropic address of the stored settings
-/// (T14.31: a key saved for another address reads as none, so the page asks for it again).
+/// (T14.31: a key saved for another address reads as none, so the page asks for it again):
+/// the answer a summary would give (`summary_settings::key_saved`, T10.10c), so the page never
+/// says saved while summaries skip for no key. The key is read with no store lock held.
 ///
 /// # Errors
 /// `api_key` when the store fails; store errors.
 pub fn has_api_key(services: &Services, vault: &dyn KeyVault) -> Result<bool, IpcError> {
-    if !vault.has().map_err(|e| key_error(&e))? {
-        return Ok(false);
-    }
-    let db = services.store();
-    let (settings, _) = summary_settings(&db)?;
-    Ok(api_key_bound(&db, &settings)?)
+    let (settings, bound) = {
+        let db = services.store();
+        let (settings, _) = summary_settings(&db)?;
+        let bound = api_key_bound(&db, &settings)?;
+        (settings, bound)
+    };
+    key_saved(&settings, bound, vault).map_err(|e| key_error(&e))
 }
 
 /// Removes the API key from `vault` (no key is not an error), then the address it was saved

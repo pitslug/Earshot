@@ -484,6 +484,60 @@ fn hand_back_until_started(
     }
 }
 
+/// One offload step after a tick (T11.3da), as a sync thread and a bounded pass that offloads
+/// (T10.8vc, [`super::SyncHost::pass_offloading_within`]) both run it: under the store's step
+/// lock `steps`, so no two steps on one store ever run at once whoever runs them, and only while
+/// `go_on` holds, read under that lock (a thread: not superseded; a pass: not told to stop), so a
+/// thread that took over steps after this one's last. What the step did goes into `report`,
+/// kept whatever the step ends with, as the tick's report is (T12.81).
+pub(super) fn step_after_tick(
+    client: &SyncClient,
+    services: &Services,
+    offload: &(Arc<Offload>, Arc<dyn OffloadHost>),
+    tick_report: Option<&super::TickReport>,
+    steps: &Mutex<()>,
+    go_on: &dyn Fn() -> bool,
+    report: &mut crate::offload::StepReport,
+) {
+    let (state, host) = offload;
+    let _stepping = steps.lock().unwrap_or_else(PoisonError::into_inner);
+    if !go_on() {
+        return;
+    }
+    // Whether the tick may have changed a summary request here: it wrote, deleted or repaired a
+    // row, or it panicked and cannot say. With nothing changed and nothing to do or wait for at
+    // the last step, the step reads no request (T14.50).
+    let rows_changed = tick_report.is_none_or(super::TickReport::changed);
+    // The devices whose name the host had not heard, from the presence the step read for its
+    // own work (T14.50): no request is made for it.
+    let mut named: Vec<earshot_core::identity::DeviceId> = Vec::new();
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        state.step_after_tick_into(
+            services,
+            &mut || {
+                let peers = client.peers().ok();
+                if let Some(peers) = &peers {
+                    named.extend(client.tell_presence(peers));
+                }
+                peers
+            },
+            &**host,
+            rows_changed,
+            report,
+        )
+    }));
+    // A meeting waiting for a computer that now has a name is read again by the window, so its
+    // banner names the computer. A store failure here costs only that: the banner names it when
+    // the meeting is next opened.
+    if !named.is_empty()
+        && let Ok(Ok(waiting)) = catch_unwind(AssertUnwindSafe(|| {
+            crate::offload::meetings_waiting_on(&services.store(), client.device(), &named)
+        }))
+    {
+        report.meetings.extend(waiting);
+    }
+}
+
 fn outbox_len(services: &Services) -> Option<u64> {
     services.store().outbox_len().ok()
 }
@@ -674,50 +728,18 @@ fn run(
                 );
                 return;
             }
-            let (state, host) = pair;
             // One step at a time on a store, and none once another thread has taken this one's
             // place (looked at under the lock, so the new thread's first step comes after this
             // thread's last).
-            let _stepping = steps.lock().unwrap_or_else(PoisonError::into_inner);
-            if !superseded(signal) {
-                // Whether the tick may have changed a summary request here: it wrote, deleted
-                // or repaired a row, or it panicked and cannot say. With nothing changed and
-                // nothing to do or wait for at the last step, the step reads no request (T14.50).
-                let rows_changed = tick_report.as_ref().is_none_or(super::TickReport::changed);
-                // The devices whose name the host had not heard, from the presence the step
-                // read for its own work (T14.50): no request is made for it.
-                let mut named: Vec<earshot_core::identity::DeviceId> = Vec::new();
-                // Kept whatever the step ends with, as the tick's report is (T12.81).
-                let _ = catch_unwind(AssertUnwindSafe(|| {
-                    state.step_after_tick_into(
-                        &services,
-                        &mut || {
-                            let peers = client.peers().ok();
-                            if let Some(peers) = &peers {
-                                named.extend(client.tell_presence(peers));
-                            }
-                            peers
-                        },
-                        &**host,
-                        rows_changed,
-                        &mut step_report,
-                    )
-                }));
-                // A meeting waiting for a computer that now has a name is read again by the
-                // window, so its banner names the computer. A store failure here costs only
-                // that: the banner names it when the meeting is next opened.
-                if !named.is_empty()
-                    && let Ok(Ok(waiting)) = catch_unwind(AssertUnwindSafe(|| {
-                        crate::offload::meetings_waiting_on(
-                            &services.store(),
-                            client.device(),
-                            &named,
-                        )
-                    }))
-                {
-                    step_report.meetings.extend(waiting);
-                }
-            }
+            step_after_tick(
+                client,
+                &services,
+                pair,
+                tick_report.as_ref(),
+                &steps,
+                &|| !superseded(signal),
+                &mut step_report,
+            );
         }
         // Once per pass, after the step (T12.81): what the tick applied and what the step wrote
         // as an asker reach the window together, so a page never reads a request that settled

@@ -75,7 +75,12 @@
 //! host too. It sends nothing while a meeting records or is cleaned up; with the screen's thread
 //! running it leaves the work to it; the screen coming to the front takes a run over. The pass
 //! after a meeting that finds a background run on its way waits for it within its own limit and
-//! then passes once more itself.
+//! then passes once more itself. Since T10.8vc the background pass, unlike the pass after a
+//! meeting, also runs summary offload's step after its tick, through the host's own call
+//! (`SyncHost::pass_offloading_within`) and the offload host set above, so a computer's claim,
+//! decline or hand-back moves the phone's summary on while Earshot is in the background; a
+//! continuation it starts going online finds the background pass on its way, waits for it
+//! (which pushed the rows) and passes once more before its first request.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -747,7 +752,9 @@ impl PhoneSync {
         }
     }
 
-    /// One bounded pass of the host's: the phone's one call of it.
+    /// One bounded pass of the host's: the phone's one call of it. No offload step: the pass
+    /// after a meeting follows the cleanup's own ask, and the push before an online summary
+    /// runs inside a summary run.
     fn pass(
         &self,
         services: &Services,
@@ -757,8 +764,21 @@ impl PhoneSync {
         self.host.pass_within(services, limit, clock)
     }
 
+    /// One bounded pass of the host's with summary offload's step after its tick (T10.8vc): the
+    /// phone's one call of it, the background run's.
+    fn pass_offloading(
+        &self,
+        services: &Services,
+        limit: Duration,
+        clock: &earshot_proc::AwakeClock,
+    ) -> PassOutcome {
+        self.host.pass_offloading_within(services, limit, clock)
+    }
+
     /// A background run (T10.8va, the worker's): one bounded pass of at most
-    /// [`BACKGROUND_LIMIT`] of time awake, unless a meeting records or is cleaned up now
+    /// [`BACKGROUND_LIMIT`] of time awake, with the offload step after its tick (T10.8vc: claims,
+    /// hand-backs and their continuations, through the host `Self::ask_computers` set), unless a
+    /// meeting records or is cleaned up now
     /// (`cleaning` holds a claim), when it does nothing and says [`Background::Done`]: the
     /// recording and its cleanup are never competed with, and the cleanup's own pass sends what
     /// the meeting made. A claim made after the look does not stop the pass; that meeting's pass
@@ -782,7 +802,7 @@ impl PhoneSync {
         if cleaning.any() {
             return Background::Done;
         }
-        let outcome = self.pass(services, BACKGROUND_LIMIT, clock);
+        let outcome = self.pass_offloading(services, BACKGROUND_LIMIT, clock);
         // The host answers Off also when the store or the vault could not be read (a Keystore
         // not ready, or failing for a moment): the worker would then stop asking on a paired
         // phone. Off stands only on a positive reading; anything else is run again later.

@@ -65,12 +65,17 @@ fn ask_online(phone: &Phone, keys: &Arc<dyn ApiKeyVault>, meeting: EntityId) -> 
 /// server over plain http to itself (`PlainHttpToItself`): exactly that refusal is answered by
 /// storing the same settings through the runtime, so these tests still run the stored order.
 fn page(phone: &Phone, service: PhoneService, url: &str, steps: Vec<OrderStep>) {
-    pick_service(&phone.svc, service).unwrap();
+    page_on(&phone.svc, service, url, steps);
+}
+
+/// [`page`] on the store `svc`.
+fn page_on(svc: &Services, service: PhoneService, url: &str, steps: Vec<OrderStep>) {
+    pick_service(svc, service).unwrap();
     let endpoint = Endpoint {
         url: url.to_owned(),
         model: "invented-model".to_owned(),
     };
-    match set_order(&phone.svc, steps.clone(), Some(endpoint.clone())) {
+    match set_order(svc, steps.clone(), Some(endpoint.clone())) {
         Ok(_) => {}
         Err(PhoneOrderError::PlainHttpToItself) => {
             assert_eq!(
@@ -78,7 +83,7 @@ fn page(phone: &Phone, service: PhoneService, url: &str, steps: Vec<OrderStep>) 
                 PhoneService::OwnServer,
                 "only your own server is refused"
             );
-            let mut db = phone.svc.store();
+            let mut db = svc.store();
             let (stored, _) = earshot_runtime::summary_settings::summary_settings(&db).unwrap();
             let settings = earshot_runtime::summary_settings::SummarySettings {
                 url: endpoint.url,
@@ -551,4 +556,431 @@ fn sync_phone_online_one_exit_token_reaches_every_summary_run() {
         &shared,
         &lib.replace("stop.0.cancel();", "")
     ));
+}
+
+/// What [`ReadHook`] runs around one key read: before it, then after it.
+type AroundRead = (Box<dyn FnOnce() + Send>, Box<dyn FnOnce() + Send>);
+
+/// The phone's real key store with something run around its next key read.
+struct ReadHook {
+    inner: Arc<dyn ApiKeyVault>,
+    around: std::sync::Mutex<Option<AroundRead>>,
+}
+
+impl earshot_runtime::summary_settings::ApiKeyStore for ReadHook {
+    fn anthropic_key(
+        &self,
+    ) -> Result<Option<earshot_runtime::summary_settings::SavedKey>, ApiKeyError> {
+        let around = self.around.lock().unwrap().take();
+        let Some((before, after)) = around else {
+            return self.inner.anthropic_key();
+        };
+        before();
+        let read = self.inner.anthropic_key();
+        after();
+        read
+    }
+}
+
+impl ApiKeyVault for ReadHook {
+    fn save(&self, key: &str, address: &str) -> Result<(), ApiKeyError> {
+        self.inner.save(key, address)
+    }
+    fn has(&self) -> Result<bool, ApiKeyError> {
+        self.inner.has()
+    }
+    fn remove(&self) -> Result<(), ApiKeyError> {
+        self.inner.remove()
+    }
+}
+
+/// T10.10c, the A-B-A case on the phone's `ComputersAndOnline` path, through the real Keystore
+/// store and the phone's own settings functions: the key is saved for A; while the online step
+/// reads it, the address changes to B and a key is saved for B (the read returns that one), then
+/// the address changes back to A and a key is saved for A again. The pick, the settings and the
+/// binding the step checks again all read as before, but the record it read names B: nothing is
+/// sent and the summary is skipped as having no key. The control: the same read with no change
+/// sends the key saved for A.
+#[test]
+fn sync_phone_online_a_key_saved_for_another_address_during_the_read_is_not_sent() {
+    for change in [true, false] {
+        let phone = phone();
+        let store = no_keys();
+        let a = MockServer::start(vec![anthropic("Written at A")]).unwrap();
+        let b = MockServer::start(vec![anthropic("Written at B")]).unwrap();
+        let (a_url, b_url) = (a.base_url().to_string(), b.base_url().to_string());
+        page(&phone, PhoneService::AnthropicApi, &a_url, vec![ENDPOINT]);
+        set_api_key(&phone.svc, &*store, KEY.to_owned()).unwrap();
+        let (svc, keys) = (phone.svc.clone(), Arc::clone(&store));
+        let to = move |url: &str, key: &str| {
+            pick_service(&svc, PhoneService::AnthropicApi).unwrap();
+            set_order(
+                &svc,
+                vec![ENDPOINT],
+                Some(Endpoint {
+                    url: url.to_owned(),
+                    model: "invented-model".to_owned(),
+                }),
+            )
+            .unwrap();
+            set_api_key(&svc, &*keys, key.to_owned()).unwrap();
+        };
+        let to_b = to.clone();
+        let around: AroundRead = (
+            Box::new(move || {
+                if change {
+                    to_b(&b_url, "sk-ant-an-invented-key-for-b-0123");
+                }
+            }),
+            Box::new(move || {
+                if change {
+                    to(&a_url, "sk-ant-an-invented-key-for-a-0456");
+                }
+            }),
+        );
+        let hooked: Arc<dyn ApiKeyVault> = Arc::new(ReadHook {
+            inner: Arc::clone(&store),
+            around: std::sync::Mutex::new(Some(around)),
+        });
+        let f = earshot_views_testkit::call_meeting(&phone.svc, 95);
+        let run = ask_online(&phone, &hooked, f.meeting);
+        if change {
+            assert!(
+                matches!(
+                    run.summary,
+                    SummaryResult::Skipped {
+                        reason: SkipReason::NoApiKey(ApiKeyError::Missing)
+                    }
+                ),
+                "{:?}",
+                run.summary
+            );
+            assert!(run.network.is_empty());
+            assert!(a.requests().is_empty() && b.requests().is_empty());
+        } else {
+            assert!(stored(&run), "{:?}", run.summary);
+            all_to(&run, &a);
+            assert_eq!(a.requests()[0].header("x-api-key"), Some(KEY));
+        }
+    }
+}
+
+/// T10.10c review: a save whose mirror write failed leaves the Keystore record naming another
+/// address than the mirror; at the mirror's address the page says no key is saved, as the
+/// summary decides (nothing sent). The control: a record that names the mirror's address is
+/// saved on the page and sent there.
+#[test]
+fn sync_phone_online_key_page_agrees_with_the_summary_on_a_stale_mirror() {
+    for stale in [true, false] {
+        let phone = phone();
+        let keys = no_keys();
+        let server = MockServer::start(vec![anthropic("Written at the mirror's address")]).unwrap();
+        page(
+            &phone,
+            PhoneService::AnthropicApi,
+            server.base_url().as_str(),
+            vec![ENDPOINT],
+        );
+        let here =
+            earshot_runtime::summary_settings::key_address(server.base_url().as_str()).unwrap();
+        let record_for = if stale {
+            "elsewhere.example.invalid:443".to_owned()
+        } else {
+            here.clone()
+        };
+        keys.save(KEY, &record_for).unwrap();
+        earshot_runtime::summary_settings::bind_address(&mut phone.svc.store(), &here).unwrap();
+        let saved = has_api_key(&phone.svc, &*keys).unwrap();
+        let f = earshot_views_testkit::call_meeting(&phone.svc, 96);
+        let run = ask_online(&phone, &keys, f.meeting);
+        assert_eq!(saved, stored(&run), "the page and the summary agree");
+        if stale {
+            assert!(!saved);
+            assert!(server.requests().is_empty());
+        } else {
+            assert!(saved, "{:?}", run.summary);
+            assert_eq!(server.requests()[0].header("x-api-key"), Some(KEY));
+        }
+    }
+}
+
+// ---- T10.8vc: the background pass runs the offload step ----
+
+/// How long a background run waits for the store in these tests (a failing case only).
+const STORE_WAIT: Duration = Duration::from_secs(30);
+
+/// A phone in its process's shared state (`phone_shared::Shared`, as `production` makes it: the
+/// production opener with recovery first, its sync host with the offload host and the phone's
+/// writers, every summary run stopped by the one exit token), threads started by `spawn`, joined
+/// to a computer that offers summaries, with an order of that computer then the user's own server
+/// at `server`, and one meeting asked of the computer by its cleanup and sent by a background run.
+/// The computer then stops offering, declines it (`not_offered`) and sends the decline.
+struct Declined {
+    _env: Env,
+    computer: Computer,
+    _helper: FakeHelper,
+    sync: Arc<PhoneSync>,
+    shared: crate::phone_shared::Shared,
+    svc: Services,
+    meeting: EntityId,
+    _dir: TempDir,
+}
+
+fn declined(seed: u64, spawn: crate::Spawn, server: &MockServer) -> Declined {
+    let env = relay();
+    let url = env.relay.url();
+    let computer = Computer::set_up(&url);
+    let helper = helper_of(&computer);
+    let dir = TempDir::new("background-asks");
+    let vault = Arc::new(KeystoreVault::new(Secrets::new(MemoryKeystore::default())));
+    let sync = Arc::new(PhoneSync::with_timing(vault as Arc<dyn SyncVault>, quick()));
+    let root = dir.0.join("data");
+    let opened = root.clone();
+    let shared = crate::phone_shared::Shared::new(
+        Arc::new(move || crate::opener(Ok(opened.clone()), crate::RECOVER)),
+        Some(root),
+        Some(Arc::clone(&sync)),
+        None,
+        spawn,
+    );
+    let svc = shared.slot.services(STORE_WAIT).unwrap();
+    join(&svc, &sync, &url, computer.code()).unwrap();
+    let desk = id_of(&computer.svc);
+    page_on(
+        &svc,
+        PhoneService::OwnServer,
+        server.endpoint().as_str(),
+        vec![OrderStep::Computer(desk), ENDPOINT],
+    );
+    let meeting = earshot_views_testkit::call_meeting(&svc, seed).meeting;
+    let writers = shared.writers.clone().unwrap();
+    let run = earshot_runtime::offload::ask_computers(&svc, meeting, &writers, &CancelToken::new())
+        .expect("a step to run");
+    assert_eq!(run.steps[0].result, StepResult::Asked);
+    let request = svc.store().summary_requests().unwrap()[0].id;
+    assert_eq!(
+        crate::phone_shared::background_pass(&shared, STORE_WAIT),
+        Background::Done
+    );
+    helper.sync();
+    earshot_runtime::sync::set_offer_summaries(&computer.svc, false).unwrap();
+    assert!(helper.step().is_empty(), "nothing claimed");
+    helper.sync();
+    assert_eq!(
+        helper.request(request),
+        ("declined".into(), "not_offered".into())
+    );
+    assert!(server.requests().is_empty(), "nothing written yet");
+    Declined {
+        _env: env,
+        computer,
+        _helper: helper,
+        sync,
+        shared,
+        svc,
+        meeting,
+        _dir: dir,
+    }
+}
+
+/// Whether `d`'s meeting holds a summary titled `title`.
+fn summarised(d: &Declined, title: &str) -> bool {
+    crate::meeting_detail(
+        &d.svc,
+        d.meeting,
+        std::collections::BTreeMap::new(),
+        &crate::phone_damage::PhoneDamage::default().reports(&d.svc),
+    )
+    .unwrap()
+    .summary
+    .is_some_and(|s| s.title == title)
+}
+
+/// How many continuations [`count_continuations`] started.
+static CONTINUATIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Production's spawn, counting the continuations it starts (one test only uses it).
+fn count_continuations(name: &'static str, body: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    if name == "earshot-summary-continue" {
+        CONTINUATIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    crate::spawn_named(name, body)
+}
+
+/// The real exit path (T10.8vc review): once the process's exit token is cancelled (`exiting`,
+/// after which the process ends: `sync_shared_exit_ends_the_process_at_the_pinned_tao_and_tauri`),
+/// a background pass that pulls a computer's decline starts no continuation and asks no endpoint;
+/// the run stays waiting for the next start to hand back. The control is the same pass with the
+/// token live, which continues to the online service and writes the summary.
+#[test]
+fn sync_phone_background_pass_after_the_exit_token_is_cancelled_continues_nothing() {
+    for cancelled in [true, false] {
+        use earshot_runtime::summary_order::run::{RunView, run_view};
+        let title = "Written while the app runs";
+        let server = MockServer::start(vec![openai(title)]).unwrap();
+        let d = declined(
+            if cancelled { 131 } else { 135 },
+            count_continuations,
+            &server,
+        );
+        if cancelled {
+            d.shared.stop.cancel();
+        }
+        let before = CONTINUATIONS.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            crate::phone_shared::background_pass(&d.shared, STORE_WAIT),
+            Background::Done
+        );
+        if cancelled {
+            assert_eq!(
+                CONTINUATIONS.load(std::sync::atomic::Ordering::SeqCst),
+                before,
+                "no continuation started"
+            );
+            assert!(
+                matches!(run_view(&d.svc.store(), d.meeting), Ok(RunView::Waiting(_))),
+                "the run still waits, for the next start to hand back"
+            );
+            assert!(server.requests().is_empty(), "no endpoint request");
+            assert!(!summarised(&d, title));
+        } else {
+            assert!(CONTINUATIONS.load(std::sync::atomic::Ordering::SeqCst) > before);
+            wait_for("the continuation never wrote the summary", || {
+                summarised(&d, title)
+            });
+            assert_eq!(server.requests().len(), 1);
+        }
+    }
+}
+
+/// With sync turned off a background run passes nothing and runs no offload step: the declined
+/// run is not handed back and nothing is written. The control: sync on again, the next run
+/// hands it back and the summary is written. (Not paired: the runtime's
+/// `sync_host_pass_offloading_runs_no_step_with_sync_off_or_unpaired`.)
+#[test]
+fn sync_phone_background_run_with_sync_off_runs_no_offload_step() {
+    use earshot_runtime::summary_order::run::{RunView, run_view};
+    let server = MockServer::start(vec![openai("Written once sync is on")]).unwrap();
+    let d = declined(134, crate::spawn_named, &server);
+    earshot_runtime::sync::set_sync_on(&d.svc, false).unwrap();
+    assert_eq!(
+        crate::phone_shared::background_pass(&d.shared, STORE_WAIT),
+        Background::Off
+    );
+    assert!(!d.sync.passing());
+    assert!(
+        matches!(run_view(&d.svc.store(), d.meeting), Ok(RunView::Waiting(_))),
+        "still waiting for the computer: nothing handed back"
+    );
+    assert!(server.requests().is_empty());
+    earshot_runtime::sync::set_sync_on(&d.svc, true).unwrap();
+    assert_eq!(
+        crate::phone_shared::background_pass(&d.shared, STORE_WAIT),
+        Background::Done
+    );
+    wait_for("the continuation never wrote the summary", || {
+        summarised(&d, "Written once sync is on")
+    });
+}
+
+/// The phone's sync host, for the continuation hook ([`hold_the_pass`]).
+static HELD_SYNC: Mutex<Option<Arc<PhoneSync>>> = Mutex::new(None);
+
+/// Set by [`hold_the_pass`] when the continuation's push answered "already passing" while the
+/// background pass was held in its step.
+static PUSH_WAITED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the computer held the second meeting while the pass was held (what the pass's tick had
+/// already sent).
+static ROWS_BEFORE_PUSH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What [`hold_the_pass`] asks of the computer while it holds the pass.
+type HeldCheck = Box<dyn Fn() -> bool + Send>;
+
+/// The computer's look [`hold_the_pass`] runs.
+static HELD_CHECK: Mutex<Option<HeldCheck>> = Mutex::new(None);
+
+/// A spawn seam that, for a continuation (started by the background pass's step, on the pass's
+/// own thread), starts it on a thread of its own and holds the pass there until the
+/// continuation's push before the online step has answered "already passing" (bounded), noting
+/// meanwhile whether the pass's tick had sent the rows. Every other thread starts as production's.
+fn hold_the_pass(name: &'static str, body: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    crate::spawn_named(name, body)?;
+    if name != "earshot-summary-continue" {
+        return Ok(());
+    }
+    let Some(sync) = HELD_SYNC.lock().unwrap().clone() else {
+        return Ok(());
+    };
+    if let Some(check) = HELD_CHECK.lock().unwrap().as_ref() {
+        ROWS_BEFORE_PUSH.store(check(), std::sync::atomic::Ordering::SeqCst);
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while std::time::Instant::now() < deadline {
+        if sync.waited_for_pass() == 1 {
+            PUSH_WAITED.store(true, std::sync::atomic::Ordering::SeqCst);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
+}
+
+/// T10.10a review: the online step's push (`push_first`) run by a continuation the background
+/// pass's step started answers "already passing" (the pass is still on its way: its step has not
+/// returned), and the background pass itself carried the rows: a meeting made before the pass is
+/// on the computer before the push has sent anything. Then the order: the endpoint is asked only
+/// after the background pass ended. The control, run as a mutation of the host's `pass_with`:
+/// mark the pass ended (`ended_here.store(true, ..)`) right after its tick, before its step; the
+/// push then passes itself at once, never waits, and this test fails.
+#[test]
+fn sync_phone_background_continuation_push_waits_for_the_pass_that_carried_the_rows() {
+    let (asked_tx, asked_rx) = std::sync::mpsc::channel::<bool>();
+    let asked_tx = Mutex::new(asked_tx);
+    let passing_seen: Arc<Mutex<Option<Arc<PhoneSync>>>> = Arc::default();
+    let seen = Arc::clone(&passing_seen);
+    let server = MockServer::start_with(move |_| {
+        let passing = seen.lock().unwrap().as_ref().is_some_and(|s| s.passing());
+        let _ = asked_tx.lock().unwrap().send(passing);
+        openai("Written after the pass")
+    })
+    .unwrap();
+    let d = declined(132, hold_the_pass, &server);
+    *passing_seen.lock().unwrap() = Some(Arc::clone(&d.sync));
+    *HELD_SYNC.lock().unwrap() = Some(Arc::clone(&d.sync));
+    // A meeting the phone made since its last pass: only this background pass can send it before
+    // the continuation's push.
+    let later = earshot_views_testkit::call_meeting(&d.svc, 133).meeting;
+    let computer_svc = d.computer.svc.clone();
+    let computer_vault = Arc::clone(&d.computer.vault) as Arc<dyn SyncVault>;
+    *HELD_CHECK.lock().unwrap() = Some(Box::new(move || {
+        // The computer pulls from the relay on a client of its own, not through the phone.
+        FakeHelper::new(&computer_svc, Arc::clone(&computer_vault), "Desk", "Unused").sync();
+        lists(&computer_svc, later)
+    }));
+    assert_eq!(d.sync.waited_for_pass(), 0);
+    assert_eq!(
+        crate::phone_shared::background_pass(&d.shared, STORE_WAIT),
+        Background::Done
+    );
+    let passing_when_asked = asked_rx.recv_timeout(Duration::from_secs(60));
+    *HELD_SYNC.lock().unwrap() = None;
+    *HELD_CHECK.lock().unwrap() = None;
+    let passing_when_asked = passing_when_asked.expect("the endpoint was asked");
+    assert!(
+        PUSH_WAITED.load(std::sync::atomic::Ordering::SeqCst),
+        "the push answered already passing while the background pass was on its way"
+    );
+    assert_eq!(d.sync.waited_for_pass(), 1);
+    assert!(
+        ROWS_BEFORE_PUSH.load(std::sync::atomic::Ordering::SeqCst),
+        "the background pass carried the rows before the push sent anything"
+    );
+    assert!(
+        !passing_when_asked,
+        "the endpoint was asked after the pass ended"
+    );
+    wait_for("the summary was never stored", || {
+        summarised(&d, "Written after the pass")
+    });
 }

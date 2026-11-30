@@ -768,7 +768,7 @@ impl earshot_runtime::summary_settings::ApiKeyStore for CountedKeys {
     fn anthropic_key(
         &self,
     ) -> Result<
-        Option<earshot_runtime::summary_settings::ApiKey>,
+        Option<earshot_runtime::summary_settings::SavedKey>,
         earshot_runtime::summary_settings::ApiKeyError,
     > {
         self.0.fetch_add(1, Ordering::SeqCst);

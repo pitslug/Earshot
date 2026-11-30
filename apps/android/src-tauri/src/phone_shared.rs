@@ -29,9 +29,11 @@
 //!
 //! Not made by a background run: the recovery of summary asks (`crate::start_ask_recovery`). It
 //! is offload work (asking computers, each lookup on the wire, or since T10.10a a summary written
-//! with the one online service), which the background pass takes up only in T10.8vc, and it would run on a thread of its own past the worker's run, which Android
-//! may freeze as soon as the run ends. It still runs once per process: a screen opened later in
-//! the same process runs it from its setup.
+//! with the one online service) on a thread of its own, started once per process: a screen
+//! opened later in the same process runs it from its setup. The background pass runs the offload
+//! step itself (T10.8vc): claims, hand-backs and their continuations move while the app is in the
+//! background, the continuations on threads of their own that Android may freeze once the
+//! worker's run ends and that go on when it thaws, within their own bounds.
 //!
 //! The data folder a background run is given is Android's `Context.dataDir`, which is what
 //! Tauri's `app_data_dir()` resolves to on Android (no identifier is joined to it in Tauri 2.12:
@@ -66,7 +68,10 @@ pub struct Shared {
     /// The meetings that start, record or are cleaned up now.
     pub(crate) cleaning: Arc<Cleaning>,
     /// The process's exit (T10.10a): cancelled by the screen's `exiting`; stops start-up
-    /// recovery, every continuation and the push before an online summary.
+    /// recovery, every continuation and the push before an online summary. Never renewed: on
+    /// Android the exit is followed by the process's own end (T10.8vc,
+    /// `sync_shared_exit_ends_the_process_at_the_pinned_tao_and_tauri`), so no background run
+    /// follows it in this process.
     pub(crate) stop: CancelToken,
     /// The phone's summary writers (T10.10a, `phone_summaries::writers`): what the offload host,
     /// the meetings' cleanups and start-up recovery ask with. `None` without a sync host.
@@ -309,9 +314,9 @@ pub(crate) fn attach_screen(
 }
 
 /// One background run over `shared`: an open that failed is started again, then it waits at
-/// most `wait` for the store and runs one bounded pass ([`PhoneSync::pass_in_background`]). Off
-/// when this build has no sync; run again later when the store did not open in time or could
-/// not be opened.
+/// most `wait` for the store and runs one bounded pass with the offload step
+/// ([`PhoneSync::pass_in_background`]). Off when this build has no sync; run again later when
+/// the store did not open in time or could not be opened.
 pub(crate) fn background_pass(shared: &Shared, wait: Duration) -> Background {
     let Some(sync) = &shared.sync else {
         return Background::Off;

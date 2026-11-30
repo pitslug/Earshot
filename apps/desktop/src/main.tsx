@@ -100,6 +100,24 @@ async function previewIpc(): Promise<Ipc> {
           },
         }
       : {}),
+    // `?apiKey=unreadable`: the Anthropic API set up with a saved key that cannot be read, so
+    // Settings, Summaries offers Remove key; `?apiKey=storeFailed`: every Credential Manager
+    // call fails with 0x80070005 (T10.10c).
+    ...(query.get("apiKey") === "unreadable" || query.get("apiKey") === "storeFailed"
+      ? {
+          summaries: {
+            settings: {
+              writer: "OwnEndpoint" as const,
+              provider: "Anthropic" as const,
+              url: "https://api.anthropic.com",
+              model: "claude-opus-5-5",
+            },
+            ...(query.get("apiKey") === "unreadable"
+              ? { apiKeySaved: true, keyUnreadable: true }
+              : { keyStoreError: 0x80070005 }),
+          },
+        }
+      : {}),
     ...(query.get("keptLocal") === "1"
       ? {
           keptLocal: ["0190f1a2-0000-7000-8000-000000000003"],

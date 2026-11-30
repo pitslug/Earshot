@@ -2621,7 +2621,9 @@ function SummariesSection() {
         <EndpointForm
           state={{
             busy,
+            // The phone says a Keystore it cannot read in its own words, above the form.
             keyError: null,
+            keyUnreadable: false,
             saveKey: async (key) => (await apply(() => ipc.setPhoneApiKey(key))).stored,
             removeKey: async () => {
               await apply(() => ipc.removePhoneApiKey());

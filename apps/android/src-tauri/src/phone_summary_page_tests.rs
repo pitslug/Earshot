@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use earshot_keystore_android::ApiKeyVault;
 use earshot_runtime::summary_order::run::{OutcomeWord, RunStepView, StepResult};
 use earshot_runtime::summary_order::{OrderStep, Service, WriterStep, set_online_service};
-use earshot_runtime::summary_settings::{ApiKey, ApiKeyError, ApiKeyStore};
+use earshot_runtime::summary_settings::{ApiKey, ApiKeyError, ApiKeyStore, SavedKey};
 use earshot_views::summary_order::{COPY, Here, StepContext, steps_text};
 
 use super::*;
@@ -49,10 +49,11 @@ impl Drop for TempDir {
     }
 }
 
-/// A key store in memory; `failing` makes every call fail as Android Keystore can.
+/// A key store in memory, each key with the address it was saved for (T10.10c's record);
+/// `failing` makes every call fail as Android Keystore can.
 #[derive(Default)]
 struct Keys {
-    key: Mutex<Option<String>>,
+    key: Mutex<Option<(String, String)>>,
     failing: Mutex<bool>,
 }
 
@@ -67,16 +68,21 @@ impl Keys {
 }
 
 impl ApiKeyStore for Keys {
-    fn anthropic_key(&self) -> Result<Option<ApiKey>, ApiKeyError> {
+    fn anthropic_key(&self) -> Result<Option<SavedKey>, ApiKeyError> {
         self.fail()?;
-        Ok(self.key.lock().unwrap().clone().and_then(ApiKey::new))
+        Ok(self
+            .key
+            .lock()
+            .unwrap()
+            .clone()
+            .and_then(|(key, address)| ApiKey::new(key).map(|k| SavedKey::for_address(k, address))))
     }
 }
 
 impl ApiKeyVault for Keys {
-    fn save(&self, key: &str) -> Result<(), ApiKeyError> {
+    fn save(&self, key: &str, address: &str) -> Result<(), ApiKeyError> {
         self.fail()?;
-        *self.key.lock().unwrap() = Some(key.trim().to_owned());
+        *self.key.lock().unwrap() = Some((key.trim().to_owned(), address.to_owned()));
         Ok(())
     }
     fn has(&self) -> Result<bool, ApiKeyError> {
