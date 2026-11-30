@@ -191,9 +191,14 @@ impl StepWriters for ComputersAndOnline {
         self.computers.computer(services, device)
     }
 
-    /// The relay or the endpoint out of reach holds the run (T10.9c).
+    /// The relay out of reach, or the endpoint out of reach while the relay is too, holds the
+    /// run (T10.9c).
     fn holds_when_offline(&self) -> bool {
         true
+    }
+
+    fn relay_unreachable(&self, services: &Services) -> bool {
+        self.computers.relay_unreachable(services)
     }
 }
 

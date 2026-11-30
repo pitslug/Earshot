@@ -23,9 +23,11 @@
 //! to the end; unclaimed by then, the asker's offload step withdraws it and hands the run back
 //! (the next step, or the end with no summary), because [`AskingHost`] says it writes no summary
 //! itself ([`OffloadHost::writes_no_summary_itself`]). A claimed last step is held to its 7 days
-//! whatever the helper's presence says. A relay or an online endpoint out of reach holds the run
-//! ([`StepWriters::holds_when_offline`]): it ends with that step not tried, the ask stays pending
-//! and [`AskingHost`] asks again after the next tick the relay answers. While the run is handed
+//! whatever the helper's presence says. A relay out of reach, or an online endpoint out of reach
+//! while the relay is too ([`StepWriters::holds_when_offline`],
+//! [`StepWriters::relay_unreachable`]), holds the run: it ends with that step not tried and the
+//! ask marked pending in the same transaction, and [`AskingHost`] asks again after the next tick
+//! the relay answers. An endpoint down while the relay answers is a failure that moves on. While the run is handed
 //! back its record still waits, so start-up recovery asks nothing meanwhile
 //! ([`RunStart::OrderOnce`]). The phone acts on these timers only when a pass runs (its screen's
 //! sync thread, or the background pass, which Android delays under Doze).
@@ -236,6 +238,19 @@ impl StepWriters for ComputersOnly {
     fn holds_when_offline(&self) -> bool {
         true
     }
+
+    /// One bounded presence request to the paired relay fails (sync on and set up: with sync
+    /// off this device is not offline, only unsynced).
+    fn relay_unreachable(&self, services: &Services) -> bool {
+        let sync_on = crate::sync::sync_settings(&services.store()).is_ok_and(|s| s.on);
+        if !sync_on || !self.vault.has().unwrap_or(false) {
+            return false;
+        }
+        SyncClient::new(services.clone(), Arc::clone(&self.vault))
+            .map(|c| c.with_request_limit(time_left(self.limit, &self.clock)))
+            .and_then(|c| c.peers())
+            .is_err()
+    }
 }
 
 /// The computer steps of `order`, in order; `None` when it holds none.
@@ -316,6 +331,23 @@ pub(crate) fn pending_ask_key(meeting: EntityId) -> crate::local::LocalKey {
 pub fn mark_ask_pending(services: &Services, meeting: EntityId) -> Result<(), RuntimeError> {
     crate::local::set(
         &mut services.store(),
+        &pending_ask_key(meeting),
+        &PENDING_VERSION.to_le_bytes(),
+    )?;
+    Ok(())
+}
+
+/// [`mark_ask_pending`] inside `tx` (T10.9c: written in the transaction that ends a run that could
+/// not reach anyone, so no moment exists with that end and no pending ask).
+///
+/// # Errors
+/// Store errors.
+pub(crate) fn mark_ask_pending_tx(
+    tx: &mut earshot_store::StoreTx<'_>,
+    meeting: EntityId,
+) -> Result<(), RuntimeError> {
+    crate::local::set_tx(
+        tx,
         &pending_ask_key(meeting),
         &PENDING_VERSION.to_le_bytes(),
     )?;
@@ -609,7 +641,7 @@ impl OffloadHost for AskingHost {
             CONTINUE_THREAD,
             Box::new(move || {
                 let _lease = lease;
-                let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     run_summary_order(
                         &services,
                         job.meeting,
@@ -621,10 +653,6 @@ impl OffloadHost for AskingHost {
                         &stop,
                     )
                 }));
-                // T10.9c: the next step could not reach anyone; a later pass asks again.
-                if run.is_ok_and(|r| r.not_reached) {
-                    let _ = mark_ask_pending(&services, job.meeting);
-                }
             }),
         );
         if started.is_ok() {

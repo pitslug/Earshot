@@ -507,9 +507,88 @@ fn offload_online_a_computer_before_an_unusable_online_step_is_the_last() {
     }
 }
 
-/// Ruling 2 for the online step: a connection that could not be made (the phone offline, the
-/// endpoint out of reach) before anything was sent neither ends the run as a failure nor moves
-/// it on; the ask stays pending, and the next pass, with the endpoint back at its address, writes.
+/// The second advisory: the user's server off while the phone is online is a writer failure that
+/// moves on, never a hold that loops. Endpoint first: the computer is asked next. Computer
+/// first: after its ten minutes the endpoint fails and the run ends; later passes ask nothing,
+/// so the requests stay bounded.
+#[test]
+fn offload_online_an_endpoint_down_while_the_phone_is_online_moves_on() {
+    let closed_port = || {
+        let free = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        free.local_addr().unwrap().port()
+    };
+    let keys = Arc::new(Keys::default());
+    // Endpoint, then the computer.
+    let relay_one = relay();
+    let (a, b) = pair(&relay_one);
+    let url = format!("http://127.0.0.1:{}/v1", closed_port());
+    online(
+        &a.svc,
+        Service::OwnServer,
+        &url,
+        vec![ENDPOINT, OrderStep::Computer(b.id())],
+    );
+    let m = meeting(&a.svc, "", 117);
+    let run = ask_computers(&a.svc, m, &writers(&a, &keys), &CancelToken::new()).unwrap();
+    assert!(!run.not_reached);
+    assert_eq!(run.steps[0].result, StepResult::Moved(OutcomeWord::Failed));
+    assert!(
+        matches!(run.summary, SummaryResult::Offloaded { device, .. } if device == b.id()),
+        "{:?}",
+        run.summary
+    );
+    // The computer, then the endpoint.
+    let relay_two = relay();
+    let (a, b) = pair(&relay_two);
+    let url = format!("http://127.0.0.1:{}/v1", closed_port());
+    online(
+        &a.svc,
+        Service::OwnServer,
+        &url,
+        vec![OrderStep::Computer(b.id()), ENDPOINT],
+    );
+    let m = meeting(&a.svc, "", 118);
+    mark_ask_pending(&a.svc, m).unwrap();
+    assert_eq!(
+        ask_pending(&a.svc, &writers(&a, &keys), &CancelToken::new())
+            .unwrap()
+            .asked,
+        1
+    );
+    let host = crate::sync::SyncHost::new(a.vault());
+    let svc = a.svc.clone();
+    host.set_offload_host(Arc::new(AskingHost::new(
+        Arc::new(move || Some(svc.clone())),
+        writers(&a, &keys),
+        inline,
+    )));
+    let pass = |host: &crate::sync::SyncHost| {
+        host.pass_offloading_within(
+            &a.svc,
+            Duration::from_secs(120),
+            &earshot_proc::HandClock::default().awake(),
+        )
+    };
+    let _ = pass(&host);
+    a.clock.advance_ms(crate::offload::ASKING_CLAIM_WITHIN_MS);
+    let _ = pass(&host);
+    let RunView::Ended(ended) = run_view(&a.svc.store(), m).unwrap() else {
+        panic!("ended");
+    };
+    assert_eq!(ended.outcome_of(1), Some(OutcomeWord::Failed));
+    assert!(!ask_is_pending(&a.svc, m).unwrap());
+    for _ in 0..3 {
+        a.clock.advance_ms(crate::offload::ASKING_CLAIM_WITHIN_MS);
+        let _ = pass(&host);
+    }
+    assert_eq!(a.requests().len(), 1, "no loop");
+}
+
+/// Ruling 2 for the online step: a connection that could not be made while the phone itself is
+/// offline (its relay out of reach too) neither ends the run as a failure nor moves it on; the
+/// ask stays pending, and the next pass, with the relay and the endpoint back, writes. (The
+/// endpoint down while the relay answers moves on:
+/// `offload_online_an_endpoint_down_while_the_phone_is_online_moves_on`.)
 #[test]
 fn offload_online_a_connection_never_made_is_asked_again_at_the_next_pass() {
     let relay = relay();
@@ -523,6 +602,8 @@ fn offload_online_a_connection_never_made_is_asked_again_at_the_next_pass() {
     let keys = Arc::new(Keys::default());
     let m = meeting(&a.svc, "", 113);
     mark_ask_pending(&a.svc, m).unwrap();
+    let mut relay = Restartable::of(relay);
+    relay.down();
     let done = ask_pending(&a.svc, &writers(&a, &keys), &CancelToken::new()).unwrap();
     assert_eq!(done.kept, 1, "{done:?}");
     assert!(ask_is_pending(&a.svc, m).unwrap());
@@ -531,7 +612,8 @@ fn offload_online_a_connection_never_made_is_asked_again_at_the_next_pass() {
     };
     assert!(ended.outcomes.is_empty(), "no step moved on: {ended:?}");
     assert_eq!(a.live_summaries(m), 0);
-    // The endpoint is back; the phone's next pass asks again and the service writes.
+    // The phone and the endpoint are back; the next pass asks again and the service writes.
+    relay.up();
     let server = MockServer::start_on(port, vec![reply("Written once back")]).unwrap();
     let host = crate::sync::SyncHost::new(a.vault());
     let svc = a.svc.clone();

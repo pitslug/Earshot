@@ -46,6 +46,36 @@ fn relay() -> TestRelay {
     }
 }
 
+/// A relay taken down and brought back on its address with its data.
+struct Restartable {
+    relay: Option<LocalRelay>,
+    port: u16,
+    dir: TempDir,
+}
+
+impl Restartable {
+    fn of(relay: TestRelay) -> Self {
+        let TestRelay { relay, _dir: dir } = relay;
+        Self {
+            port: relay.addr().port(),
+            relay: Some(relay),
+            dir,
+        }
+    }
+    fn down(&mut self) {
+        drop(self.relay.take());
+    }
+    fn up(&mut self) {
+        let server = RelayServer::open(&Config {
+            setup_secret: SECRET.into(),
+            data: self.dir.0.join("relay"),
+            listen: "127.0.0.1:0".parse().unwrap(),
+        })
+        .unwrap();
+        self.relay = Some(LocalRelay::start_on(server, self.port).unwrap());
+    }
+}
+
 struct Device {
     svc: Services,
     clock: Arc<earshot_core::identity::ManualClock>,
