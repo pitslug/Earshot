@@ -3396,7 +3396,10 @@ fn id_of(meeting: &str) -> earshot_core::identity::EntityId {
 }
 
 fn delete_ask(svc: &Services, d: &MeetingDriver, meeting: &str) -> crate::deletion::DeleteAsk {
-    crate::deletion::ask(svc, d, &no_jobs(), id_of(meeting)).unwrap()
+    crate::deletion::ask(svc, d, &no_jobs(), id_of(meeting), &|| {
+        earshot_runtime::delete::SyncFacts::Unknown
+    })
+    .unwrap()
 }
 
 fn delete_now(
@@ -3406,7 +3409,18 @@ fn delete_now(
     stop_finishing: bool,
     wait: Duration,
 ) -> Result<(), IpcError> {
-    crate::deletion::delete(svc, d, &no_jobs(), id_of(meeting), stop_finishing, wait)
+    crate::deletion::delete(
+        svc,
+        d,
+        &no_jobs(),
+        id_of(meeting),
+        crate::deletion::Agreed {
+            stop_finishing,
+            stuck: false,
+        },
+        wait,
+        &|| earshot_runtime::delete::SyncFacts::Unknown,
+    )
 }
 
 fn is_gone(svc: &Services, meeting: &str) -> bool {

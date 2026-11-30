@@ -271,8 +271,8 @@ export function createTauriIpc(): Ipc {
     markSummarySeen: async (meeting, summary) => unwrap(await commands.markSummarySeen(meeting, summary)),
     exportMeeting: async (meeting) => unwrap(await commands.exportMeeting(meeting)),
     meetingDeletion: async (meeting) => unwrap(await commands.meetingDeletion(meeting)),
-    deleteMeeting: async (meeting, stopFinishing) => {
-      unwrap(await commands.deleteMeeting(meeting, stopFinishing ?? false));
+    deleteMeeting: async (meeting, stopFinishing, stuck) => {
+      unwrap(await commands.deleteMeeting(meeting, stopFinishing ?? false, stuck ?? false));
     },
     listFolders: async () => unwrap(await commands.listFolders()),
     createFolder: async (name) => unwrap(await commands.createFolder(name)),

@@ -594,6 +594,53 @@ fn folders_keep_a_meeting_not_finished_on_another_device() {
     assert!(svc.store().meeting(pulled).unwrap().unwrap().meta.deleted);
 }
 
+/// T10.8t (the coordinator's ruling): a folder's delete-with-meetings leaves every meeting not
+/// finished on another device, even one a case applies to (its device removed from sync, as
+/// the desktop's own deletion would find), and the folder stays: such a meeting goes only
+/// through its own question. Control: the same meeting once its length arrived is deleted with
+/// the folder.
+#[test]
+fn folders_delete_with_meetings_leaves_a_stuck_meeting_to_its_own_question() {
+    let dir = TempDir::new("folders-delete-stuck");
+    let (svc, _clock) = services(&dir);
+    let away = meeting(&svc, "Away", 1);
+    let f = create(&svc, "Stuck").unwrap();
+    move_meeting(&svc, away, Some(f)).unwrap();
+    let row = crate::testutil::unfinished_elsewhere(&svc, away);
+    let here = svc.store().device();
+    let removed = || crate::delete::SyncFacts::Devices {
+        here,
+        now_unix_s: 1_800_000_000,
+        list: vec![crate::delete::Listed {
+            device: here,
+            seen_s_ago: 0,
+            joined_unix_s: 1_700_000_000,
+        }],
+    };
+    assert_eq!(
+        svc.stuck_deletion(away, &removed).unwrap(),
+        Some(crate::delete::StuckCase::Removed),
+        "a case applies"
+    );
+    let done = delete_with_meetings(&svc, f).unwrap();
+    assert_eq!(
+        (
+            done.folder_deleted,
+            done.meetings_deleted,
+            done.meetings_left
+        ),
+        (false, 0, 1)
+    );
+    assert!(!svc.store().meeting(away).unwrap().unwrap().meta.deleted);
+    assert_eq!(names(&svc), ["Stuck"]);
+    // Control: its length arrived, so it is an ordinary meeting and goes with the folder.
+    crate::testutil::put_meeting_back(&svc, row);
+    let done = delete_with_meetings(&svc, f).unwrap();
+    assert!(done.folder_deleted);
+    assert_eq!(done.meetings_deleted, 1);
+    assert!(svc.store().meeting(away).unwrap().unwrap().meta.deleted);
+}
+
 /// T14.26: a meeting deletion whose checkpoint another connection blocked (`Busy` after the
 /// commit) is a deleted meeting, so the folder goes too, its erasure checkpoint pending.
 #[test]

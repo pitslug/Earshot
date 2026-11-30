@@ -245,7 +245,9 @@ export interface IpcCommands
    * first. Rejects with `meeting_finishing` (without it), `meeting_recording`, `meeting_job`,
    * `meeting_needs_restart`, `meeting_stopping` (the stopped work has not let go yet) or
    * `meeting_busy`. */
-  deleteMeeting(meeting: string, stopFinishing?: boolean): Promise<void>;
+  /** `stuck`: the user answered a T10.8t question (`StuckRemoved`, `StuckNotSeen`, `StuckSyncOff`)
+   * with "Delete"; without it such a meeting is refused, never deleted on every device. */
+  deleteMeeting(meeting: string, stopFinishing?: boolean, stuck?: boolean): Promise<void>;
   /** This computer's hardware as read and the parts this build runs models on. */
   hardware(): Promise<HardwareView>;
   /** The Models page: every model, the choices, the recommendations, the check, what is used. */

@@ -99,7 +99,7 @@ import {
   workOfStep,
 } from "./meetings";
 import { openMenuFromKeyboard } from "./menuKeys";
-import { STOPPING_TEXT, deleteQuestion, stopsWork } from "./deleteQuestion";
+import { STOPPING_TEXT, deleteQuestion, isStuck, stopsWork } from "./deleteQuestion";
 import { DataFolderScreen } from "./DataFolderScreen";
 import { ErrorBar } from "./ErrorBar";
 import { NewerDataScreen } from "./NewerDataScreen";
@@ -1080,7 +1080,9 @@ export function AppShell({
     const stopsJob = ask === "Retranscribing" || ask === "Resummarising";
     if (stopsJob) markJobCancelling(item.id, true);
     try {
-      await ipc.deleteMeeting(item.id, stopsWork(ask));
+      // Only the question a T10.8t case showed carries its agreement (T10.8t review): the plain
+      // question shown when the ask could not be read never deletes a stuck meeting.
+      await ipc.deleteMeeting(item.id, stopsWork(ask), isStuck(ask));
       setDeleting(null);
       setDeleteError(null);
       refocusAfterDelete.current = item.id;
@@ -1732,7 +1734,7 @@ export function AppShell({
                     {deleteAsked.confirm}
                   </Button>
                   <Button disabledFocusable={deletePending} onClick={() => setDeleting(null)}>
-                    Cancel
+                    {deleteAsked.cancel ?? "Cancel"}
                   </Button>
                 </>
               )}

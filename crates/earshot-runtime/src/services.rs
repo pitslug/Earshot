@@ -741,9 +741,13 @@ impl Services {
     /// is still answered, so damage never makes a meeting undeletable. A readable row is read
     /// as [`Services::meeting_activity`] reads it, so a meeting not finished on another device
     /// answers [`MeetingActivity::UnfinishedElsewhere`], which the app's deletions refuse
-    /// (T10.8h: the desktop's `deletion::ask` and [`crate::folders::delete_with_meetings`]); a
-    /// pulled tombstone deletes it through [`Services::delete_meeting`], which asks nothing of
-    /// this. Its jobs (held in memory) decide as ever; with none, it reads as [`MeetingActivity::Ready`], which a
+    /// (T10.8h: the desktop's `deletion::ask` and [`crate::folders::delete_with_meetings`])
+    /// unless the desktop's own deletion finds a T10.8t case ([`Services::stuck_deletion`]): its
+    /// recording device was removed from sync, has not called the relay for
+    /// [`crate::delete::STUCK_AFTER_S`] (7 days), or sync is off or not set up here, each deleted
+    /// only after the user's "Delete" to that meeting's own question. A folder's
+    /// delete-with-meetings always leaves it. A pulled
+    /// tombstone deletes it through [`Services::delete_meeting`], which asks nothing of this. Its jobs (held in memory) decide as ever; with none, it reads as [`MeetingActivity::Ready`], which a
     /// deletion takes as free to go and which only deletions ask. A damaged row whose `deleted`
     /// column says deleted is `None`.
     ///

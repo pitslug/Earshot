@@ -22,6 +22,11 @@ use crate::testutil::{T0, TempDir, services};
 /// Bounds a failing case only.
 const GUARD: Duration = Duration::from_secs(30);
 
+/// No sync facts read (T10.8t): no meeting not finished on another device is deleted.
+fn no_facts() -> earshot_runtime::delete::SyncFacts {
+    earshot_runtime::delete::SyncFacts::Unknown
+}
+
 fn meeting(svc: &Services, seed: u64) -> EntityId {
     let clock = Arc::clone(&svc.clock);
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
@@ -369,7 +374,7 @@ fn jobs_cancel_after_the_job_finished_changes_nothing() {
 fn jobs_a_meeting_with_a_job_running_is_deleted_only_after_the_user_agreed_to_stop_it() {
     // T12.38 then T12.41: without the user's agreement a deletion is refused with the job named;
     // with it, the job is cancelled, ends in its one Cancelled event, and the meeting is deleted.
-    use crate::deletion::{DeleteAsk, ask, delete, job_copy};
+    use crate::deletion::{Agreed, DeleteAsk, ask, delete, job_copy};
     let dir = TempDir::new("jobs-delete");
     let svc = services(&dir);
     let driver = idle_driver();
@@ -382,14 +387,38 @@ fn jobs_a_meeting_with_a_job_running_is_deleted_only_after_the_user_agreed_to_st
         let (jobs, rx) = runner(Arc::clone(&fake));
         jobs.start(&svc, m, job).unwrap();
         wait_for_the_work(&rx, job);
-        assert_eq!(ask(&svc, &driver, &jobs, m).unwrap(), asked);
-        let e = delete(&svc, &driver, &jobs, m, false, GUARD).unwrap_err();
+        assert_eq!(ask(&svc, &driver, &jobs, m, &no_facts).unwrap(), asked);
+        let e = delete(
+            &svc,
+            &driver,
+            &jobs,
+            m,
+            Agreed {
+                stop_finishing: false,
+                stuck: false,
+            },
+            GUARD,
+            &no_facts,
+        )
+        .unwrap_err();
         assert_eq!(e.kind, "meeting_job");
         assert_eq!(e.message, job_copy(job));
         assert!(e.retryable);
         assert!(jobs.running(m), "a refusal stops nothing");
 
-        delete(&svc, &driver, &jobs, m, true, GUARD).unwrap();
+        delete(
+            &svc,
+            &driver,
+            &jobs,
+            m,
+            Agreed {
+                stop_finishing: true,
+                stuck: false,
+            },
+            GUARD,
+            &no_facts,
+        )
+        .unwrap();
         let (_, last) = until_terminal(&rx);
         assert_eq!(
             last,
@@ -411,7 +440,7 @@ fn jobs_a_meeting_with_a_job_running_is_deleted_only_after_the_user_agreed_to_st
 /// (`Services::delete_meeting`) still deletes it. Control: once its length arrives both go.
 #[test]
 fn jobs_a_meeting_not_finished_on_another_device_is_kept_and_takes_no_job() {
-    use crate::deletion::{DeleteAsk, UNFINISHED_ELSEWHERE, ask, delete};
+    use crate::deletion::{Agreed, DeleteAsk, UNFINISHED_ELSEWHERE, ask, delete};
     let dir = TempDir::new("jobs-unfinished-elsewhere");
     let svc = services(&dir);
     let driver = idle_driver();
@@ -430,11 +459,23 @@ fn jobs_a_meeting_not_finished_on_another_device_is_kept_and_takes_no_job() {
     let (fake, _go) = Fake::new(false);
     let (jobs, rx) = runner(Arc::clone(&fake));
     assert_eq!(
-        ask(&svc, &driver, &jobs, m).unwrap(),
+        ask(&svc, &driver, &jobs, m, &no_facts).unwrap(),
         DeleteAsk::UnfinishedElsewhere
     );
     for stop in [false, true] {
-        let e = delete(&svc, &driver, &jobs, m, stop, GUARD).unwrap_err();
+        let e = delete(
+            &svc,
+            &driver,
+            &jobs,
+            m,
+            Agreed {
+                stop_finishing: stop,
+                stuck: false,
+            },
+            GUARD,
+            &no_facts,
+        )
+        .unwrap_err();
         assert_eq!(
             (e.kind.as_str(), e.message.as_str(), e.retryable),
             ("meeting_unfinished_elsewhere", UNFINISHED_ELSEWHERE, false)
@@ -461,8 +502,23 @@ fn jobs_a_meeting_not_finished_on_another_device_is_kept_and_takes_no_job() {
         let (store, _) = db.parts();
         store.put_meeting(before).unwrap();
     }
-    assert_eq!(ask(&svc, &driver, &jobs, m).unwrap(), DeleteAsk::Free);
-    delete(&svc, &driver, &jobs, m, false, GUARD).unwrap();
+    assert_eq!(
+        ask(&svc, &driver, &jobs, m, &no_facts).unwrap(),
+        DeleteAsk::Free
+    );
+    delete(
+        &svc,
+        &driver,
+        &jobs,
+        m,
+        Agreed {
+            stop_finishing: false,
+            stuck: false,
+        },
+        GUARD,
+        &no_facts,
+    )
+    .unwrap();
     // What sync runs for a pulled tombstone is not refused for it.
     let pulled = meeting(&svc, 22);
     elsewhere(pulled);
@@ -470,11 +526,144 @@ fn jobs_a_meeting_not_finished_on_another_device_is_kept_and_takes_no_job() {
     assert!(svc.store().meeting(pulled).unwrap().unwrap().meta.deleted);
 }
 
+/// T10.8t: a meeting not finished on another device is asked about (its own question, whose
+/// words the shared table pins) in each case the runtime finds, and deleted when the user answers "Delete" (the deletion
+/// decides again); every just-missed control keeps the T10.8h refusal (the device still
+/// registered and seen a minute ago, seen 6 days ago, and a list that cannot be read). "Keep"
+/// sends nothing, so the meeting stays.
+#[test]
+fn jobs_a_stuck_meeting_is_asked_about_and_deleted_only_in_its_cases() {
+    use crate::deletion::{Agreed, DeleteAsk, UNFINISHED_ELSEWHERE, ask, delete};
+    use earshot_runtime::delete::{Listed, SyncFacts};
+    let dir = TempDir::new("jobs-stuck-delete");
+    let svc = services(&dir);
+    let driver = idle_driver();
+    let (fake, _go) = Fake::new(false);
+    let (jobs, _rx) = runner(Arc::clone(&fake));
+    let origin = earshot_core::identity::DeviceId::from_bytes([0x5a; 16]);
+    let here = svc.store().device();
+    // Every device registered 60 days before this device's clock (T10.8t re-review).
+    const NOW_S: u64 = 1_800_000_000;
+    let listed = |device, seen_s_ago| Listed {
+        device,
+        seen_s_ago,
+        joined_unix_s: NOW_S - 60 * 24 * 60 * 60,
+    };
+    let away = |seed: u64| {
+        let m = meeting(&svc, seed);
+        let mut db = svc.store();
+        let (store, _) = db.parts();
+        let mut row = store.meeting(m).unwrap().unwrap();
+        row.meta.origin_device_id = origin;
+        row.duration_ms = None;
+        store.put_meeting(row).unwrap();
+        m
+    };
+    let day = 24 * 60 * 60;
+    let seen = |s: u64| -> Box<dyn Fn() -> SyncFacts> {
+        Box::new(move || SyncFacts::Devices {
+            here,
+            now_unix_s: NOW_S,
+            list: vec![listed(here, 0), listed(origin, s)],
+        })
+    };
+    // The just-missed controls: refused, nothing deleted.
+    let m = away(31);
+    let controls: [Box<dyn Fn() -> SyncFacts>; 3] =
+        [seen(60), seen(6 * day), Box::new(|| SyncFacts::Unknown)];
+    for facts in &controls {
+        let facts: &dyn Fn() -> SyncFacts = facts.as_ref();
+        assert_eq!(
+            ask(&svc, &driver, &jobs, m, facts).unwrap(),
+            DeleteAsk::UnfinishedElsewhere
+        );
+        let e = delete(
+            &svc,
+            &driver,
+            &jobs,
+            m,
+            Agreed {
+                stop_finishing: false,
+                stuck: false,
+            },
+            GUARD,
+            facts,
+        )
+        .unwrap_err();
+        assert_eq!(
+            (e.kind.as_str(), e.message.as_str()),
+            ("meeting_unfinished_elsewhere", UNFINISHED_ELSEWHERE)
+        );
+    }
+    assert!(!svc.store().meeting(m).unwrap().unwrap().meta.deleted);
+    // Each case: the question, then "Delete" deletes it.
+    type Case = (u64, Box<dyn Fn() -> SyncFacts>, DeleteAsk);
+    let cases: [Case; 3] = [
+        (
+            32,
+            Box::new(move || SyncFacts::Devices {
+                here,
+                now_unix_s: NOW_S,
+                list: vec![listed(here, 0)],
+            }),
+            DeleteAsk::StuckRemoved,
+        ),
+        (33, seen(7 * day), DeleteAsk::StuckNotSeen),
+        (34, Box::new(|| SyncFacts::Off), DeleteAsk::StuckSyncOff),
+    ];
+    for (seed, facts, asked) in &cases {
+        let (seed, asked, facts): (u64, DeleteAsk, &dyn Fn() -> SyncFacts) =
+            (*seed, *asked, facts.as_ref());
+        let m = away(seed);
+        assert_eq!(ask(&svc, &driver, &jobs, m, facts).unwrap(), asked);
+        // "Keep" closes the question and sends nothing: still there.
+        assert!(!svc.store().meeting(m).unwrap().unwrap().meta.deleted);
+        // Without the question's agreement a case is still refused (T10.8t review): only a
+        // deletion that answered that meeting's own question deletes it.
+        let e = delete(
+            &svc,
+            &driver,
+            &jobs,
+            m,
+            Agreed {
+                stop_finishing: false,
+                stuck: false,
+            },
+            GUARD,
+            facts,
+        )
+        .unwrap_err();
+        assert_eq!(
+            (e.kind.as_str(), e.message.as_str()),
+            ("meeting_unfinished_elsewhere", UNFINISHED_ELSEWHERE),
+            "{asked:?}"
+        );
+        assert!(!svc.store().meeting(m).unwrap().unwrap().meta.deleted);
+        delete(
+            &svc,
+            &driver,
+            &jobs,
+            m,
+            Agreed {
+                stop_finishing: false,
+                stuck: true,
+            },
+            GUARD,
+            facts,
+        )
+        .unwrap();
+        assert!(
+            svc.store().meeting(m).unwrap().unwrap().meta.deleted,
+            "{asked:?}"
+        );
+    }
+}
+
 #[test]
 fn jobs_a_job_that_does_not_answer_its_cancel_in_time_keeps_the_meeting() {
     // A model load cannot be interrupted: past the wait the deletion is refused as retryable,
     // the job already cancelled, and nothing is deleted.
-    use crate::deletion::{STILL_STOPPING, delete};
+    use crate::deletion::{Agreed, STILL_STOPPING, delete};
     let dir = TempDir::new("jobs-delete-slow");
     let svc = services(&dir);
     let driver = idle_driver();
@@ -483,7 +672,19 @@ fn jobs_a_job_that_does_not_answer_its_cancel_in_time_keeps_the_meeting() {
     Arc::get_mut(&mut fake).unwrap().deaf = true;
     let (jobs, rx) = runner(Arc::clone(&fake));
     jobs.start(&svc, m, JobKind::Resummarise).unwrap();
-    let e = delete(&svc, &driver, &jobs, m, true, Duration::from_millis(200)).unwrap_err();
+    let e = delete(
+        &svc,
+        &driver,
+        &jobs,
+        m,
+        Agreed {
+            stop_finishing: true,
+            stuck: false,
+        },
+        Duration::from_millis(200),
+        &no_facts,
+    )
+    .unwrap_err();
     assert_eq!(
         (e.kind.as_str(), e.message.as_str(), e.retryable),
         ("meeting_stopping", STILL_STOPPING, true)

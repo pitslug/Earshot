@@ -406,7 +406,9 @@ pub(crate) fn delete_with_meetings_then(
         folder,
         &mut |m| {
             // Not deleted here while it has not finished on another device (T10.8h): it counts
-            // as left, and the folder stays with it. A pulled tombstone still deletes it.
+            // as left, and the folder stays with it, even when a T10.8t case applies; such a
+            // meeting goes only through its own Delete / Keep question (the coordinator's
+            // ruling, 2026-11-30). A pulled tombstone still deletes it.
             if services.deletion_activity(m)? == Some(MeetingActivity::UnfinishedElsewhere) {
                 return Err(EditError::UnfinishedElsewhere(m).into());
             }

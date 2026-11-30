@@ -40,6 +40,7 @@ import {
 } from "./ipc";
 import { dictionaryWord, splitToken, tokensOf, withoutEndQuotes } from "../detail/dictionaryWord";
 import { DELETE_COPY } from "../shell/deleteCopy";
+import { isStuck } from "../shell/deleteQuestion";
 import { UNFINISHED_ELSEWHERE_COPY } from "../shell/unfinishedElsewhereCopy";
 import { marksAfterEdit, withWord, wordListOf, wordsToOffer } from "./mockWords";
 import {
@@ -231,6 +232,9 @@ export interface MockIpcData {
   onQuit?: () => void;
   /** Meetings whose summary is kept on this computer (T12.13), by id. */
   keptLocal?: string[];
+  /** T10.8t: the case the runtime would find for a meeting not finished on another device, by
+   * meeting id (absent: none, so the T10.8h refusal stays). */
+  stuck?: Record<string, "StuckRemoved" | "StuckNotSeen" | "StuckSyncOff">;
   /** Recordings start-up recovery saved (T9.18): returned by the first `recoveredRecordings`
    * only, as the app takes them. */
   recovered?: RecoveredRecording[];
@@ -770,7 +774,7 @@ export function createMockIpc(data: MockIpcData = {}): Ipc {
   const deletionAsk = (meeting: string): DeleteAsk => {
     if (live !== null && live.row.id === meeting) return "Recording";
     // T10.8h: a meeting not finished on another device is never deleted here.
-    if (unfinishedElsewhere(meeting)) return "UnfinishedElsewhere";
+    if (unfinishedElsewhere(meeting)) return data.stuck?.[meeting] ?? "UnfinishedElsewhere";
     const job = jobs.get(meeting);
     if (job !== undefined) return job;
     // Only a meeting this mock is finishing: a sample row's state may be older than its events.
@@ -810,6 +814,7 @@ export function createMockIpc(data: MockIpcData = {}): Ipc {
     // T10.8h: a meeting not finished on another device is locked and kept as a recording is.
     recording: (id) => live !== null && live.row.id === id,
     unfinishedElsewhere,
+    // T10.8t: a stuck meeting stays whatever its case: only its own question deletes it.
     busy: (id) => jobs.has(id) || (live !== null && live.row.id === id) || unfinishedElsewhere(id),
     remove: (id) => {
       meetings.splice(
@@ -1763,13 +1768,17 @@ export function createMockIpc(data: MockIpcData = {}): Ipc {
       call("meetingDeletion", meeting);
       return deletionAsk(meeting);
     },
-    deleteMeeting: async (meeting, stopFinishing) => {
-      if (stopFinishing === true) call("deleteMeeting", meeting, true);
+    deleteMeeting: async (meeting, stopFinishing, stuck) => {
+      if (stuck === true) call("deleteMeeting", meeting, stopFinishing === true, true);
+      else if (stopFinishing === true) call("deleteMeeting", meeting, true);
       else call("deleteMeeting", meeting);
       detailOf(meeting);
       const ask = deletionAsk(meeting);
       if (ask === "Recording") fail("meeting_recording", MOCK_DELETE_COPY.recording);
-      if (ask === "UnfinishedElsewhere") fail("meeting_unfinished_elsewhere", MOCK_DELETE_COPY.unfinished_elsewhere);
+      // T10.8t: a case without the agreement to its own question is refused as T10.8h refuses it.
+      if (ask === "UnfinishedElsewhere" || (isStuck(ask) && stuck !== true)) {
+        fail("meeting_unfinished_elsewhere", MOCK_DELETE_COPY.unfinished_elsewhere);
+      }
       if (ask === "Retranscribing" || ask === "Resummarising") {
         if (stopFinishing !== true) {
           fail(

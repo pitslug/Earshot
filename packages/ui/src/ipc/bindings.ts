@@ -188,9 +188,10 @@ export const commands = {
 	 *  pass, summary, re-transcription or re-summary that runs on it is stopped first
 	 *  (`meeting_finishing` or `meeting_job` without it). Refused while it records
 	 *  (`meeting_recording`), while it has not finished on another device
-	 *  (`meeting_unfinished_elsewhere`) and while work given up on still holds it (`meeting_needs_restart`).
+	 *  (`meeting_unfinished_elsewhere`, also for a T10.8t case without `stuck`, the agreement to that
+	 *  case's own question) and while work given up on still holds it (`meeting_needs_restart`).
 	 */
-	deleteMeeting: (meeting: string, stopFinishing: boolean) => typedError<null, IpcError>(__TAURI_INVOKE("delete_meeting", { meeting, stopFinishing })),
+	deleteMeeting: (meeting: string, stopFinishing: boolean, stuck: boolean) => typedError<null, IpcError>(__TAURI_INVOKE("delete_meeting", { meeting, stopFinishing, stuck })),
 	/**
 	 *  "Allow": the meeting kept on this computer may be summarised by the summary writer from now
 	 *  on (the UI asks first). Nothing is sent until the user re-summarises.
@@ -1101,7 +1102,16 @@ export type DeleteAsk =
  *  It has not finished on another device (T10.8h): not deletable here until its length
  *  arrives through sync; that device can delete it, and its deletion reaches here.
  */
-"UnfinishedElsewhere";
+"UnfinishedElsewhere" | 
+/**
+ *  Not finished on another device, and that device was removed from sync (T10.8t): asked
+ *  with "Delete" and "Keep".
+ */
+"StuckRemoved" | 
+/**  Not finished on another device, which has not synced for a week (T10.8t): asked. */
+"StuckNotSeen" | 
+/**  Not finished on another device, and sync is off or not set up here (T10.8t): asked. */
+"StuckSyncOff";
 
 /**  The meeting's header line. */
 export type DetailHeader = {

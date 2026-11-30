@@ -286,6 +286,49 @@ fn sync_a_meeting_not_finished_elsewhere_is_still_deleted_by_its_device() {
     assert_eq!(b.title(m), None);
 }
 
+/// T10.8t through the relay: a meeting another device has not finished has no case while that
+/// device is registered and recently seen (the just-missed control); once it is removed from
+/// sync the case is `Removed`, from the relay's own list; the deletion here goes out as a
+/// tombstone and a third device deletes its copy.
+#[test]
+fn sync_a_stuck_meeting_deleted_after_its_device_was_removed_is_deleted_everywhere() {
+    use crate::delete::{StuckCase, sync_facts};
+    let relay = relay();
+    let (a, b) = pair(&relay);
+    let c = Device::new("sync-c");
+    let offer = offer_pairing_code(&a.svc, a.vault()).unwrap();
+    join_with_code(&c.svc, &*c.vault, &relay.relay.url(), offer.code()).unwrap();
+    let (ca, cb, cc) = (a.client(), b.client(), c.client());
+    let m = meeting(&b.svc, "Stuck on b", 1);
+    {
+        let mut db = b.svc.store();
+        let (store, _) = db.parts();
+        let mut row = store.meeting(m).unwrap().unwrap();
+        row.duration_ms = None;
+        store.put_meeting(row).unwrap();
+    }
+    cb.tick().unwrap();
+    ca.tick().unwrap();
+    cc.tick().unwrap();
+    let facts = || sync_facts(&a.svc, &*a.vault, || vault_devices(&a.svc, a.vault()));
+    assert_eq!(
+        a.svc.meeting_activity(m).unwrap(),
+        Some(crate::MeetingActivity::UnfinishedElsewhere)
+    );
+    assert_eq!(a.svc.stuck_deletion(m, &facts).unwrap(), None, "control");
+    let b_id = b.svc.store().device();
+    remove_other_device(&a.svc, a.vault(), b_id).unwrap();
+    assert_eq!(
+        a.svc.stuck_deletion(m, &facts).unwrap(),
+        Some(StuckCase::Removed)
+    );
+    a.svc.delete_meeting(m).unwrap();
+    ca.tick().unwrap();
+    cc.tick().unwrap();
+    assert_eq!(c.svc.meeting_activity(m).unwrap(), None, "deleted on c too");
+    assert_only_the_relay(&ca, &relay);
+}
+
 #[test]
 fn sync_a_name_the_summary_used_changed_elsewhere_marks_the_summary_here() {
     use rand_core::SeedableRng;
