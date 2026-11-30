@@ -96,8 +96,8 @@ use earshot_runtime::sync::{
 };
 use earshot_views::summary_order::{Named, StepContext, stop_copy};
 use earshot_views::sync::{
-    SyncDeviceView, SyncView, Wording, address_copy_in, command_copy_in, device_name_refusal,
-    device_view, view_in,
+    DEVICE_NAME_TOO_LONG, RenameRefused, SyncDeviceView, SyncView, Wording, address_copy_in,
+    command_copy_in, device_view, set_device_name_then_read, view_in,
 };
 use serde::Serialize;
 use zeroize::Zeroize;
@@ -975,14 +975,10 @@ pub fn join(
     }
 }
 
-/// Sets this phone's name as its other devices show it (T10.8q, the desktop's
-/// `sync_settings::set_device_name`): the shared length rule, then the runtime's own setting
-/// (empty goes back to the phone's own name, `PHONE_NAME`). The name reaches the other devices
-/// with the next presence beat (within `PRESENCE_EVERY` while sync runs); no tick is asked for,
-/// because a tick sends no presence and a rename puts nothing in the outbox.
-///
-/// A stored name answers success even when the read after it fails (the batch 31 rule): the view
-/// read before the write, carrying the stored name.
+/// Sets this phone's name as its other devices show it (T10.8q): the desktop's rename,
+/// [`earshot_views::sync::set_device_name_then_read`] (empty goes back to the phone's own name,
+/// `PHONE_NAME`; a stored name answers success even when the read after it fails; the name goes
+/// out with the next presence beat, so no tick is asked for).
 ///
 /// # Errors
 /// Kind [`INVALID_KIND`] with the shared copy for a name over the limit, or fixed copy of a store
@@ -1002,17 +998,14 @@ fn set_device_name_reading(
     name: &str,
     read: impl Fn() -> Result<SyncView, PhoneError>,
 ) -> Result<SyncView, PhoneError> {
-    if let Some(refused) = device_name_refusal(name) {
-        return Err(PhoneError::new(INVALID_KIND, refused, false));
+    set_device_name_then_read(services, name, read, rename_error)
+}
+
+fn rename_error(refused: RenameRefused) -> PhoneError {
+    match refused {
+        RenameRefused::TooLong => PhoneError::new(INVALID_KIND, DEVICE_NAME_TOO_LONG, false),
+        RenameRefused::Sync(p) => sync_error(p),
     }
-    let before = read()?;
-    earshot_runtime::sync::set_device_name(services, name).map_err(sync_error)?;
-    Ok(read().unwrap_or_else(|_| SyncView {
-        // What `sync_settings` reads back for the name just stored.
-        device_name: earshot_runtime::sync::clean_name(name)
-            .unwrap_or_else(earshot_runtime::sync::computer_name),
-        ..before
-    }))
 }
 
 /// Turns voiceprint sync on or off (off by default: biometric).

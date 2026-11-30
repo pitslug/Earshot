@@ -350,6 +350,47 @@ pub fn device_name_refusal(name: &str) -> Option<&'static str> {
         .then_some(DEVICE_NAME_TOO_LONG)
 }
 
+/// Why a device's name was not stored ([`set_device_name_then_read`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenameRefused {
+    /// Over the length limit: [`DEVICE_NAME_TOO_LONG`].
+    TooLong,
+    /// The view read before the write, or the write itself, failed.
+    Sync(SyncProblem),
+}
+
+/// A device's rename, the desktop's and the phone's (T11.3db, T10.8q): the shared length rule,
+/// the view read before the write, the runtime's own setting (empty goes back to the device's own
+/// name), then the view read again. A stored name answers success even when that last read fails:
+/// the view read before, carrying the name the setting reads back. Each app passes its own `read`
+/// and maps the refusal to its own error.
+///
+/// The name reaches the other devices with the next presence beat; nothing here asks for a tick,
+/// because a tick sends no presence and a rename puts nothing in the outbox.
+///
+/// # Errors
+/// [`RenameRefused`] through `refused`, or `read`'s own error before the write; nothing is stored
+/// either way.
+pub fn set_device_name_then_read<E>(
+    services: &Services,
+    name: &str,
+    read: impl Fn() -> Result<SyncView, E>,
+    refused: impl Fn(RenameRefused) -> E,
+) -> Result<SyncView, E> {
+    if device_name_refusal(name).is_some() {
+        return Err(refused(RenameRefused::TooLong));
+    }
+    let before = read()?;
+    earshot_runtime::sync::set_device_name(services, name)
+        .map_err(|p| refused(RenameRefused::Sync(p)))?;
+    Ok(read().unwrap_or_else(|_| SyncView {
+        // What `sync_settings` reads back for the name just stored.
+        device_name: earshot_runtime::sync::clean_name(name)
+            .unwrap_or_else(earshot_runtime::sync::computer_name),
+        ..before
+    }))
+}
+
 #[cfg(test)]
 #[path = "sync_tests.rs"]
 mod tests;

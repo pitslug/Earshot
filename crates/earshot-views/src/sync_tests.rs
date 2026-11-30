@@ -295,3 +295,58 @@ fn sync_phone_own_name_is_the_runtimes_phone_name() {
         own
     );
 }
+
+/// T10.8q re-review: a rename answers success with the stored name when the read after the write
+/// fails; a read failing before the write refuses and stores nothing (the control); a long name is
+/// refused before anything is read.
+#[test]
+fn sync_device_name_then_read_answers_success_when_the_read_after_fails() {
+    let dir = TempDir::new("sync-rename");
+    let svc = services(&dir);
+    let host = SyncHost::new(Arc::new(MemoryVault::default()) as Arc<dyn SyncVault>);
+    let reads = std::cell::Cell::new(0);
+    let second_fails = || {
+        reads.set(reads.get() + 1);
+        if reads.get() == 1 {
+            view(&svc, &host).map_err(|_| "first read failed")
+        } else {
+            Err("invented read failure")
+        }
+    };
+    let refused = |r: RenameRefused| match r {
+        RenameRefused::TooLong => "too long",
+        RenameRefused::Sync(_) => "store",
+    };
+    let saved =
+        set_device_name_then_read(&svc, " Invented pocket ", second_fails, refused).unwrap();
+    assert_eq!(reads.get(), 2, "read before and after the write");
+    assert_eq!(saved.device_name, "Invented pocket");
+    let stored = || {
+        earshot_runtime::sync::sync_settings(&svc.store())
+            .unwrap()
+            .device_name
+    };
+    assert_eq!(stored(), "Invented pocket");
+    reads.set(0);
+    let back = set_device_name_then_read(&svc, "", second_fails, refused).unwrap();
+    assert_eq!(back.device_name, earshot_runtime::sync::computer_name());
+    assert_eq!(stored(), earshot_runtime::sync::computer_name());
+    // Control: the first read failing refuses before anything is stored.
+    let e = set_device_name_then_read(
+        &svc,
+        "Invented other",
+        || Err::<SyncView, _>("invented read failure"),
+        refused,
+    )
+    .unwrap_err();
+    assert_eq!(e, "invented read failure");
+    assert_eq!(stored(), earshot_runtime::sync::computer_name());
+    // A long name is refused before any read.
+    reads.set(0);
+    let long = "x".repeat(earshot_runtime::sync::MAX_DEVICE_NAME + 1);
+    assert_eq!(
+        set_device_name_then_read(&svc, &long, second_fails, refused).unwrap_err(),
+        "too long"
+    );
+    assert_eq!(reads.get(), 0);
+}

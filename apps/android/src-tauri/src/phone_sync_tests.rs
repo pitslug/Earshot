@@ -1473,8 +1473,8 @@ fn sync_phone_renames_itself_and_the_computer_lists_the_new_name() {
         computer.phone_name().as_deref() == Some("Invented pocket")
     });
     // Empty goes back to the device's own name: on a phone `PHONE_NAME` ("Phone"), which the
-    // computer hears. On the build host the same rule gives the host's name, so the host run
-    // checks the rule (`own_name` for a phone) and the phone's run checks the word itself.
+    // computer hears. On the build host the same rule gives the host's name, so this checks the
+    // rule (`own_name` for a phone gives `PHONE_NAME`).
     let back = set_device_name(&phone.svc, &phone.sync, "   ").unwrap();
     let own = earshot_runtime::sync::computer_name();
     assert_eq!(back.device_name, own);
@@ -1482,9 +1482,6 @@ fn sync_phone_renames_itself_and_the_computer_lists_the_new_name() {
         earshot_runtime::sync::own_name(true, Some("Invented desk".into())),
         earshot_runtime::sync::PHONE_NAME
     );
-    if cfg!(target_os = "android") {
-        assert_eq!(own, earshot_runtime::sync::PHONE_NAME);
-    }
     wait_for("the computer never heard the phone's own name", || {
         computer.phone_name().as_deref() == Some(own.as_str())
     });
@@ -1492,8 +1489,7 @@ fn sync_phone_renames_itself_and_the_computer_lists_the_new_name() {
 }
 
 /// T10.8q review: a stored rename answers success even when the read after it fails, with the
-/// view read before and the stored name; a read that fails before the write refuses and stores
-/// nothing (the control).
+/// stored name; a read failing before the write refuses and stores nothing (the control).
 #[test]
 fn sync_phone_rename_answers_success_when_the_read_after_it_fails() {
     let phone = phone();
@@ -1511,21 +1507,33 @@ fn sync_phone_rename_answers_success_when_the_read_after_it_fails() {
     assert_eq!(reads.get(), 2, "read before and after the write");
     assert_eq!(saved.device_name, "Invented pocket");
     assert_eq!(
-        earshot_runtime::sync::sync_settings(&phone.svc.store())
-            .unwrap()
-            .device_name,
+        view(&phone.svc, &phone.sync).unwrap().device_name,
         "Invented pocket"
     );
-    // Empty: the view carries the name the setting reads back.
-    reads.set(0);
-    let back = set_device_name_reading(&phone.svc, "", second_fails).unwrap();
-    assert_eq!(back.device_name, earshot_runtime::sync::computer_name());
     // Control: the first read failing refuses before anything is stored.
     let e = set_device_name_reading(&phone.svc, "Invented other", || Err(failing())).unwrap_err();
     assert_eq!(e.message, "invented read failure");
     assert_eq!(
         view(&phone.svc, &phone.sync).unwrap().device_name,
-        earshot_runtime::sync::computer_name()
+        "Invented pocket"
+    );
+}
+
+/// T10.8q review: the phone's rename refusals map to the phone's errors: a long name is the
+/// shared copy with kind `invalid_setting`, a store or vault problem the phone's sync copy (the
+/// read-after-write rule is tested once, in earshot-views).
+#[test]
+fn sync_phone_rename_errors_are_the_phones() {
+    let long = rename_error(RenameRefused::TooLong);
+    assert_eq!(
+        (long.kind.as_str(), long.message.as_str()),
+        (INVALID_KIND, earshot_views::sync::DEVICE_NAME_TOO_LONG)
+    );
+    let store = rename_error(RenameRefused::Sync(SyncProblem::Store));
+    assert_eq!(store.kind, SYNC_ERROR_KIND);
+    assert_eq!(
+        store.message,
+        command_copy_in(SyncProblem::Store, Wording::Phone)
     );
 }
 

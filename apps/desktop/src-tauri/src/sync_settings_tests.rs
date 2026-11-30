@@ -758,3 +758,37 @@ fn start_up_calls(bodies: &[&str]) -> usize {
         .map(|b| b.matches(START_UP_CALL).count())
         .sum()
 }
+
+/// T10.8q re-review: a stored rename answers success with the stored name when the read after
+/// the write fails (the phone's rule, shared through earshot-views); a read failing before the
+/// write refuses and stores nothing (the control).
+#[test]
+fn sync_rename_answers_success_when_the_read_after_it_fails() {
+    let a = computer("sync-rename-read");
+    let reads = std::cell::Cell::new(0);
+    let second_fails = || {
+        reads.set(reads.get() + 1);
+        if reads.get() == 1 {
+            view(&a.svc, &a.host)
+        } else {
+            Err(sync_error(SyncProblem::Store))
+        }
+    };
+    let saved = set_device_name_reading(&a.svc, " Invented laptop ", second_fails).unwrap();
+    assert_eq!(reads.get(), 2, "read before and after the write");
+    assert_eq!(saved.device_name, "Invented laptop");
+    assert_eq!(
+        view(&a.svc, &a.host).unwrap().device_name,
+        "Invented laptop"
+    );
+    // Control: the first read failing refuses before anything is stored.
+    let e = set_device_name_reading(&a.svc, "Invented other", || {
+        Err(sync_error(SyncProblem::Store))
+    })
+    .unwrap_err();
+    assert_eq!(e.message, command_copy(SyncProblem::Store));
+    assert_eq!(
+        view(&a.svc, &a.host).unwrap().device_name,
+        "Invented laptop"
+    );
+}

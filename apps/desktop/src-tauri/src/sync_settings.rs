@@ -19,7 +19,9 @@ use earshot_runtime::Services;
 use earshot_runtime::sync::{
     AddressRefused, Join, SyncChanges, SyncProblem, SyncTiming, SyncVault, check_address,
 };
-use earshot_views::sync::device_view;
+use earshot_views::sync::{
+    DEVICE_NAME_TOO_LONG, RenameRefused, device_view, set_device_name_then_read,
+};
 pub use earshot_views::sync::{
     NOT_ANOTHER_DEVICE, SyncDeviceView, SyncView, command_copy, problem_copy,
 };
@@ -296,23 +298,36 @@ pub fn set_offer_summaries(
 }
 
 /// Sets this computer's name as the other computers show it; empty goes back to the computer's
-/// own name. The name reaches them with the next presence beat (within `PRESENCE_EVERY` while
-/// sync runs); no tick is asked for, because a tick sends no presence and a rename puts nothing
-/// in the outbox (T10.8q).
+/// own name. The shared rename, [`earshot_views::sync::set_device_name_then_read`]: a stored
+/// name answers success even when the read after it fails, and the name goes out with the next
+/// presence beat (no tick is asked for: a tick sends no presence, T10.8q).
 ///
 /// # Errors
-/// [`IpcError::invalid`] for a name the shared rule refuses
-/// ([`earshot_views::sync::device_name_refusal`]); fixed copy of a store failure.
+/// [`IpcError::invalid`] for a name the shared rule refuses; fixed copy of a store failure before
+/// the write. Nothing is stored either way.
 pub fn set_device_name(
     services: &Services,
     host: &SyncHost,
     name: &str,
 ) -> Result<SyncView, IpcError> {
-    if let Some(refused) = earshot_views::sync::device_name_refusal(name) {
-        return Err(IpcError::invalid(refused));
+    set_device_name_reading(services, name, || view(services, host))
+}
+
+/// [`set_device_name`] with the view read by `read` (a test seam: the read after the write can
+/// fail on its own).
+fn set_device_name_reading(
+    services: &Services,
+    name: &str,
+    read: impl Fn() -> Result<SyncView, IpcError>,
+) -> Result<SyncView, IpcError> {
+    set_device_name_then_read(services, name, read, rename_error)
+}
+
+fn rename_error(refused: RenameRefused) -> IpcError {
+    match refused {
+        RenameRefused::TooLong => IpcError::invalid(DEVICE_NAME_TOO_LONG),
+        RenameRefused::Sync(p) => sync_error(p),
     }
-    earshot_runtime::sync::set_device_name(services, name).map_err(sync_error)?;
-    view(services, host)
 }
 
 /// Removes this computer from sync (the thread first, then the server and what it kept;

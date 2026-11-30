@@ -203,7 +203,8 @@ function NameForm({ view, state }: { view: SyncView; state: SyncPageState }) {
       }}
     >
       <Field label="This computer's name" hint={NAME_EXPLAINED} validationMessage={error ?? undefined}>
-        <Input value={name} onChange={(_, d) => setName(d.value)} />
+        {/* Not typed into while a save is in flight: the save's answer replaces the text. */}
+        <Input value={name} disabled={state.busy} onChange={(_, d) => setName(d.value)} />
       </Field>
       <Button type="submit" className={styles.action} disabled={state.busy || name.trim() === view.device_name}>
         Save name

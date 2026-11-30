@@ -2072,7 +2072,8 @@ function PhoneNameForm({
       }}
     >
       <Field label={PHONE_SYNC.name_label} hint={PHONE_SYNC.name_explained} validationMessage={error ?? undefined}>
-        <Input value={name} onChange={(_, d) => setName(d.value)} />
+        {/* Not typed into while a save is in flight: the save's answer replaces the text. */}
+        <Input value={name} disabled={busy} onChange={(_, d) => setName(d.value)} />
       </Field>
       <div className={styles.buttons}>
         <Button
