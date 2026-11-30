@@ -138,6 +138,12 @@ impl FakeHelper {
             .unwrap()
     }
 
+    /// Whether request `id` has arrived here.
+    #[must_use]
+    pub fn request_seen(&self, id: EntityId) -> bool {
+        self.svc.store().summary_request(id).unwrap().is_some()
+    }
+
     /// The state word and reason of request `id` here.
     #[must_use]
     pub fn request(&self, id: EntityId) -> (String, String) {

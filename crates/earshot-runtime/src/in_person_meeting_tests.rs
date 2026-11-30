@@ -510,6 +510,7 @@ fn work(
             })
         }),
         fallbacks: Arc::default(),
+        ask: None,
     }
 }
 
@@ -834,6 +835,7 @@ fn in_person_cleanup_never_blocks_the_next_meeting_when_its_final_pass_hangs() {
         }),
         retranscribe: Box::new(|| -> RunWork { Box::new(|_, _, _, _| unreachable!()) }),
         fallbacks: Arc::default(),
+        ask: None,
     };
     let awake = HandClock::default();
     let watch = CleanupClocks {
@@ -987,6 +989,7 @@ fn in_person_cleanup_stop_cancels_a_running_step_without_waiting_for_it() {
         }),
         retranscribe: Box::new(|| -> RunWork { Box::new(|_, _, _, _| unreachable!()) }),
         fallbacks: Arc::default(),
+        ask: None,
     };
     let queue = MeetingQueue::new();
     let ticket = queue.enter();
@@ -1027,6 +1030,7 @@ fn in_person_cleanup_counts_a_panicking_final_pass_as_failed() {
         speakers: Box::new(|_, _, _, _| panic!("a final pass that panics")),
         retranscribe: Box::new(|| -> RunWork { Box::new(|_, _, _, _| unreachable!()) }),
         fallbacks: Arc::default(),
+        ask: None,
     };
     let report = cleanup_now(&svc, &outcome, &plan, panicking, &*Fixed::cool(), &clocks());
     assert_eq!(report.outcome, Some(CleanupOutcome::SpeakersFailed));
@@ -1107,6 +1111,7 @@ fn in_person_cleanup_cancels_the_running_step_when_the_driver_panics() {
         }),
         retranscribe: Box::new(|| -> RunWork { Box::new(|_, _, _, _| unreachable!()) }),
         fallbacks: Arc::default(),
+        ask: None,
     };
     let queue = MeetingQueue::new();
     let ticket = queue.enter();
@@ -2278,6 +2283,7 @@ fn in_person_cleanup_of_a_stored_meeting_hands_its_final_pass_the_stored_tracks(
         }),
         retranscribe: Box::new(|| -> RunWork { Box::new(|_, _, _, _| panic!("no run")) }),
         fallbacks: Arc::default(),
+        ask: None,
     };
     let report = cleanup_now(&svc, &stored, &plan, work, &*Fixed::cool(), &clocks());
     assert_eq!(report.verdict(), CleanupVerdict::Done);
@@ -2478,63 +2484,213 @@ fn in_person_production_work_loads_onnx_before_the_final_pass_and_says_what_it_r
 
 // ---- the cleanup that asks a computer (T10.9a) ----
 
-fn init_nothing(
-    _: &ModelDir,
-    _: &str,
-    _: &[Accelerator],
-    _: &mut dyn FnMut(Accelerator, &RuntimeError),
-) -> Result<PathBuf, RuntimeError> {
-    Ok(PathBuf::from("cpu-library"))
+/// Writes `n` more Final segments of `outcome`'s meeting on its first track (what a final pass or
+/// a re-transcription stores).
+fn put_finals(svc: &Services, outcome: &LiveOutcome, n: usize, seed: u64) {
+    use earshot_core::asr::{MeetingTime, Segment, Word};
+    use earshot_core::model::{SegmentRow, Stamp, TranscriptPass};
+    use rand_core::SeedableRng;
+    let clock = Arc::clone(&svc.clock);
+    let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
+    let mut db = svc.store();
+    let (store, hlc) = db.parts();
+    let stamp = Stamp {
+        clock: &*clock,
+        hlc,
+        rng: &mut rng,
+    };
+    for i in 0..n {
+        let start = 1_000 * (seed + i as u64);
+        let words = vec![Word::new("invented", start, start + 300, 0.9)];
+        let id = EntityId::generate(stamp.clock, &mut *stamp.rng);
+        let s = Segment::from_words(
+            id,
+            outcome.tracks[0].1,
+            words,
+            MeetingTime::from_millis(start),
+        );
+        let row = SegmentRow::new(
+            outcome.meeting,
+            TranscriptPass::Final,
+            s,
+            stamp.hlc,
+            stamp.clock,
+        );
+        store.put_segment(row).unwrap();
+    }
 }
 
-fn after_passing(
-    _: &Services,
-    _: &LiveOutcome,
-    run: &AfterMeeting<'_>,
-    _: &mut dyn FnMut(HostStep<'_>),
-) -> HostOutcome {
-    assert!(
-        run.summary.is_none() && run.order_run.is_none(),
-        "no writer"
-    );
-    done(HostPost::NothingToProcess)
+/// The live Final segments of `meeting`.
+fn finals(svc: &Services, meeting: EntityId) -> u64 {
+    let db = svc.store();
+    earshot_core::model::live_segments(&**db, meeting, earshot_core::model::TranscriptPass::Final)
+        .unwrap()
+        .len() as u64
 }
 
-fn after_failing(
-    _: &Services,
-    _: &LiveOutcome,
-    _: &AfterMeeting<'_>,
-    _: &mut dyn FnMut(HostStep<'_>),
-) -> HostOutcome {
-    HostOutcome::not_started(RuntimeError::Internal("the pass failed"))
+/// Work whose final pass stores two Final segments (or fails) and whose re-transcription
+/// stores three more, logging each step into `log`.
+fn storing_work(log: &Arc<Mutex<Vec<String>>>, pass_fails: bool) -> CleanupWork {
+    let (speakers_log, runs_log) = (Arc::clone(log), Arc::clone(log));
+    CleanupWork {
+        speakers: Box::new(move |svc, outcome, _, _| {
+            speakers_log.lock().unwrap().push("speakers".into());
+            if pass_fails {
+                return HostOutcome::not_started(RuntimeError::Internal("the pass failed"));
+            }
+            put_finals(svc, outcome, 2, 10);
+            done(HostPost::NothingToProcess)
+        }),
+        retranscribe: Box::new(move || -> RunWork {
+            let log = Arc::clone(&runs_log);
+            Box::new(move |svc, outcome, _, _| {
+                log.lock().unwrap().push("retranscribe".into());
+                put_finals(svc, outcome, 3, 20);
+                run_done(HostPost::NothingToProcess)
+            })
+        }),
+        fallbacks: Arc::default(),
+        ask: None,
+    }
 }
 
-/// The asking work runs the stored order's computer steps once the final pass has stored its
-/// transcript (here the computer is not reachable: sync is off, so the step is recorded and the
-/// run ends with nothing written), and asks nothing after a failed pass or with an order that
-/// holds no computer step.
+/// An ask that logs how many Final segments it found, whether a newer meeting's ticket still
+/// waits behind this one and whether its cancel was heard.
+fn logging_ask(
+    log: &Arc<Mutex<Vec<String>>>,
+    newer: Option<Arc<QueueTicket>>,
+) -> super::asking::Ask {
+    let log = Arc::clone(log);
+    Box::new(move |svc, meeting, cancel| {
+        let held = newer.as_ref().is_some_and(|t| t.behind_older_work());
+        log.lock().unwrap().push(format!(
+            "ask {} finals, newer held {held}, cancelled {}",
+            finals(svc, meeting),
+            cancel.is_cancelled()
+        ));
+        None
+    })
+}
+
+/// The ask is its own step after the re-transcription (it reads the transcript the meeting
+/// keeps), and the meeting's queue place has ended by then: a newer meeting's final pass does
+/// not wait behind it (the witness: the newer ticket, read inside the ask, waits on no older
+/// work).
 #[test]
-fn in_person_asking_work_asks_the_computers_after_the_final_pass() {
+fn in_person_asking_follows_the_retranscription_with_the_queue_place_ended() {
+    let dir = TempDir::new("in-person-ask-after");
+    let (svc, _) = services(&dir);
+    let plan = plan_on(ThermalState::Hot, PowerSupply::Mains);
+    let outcome = recorded_in_room(&svc, &plan);
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let queue = MeetingQueue::new();
+    let ticket = queue.enter();
+    let newer = Arc::new(queue.enter());
+    assert!(
+        newer.behind_older_work(),
+        "the control: held while the older cleanup is open"
+    );
+    let work = super::asking::asking_with(
+        storing_work(&log, false),
+        logging_ask(&log, Some(Arc::clone(&newer))),
+    );
+    let report = cleanup(
+        &svc,
+        &outcome,
+        &plan,
+        work,
+        &CleanupContext {
+            readings: &*Fixed::cool(),
+            clocks: &clocks(),
+            ticket: &ticket,
+            stop: &CancelToken::new(),
+        },
+    );
+    assert_eq!(
+        *log.lock().unwrap(),
+        [
+            "speakers",
+            "retranscribe",
+            "ask 5 finals, newer held false, cancelled false"
+        ]
+    );
+    assert_eq!(
+        report.outcome,
+        Some(CleanupOutcome::Complete {
+            retranscribed: true
+        })
+    );
+}
+
+/// No ask after a final pass that failed, nor once the cleanup was stopped.
+#[test]
+fn in_person_asking_never_follows_a_failed_pass_or_a_stop() {
+    let dir = TempDir::new("in-person-ask-never");
+    let (svc, _) = services(&dir);
+    let plan = plan_on(ThermalState::Cool, PowerSupply::Mains);
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let outcome = recorded_in_room(&svc, &plan);
+    let work = super::asking::asking_with(storing_work(&log, true), logging_ask(&log, None));
+    cleanup_now(&svc, &outcome, &plan, work, &*Fixed::cool(), &clocks());
+    assert_eq!(
+        *log.lock().unwrap(),
+        ["speakers"],
+        "a failed pass asks nothing"
+    );
+    // Stopped as its final pass ends: no ask follows.
+    log.lock().unwrap().clear();
+    let outcome = recorded_in_room(&svc, &plan);
+    let stop = CancelToken::new();
+    let stopping = stop.clone();
+    let mut work = storing_work(&log, false);
+    let pass = work.speakers;
+    work.speakers = Box::new(move |svc, outcome, cancel, progress| {
+        let host = pass(svc, outcome, cancel, progress);
+        stopping.cancel();
+        host
+    });
+    let work = super::asking::asking_with(work, logging_ask(&log, None));
+    let queue = MeetingQueue::new();
+    let report = cleanup(
+        &svc,
+        &outcome,
+        &plan,
+        work,
+        &CleanupContext {
+            readings: &*Fixed::cool(),
+            clocks: &clocks(),
+            ticket: &queue.enter(),
+            stop: &stop,
+        },
+    );
+    assert!(report.stopped);
+    let log = log.lock().unwrap();
+    assert!(log.iter().all(|l| !l.starts_with("ask")), "{log:?}");
+}
+
+/// The production ask (`production_work_asking`'s step): after a final pass that stored its
+/// transcript, the stored order's computer steps only are tried (sync is off here, so the step
+/// is recorded `offline` and nothing is written); the default order asks and records nothing.
+#[test]
+fn in_person_asking_production_step_runs_only_the_orders_computer_steps() {
     use crate::summary_order::run::{OutcomeWord, RunView, run_view};
     use crate::summary_order::{OrderStep, SummaryOrder, set_summary_order};
     let desk = earshot_core::identity::DeviceId::from_bytes([7; 16]);
-    let dir = TempDir::new("in-person-asking");
+    let dir = TempDir::new("in-person-ask-production");
     let (svc, _) = services(&dir);
     let plan = plan_on(ThermalState::Cool, PowerSupply::Mains);
-    let models = ModelDir::new(dir.0.join("models"));
     let writers =
         crate::offload::ComputersOnly::new(Arc::new(crate::sync::MemoryVault::default()), None);
-    let run = |after: RunAfter| {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let run = || {
         let outcome = recorded_in_room(&svc, &plan);
-        let work = super::asking::asking(
-            production_work_on(&models, &plan, init_nothing, after),
-            writers.clone(),
-        );
-        cleanup_now(&svc, &outcome, &plan, work, &*Fixed::cool(), &clocks());
-        outcome.meeting
+        let work = super::asking::asking(storing_work(&log, false), writers.clone());
+        let report = cleanup_now(&svc, &outcome, &plan, work, &*Fixed::cool(), &clocks());
+        (outcome.meeting, report)
     };
-    // The default order (this device's local model): nothing is asked or recorded.
-    let m = run(after_passing);
+    let (m, report) = run();
+    assert!(finals(&svc, m) > 0, "the pass stored its transcript");
+    assert!(report.asked.is_none(), "the default order asks nothing");
     assert!(matches!(run_view(&svc.store(), m).unwrap(), RunView::None));
     set_summary_order(
         &mut svc.store(),
@@ -2542,15 +2698,166 @@ fn in_person_asking_work_asks_the_computers_after_the_final_pass() {
         None,
     )
     .unwrap();
-    // A failed pass asks nothing.
-    let m = run(after_failing);
-    assert!(matches!(run_view(&svc.store(), m).unwrap(), RunView::None));
-    // A pass that stored its transcript: the computer step, and only it, is tried.
-    let m = run(after_passing);
+    let (m, report) = run();
+    assert!(report.asked.is_some());
     let RunView::Ended(ended) = run_view(&svc.store(), m).unwrap() else {
         panic!("the run ended");
     };
     assert_eq!(ended.steps, [OrderStep::Computer(desk)]);
     assert_eq!(ended.outcome_of(0), Some(OutcomeWord::Offline));
     assert_eq!(ended.writer, None);
+}
+
+/// Through the relay with a computer that offers summaries: the production ask after a step-down
+/// re-transcription writes one request, counting the transcript the meeting keeps (the pass's two
+/// Final segments plus the re-transcription's three), not the pass's.
+#[test]
+fn in_person_asking_request_counts_the_retranscribed_transcript() {
+    use crate::summary_order::{OrderStep, SummaryOrder, set_summary_order};
+    use crate::sync::{
+        MemoryVault, SyncClient, SyncVault, join_with_code, offer_pairing_code,
+        set_offer_summaries, set_up_first_device,
+    };
+    use earshot_core::model::SummaryRequestRepo;
+    use earshot_sync_server::{Config, LocalRelay, Relay};
+    const SECRET: &str = "an-invented-setup-secret-for-in-person-tests";
+    let dir = TempDir::new("in-person-ask-relay");
+    let relay = LocalRelay::start(
+        Relay::open(&Config {
+            setup_secret: SECRET.into(),
+            data: dir.0.join("relay"),
+            listen: "127.0.0.1:0".parse().unwrap(),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let (phone_dir, desk_dir) = (
+        TempDir::new("in-person-ask-phone"),
+        TempDir::new("in-person-ask-desk"),
+    );
+    let (phone, _) = services(&phone_dir);
+    let (desk, _) = services(&desk_dir);
+    let (phone_vault, desk_vault) = (
+        Arc::new(MemoryVault::default()),
+        Arc::new(MemoryVault::default()),
+    );
+    set_up_first_device(&phone, &*phone_vault, &relay.url(), SECRET).unwrap();
+    let offer = offer_pairing_code(&phone, Arc::clone(&phone_vault) as Arc<dyn SyncVault>).unwrap();
+    join_with_code(&desk, &*desk_vault, &relay.url(), offer.code()).unwrap();
+    set_offer_summaries(&desk, true).unwrap();
+    SyncClient::new(desk.clone(), Arc::clone(&desk_vault) as Arc<dyn SyncVault>)
+        .unwrap()
+        .send_presence(false)
+        .unwrap();
+    let desk_id = desk.store().device();
+    set_summary_order(
+        &mut phone.store(),
+        &SummaryOrder::new(vec![OrderStep::Computer(desk_id)]).unwrap(),
+        None,
+    )
+    .unwrap();
+
+    let plan = plan_on(ThermalState::Hot, PowerSupply::Mains);
+    let outcome = recorded_in_room(&phone, &plan);
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let writers = crate::offload::ComputersOnly::new(phone_vault, None);
+    let work = super::asking::asking(storing_work(&log, false), writers);
+    let report = cleanup_now(&phone, &outcome, &plan, work, &*Fixed::cool(), &clocks());
+    assert_eq!(*log.lock().unwrap(), ["speakers", "retranscribe"]);
+    assert!(report.asked.is_some());
+    let requests = phone.store().summary_requests().unwrap();
+    assert_eq!(requests.len(), 1, "one request");
+    assert_eq!(requests[0].target_device, desk_id);
+    assert_eq!(requests[0].segment_count, 5);
+    assert_eq!(requests[0].segment_count, finals(&phone, outcome.meeting));
+}
+
+/// Readings that count each look and, once armed, cancel `stop` at the look: the
+/// driver looks after its stop check and before asking the scheduler, so a stop armed after the
+/// final pass's outcome lands exactly between the two.
+struct StopAtLook {
+    looks: Arc<AtomicUsize>,
+    armed: Arc<AtomicBool>,
+    stop: CancelToken,
+}
+
+impl Readings for StopAtLook {
+    fn thermal(&self) -> ThermalState {
+        self.looks.fetch_add(1, Ordering::SeqCst);
+        if self.armed.load(Ordering::SeqCst) {
+            self.stop.cancel();
+        }
+        ThermalState::Cool
+    }
+    fn power(&self) -> PowerSupply {
+        PowerSupply::Mains
+    }
+    fn live_backlog(&self) -> Duration {
+        Duration::ZERO
+    }
+}
+
+/// A stop that arrives once the scheduler is done (after the loop's own stop check, as the
+/// scheduler answers Done) still asks nothing. The final pass waits for one look made while it
+/// runs (the second), so its outcome is received in that look's wait (a long poll), and the next
+/// look, the one whose scheduler answer is Done, cancels the stop.
+#[test]
+fn in_person_asking_a_stop_as_the_scheduler_finishes_asks_nothing() {
+    let dir = TempDir::new("in-person-ask-stop-at-done");
+    let (svc, _) = services(&dir);
+    let plan = plan_on(ThermalState::Cool, PowerSupply::Mains);
+    let outcome = recorded_in_room(&svc, &plan);
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let looks = Arc::new(AtomicUsize::new(0));
+    let armed = Arc::new(AtomicBool::new(false));
+    let stop = CancelToken::new();
+    let readings = StopAtLook {
+        looks: Arc::clone(&looks),
+        armed: Arc::clone(&armed),
+        stop: stop.clone(),
+    };
+    let mut work = storing_work(&log, false);
+    let pass = work.speakers;
+    work.speakers = Box::new(move |svc, outcome, cancel, progress| {
+        // The first look came before this step was started; wait for the second, made in the
+        // look whose wait then receives this outcome.
+        let until = std::time::Instant::now() + WAIT;
+        while looks.load(Ordering::SeqCst) < 2 {
+            assert!(
+                std::time::Instant::now() < until,
+                "the driver stopped looking"
+            );
+            std::thread::yield_now();
+        }
+        let host = pass(svc, outcome, cancel, progress);
+        armed.store(true, Ordering::SeqCst);
+        host
+    });
+    let work = super::asking::asking_with(work, logging_ask(&log, None));
+    let queue = MeetingQueue::new();
+    let report = cleanup(
+        &svc,
+        &outcome,
+        &plan,
+        work,
+        &CleanupContext {
+            readings: &readings,
+            clocks: &CleanupClocks {
+                poll: Duration::from_secs(60),
+                ..clocks()
+            },
+            ticket: &queue.enter(),
+            stop: &stop,
+        },
+    );
+    assert_eq!(
+        report.outcome,
+        Some(CleanupOutcome::Complete {
+            retranscribed: false
+        }),
+        "the scheduler finished"
+    );
+    assert!(stop.is_cancelled() && report.stopped);
+    let log = log.lock().unwrap();
+    assert_eq!(*log, ["speakers"], "no ask after the stop");
 }

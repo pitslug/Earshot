@@ -614,3 +614,63 @@ fn offload_asking_host_refuses_without_waiting_and_settles_a_legacy_request() {
     assert_eq!(open.continue_run(job(order)), ContinueAnswer::Refused);
     assert!(open.writing().is_empty());
 }
+
+/// Writers whose computer lookup is cancelled while it runs (a Stop or the app closing during a
+/// lookup that can take a request's time).
+struct CancelledDuringLookup {
+    inner: ComputersOnly,
+    cancel: CancelToken,
+}
+
+impl StepWriters for CancelledDuringLookup {
+    fn writer(&self, services: &Services, step: WriterStep) -> Built {
+        self.inner.writer(services, step)
+    }
+    fn computer(&self, services: &Services, device: DeviceId) -> OffloadChoice {
+        let choice = self.inner.computer(services, device);
+        self.cancel.cancel();
+        choice
+    }
+}
+
+/// A cancel heard during a computer step's lookup writes no request: the run ends cancelled with
+/// the computer reachable (the lookup itself said ask). The control: the same run, not
+/// cancelled, writes one.
+#[test]
+fn offload_asking_a_cancel_during_the_lookup_writes_no_request() {
+    let relay = relay();
+    let (a, b) = pair(&relay);
+    order_of(&a.svc, vec![OrderStep::Computer(b.id())]);
+    let m = meeting(&a.svc, "Invented standup", 68);
+    let cancel = CancelToken::new();
+    let writers = CancelledDuringLookup {
+        inner: ComputersOnly::new(a.vault(), None),
+        cancel: cancel.clone(),
+    };
+    let plan = RunPlan {
+        writers: &writers,
+        local_not_now: &|| false,
+        order: None,
+    };
+    let order = SummaryOrder::new(vec![OrderStep::Computer(b.id())]).unwrap();
+    let out = run_summary_order(&a.svc, m, RunStart::Order(order.clone()), &plan, &cancel);
+    assert!(
+        matches!(out.summary, SummaryResult::Cancelled),
+        "{:?}",
+        out.summary
+    );
+    assert!(a.requests().is_empty(), "no request after the cancel");
+    let control = run_summary_order(
+        &a.svc,
+        m,
+        RunStart::Order(order),
+        &super::plan(&writers.inner),
+        &CancelToken::new(),
+    );
+    assert!(
+        matches!(control.summary, SummaryResult::Offloaded { .. }),
+        "{:?}",
+        control.summary
+    );
+    assert_eq!(a.requests().len(), 1);
+}

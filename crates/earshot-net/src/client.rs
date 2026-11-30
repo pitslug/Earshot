@@ -102,7 +102,11 @@ pub struct NetRequest {
     body: Vec<u8>,
     timeout: Option<Duration>,
     range_from: Option<u64>,
+    time_left: Option<TimeLeft>,
 }
+
+/// The time a request has left, read again before every hop ([`NetRequest::time_left`]).
+pub type TimeLeft = std::sync::Arc<dyn Fn() -> Duration + Send + Sync>;
 
 impl NetRequest {
     /// A request with no headers and an empty body.
@@ -114,6 +118,7 @@ impl NetRequest {
             body: Vec::new(),
             timeout: None,
             range_from: None,
+            time_left: None,
         }
     }
 
@@ -146,6 +151,14 @@ impl NetRequest {
     /// Overall timeout for each hop (connect, send, read the whole body).
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
+        self
+    }
+
+    /// Bounds the whole request, every redirect hop included (T10.9a): before each hop
+    /// `left()` is read again and the hop gets at most that (its own timeout when smaller); a
+    /// hop with no time left is not sent and the request ends with [`NetError::TimeUp`].
+    pub fn time_left(mut self, left: TimeLeft) -> Self {
+        self.time_left = Some(left);
         self
     }
 }
@@ -190,6 +203,7 @@ impl fmt::Debug for NetRequest {
             .field("body_bytes", &self.body.len())
             .field("timeout", &self.timeout)
             .field("range_from", &self.range_from)
+            .field("time_left", &self.time_left.is_some())
             .finish()
     }
 }
@@ -408,6 +422,9 @@ pub enum NetError {
     Transport(reqwest::Error),
     /// A [`NetStream`] read after an earlier read of it failed.
     StreamFailed,
+    /// The request's time ran out before its next hop ([`NetRequest::time_left`]): that hop
+    /// was not sent.
+    TimeUp,
 }
 
 impl fmt::Display for NetError {
@@ -423,6 +440,7 @@ impl fmt::Display for NetError {
             }
             NetError::Transport(e) => write!(f, "request failed: {e}"),
             NetError::StreamFailed => write!(f, "the response body already failed to read"),
+            NetError::TimeUp => write!(f, "the request ran out of time before its next hop"),
         }
     }
 }
@@ -574,6 +592,16 @@ impl NetClient {
         let mut body = std::mem::take(&mut req.body);
 
         for hop in 0..=MAX_REDIRECTS {
+            // The whole request's time, read again for every hop: none left, nothing sent and
+            // no hop recorded.
+            let mut timeout = req.timeout.unwrap_or(self.timeout);
+            if let Some(left) = &req.time_left {
+                let left = left();
+                if left.is_zero() {
+                    return Err(NetError::TimeUp);
+                }
+                timeout = timeout.min(left);
+            }
             let mut entry = self.entry(&method, &url);
             if let Err(reason) = self.allowlist.check_hop(&url, hop) {
                 entry.outcome = AuditOutcome::Blocked(reason);
@@ -594,7 +622,7 @@ impl NetClient {
             if let Some(from) = req.range_from {
                 rb = rb.header(header::RANGE, format!("bytes={from}-"));
             }
-            rb = rb.timeout(req.timeout.unwrap_or(self.timeout));
+            rb = rb.timeout(timeout);
             entry.request_bytes = body.len() as u64;
 
             // From here the request may be on the wire: a dropped future still records

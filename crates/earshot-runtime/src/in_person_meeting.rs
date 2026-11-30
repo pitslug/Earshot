@@ -772,6 +772,9 @@ pub struct CleanupWork {
     /// ONNX Runtime libraries the final pass's load replaced with the processor's, read into
     /// [`CleanupReport::library_fallbacks`] once the final pass answered.
     pub(crate) fallbacks: Arc<Mutex<Vec<Accelerator>>>,
+    /// The summary step that asks a computer (T10.9a, [`production_work_asking`]), run once the
+    /// scheduler is done; `None`: no summary.
+    pub(crate) ask: Option<Ask>,
 }
 
 /// Loads ONNX Runtime ([`host::init_onnx_for`]'s shape; [`production_work_on`]'s seam).
@@ -861,6 +864,7 @@ pub(crate) fn production_work_on(
         speakers,
         retranscribe,
         fallbacks,
+        ask: None,
     }
 }
 
@@ -953,6 +957,10 @@ pub struct CleanupReport {
     pub stopped: bool,
     /// The driver itself panicked: nothing more ran.
     pub panicked: bool,
+    /// What asking a computer for the summary did (T10.9a): `None` when it was not asked (no ask
+    /// in the work, an order with no computer step, a final pass that did not complete, or a
+    /// stop).
+    pub asked: Option<AskOutcome>,
     /// ONNX Runtime libraries the final pass's load replaced with the processor's (the phone has
     /// only the processor's, so normally empty): the host says so in its own copy.
     pub library_fallbacks: Vec<Accelerator>,
@@ -971,6 +979,7 @@ impl CleanupReport {
             retranscription: None,
             stopped: false,
             panicked: false,
+            asked: None,
             library_fallbacks: Vec::new(),
         }
     }
@@ -1171,6 +1180,7 @@ fn drive(
         speakers,
         retranscribe,
         fallbacks,
+        ask,
     } = work;
     let mut speakers = Some(speakers);
     let mut scheduler = CleanupScheduler::new(clocks.deadline.clone(), skipped.is_none());
@@ -1280,6 +1290,18 @@ fn drive(
             }
             CleanupAction::Done(done) => {
                 report.outcome = Some(done);
+                // The summary (T10.9a): its own step, after the re-transcription completed or
+                // was dropped, only after a final pass that completed, with the queue place
+                // already ended (newer meetings never wait behind it), and never once stopped.
+                if let Some(ask) = ask
+                    && done != CleanupOutcome::SpeakersFailed
+                    && report_of(report.speakers.as_ref()) == RunReport::Completed
+                    && !stop.is_cancelled()
+                {
+                    ticket.end();
+                    report.asked = ask(services, outcome.meeting, stop);
+                }
+                report.stopped = stop.is_cancelled();
                 return report;
             }
         }
@@ -1290,6 +1312,8 @@ fn drive(
 // stays the one that runs no summary at all.
 #[path = "in_person_asking.rs"]
 mod asking;
+use asking::Ask;
+pub use asking::AskOutcome;
 pub use asking::production_work_asking;
 
 #[cfg(test)]

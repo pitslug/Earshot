@@ -61,10 +61,9 @@
 //! Android may freeze or end the process with no screen, which stops both (a pass frozen past its
 //! limit stops when it thaws). With the screen in front the running thread does the work instead
 //! (asked for a tick now); with sync off or the phone not paired nothing runs. The wire is bounded
-//! as well as the wait: each request is given at most the time left, nothing is sent once the
-//! limit has come, and a page pulled after it is not applied. A request already on the wire at
-//! the limit may still finish, so the worst case is the limit plus that request's further redirect
-//! hops, each given at most the time left when it was sent. What the pass pulls reaches
+//! as well as the wait: every hop of a request, redirects included, is given at most the time
+//! left, read again before each hop, so a request ends by the limit; nothing is sent once the
+//! limit has come, and a page pulled after it is not applied. What the pass pulls reaches
 //! [`PhoneSync::hear_changes`]'s listener as a thread's tick does. A Finish (T10.4m) runs no pass:
 //! it is started from the meeting page, so the app is open and its sync thread does the work.
 

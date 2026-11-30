@@ -3,8 +3,9 @@
 //! - [`ComputersOnly`] is the order's writers for such a device: every writer step is skipped
 //!   ([`SkipReason::NotChosen`]) and nothing is ever built, so no local model, endpoint or agent
 //!   CLI can run through it; a computer step looks the device up with [`choose_device_within`],
-//!   each request bounded by [`PEER_LOOKUP_LIMIT`] of time awake (the summary phase of a
-//!   meeting's cleanup is not watched, so a peer lookup that hangs must not hang it).
+//!   the whole lookup, every redirect hop included, bounded by [`PEER_LOOKUP_LIMIT`] of time awake
+//!   (a peer lookup that hangs must not hang the summary step). A cancel heard during the lookup
+//!   writes no request.
 //! - [`ask_computers`] runs the stored order's computer steps only, read when the summary is
 //!   due. An order with no computer step runs nothing: no run record, no request, no summary,
 //!   so the meeting shows no run note.
@@ -48,8 +49,8 @@ fn time_left(limit: Duration, clock: &earshot_proc::AwakeClock) -> crate::sync::
     Arc::new(move || limit.saturating_sub(clock.since(begun)))
 }
 
-/// [`super::choose_device_now`] with each request given at most the time left of `limit` on
-/// `clock` (nothing goes out once it has come), telling `heard` what the presence it read says
+/// [`super::choose_device_now`] bounded by `limit` on `clock`: every hop of its request is given
+/// at most the time left, read again before each hop (nothing goes out once it has come), telling `heard` what the presence it read says
 /// of each device (the phone's names for its banner).
 #[must_use]
 pub fn choose_device_within(

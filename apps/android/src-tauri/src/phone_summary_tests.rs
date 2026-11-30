@@ -284,3 +284,38 @@ fn the_request(phone: &Phone) -> EntityId {
     assert_eq!(requests.len(), 1, "one request");
     requests[0].id
 }
+
+/// Stop asks the running sync thread for a tick at once, so the withdrawal reaches the computer
+/// without waiting for the next tick or the outbox poll (both ten minutes away here; in the app
+/// the poll is two seconds of debounce).
+#[test]
+fn sync_phone_stop_sends_the_withdrawal_at_once() {
+    let slow = SyncTiming {
+        tick: Duration::from_secs(600),
+        poll: Duration::from_secs(600),
+        presence: Duration::from_secs(600),
+    };
+    let (_env, computer, phone) = joined(slow);
+    let helper = helper_of(&computer);
+    let desk = id_of(&computer.svc);
+    let f = earshot_views_testkit::call_meeting(&phone.svc, 77);
+    order_of(&phone.svc, vec![OrderStep::Computer(desk)]);
+    ask(&phone, f.meeting).unwrap();
+    let request = the_request(&phone);
+    // The thread's first tick, at its start, sends the request.
+    let life = run_asking(&phone, never_continue);
+    assert!(life.settled(SETTLE));
+    wait_for("the request never reached the computer", || {
+        helper.sync();
+        helper.request_seen(request)
+    });
+    assert_eq!(
+        stop_waiting(&phone.svc, &phone.sync, &f.meeting.to_string()).unwrap(),
+        None
+    );
+    wait_for("the withdrawal waited for the next tick", || {
+        helper.sync();
+        helper.request(request).0 == "withdrawn"
+    });
+    phone.sync.close(CLOSE_WAIT);
+}
