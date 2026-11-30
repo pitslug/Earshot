@@ -513,15 +513,15 @@ function EndpointForm({
           )}
           {state.keyError !== null && (
             <>
-              <MessageBar intent="error">
+              <MessageBar intent="error" layout="multiline">
                 <MessageBarBody>
                   <MessageBarTitle>Earshot cannot tell whether a key is saved</MessageBarTitle>
                   {state.keyError}
                 </MessageBarBody>
               </MessageBar>
-              {keySaved !== true && (
-                // The error may ask for the key to be removed (one that cannot be read, T10.10c):
-                // removing works even when reading does not.
+              {keySaved !== true && state.keyUnreadable && (
+                // A key that cannot be read asks to be removed, and removing works though reading
+                // does not; when Credential Manager itself fails, removing cannot work (T10.10c).
                 <div className={styles.row}>
                   <Button disabled={state.busy} onClick={() => void state.removeKey()}>
                     Remove key

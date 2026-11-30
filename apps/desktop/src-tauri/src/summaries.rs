@@ -266,6 +266,9 @@ fn live_allowed(services: &Services) -> Result<bool, IpcError> {
     ))
 }
 
+/// The IPC error kind of a stored key that cannot be read (the UI's `KEY_UNREADABLE_KIND`).
+pub const KEY_UNREADABLE_KIND: &str = "api_key_unreadable";
+
 /// The UI error of a key that could not be stored, read or removed (never the key). A store
 /// failure's text is the whole fixed copy `credentials` made (`credentials::store_failed`,
 /// `credentials::KEY_UNREADABLE`), never Windows' own message.
@@ -273,6 +276,11 @@ fn live_allowed(services: &Services) -> Result<bool, IpcError> {
 pub fn key_error(e: &ApiKeyError) -> IpcError {
     match e {
         ApiKeyError::Invalid(_) => IpcError::new("invalid_setting", sentence(&e.to_string())),
+        // A key that cannot be read is told apart: the page offers Remove key for it, which
+        // works, and not for a Credential Manager failure, where it cannot (T10.10c review).
+        ApiKeyError::Store(copy) if copy == crate::credentials::KEY_UNREADABLE => {
+            IpcError::new(KEY_UNREADABLE_KIND, sentence(copy))
+        }
         ApiKeyError::Store(copy) => IpcError::new("api_key", sentence(copy)),
         ApiKeyError::Missing | ApiKeyError::Unsupported => {
             IpcError::new("api_key", sentence(&e.to_string()))

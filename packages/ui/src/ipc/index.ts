@@ -1,6 +1,7 @@
 export { IpcProvider, useIpc } from "./context";
 export {
   DATA_FOLDER_KIND,
+  KEY_UNREADABLE_KIND,
   EVENT_METHODS,
   IpcFailure,
   NEWER_DATA_KIND,

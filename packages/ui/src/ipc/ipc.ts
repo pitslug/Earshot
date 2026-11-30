@@ -424,6 +424,11 @@ export const SPLIT_OUT_OF_RANGE_COPY = "Choose a word inside the line to split b
  * again restarts Earshot. */
 export const DATA_FOLDER_KIND = "data_folder";
 
+/** The error kind of a saved API key that cannot be read (`summaries::KEY_UNREADABLE_KIND` in
+ * Rust, T10.10c): the Summaries page offers Remove key for it, and not for a Credential Manager
+ * failure, where removing cannot work either. */
+export const KEY_UNREADABLE_KIND = "api_key_unreadable";
+
 /** A failed IPC call: carries the app's `IpcError`. */
 export class IpcFailure extends Error {
   readonly error: IpcError;

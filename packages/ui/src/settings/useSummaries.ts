@@ -16,6 +16,8 @@ import {
   type SummaryOrderView,
   type SummarySettingsValue,
   type SummarySettingsView,
+  IpcFailure,
+  KEY_UNREADABLE_KIND,
   errorText,
   useIpc,
 } from "../ipc";
@@ -64,8 +66,11 @@ export interface SummariesPageState {
   /** Why the models view could not be read. */
   modelsError: string | null;
   notice: SummariesNotice | null;
-  /** Why the key state is unknown (Credential Manager failed). */
+  /** Why the key state is unknown (Credential Manager failed, or the saved key cannot be read). */
   keyError: string | null;
+  /** The saved key cannot be read (`KEY_UNREADABLE_KIND`): Remove key works and is offered; for
+   * a Credential Manager failure it is not (T10.10c). */
+  keyUnreadable: boolean;
   busy: boolean;
   dismiss(): void;
   /** Saves the stored settings with `change`; resolves true when stored. */
@@ -97,7 +102,8 @@ export function useSummaries(): SummariesPageState {
   };
   const [modelsError, setModelsError] = useState<string | null>(null);
   const [notice, setNotice] = useState<SummariesNotice | null>(null);
-  const [keyError, setKeyError] = useState<string | null>(null);
+  const [keyFailure, setKeyFailure] = useState<KeyFailure | null>(null);
+  const setKeyError = (e: unknown) => setKeyFailure(e === null ? null : keyFailureOf(e));
   const [busy, setBusy] = useState(false);
   const [claudeCode, setClaudeCode] = useState<ClaudeCodeCheck>({ status: "idle" });
   const [codex, setCodex] = useState<CodexCheck>({ status: "idle" });
@@ -112,7 +118,7 @@ export function useSummaries(): SummariesPageState {
         try {
           keySaved = await ipc.hasApiKey();
         } catch (e) {
-          if (live) setKeyError(errorText(e));
+          if (live) setKeyError(e);
         }
         if (!live) return;
         current.current = settings;
@@ -155,7 +161,7 @@ export function useSummaries(): SummariesPageState {
       setKeySaved(await ipc.hasApiKey());
       setKeyError(null);
     } catch (e) {
-      setKeyError(errorText(e));
+      setKeyError(e);
     }
   };
 
@@ -309,7 +315,8 @@ export function useSummaries(): SummariesPageState {
     pickService,
     modelsError,
     notice,
-    keyError,
+    keyError: keyFailure?.message ?? null,
+    keyUnreadable: keyFailure?.unreadable ?? false,
     busy,
     dismiss: () => setNotice(null),
     save,
@@ -319,5 +326,18 @@ export function useSummaries(): SummariesPageState {
     checkClaudeCode,
     codex,
     checkCodex,
+  };
+}
+
+/** Why the key state is unknown, and whether it is a key that cannot be read. */
+interface KeyFailure {
+  message: string;
+  unreadable: boolean;
+}
+
+function keyFailureOf(e: unknown): KeyFailure {
+  return {
+    message: errorText(e),
+    unreadable: e instanceof IpcFailure && e.error.kind === KEY_UNREADABLE_KIND,
   };
 }

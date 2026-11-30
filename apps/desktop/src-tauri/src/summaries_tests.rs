@@ -1717,10 +1717,25 @@ fn summaries_unreadable_key_text_is_the_mock_text() {
     let e = key_error(&ApiKeyError::Store(
         crate::credentials::KEY_UNREADABLE.into(),
     ));
-    assert_eq!(e.kind, "api_key");
+    assert_eq!(e.kind, "api_key_unreadable");
+    assert_eq!(e.kind, KEY_UNREADABLE_KIND);
     assert_eq!(
         e.message,
         "Windows Credential Manager failed: the saved key cannot be read; remove it and save it again."
+    );
+    // A Credential Manager failure is the plain kind: the page offers no Remove key for it.
+    assert_eq!(
+        key_error(&ApiKeyError::Store(crate::credentials::store_failed(5))).kind,
+        "api_key"
+    );
+    let ipc = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../packages/ui/src/ipc/ipc.ts"),
+    )
+    .unwrap();
+    assert!(
+        ipc.contains(&format!("KEY_UNREADABLE_KIND = \"{KEY_UNREADABLE_KIND}\"")),
+        "the UI's kind differs"
     );
     let mock = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
