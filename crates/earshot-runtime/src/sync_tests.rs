@@ -257,24 +257,31 @@ fn sync_a_pulled_meeting_row_keeps_the_origin_this_device_holds() {
     assert_eq!(origin(&b), here_b, "b keeps the origin it holds");
 }
 
+/// The Meeting row `m` on `dev` as an older build's push left it there: pushed while its
+/// device was still recording, so with no duration (T10.8h). This build never sends such a row
+/// (T10.8h2), so the receiver's copy is written as it would have been pulled; its stamp is
+/// unchanged, so it never overrides anything.
+fn as_an_older_build_pushed_it(dev: &Device, m: earshot_core::identity::EntityId) {
+    let mut db = dev.svc.store();
+    let (store, _) = db.parts();
+    let mut row = store.meeting(m).unwrap().unwrap();
+    row.duration_ms = None;
+    store.put_meeting(row).unwrap();
+}
+
 /// T10.8h: a meeting another device recorded that has no length yet reads as not finished
 /// elsewhere, and the recording device's deletion still reaches it through the relay: a pulled
-/// tombstone is never refused for it (only a person's deletion here is).
+/// tombstone is never refused for it (only a person's deletion here is). Since T10.8h2 only an
+/// older build's push leaves such a row on another device.
 #[test]
 fn sync_a_meeting_not_finished_elsewhere_is_still_deleted_by_its_device() {
     let relay = relay();
     let (a, b) = pair(&relay);
     let (ca, cb) = (a.client(), b.client());
     let m = meeting(&a.svc, "Not saved yet", 1);
-    {
-        let mut db = a.svc.store();
-        let (store, _) = db.parts();
-        let mut row = store.meeting(m).unwrap().unwrap();
-        row.duration_ms = None;
-        store.put_meeting(row).unwrap();
-    }
     ca.tick().unwrap();
     cb.tick().unwrap();
+    as_an_older_build_pushed_it(&b, m);
     assert_eq!(
         b.svc.meeting_activity(m).unwrap(),
         Some(crate::MeetingActivity::UnfinishedElsewhere)
@@ -300,16 +307,11 @@ fn sync_a_stuck_meeting_deleted_after_its_device_was_removed_is_deleted_everywhe
     join_with_code(&c.svc, &*c.vault, &relay.relay.url(), offer.code()).unwrap();
     let (ca, cb, cc) = (a.client(), b.client(), c.client());
     let m = meeting(&b.svc, "Stuck on b", 1);
-    {
-        let mut db = b.svc.store();
-        let (store, _) = db.parts();
-        let mut row = store.meeting(m).unwrap().unwrap();
-        row.duration_ms = None;
-        store.put_meeting(row).unwrap();
-    }
     cb.tick().unwrap();
     ca.tick().unwrap();
     cc.tick().unwrap();
+    as_an_older_build_pushed_it(&a, m);
+    as_an_older_build_pushed_it(&c, m);
     let facts = || sync_facts(&a.svc, &*a.vault, || vault_devices(&a.svc, a.vault()));
     assert_eq!(
         a.svc.meeting_activity(m).unwrap(),
@@ -5796,3 +5798,6 @@ fn sync_thread_a_nudge_waits_for_the_back_off() {
     // Control: with no failure it brings the tick forward.
     assert_eq!(after_nudge(later, now, 0), now);
 }
+
+#[path = "sync_unfinished_here_tests.rs"]
+mod unfinished_here;

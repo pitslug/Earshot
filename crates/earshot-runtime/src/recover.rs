@@ -392,4 +392,4 @@ fn read_notices(
 
 #[cfg(test)]
 #[path = "recover_tests.rs"]
-mod tests;
+pub(crate) mod tests;
