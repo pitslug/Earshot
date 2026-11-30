@@ -57,7 +57,7 @@ pub use engine::{
 pub fn push_guard() -> earshot_store::PushGuard {
     earshot_store::PushGuard::new(engine::sealable)
 }
-pub use host::{Join, SyncHost};
+pub use host::{Join, PassOutcome, SyncHost};
 pub use presence::{
     Beats, KIND_APP, KIND_SERVER, MAX_DEVICE_NAME, ModelPlace, ONLINE_WITHIN_S, PHONE_NAME,
     PRESENCE_EVERY, Presence, clean_name, computer_name, online, own_name,
@@ -710,8 +710,10 @@ pub fn pull_cursor(store: &Store) -> Result<u64, SyncProblem> {
 
 /// Moves the cursor from `from` (the record the page was pulled under) to `to` only if it
 /// still reads `from`'s `pull_seq` and [`Cursor::rewinds`] (one transaction): a rewind made
-/// while the page was on the way wins, a rewind from 0 to 0 included (T10.8s). Returns whether
-/// it moved. What the record holds beside the cursor is kept.
+/// while the page was on the way wins, a rewind from 0 to 0 included (T10.8s). Returns `false`
+/// when it no longer reads `from` (a rewind won), `true` otherwise. A `to` at or below
+/// `from.pull_seq` writes nothing: the cursor never moves backwards (T10.8p). What the record
+/// holds beside the cursor is kept.
 pub(crate) fn advance_cursor(
     w: &mut crate::services::ServicesWrite<'_>,
     from: &Cursor,
@@ -721,6 +723,11 @@ pub(crate) fn advance_cursor(
         let mut cursor = cursor_of(&|k| g.local_value(k))?;
         if !cursor.same_pull(from) {
             return Ok(false);
+        }
+        // Never backwards, and never in place: only a value above the one the pull ran after is
+        // written (docs/sync-spec.md 19.3), whatever the caller passes.
+        if to <= from.pull_seq {
+            return Ok(true);
         }
         cursor.pull_seq = to;
         cursor.seen_seq = cursor.seen_seq.max(to);

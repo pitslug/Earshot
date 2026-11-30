@@ -48,6 +48,9 @@
 //!   view has shown it. While a cleanup runs the view says `finishing`, and the screen asks again
 //!   every few seconds.
 //! - Each meeting keeps its own live transcript lag ([`Backlogs`]); a cleanup reads the largest.
+//! - Once a cleanup has ended and its note is left (the view no longer says `finishing` for it),
+//!   the screen's [`AfterCleanup`] runs on the cleanup's thread (T10.8g: the app's one bounded
+//!   sync pass), unless the cleanup was stopped by the app's exit.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -341,6 +344,9 @@ impl<B: Bridge> Capture for Recorder<B> {
 
 /// The work after a meeting's recording, run on a thread of its own; how it ended.
 pub type CleanupFn = Box<dyn FnOnce() -> CleanupEnd + Send>;
+
+/// What runs on a cleanup's thread once the cleanup has ended (T10.8g; module docs).
+pub type AfterCleanup = std::sync::Arc<dyn Fn() + Send + Sync>;
 
 /// How a meeting's run ended.
 pub struct Finished {
@@ -788,6 +794,7 @@ pub struct RecordScreen<C: Capture, M: Meetings<Source = MicSource<C::Source>>> 
     spawn: Spawn,
     clock: WallClock,
     watch: StartWatch,
+    after: Option<AfterCleanup>,
 }
 
 impl<C: Capture, M: Meetings<Source = MicSource<C::Source>>> RecordScreen<C, M> {
@@ -827,7 +834,15 @@ impl<C: Capture, M: Meetings<Source = MicSource<C::Source>>> RecordScreen<C, M> 
             spawn,
             clock,
             watch: StartWatch::default(),
+            after: None,
         }
+    }
+
+    /// The same screen running `after` once each meeting's cleanup has ended (module docs).
+    #[must_use]
+    pub fn with_after_cleanup(mut self, after: AfterCleanup) -> Self {
+        self.after = Some(after);
+        self
     }
 
     /// The same screen watching its meetings' starts with `watch`.
@@ -1060,6 +1075,7 @@ impl<C: Capture, M: Meetings<Source = MicSource<C::Source>>> RecordScreen<C, M> 
         self.shared.changed.notify_all();
         let shared = Arc::clone(&self.shared);
         let spawn = self.spawn;
+        let after = self.after.clone();
         let body = Box::new(move || {
             shared.update(|i| {
                 i.finishing += 1;
@@ -1095,7 +1111,7 @@ impl<C: Capture, M: Meetings<Source = MicSource<C::Source>>> RecordScreen<C, M> 
                 // The meeting's count passes to its cleanup.
                 Some(cleanup) => {
                     let cleanup: CleanupFn = Box::new(move || once_said(cleanup(), library_said));
-                    run_cleanup(&shared, spawn, cleanup, recorded_ms);
+                    run_cleanup(&shared, spawn, cleanup, recorded_ms, after);
                 }
                 None => shared.update(|i| i.finishing -= 1),
             }
@@ -1187,8 +1203,16 @@ impl<C: Capture, M: Meetings<Source = MicSource<C::Source>>> RecordScreen<C, M> 
 }
 
 /// Runs a meeting's cleanup on a thread of its own, its end left as a note; a cleanup whose thread
-/// cannot start is a failed one. The meeting's count in the view's `finishing` ends with it.
-fn run_cleanup(shared: &Arc<Shared>, spawn: Spawn, cleanup: CleanupFn, recorded_ms: Option<u64>) {
+/// cannot start is a failed one. The meeting's count in the view's `finishing` ends with it. Then
+/// `after` runs on the same thread (a panic in it caught), unless the app's exit stopped the
+/// cleanup or its thread could not start.
+fn run_cleanup(
+    shared: &Arc<Shared>,
+    spawn: Spawn,
+    cleanup: CleanupFn,
+    recorded_ms: Option<u64>,
+    after: Option<AfterCleanup>,
+) {
     let note = move |i: &mut Inner, end: CleanupEnd| {
         if let Some(text) = cleanup_note(end) {
             let id = i.next_note;
@@ -1209,6 +1233,12 @@ fn run_cleanup(shared: &Arc<Shared>, spawn: Spawn, cleanup: CleanupFn, recorded_
             i.finishing -= 1;
             note(i, end);
         });
+        if end != CleanupEnd::Stopped
+            && let Some(after) = after
+            && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| after())).is_err()
+        {
+            eprintln!("earshot-android: the step after a cleanup panicked");
+        }
     });
     if spawn("earshot-meeting-cleanup", body).is_err() {
         shared.update(|i| {

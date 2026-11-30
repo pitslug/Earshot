@@ -2282,3 +2282,210 @@ async fn relay_refuses_every_near_miss_of_the_setup_secret_and_the_key_check() {
         .await;
     assert_eq!(s, StatusCode::OK);
 }
+
+// ---- T10.8p: a device is not sent back the rows it just pushed (docs/sync-spec.md 19) ----
+
+/// Device `n`'s push of `keys`, each a row at `wall_ms`; returns the push answer.
+async fn push_keys(h: &Harness, token: &str, keys: std::ops::Range<u8>, wall_ms: u64) -> Value {
+    let rows: Vec<Value> = keys.map(|k| row(k, wall_ms, 0, b"x")).collect();
+    let (s, v) = h
+        .post("/v1/rows", Some(token), &json!({"format": 1, "rows": rows}))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    v
+}
+
+async fn pull_with(h: &Harness, token: &str, query: &str) -> Value {
+    let (s, v) = h
+        .call(
+            "GET",
+            &format!("/v1/rows?{query}"),
+            Some(token),
+            Some(1),
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{query}: {v}");
+    v
+}
+
+/// Copy A pushes rows numbered 1 to 10, B pushes 11, A pushes 12 to 21. A naming both its
+/// ranges is sent B's row alone; a range left unnamed is sent; and the same ranges named by B,
+/// whose rows they are not, leave nothing out.
+#[tokio::test]
+async fn relay_leaves_out_only_the_callers_rows_in_the_named_ranges() {
+    let h = harness("own-ranges");
+    let a = h.register(1, 0xC1).await;
+    let b = h.register(2, 0xC1).await;
+    assert_eq!(push_keys(&h, &a, 10..20, 100).await["seq"], 10);
+    assert_eq!(push_keys(&h, &b, 20..21, 100).await["seq"], 11);
+    assert_eq!(push_keys(&h, &a, 21..31, 100).await["seq"], 21);
+
+    let v = pull_with(&h, &a, "after=0&mine=1-10,12-21").await;
+    assert_eq!(seqs_of(&v), [11], "{v}");
+    assert_eq!(v["more"], false);
+    assert_eq!(v["max_seq"], 21, "max_seq still counts every row");
+    // Ranges are never merged across another device's row by the relay either.
+    let v = pull_with(&h, &a, "after=0&mine=1-10").await;
+    assert_eq!(seqs_of(&v), (11..=21).collect::<Vec<_>>());
+    // The commas as a client's URL encoder sends them.
+    let v = pull_with(&h, &a, "after=0&mine=1-10%2C12-21").await;
+    assert_eq!(seqs_of(&v), [11]);
+    let v = pull_with(&h, &b, "after=0&mine=1-10,12-21").await;
+    assert_eq!(seqs_of(&v), (1..=21).collect::<Vec<_>>(), "not B's rows");
+    let v = pull_with(&h, &b, "after=0&mine=11-11").await;
+    assert_eq!(seqs_of(&v).len(), 20, "B's own row left out");
+}
+
+/// A row whose copy here another device has since replaced is that device's row: it is sent
+/// to the device that pushed the earlier copy, whatever it names.
+#[tokio::test]
+async fn relay_sends_a_row_another_device_superseded_to_the_first_pusher() {
+    let h = harness("own-superseded");
+    let a = h.register(1, 0xC1).await;
+    let b = h.register(2, 0xC1).await;
+    push_keys(&h, &a, 1..2, 100).await;
+    assert_eq!(push_keys(&h, &b, 1..2, 200).await["accepted"], 1);
+    let v = pull_with(&h, &a, "after=0&mine=1-2").await;
+    assert_eq!(seqs_of(&v), [2], "{v}");
+    assert_eq!(v["rows"][0]["wall_ms"], 200);
+}
+
+/// `limit`, `more` and the byte bound count only the rows sent.
+#[tokio::test]
+async fn relay_pages_count_only_the_rows_sent_past_the_callers_own() {
+    let h = harness("own-paging");
+    let a = h.register(1, 0xC1).await;
+    let b = h.register(2, 0xC1).await;
+    push_keys(&h, &a, 1..6, 100).await;
+    push_keys(&h, &b, 6..9, 100).await;
+    let v = pull_with(&h, &a, "after=0&limit=2&mine=1-5").await;
+    assert_eq!((seqs_of(&v), v["more"].clone()), (vec![6, 7], json!(true)));
+    let v = pull_with(&h, &a, "after=7&limit=2&mine=1-5").await;
+    assert_eq!((seqs_of(&v), v["more"].clone()), (vec![8], json!(false)));
+    // Only own rows left: an empty last page.
+    let v = pull_with(&h, &b, "after=5&limit=2&mine=6-8").await;
+    assert_eq!(seqs_of(&v), Vec::<u64>::new());
+    assert_eq!(v["more"], false);
+    assert_eq!(v["max_seq"], 8);
+}
+
+/// A `mine` value the relay cannot use is ignored, never refused: the answer is the one with
+/// no `mine`, byte for byte (docs/sync-spec.md 19.3, the relay fails open).
+#[tokio::test]
+async fn relay_ignores_a_mine_it_cannot_use() {
+    let h = harness("own-unusable");
+    let a = h.register(1, 0xC1).await;
+    push_keys(&h, &a, 1..6, 100).await;
+    let plain = h
+        .call("GET", "/v1/rows?after=0", Some(&a), Some(1), None)
+        .await;
+    assert_eq!(plain.0, StatusCode::OK);
+    assert_eq!(seqs_of(&plain.1).len(), 5);
+    let too_many: Vec<String> = (0..=wire_cap())
+        .map(|k| format!("{0}-{0}", k * 2 + 1))
+        .collect();
+    for bad in [
+        "mine=",
+        "mine=abc",
+        "mine=3-2",
+        "mine=1-3,3-5",
+        "mine=4-5,1-2",
+        "mine=1-2;3-4",
+        "mine=%FF",
+        "mine=1-99999999999999999999",
+        "mine=1-5&mine=1-5",
+        &format!("mine={}", too_many.join(",")),
+    ] {
+        let got = h
+            .call(
+                "GET",
+                &format!("/v1/rows?after=0&{bad}"),
+                Some(&a),
+                Some(1),
+                None,
+            )
+            .await;
+        assert_eq!(got, plain, "{bad}");
+    }
+}
+
+fn wire_cap() -> u64 {
+    earshot_sync::wire::MAX_OWN_RANGES as u64
+}
+
+/// The cursor a client may move to on a last page, `max_seq`, is read in the page's own
+/// transaction: every row stored after the pull is numbered above it.
+#[tokio::test]
+async fn relay_max_seq_is_below_every_row_stored_after_the_pull() {
+    let h = harness("own-max-seq");
+    let a = h.register(1, 0xC1).await;
+    let b = h.register(2, 0xC1).await;
+    push_keys(&h, &a, 1..4, 100).await;
+    let v = pull_with(&h, &a, "after=0&mine=1-3").await;
+    let max_seq = v["max_seq"].as_u64().unwrap();
+    assert_eq!((seqs_of(&v).len(), v["more"].clone()), (0, json!(false)));
+    let pushed = push_keys(&h, &b, 4..6, 100).await;
+    let first = pushed["seq"].as_u64().unwrap() - 1;
+    assert!(first > max_seq, "{first} > {max_seq}");
+    let v = pull_with(&h, &a, &format!("after={max_seq}&mine=1-3")).await;
+    assert_eq!(seqs_of(&v), [4, 5]);
+}
+
+/// The released relays' `GET /v1/rows` parameters, frozen from their tags with the same derive
+/// and no `deny_unknown_fields`, parsed through axum's own `Query` as they parsed them.
+mod released {
+    use serde::Deserialize;
+
+    /// `v0.4.2:crates/earshot-sync-server/src/lib.rs`.
+    #[derive(Debug, Deserialize)]
+    pub struct PullQueryV042 {
+        #[serde(default)]
+        pub after: u64,
+        pub limit: Option<u32>,
+    }
+
+    /// `v0.9.0` and `v0.9.1:crates/earshot-sync-server/src/lib.rs` (identical).
+    #[derive(Debug, Deserialize)]
+    pub struct PullQueryV09 {
+        #[serde(default)]
+        pub after: u64,
+        pub limit: Option<u32>,
+        pub seen: Option<u64>,
+        pub epoch: Option<earshot_sync::wire::B64>,
+    }
+}
+
+/// A released relay reads a pull that names `mine` with its own fields unchanged: it ignores
+/// the new parameter, so a client of this build is answered as before (docs/sync-spec.md
+/// 19.4). The 0.4.2 case is the frozen-client rule for a new relay field.
+#[test]
+fn relay_released_query_types_ignore_mine() {
+    use axum::extract::Query;
+    use axum::http::Uri;
+    let uri: Uri =
+        "/v1/rows?after=7&limit=200&seen=9&epoch=AQEBAQEBAQEBAQEBAQEBAQ%3D%3D&mine=3-5%2C8-9"
+            .parse()
+            .unwrap();
+    let Query(old) = Query::<released::PullQueryV042>::try_from_uri(&uri).unwrap();
+    assert_eq!((old.after, old.limit), (7, Some(200)));
+    let Query(old) = Query::<released::PullQueryV09>::try_from_uri(&uri).unwrap();
+    assert_eq!((old.after, old.limit, old.seen), (7, Some(200), Some(9)));
+    assert_eq!(old.epoch.map(|e| e.0), Some(vec![1; 16]));
+    // Named twice it is still ignored.
+    let uri: Uri = "/v1/rows?after=7&mine=1-2&mine=3-4".parse().unwrap();
+    assert_eq!(
+        Query::<released::PullQueryV042>::try_from_uri(&uri)
+            .unwrap()
+            .0
+            .after,
+        7
+    );
+    assert_eq!(
+        Query::<released::PullQueryV09>::try_from_uri(&uri)
+            .unwrap()
+            .0
+            .after,
+        7
+    );
+}

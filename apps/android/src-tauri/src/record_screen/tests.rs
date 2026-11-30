@@ -2293,3 +2293,96 @@ fn record_screen_says_a_replaced_library_once_per_meeting() {
         );
     }
 }
+
+// ---- T10.8g: the step after a cleanup ----
+
+fn inline_thread(_: &'static str, body: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+    body();
+    Ok(())
+}
+
+/// The step after a cleanup runs on the cleanup's thread once its end is on the screen (the view
+/// no longer says `finishing`), whatever the end but the app's exit; a panic in it is caught.
+#[test]
+fn record_screen_runs_the_step_after_a_cleanup_once_it_has_ended_but_not_after_an_exit() {
+    let s = screen(FakeCapture::answering(Vec::new()));
+    for (end, runs) in [
+        (CleanupEnd::Done, 1),
+        (CleanupEnd::Failed, 1),
+        (CleanupEnd::Left, 1),
+        (CleanupEnd::LoadStalled, 1),
+        (CleanupEnd::LibraryReplaced, 1),
+        (CleanupEnd::Stopped, 0),
+    ] {
+        s.shared.update(|i| i.finishing += 1);
+        let ran = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&ran);
+        let shared = Arc::clone(&s.shared);
+        let after: AfterCleanup = Arc::new(move || {
+            assert_eq!(
+                shared.lock().finishing,
+                0,
+                "the cleanup's end is on the screen"
+            );
+            seen.fetch_add(1, Ordering::SeqCst);
+        });
+        run_cleanup(
+            &s.shared,
+            inline_thread,
+            Box::new(move || end),
+            None,
+            Some(after),
+        );
+        assert_eq!(ran.load(Ordering::SeqCst), runs, "{end:?}");
+        assert_eq!(s.shared.lock().finishing, 0);
+    }
+    // A step that panics leaves the screen as it was.
+    s.shared.update(|i| i.finishing += 1);
+    let panics: AfterCleanup = Arc::new(|| panic!("a step after a cleanup that panics (test)"));
+    run_cleanup(
+        &s.shared,
+        inline_thread,
+        Box::new(|| CleanupEnd::Done),
+        None,
+        Some(panics),
+    );
+    assert_eq!(s.view().state, ScreenState::Idle);
+    // A cleanup whose thread cannot start runs no step.
+    s.shared.update(|i| i.finishing += 1);
+    let ran = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&ran);
+    run_cleanup(
+        &s.shared,
+        no_thread,
+        Box::new(|| CleanupEnd::Done),
+        None,
+        Some(Arc::new(move || {
+            seen.fetch_add(1, Ordering::SeqCst);
+        })),
+    );
+    assert_eq!(ran.load(Ordering::SeqCst), 0);
+    assert_eq!(s.shared.lock().finishing, 0);
+}
+
+/// A recording's cleanup runs the screen's step once, after the meeting.
+#[test]
+fn record_screen_a_meetings_cleanup_runs_the_step_after_it_once() {
+    let log = Arc::new(SourceLog::default());
+    let ran = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&ran);
+    let s = screen(FakeCapture::answering(vec![Ok(Arc::clone(&log))])).with_after_cleanup(
+        Arc::new(move || {
+            seen.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+    s.start().unwrap();
+    assert_eq!(ran.load(Ordering::SeqCst), 0, "nothing while it records");
+    s.stop();
+    let deadline = std::time::Instant::now() + GUARD;
+    while ran.load(Ordering::SeqCst) == 0 {
+        assert!(std::time::Instant::now() < deadline, "the step never ran");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(s.meetings.cleanups.load(Ordering::SeqCst), 1);
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
+}

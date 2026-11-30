@@ -657,6 +657,13 @@ const SPEAKERS: std::ops::Range<u8> = 80..96;
 ///   pulled sample of that "Me" stays live.
 ///
 /// Each of those rules is pinned with literal expectations in `tests/sync_removed.rs`.
+///
+/// Changed on purpose by T10.8h (docs/sync-spec.md 5.3 step 6: a meeting row written over a
+/// local copy keeps the local `origin_device_id`): the digest was `abfe7d72...6dee29` until
+/// then. With only that rule turned off (the guard in `apply_page`), these runs give the old
+/// digest exactly, so the rule alone moved it; no other column or answer changed through it.
+/// The rule is pinned with literal expectations by
+/// `store_sync_an_incoming_meeting_row_never_changes_the_local_origin` in `tests/sync_apply.rs`.
 #[test]
 fn store_sync_damaged_same_answers_without_damage_as_before() {
     use sha2::Digest;
@@ -760,7 +767,7 @@ fn store_sync_damaged_same_answers_without_damage_as_before() {
     );
     let digest: String = all.finalize().iter().map(|b| format!("{b:02x}")).collect();
     assert_eq!(
-        digest, "abfe7d728d970db2a624301a987e31fc8371a4d17ba18e545214dc26146dee29",
+        digest, "4c98a3a00feba12a13d9b56e31bd8b572d4d386887bba28eeeb7db1747e00a6a",
         "the rows and answers of the generated stores"
     );
 }
