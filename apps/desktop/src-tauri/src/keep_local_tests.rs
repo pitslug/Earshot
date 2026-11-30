@@ -11,7 +11,7 @@ use earshot_runtime::claude_code::{ClaudeCodeProbe, ClaudeCodeStatus};
 use earshot_runtime::codex::{CodexProbe, CodexStatus};
 use earshot_runtime::host::SkipReason;
 use earshot_runtime::summary_settings::{
-    ApiKey, ApiKeyError, ApiKeyStore, EndpointProvider, SummarySettings,
+    ApiKey, ApiKeyError, ApiKeyStore, EndpointProvider, SavedKey, SummarySettings,
 };
 use rand_chacha::ChaCha8Rng;
 use rand_core::SeedableRng;
@@ -42,9 +42,9 @@ impl CodexProbe for NeverCodex {
 /// A key store holding a key, counting its reads.
 struct Keys(Cell<u32>);
 impl ApiKeyStore for Keys {
-    fn anthropic_key(&self) -> Result<Option<ApiKey>, ApiKeyError> {
+    fn anthropic_key(&self) -> Result<Option<SavedKey>, ApiKeyError> {
         self.0.set(self.0.get() + 1);
-        Ok(ApiKey::new("sk-ant-keep-local-test-key-0123456789"))
+        Ok(ApiKey::new("sk-ant-keep-local-test-key-0123456789").map(SavedKey::unaddressed))
     }
 }
 

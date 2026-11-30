@@ -23,11 +23,11 @@
 //! - then reads the pick, the settings and whether a key is needed under the store lock, reads
 //!   the key with the lock free (the Keystore is a JNI call) and, when it read a key, checks
 //!   under the lock again that the pick, the settings and the key's binding are unchanged; any
-//!   change refuses the step as not chosen (nothing is sent, the run moves on). A change that
-//!   returns to the same values during the key read (A, B, then A again) is not seen: the key
-//!   store and the settings are two stores with no common stamp, and the key is saved before its
-//!   address is bound, as on the desktop (a known limit until PLAN T10.10c binds the address
-//!   inside the key record);
+//!   change refuses the step as not chosen (nothing is sent, the run moves on). The key is sent
+//!   only to the address its own record names ([`endpoint_with_key`], PLAN T10.10c): the record
+//!   holds the key and the address it was saved for together, so a change that returns to the
+//!   same settings during the key read (A, B, then A again) cannot pair the settings read with
+//!   a key saved for B; such a key is refused as no key, as on the desktop;
 //! - gives every request of the summary, repairs and merges included, at most
 //!   [`ONLINE_SUMMARY_LIMIT`] of time awake in all, counted from the build; a request with none
 //!   left is not sent (`NetError::TimeUp`), so the step fails with a word that moves on.

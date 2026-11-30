@@ -13,8 +13,8 @@ use earshot_runtime::codex::{CodexProbe, CodexSignIn, CodexStatus};
 use earshot_runtime::host::LIVE_SUMMARIES_NEED_LOCAL;
 use earshot_runtime::summary_settings::{
     ANTHROPIC_DEFAULT_URL, ApiKeyError, Effort, EndpointProvider, SummarySettings,
-    SummarySettingsError, SummaryWriter, api_key_bound, bind_api_key, set_summary_settings,
-    summary_settings, unbind_api_key,
+    SummarySettingsError, SummaryWriter, anthropic_key_address, api_key_bound, bind_address,
+    set_summary_settings, summary_settings, unbind_api_key,
 };
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -278,19 +278,21 @@ pub fn key_error(e: &ApiKeyError) -> IpcError {
     )
 }
 
-/// Stores the Anthropic API key in `vault` (replacing an earlier one), then records the
-/// Anthropic address of the stored settings as the one it was saved for (T14.31,
-/// `summary_settings::bind_api_key`; in that order, so a failed record never binds an older key
+/// Stores the Anthropic API key in `vault` (replacing an earlier one) as saved for the
+/// Anthropic address of the stored settings, read once before the save: the address goes into
+/// the key's own record (T10.10c), then the same address is mirrored for the page (T14.31,
+/// `summary_settings::bind_address`; in that order, so a failed write never binds an older key
 /// to a new address).
 ///
 /// # Errors
 /// `invalid_setting` for something that is not a key (nothing stored); `api_key` when the
 /// store fails; store errors.
 pub fn set_api_key(services: &Services, vault: &dyn KeyVault, key: &str) -> Result<(), IpcError> {
-    vault.save(key).map_err(|e| key_error(&e))?;
     let (settings, _) = summary_settings(&services.store())?;
+    let address = anthropic_key_address(&settings)?;
+    vault.save(key, &address).map_err(|e| key_error(&e))?;
     let mut db = services.store();
-    bind_api_key(&mut db, &settings)?;
+    bind_address(&mut db, &address)?;
     Ok(())
 }
 

@@ -7,30 +7,37 @@
 //! is built ([`ApiKeyStore`]) as `earshot_llm`'s redacted [`ApiKey`]. The Win32 calls and
 //! all their `unsafe` live in `credentials_win.rs`; this file is portable.
 //!
-//! What is wiped (zeroed before it is freed): the copy of the key handed to `CredWriteW`,
-//! the blob `CredReadW` returns (before `CredFree`) and the copy made of it, and the IPC
-//! argument of `set_api_key` ([`wipe_string`]). What is not: the [`ApiKey`] built from a
-//! read (`earshot_llm::ApiKey` holds a plain `String`, and `ApiKey::new` makes trimmed
-//! copies), the request header values the earshot-llm client builds from it, and anything
-//! Tauri's IPC layer buffered. Those are ordinary heap memory freed without zeroing.
+//! The blob is the runtime's key record ([`KeyRecord`], T10.10c): the key together with the
+//! address it was saved for, so a read can never pair the key with another save's address. A
+//! blob saved before T10.10c is the key's text alone and reads as a key with no address
+//! ([`earshot_runtime::summary_settings::SavedKey::unaddressed`]).
+//!
+//! What is wiped (zeroed before it is freed): the record handed to `CredWriteW` and the copy
+//! `credentials_win::write` makes of it, the blob `CredReadW` returns (before `CredFree`) and
+//! the copy made of it, and the IPC argument of `set_api_key` ([`wipe_string`]). What is not:
+//! the [`ApiKey`] built from a read is wiped on drop by `earshot_llm`, but `ApiKey::new` and
+//! the request header values the earshot-llm client builds from it make copies, and anything
+//! Tauri's IPC layer buffered stays. Those are ordinary heap memory freed without zeroing.
 
-use earshot_runtime::summary_settings::{ApiKey, ApiKeyError, ApiKeyStore};
+use earshot_runtime::summary_settings::{
+    ApiKeyError, ApiKeyStore, KeyRecord, SavedKey, read_key_record,
+};
 
 /// The Credential Manager target of the Anthropic API key.
 pub const ANTHROPIC_KEY_TARGET: &str = "Earshot/anthropic-api-key";
 /// The user name stored with it (Credential Manager shows it; not a secret).
 const KEY_USER: &str = "Earshot";
-/// The key's form: the one rule of both apps, in the runtime (T10.10a).
-pub use earshot_runtime::summary_settings::checked_key;
 
 /// What the Summaries page may do with the key: store it, ask whether one is stored,
 /// remove it. Reading it is only [`ApiKeyStore`] (the runtime, at use time).
 pub trait KeyVault: ApiKeyStore + Send + Sync {
-    /// Stores `key` (replacing an earlier one), after [`checked_key`].
+    /// Stores `key` (replacing an earlier one), after `summary_settings::checked_key` (inside
+    /// [`KeyRecord::new`]), as saved for `address` (`summary_settings::anthropic_key_address`),
+    /// in one record ([`KeyRecord`]).
     ///
     /// # Errors
     /// [`ApiKeyError::Invalid`] (nothing stored); the store failing.
-    fn save(&self, key: &str) -> Result<(), ApiKeyError>;
+    fn save(&self, key: &str, address: &str) -> Result<(), ApiKeyError>;
     /// Whether a key is stored.
     ///
     /// # Errors
@@ -52,15 +59,16 @@ pub fn wipe_string(s: String) {
     drop(s);
 }
 
-/// The key of a stored credential blob (UTF-8), `None` for an empty one.
+/// The key and address of a stored credential blob ([`read_key_record`]), `None` for an
+/// empty one.
 ///
 /// # Errors
-/// A blob that is not text.
-fn key_of(blob: &[u8]) -> Result<Option<ApiKey>, ApiKeyError> {
-    let text = std::str::from_utf8(blob).map_err(|_| {
+/// A blob that is not a key record (the wording from before T10.10c, which already asked for
+/// the key again).
+fn key_of(blob: &[u8]) -> Result<Option<SavedKey>, ApiKeyError> {
+    read_key_record(blob).map_err(|_| {
         ApiKeyError::Store("the saved key is not text; remove it and save it again".into())
-    })?;
-    Ok(ApiKey::new(text))
+    })
 }
 
 /// Windows Credential Manager under one target name.
@@ -92,7 +100,7 @@ fn store_error(e: &windows::core::Error) -> ApiKeyError {
 
 impl ApiKeyStore for CredentialManager {
     #[cfg(windows)]
-    fn anthropic_key(&self) -> Result<Option<ApiKey>, ApiKeyError> {
+    fn anthropic_key(&self) -> Result<Option<SavedKey>, ApiKeyError> {
         let Some(blob) = crate::credentials_win::read(&self.target).map_err(|e| store_error(&e))?
         else {
             return Ok(None);
@@ -103,16 +111,17 @@ impl ApiKeyStore for CredentialManager {
     }
 
     #[cfg(not(windows))]
-    fn anthropic_key(&self) -> Result<Option<ApiKey>, ApiKeyError> {
+    fn anthropic_key(&self) -> Result<Option<SavedKey>, ApiKeyError> {
         Err(ApiKeyError::Unsupported)
     }
 }
 
 impl KeyVault for CredentialManager {
     #[cfg(windows)]
-    fn save(&self, key: &str) -> Result<(), ApiKeyError> {
-        let key = checked_key(key)?;
-        crate::credentials_win::write(&self.target, KEY_USER, key.as_bytes())
+    fn save(&self, key: &str, address: &str) -> Result<(), ApiKeyError> {
+        // The record is wiped when dropped; `write` wipes its own copy.
+        let record = KeyRecord::new(address, key)?;
+        crate::credentials_win::write(&self.target, KEY_USER, record.as_bytes())
             .map_err(|e| store_error(&e))
     }
 
@@ -136,8 +145,8 @@ impl KeyVault for CredentialManager {
     }
 
     #[cfg(not(windows))]
-    fn save(&self, key: &str) -> Result<(), ApiKeyError> {
-        checked_key(key)?;
+    fn save(&self, key: &str, address: &str) -> Result<(), ApiKeyError> {
+        drop(KeyRecord::new(address, key)?);
         let _ = (&self.target, KEY_USER);
         Err(ApiKeyError::Unsupported)
     }
@@ -157,7 +166,8 @@ impl KeyVault for CredentialManager {
 #[cfg(test)]
 #[derive(Debug, Default)]
 pub struct MemoryVault {
-    key: std::sync::Mutex<Option<String>>,
+    /// The stored blob, as Credential Manager would hold it.
+    blob: std::sync::Mutex<Option<Vec<u8>>>,
     /// Make every call fail with this store error.
     pub broken: Option<String>,
 }
@@ -167,31 +177,39 @@ impl MemoryVault {
     /// A vault whose every call fails with the store error `e`.
     pub fn broken(e: &str) -> Self {
         Self {
-            key: std::sync::Mutex::new(None),
+            blob: std::sync::Mutex::new(None),
             broken: Some(e.to_owned()),
         }
     }
 
-    fn check(&self) -> Result<std::sync::MutexGuard<'_, Option<String>>, ApiKeyError> {
+    /// Stores `blob` as it is (a record from before T10.10c: the key's text alone).
+    pub fn put_blob(&self, blob: &[u8]) {
+        *self.blob.lock().unwrap() = Some(blob.to_vec());
+    }
+
+    fn check(&self) -> Result<std::sync::MutexGuard<'_, Option<Vec<u8>>>, ApiKeyError> {
         match &self.broken {
             Some(e) => Err(ApiKeyError::Store(e.clone())),
-            None => Ok(self.key.lock().unwrap()),
+            None => Ok(self.blob.lock().unwrap()),
         }
     }
 }
 
 #[cfg(test)]
 impl ApiKeyStore for MemoryVault {
-    fn anthropic_key(&self) -> Result<Option<ApiKey>, ApiKeyError> {
-        Ok(self.check()?.as_deref().and_then(ApiKey::new))
+    fn anthropic_key(&self) -> Result<Option<SavedKey>, ApiKeyError> {
+        match self.check()?.as_deref() {
+            Some(blob) => key_of(blob),
+            None => Ok(None),
+        }
     }
 }
 
 #[cfg(test)]
 impl KeyVault for MemoryVault {
-    fn save(&self, key: &str) -> Result<(), ApiKeyError> {
-        let key = checked_key(key)?.to_owned();
-        *self.check()? = Some(key);
+    fn save(&self, key: &str, address: &str) -> Result<(), ApiKeyError> {
+        let record = KeyRecord::new(address, key)?;
+        *self.check()? = Some(record.as_bytes().to_vec());
         Ok(())
     }
     fn has(&self) -> Result<bool, ApiKeyError> {
@@ -206,7 +224,7 @@ impl KeyVault for MemoryVault {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use earshot_runtime::summary_settings::MAX_KEY_BYTES;
+    use earshot_runtime::summary_settings::{ApiKey, MAX_KEY_BYTES, checked_key};
 
     const SECRET: &str = "sk-ant-api03-credential-test-0123456789";
 
@@ -228,14 +246,30 @@ mod tests {
         assert!(checked_key(&"k".repeat(MAX_KEY_BYTES)).is_ok());
     }
 
+    /// A blob reads as the key with the address its record names; a blob from before T10.10c
+    /// (the key's text alone) as the key with no address; anything else is a store error that
+    /// names no key.
     #[test]
-    fn credentials_blob_reads_as_a_redacted_key() {
-        let key = key_of(SECRET.as_bytes()).unwrap().unwrap();
-        assert_eq!(Some(key.clone()), ApiKey::new(SECRET));
-        assert!(!format!("{key:?}").contains(SECRET));
+    fn credentials_blob_reads_as_a_redacted_key_and_its_address() {
+        let record = KeyRecord::new("api.anthropic.com:443", SECRET).unwrap();
+        let saved = key_of(record.as_bytes()).unwrap().unwrap();
+        assert_eq!(saved.address(), Some("api.anthropic.com:443"));
+        assert!(!format!("{saved:?}").contains(SECRET));
+        assert_eq!(Some(saved.into_key()), ApiKey::new(SECRET));
+        // Before T10.10c.
+        let old = key_of(SECRET.as_bytes()).unwrap().unwrap();
+        assert_eq!(old.address(), None);
+        assert_eq!(Some(old.into_key()), ApiKey::new(SECRET));
         assert_eq!(key_of(b"").unwrap(), None);
-        let e = key_of(&[0xff, 0xfe]).unwrap_err();
-        assert!(matches!(e, ApiKeyError::Store(_)), "{e:?}");
+        for bad in [
+            vec![0xff, 0xfe],
+            b"\x02\0\0\0api.anthropic.com:443\0sk-ant-newer".to_vec(),
+            b"\x01\0\0\0api.anthropic.com:443".to_vec(),
+        ] {
+            let e = key_of(&bad).unwrap_err();
+            assert!(matches!(e, ApiKeyError::Store(_)), "{e:?}");
+            assert!(!e.to_string().contains("sk-ant"), "{e}");
+        }
     }
 
     #[test]
@@ -270,21 +304,32 @@ mod tests {
         assert!(!vault.has().unwrap(), "a fresh target holds nothing");
         assert_eq!(vault.anthropic_key().unwrap(), None);
         vault.remove().expect("removing nothing is not an error");
-        vault.save(&format!(" {SECRET} ")).unwrap();
+        let address = "api.anthropic.com:443";
+        let key = |v: &CredentialManager| v.anthropic_key().unwrap().map(SavedKey::into_key);
+        vault.save(&format!(" {SECRET} "), address).unwrap();
         assert!(vault.has().unwrap());
-        assert_eq!(vault.anthropic_key().unwrap(), ApiKey::new(SECRET));
-        // A second save replaces the first.
-        vault.save("sk-ant-replaced").unwrap();
+        // The blob is the key record, address and key together (T10.10c).
+        let blob = crate::credentials_win::read(&target).unwrap().unwrap();
+        assert_eq!(blob, format!("\u{1}\0\0\0{address}\0{SECRET}").into_bytes());
+        crate::credentials_win::wipe(blob);
+        let saved = vault.anthropic_key().unwrap().unwrap();
+        assert_eq!(saved.address(), Some(address));
+        assert_eq!(Some(saved.into_key()), ApiKey::new(SECRET));
+        // A second save replaces the first, address included.
+        vault.save("sk-ant-replaced", "[::1]:8080").unwrap();
         assert_eq!(
-            vault.anthropic_key().unwrap(),
-            ApiKey::new("sk-ant-replaced")
+            vault.anthropic_key().unwrap().unwrap().address(),
+            Some("[::1]:8080")
         );
+        assert_eq!(key(&vault), ApiKey::new("sk-ant-replaced"));
         // A refused key changes nothing.
-        assert!(vault.save("two words").is_err());
-        assert_eq!(
-            vault.anthropic_key().unwrap(),
-            ApiKey::new("sk-ant-replaced")
-        );
+        assert!(vault.save("two words", address).is_err());
+        assert_eq!(key(&vault), ApiKey::new("sk-ant-replaced"));
+        // A blob saved before T10.10c reads as the key with no address.
+        crate::credentials_win::write(&target, KEY_USER, SECRET.as_bytes()).unwrap();
+        let old = vault.anthropic_key().unwrap().unwrap();
+        assert_eq!(old.address(), None);
+        assert_eq!(Some(old.into_key()), ApiKey::new(SECRET));
         vault.remove().unwrap();
         assert!(!vault.has().unwrap());
         assert_eq!(vault.anthropic_key().unwrap(), None);

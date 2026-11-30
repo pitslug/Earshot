@@ -489,6 +489,9 @@ fn keystore_secrets_remove_and_put_clear_a_left_temp_file() {
     assert!(file(&v, Item::SyncKey).is_none());
 }
 
+/// The address the tests' keys are saved for (`host:port`).
+const ADDRESS: &str = "api.anthropic.com:443";
+
 fn api_keys() -> KeystoreApiKeys<FakeCalls> {
     KeystoreApiKeys::new(Secrets::new(FakeCalls::default()))
 }
@@ -498,11 +501,12 @@ fn keystore_api_key_saved_key_loads_back_trimmed() {
     let k = api_keys();
     assert!(!k.has().unwrap());
     assert!(k.anthropic_key().unwrap().is_none());
-    k.save("  sk-invented-api-key \n").unwrap();
+    k.save("  sk-invented-api-key \n", ADDRESS).unwrap();
     assert!(k.has().unwrap());
-    let key = k.anthropic_key().unwrap().unwrap();
+    let saved = k.anthropic_key().unwrap().unwrap();
+    assert_eq!(saved.address(), Some(ADDRESS));
     assert_eq!(
-        key,
+        saved.into_key(),
         earshot_runtime::summary_settings::ApiKey::new("sk-invented-api-key").unwrap()
     );
     // Only the API key's own file.
@@ -522,19 +526,19 @@ fn keystore_api_key_refuses_an_empty_or_overlong_key_and_stores_nothing() {
         "   \n".to_owned().as_str(),
         &"k".repeat(MAX_API_KEY_BYTES + 1),
     ] {
-        let e = k.save(key).unwrap_err();
+        let e = k.save(key, ADDRESS).unwrap_err();
         assert!(matches!(e, ApiKeyError::Invalid(_)), "{e:?}");
         assert!(!format!("{e} {e:?}").contains("kkkk"));
     }
     assert!(k.secrets().calls().state().calls.is_empty());
-    k.save(&"k".repeat(MAX_API_KEY_BYTES)).unwrap();
+    k.save(&"k".repeat(MAX_API_KEY_BYTES), ADDRESS).unwrap();
     assert!(k.has().unwrap());
 }
 
 #[test]
 fn keystore_api_key_a_damaged_key_reads_as_none_and_failures_name_no_key() {
     let k = api_keys();
-    k.save("sk-invented-api-key").unwrap();
+    k.save("sk-invented-api-key", ADDRESS).unwrap();
     k.secrets().calls().change_key();
     assert!(k.anthropic_key().unwrap().is_none());
     assert!(!k.has().unwrap());
@@ -545,12 +549,12 @@ fn keystore_api_key_a_damaged_key_reads_as_none_and_failures_name_no_key() {
     }
 
     let k = api_keys();
-    k.save("sk-invented-api-key").unwrap();
+    k.save("sk-invented-api-key", ADDRESS).unwrap();
     for op in [Op::Read, Op::Unwrap, Op::Write, Op::Delete] {
         k.secrets().calls().fail(op, None, io::ErrorKind::Other);
         let e = match op {
             Op::Read | Op::Unwrap => k.anthropic_key().unwrap_err(),
-            Op::Write => k.save("sk-invented-api-key").unwrap_err(),
+            Op::Write => k.save("sk-invented-api-key", ADDRESS).unwrap_err(),
             _ => k.remove().unwrap_err(),
         };
         let shown = format!("{e} {e:?}");
@@ -575,4 +579,63 @@ fn keystore_items_have_plain_distinct_file_names_and_associated_data() {
     aads.dedup();
     assert_eq!(aads.len(), ITEMS.len());
     assert_eq!(Item::SyncKey.aad(), b"earshot-keystore v1 sync-key");
+}
+
+/// T10.10c: the item `api-key` holds the runtime's key record (the key with the address it was
+/// saved for), pinned byte for byte, and is still wrapped with the item's own name bound: its
+/// file under another item's name does not open.
+#[test]
+fn keystore_api_key_record_bytes_are_pinned_and_the_name_binding_is_unchanged() {
+    let k = api_keys();
+    k.save(" sk-invented-api-key ", ADDRESS).unwrap();
+    let Read::Secret(plain) = k.secrets().get(Item::ApiKey).unwrap() else {
+        panic!("saved");
+    };
+    assert_eq!(
+        plain.as_slice(),
+        b"\x01\x00\x00\x00api.anthropic.com:443\x00sk-invented-api-key"
+    );
+    assert_eq!(Item::ApiKey.file_name(), "api-key");
+    assert_eq!(Item::ApiKey.aad(), b"earshot-keystore v1 api-key");
+    // The wrapped file moved under another item's name: its name is bound in, so it does not
+    // open there. The control: in its own place it does.
+    let wrapped = k.secrets().calls().state().files["api-key"].clone();
+    k.secrets()
+        .calls()
+        .state()
+        .files
+        .insert(Item::SyncToken.file_name().to_owned(), wrapped);
+    assert!(matches!(
+        k.secrets().get(Item::SyncToken).unwrap(),
+        Read::Damaged
+    ));
+    assert!(matches!(
+        k.secrets().get(Item::ApiKey).unwrap(),
+        Read::Secret(_)
+    ));
+}
+
+/// An item saved before T10.10c (the key's text alone) reads as the key with no address, which
+/// the runtime uses only on the binding it read; an item of another record version reads as no
+/// key, as a damaged one.
+#[test]
+fn keystore_api_key_old_item_reads_unaddressed_and_a_newer_one_as_none() {
+    let k = api_keys();
+    k.secrets()
+        .put(Item::ApiKey, b"sk-invented-old-key")
+        .unwrap();
+    let old = k.anthropic_key().unwrap().unwrap();
+    assert_eq!(old.address(), None);
+    assert_eq!(
+        old.into_key(),
+        earshot_runtime::summary_settings::ApiKey::new("sk-invented-old-key").unwrap()
+    );
+    k.secrets()
+        .put(
+            Item::ApiKey,
+            b"\x02\x00\x00\x00api.anthropic.com:443\x00sk-invented",
+        )
+        .unwrap();
+    assert!(k.anthropic_key().unwrap().is_none());
+    assert!(!k.has().unwrap());
 }

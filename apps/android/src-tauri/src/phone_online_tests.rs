@@ -530,3 +530,110 @@ fn sync_phone_online_one_exit_token_reaches_every_summary_run() {
         &lib.replace("stop.0.cancel();", "")
     ));
 }
+
+/// What [`ReadHook`] runs around one key read: before it, then after it.
+type AroundRead = (Box<dyn FnOnce() + Send>, Box<dyn FnOnce() + Send>);
+
+/// The phone's real key store with something run around its next key read.
+struct ReadHook {
+    inner: Arc<dyn ApiKeyVault>,
+    around: std::sync::Mutex<Option<AroundRead>>,
+}
+
+impl earshot_runtime::summary_settings::ApiKeyStore for ReadHook {
+    fn anthropic_key(
+        &self,
+    ) -> Result<Option<earshot_runtime::summary_settings::SavedKey>, ApiKeyError> {
+        let around = self.around.lock().unwrap().take();
+        let Some((before, after)) = around else {
+            return self.inner.anthropic_key();
+        };
+        before();
+        let read = self.inner.anthropic_key();
+        after();
+        read
+    }
+}
+
+impl ApiKeyVault for ReadHook {
+    fn save(&self, key: &str, address: &str) -> Result<(), ApiKeyError> {
+        self.inner.save(key, address)
+    }
+    fn has(&self) -> Result<bool, ApiKeyError> {
+        self.inner.has()
+    }
+    fn remove(&self) -> Result<(), ApiKeyError> {
+        self.inner.remove()
+    }
+}
+
+/// T10.10c, the A-B-A case on the phone's `ComputersAndOnline` path, through the real Keystore
+/// store and the phone's own settings functions: the key is saved for A; while the online step
+/// reads it, the address changes to B and a key is saved for B (the read returns that one), then
+/// the address changes back to A and a key is saved for A again. The pick, the settings and the
+/// binding the step checks again all read as before, but the record it read names B: nothing is
+/// sent and the summary is skipped as having no key. The control: the same read with no change
+/// sends the key saved for A.
+#[test]
+fn sync_phone_online_a_key_saved_for_another_address_during_the_read_is_not_sent() {
+    for change in [true, false] {
+        let phone = phone();
+        let store = no_keys();
+        let a = MockServer::start(vec![anthropic("Written at A")]).unwrap();
+        let b = MockServer::start(vec![anthropic("Written at B")]).unwrap();
+        let (a_url, b_url) = (a.base_url().to_string(), b.base_url().to_string());
+        page(&phone, PhoneService::AnthropicApi, &a_url, vec![ENDPOINT]);
+        set_api_key(&phone.svc, &*store, KEY.to_owned()).unwrap();
+        let (svc, keys) = (phone.svc.clone(), Arc::clone(&store));
+        let to = move |url: &str, key: &str| {
+            pick_service(&svc, PhoneService::AnthropicApi).unwrap();
+            set_order(
+                &svc,
+                vec![ENDPOINT],
+                Some(Endpoint {
+                    url: url.to_owned(),
+                    model: "invented-model".to_owned(),
+                }),
+            )
+            .unwrap();
+            set_api_key(&svc, &*keys, key.to_owned()).unwrap();
+        };
+        let to_b = to.clone();
+        let around: AroundRead = (
+            Box::new(move || {
+                if change {
+                    to_b(&b_url, "sk-ant-an-invented-key-for-b-0123");
+                }
+            }),
+            Box::new(move || {
+                if change {
+                    to(&a_url, "sk-ant-an-invented-key-for-a-0456");
+                }
+            }),
+        );
+        let hooked: Arc<dyn ApiKeyVault> = Arc::new(ReadHook {
+            inner: Arc::clone(&store),
+            around: std::sync::Mutex::new(Some(around)),
+        });
+        let f = earshot_views_testkit::call_meeting(&phone.svc, 95);
+        let run = ask_online(&phone, &hooked, f.meeting);
+        if change {
+            assert!(
+                matches!(
+                    run.summary,
+                    SummaryResult::Skipped {
+                        reason: SkipReason::NoApiKey(ApiKeyError::Missing)
+                    }
+                ),
+                "{:?}",
+                run.summary
+            );
+            assert!(run.network.is_empty());
+            assert!(a.requests().is_empty() && b.requests().is_empty());
+        } else {
+            assert!(stored(&run), "{:?}", run.summary);
+            all_to(&run, &a);
+            assert_eq!(a.requests()[0].header("x-api-key"), Some(KEY));
+        }
+    }
+}

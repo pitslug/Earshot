@@ -8,7 +8,7 @@ use crate::offload::{AskWriters, ComputersAndOnline, phone_steps};
 use crate::summary_order::run::{RunPlan, StepResult, run_summary_order};
 use crate::summary_order::{Service, WriterStep, set_online_service};
 use crate::summary_settings::{
-    ApiKey, ApiKeyError, ApiKeyStore, EndpointProvider, SummarySettings, bind_api_key,
+    ApiKey, ApiKeyError, ApiKeyStore, EndpointProvider, SavedKey, SummarySettings, bind_api_key,
 };
 use crate::summary_step::SkipReason;
 
@@ -22,9 +22,9 @@ const ENDPOINT: OrderStep = OrderStep::Writer(WriterStep::Endpoint);
 struct Keys(AtomicU32);
 
 impl ApiKeyStore for Keys {
-    fn anthropic_key(&self) -> Result<Option<ApiKey>, ApiKeyError> {
+    fn anthropic_key(&self) -> Result<Option<SavedKey>, ApiKeyError> {
         self.0.fetch_add(1, Ordering::SeqCst);
-        Ok(ApiKey::new(KEY))
+        Ok(ApiKey::new(KEY).map(SavedKey::unaddressed))
     }
 }
 
@@ -552,9 +552,9 @@ fn offload_online_ask_writers_has_exactly_two_impls() {
 struct HookKeys(Box<dyn Fn() + Send + Sync>);
 
 impl ApiKeyStore for HookKeys {
-    fn anthropic_key(&self) -> Result<Option<ApiKey>, ApiKeyError> {
+    fn anthropic_key(&self) -> Result<Option<SavedKey>, ApiKeyError> {
         (self.0)();
-        Ok(ApiKey::new(KEY))
+        Ok(ApiKey::new(KEY).map(SavedKey::unaddressed))
     }
 }
 

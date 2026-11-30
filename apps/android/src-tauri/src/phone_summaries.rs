@@ -16,8 +16,9 @@
 //!   endpoint's address and model ([`set_order`]: computers and the online service only), and
 //!   the Anthropic API key in Android Keystore ([`set_api_key`], [`has_api_key`],
 //!   [`remove_api_key`]), through the desktop's rules (`summary_settings::checked_key`,
-//!   `bind_api_key`, `api_key_bound`). The key is never read back for a view ([`online_view`]
-//!   says only whether one is saved for this address) and never enters an error.
+//!   the key's record naming its address, `bind_address`, `api_key_bound`). The key is never
+//!   read back for a view ([`online_view`] says only whether one is saved for this address)
+//!   and never enters an error.
 //!
 //! No command is registered yet: each lands with the page that calls it (the phone tour).
 
@@ -31,8 +32,8 @@ use earshot_runtime::summary_order::{
     set_online_service, set_summary_order,
 };
 use earshot_runtime::summary_settings::{
-    ApiKeyError, EndpointProvider, api_key_bound, bind_api_key, checked_key, summary_settings,
-    unbind_api_key,
+    ApiKeyError, EndpointProvider, anthropic_key_address, api_key_bound, bind_address, checked_key,
+    summary_settings, unbind_api_key,
 };
 use earshot_runtime::{RuntimeError, Services};
 
@@ -131,14 +132,14 @@ struct NoKeystore;
 impl earshot_runtime::summary_settings::ApiKeyStore for NoKeystore {
     fn anthropic_key(
         &self,
-    ) -> Result<Option<earshot_runtime::summary_settings::ApiKey>, ApiKeyError> {
+    ) -> Result<Option<earshot_runtime::summary_settings::SavedKey>, ApiKeyError> {
         Ok(None)
     }
 }
 
 #[cfg(not(target_os = "android"))]
 impl ApiKeyVault for NoKeystore {
-    fn save(&self, _key: &str) -> Result<(), ApiKeyError> {
+    fn save(&self, _key: &str, _address: &str) -> Result<(), ApiKeyError> {
         Err(ApiKeyError::Unsupported)
     }
     fn has(&self) -> Result<bool, ApiKeyError> {
@@ -268,9 +269,10 @@ impl From<RuntimeError> for PhoneKeyError {
 }
 
 /// Stores the Anthropic API key in `vault` after `summary_settings::checked_key` (replacing an
-/// earlier one), then records the stored settings' Anthropic address as the one it was saved
-/// for (in that order, as the desktop: a failed record never binds an older key to a new
-/// address). `key` is wiped before this returns.
+/// earlier one) as saved for the stored settings' Anthropic address, read once before the
+/// save: the address goes into the key's own record (T10.10c), then the same address is
+/// mirrored for the page (in that order, as the desktop: a failed write never binds an older
+/// key to a new address). `key` is wiped before this returns.
 ///
 /// # Errors
 /// [`PhoneKeyError::Key`] for something that is not a key (nothing stored) or the Keystore
@@ -280,12 +282,16 @@ pub fn set_api_key(
     vault: &dyn ApiKeyVault,
     mut key: String,
 ) -> Result<(), PhoneKeyError> {
-    let saved = checked_key(&key).and_then(|k| vault.save(k));
+    let save = || -> Result<String, PhoneKeyError> {
+        let (settings, _) = summary_settings(&services.store())?;
+        let address = anthropic_key_address(&settings)?;
+        vault.save(checked_key(&key)?, &address)?;
+        Ok(address)
+    };
+    let saved = save();
     key.zeroize();
-    saved?;
-    let mut db = services.store();
-    let (settings, _) = summary_settings(&db)?;
-    bind_api_key(&mut db, &settings)?;
+    let address = saved?;
+    bind_address(&mut services.store(), &address)?;
     Ok(())
 }
 
