@@ -118,7 +118,7 @@ pub struct GradleLibrary {
 }
 
 /// Every library of the release APK's runtime classpath (`universalReleaseRuntimeClasspath`), as
-/// Gradle resolved it on 2026-11-29: the app's own dependencies (`app/build.gradle.kts`) and
+/// Gradle resolved it on 2026-11-30 (T10.8vb added WorkManager): the app's own dependencies (`app/build.gradle.kts`) and
 /// Tauri's Android library's, with everything they bring. A change to any of them fails the build
 /// until this list says so ([`gradle_problems`]).
 pub const GRADLE_LIBRARIES: &[GradleLibrary] = &[
@@ -174,11 +174,21 @@ pub const GRADLE_LIBRARIES: &[GradleLibrary] = &[
     },
     GradleLibrary {
         coordinate: "androidx.collection:collection",
-        version: "1.1.0",
+        version: "1.4.2",
+        licence: "Apache-2.0",
+    },
+    GradleLibrary {
+        coordinate: "androidx.collection:collection-jvm",
+        version: "1.4.2",
         licence: "Apache-2.0",
     },
     GradleLibrary {
         coordinate: "androidx.concurrent:concurrent-futures",
+        version: "1.1.0",
+        licence: "Apache-2.0",
+    },
+    GradleLibrary {
+        coordinate: "androidx.concurrent:concurrent-futures-ktx",
         version: "1.1.0",
         licence: "Apache-2.0",
     },
@@ -313,6 +323,11 @@ pub const GRADLE_LIBRARIES: &[GradleLibrary] = &[
         licence: "Apache-2.0",
     },
     GradleLibrary {
+        coordinate: "androidx.lifecycle:lifecycle-service",
+        version: "2.10.0",
+        licence: "Apache-2.0",
+    },
+    GradleLibrary {
         coordinate: "androidx.lifecycle:lifecycle-viewmodel",
         version: "2.10.0",
         licence: "Apache-2.0",
@@ -368,6 +383,26 @@ pub const GRADLE_LIBRARIES: &[GradleLibrary] = &[
         licence: "Apache-2.0",
     },
     GradleLibrary {
+        coordinate: "androidx.room:room-common",
+        version: "2.7.0",
+        licence: "Apache-2.0",
+    },
+    GradleLibrary {
+        coordinate: "androidx.room:room-common-jvm",
+        version: "2.7.0",
+        licence: "Apache-2.0",
+    },
+    GradleLibrary {
+        coordinate: "androidx.room:room-runtime",
+        version: "2.7.0",
+        licence: "Apache-2.0",
+    },
+    GradleLibrary {
+        coordinate: "androidx.room:room-runtime-android",
+        version: "2.7.0",
+        licence: "Apache-2.0",
+    },
+    GradleLibrary {
         coordinate: "androidx.savedstate:savedstate",
         version: "1.4.0",
         licence: "Apache-2.0",
@@ -383,13 +418,38 @@ pub const GRADLE_LIBRARIES: &[GradleLibrary] = &[
         licence: "Apache-2.0",
     },
     GradleLibrary {
+        coordinate: "androidx.sqlite:sqlite",
+        version: "2.5.0",
+        licence: "Apache-2.0",
+    },
+    GradleLibrary {
+        coordinate: "androidx.sqlite:sqlite-android",
+        version: "2.5.0",
+        licence: "Apache-2.0",
+    },
+    GradleLibrary {
+        coordinate: "androidx.sqlite:sqlite-framework",
+        version: "2.5.0",
+        licence: "Apache-2.0",
+    },
+    GradleLibrary {
+        coordinate: "androidx.sqlite:sqlite-framework-android",
+        version: "2.5.0",
+        licence: "Apache-2.0",
+    },
+    GradleLibrary {
         coordinate: "androidx.startup:startup-runtime",
         version: "1.1.1",
         licence: "Apache-2.0",
     },
     GradleLibrary {
         coordinate: "androidx.tracing:tracing",
-        version: "1.0.0",
+        version: "1.2.0",
+        licence: "Apache-2.0",
+    },
+    GradleLibrary {
+        coordinate: "androidx.tracing:tracing-ktx",
+        version: "1.2.0",
         licence: "Apache-2.0",
     },
     GradleLibrary {
@@ -425,6 +485,11 @@ pub const GRADLE_LIBRARIES: &[GradleLibrary] = &[
     GradleLibrary {
         coordinate: "androidx.webkit:webkit",
         version: "1.14.0",
+        licence: "Apache-2.0",
+    },
+    GradleLibrary {
+        coordinate: "androidx.work:work-runtime",
+        version: "2.12.0",
         licence: "Apache-2.0",
     },
     GradleLibrary {

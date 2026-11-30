@@ -140,6 +140,9 @@ impl Shared {
                 stop.clone(),
             );
         }
+        // Every open, the first and any again after a failed one, then decides the background work
+        // on a thread of its own (the slot is filled without waiting for it).
+        let open = refreshing(open, sync.clone());
         crate::start_opening_with(&slot, open(), spawn);
         Self {
             slot,
@@ -195,6 +198,29 @@ impl Shared {
     }
 }
 
+/// Opens made by `open`, each followed, once the store opened, by the background sync work
+/// scheduled or cancelled as the phone's state says (T10.8vb, `crate::background_work`), on a
+/// thread of its own: the open hands its store to the slot without waiting for the Keystore or a
+/// JNI call. A thread that cannot start decides nothing (the seam's arrival, a join or a leave
+/// decides later); a panic there touches nothing else.
+fn refreshing(open: OpenWith, sync: Option<Arc<PhoneSync>>) -> OpenWith {
+    Arc::new(move || -> Opener {
+        let inner = open();
+        let sync = sync.clone();
+        Box::new(move || {
+            let services = inner()?;
+            if let Some(sync) = sync {
+                let opened = services.clone();
+                let _ = std::thread::Builder::new()
+                    .name(crate::background_work::APPLY_THREAD.to_owned())
+                    .spawn(move || {
+                        sync.refresh_background(&opened);
+                    });
+            }
+            Ok(services)
+        })
+    })
+}
 /// Holds the one [`Shared`] of a process.
 pub struct SharedCell(OnceLock<Shared>);
 

@@ -1956,6 +1956,208 @@ pub fn check_backup_off(root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The elements of a merged manifest that hold what is inside them in their own entry
+/// ([`manifest_entries`]): permissions and components.
+pub const MANIFEST_KINDS: [&str; 9] = [
+    "uses-permission",
+    "uses-permission-sdk-23",
+    "permission",
+    "activity",
+    "activity-alias",
+    "service",
+    "receiver",
+    "provider",
+    "uses-library",
+];
+
+/// `text` with `%`, white space, `>`, `=` and control characters written as `%XX`, so a value
+/// can never read as a separator of [`manifest_entries`].
+fn manifest_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c == '%' || c == '>' || c == '=' || c.is_whitespace() || c.is_control() {
+            let mut buf = [0u8; 4];
+            for b in c.encode_utf8(&mut buf).bytes() {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// One element as [`manifest_entries`] writes it: its name, its escaped `android:name`, then its
+/// other attributes sorted by name as `name=value`, every value escaped.
+fn manifest_element(t: &XmlTag) -> String {
+    let mut attrs: Vec<String> = t
+        .attrs
+        .iter()
+        .filter(|(k, _)| k != "android:name")
+        .map(|(k, v)| format!("{}={}", manifest_escape(k), manifest_escape(v)))
+        .collect();
+    attrs.sort();
+    let mut line = manifest_escape(&t.name);
+    if let Some((_, name)) = t.attrs.iter().find(|(k, _)| k == "android:name") {
+        line.push(' ');
+        line.push_str(&manifest_escape(name));
+    }
+    for a in attrs {
+        line.push(' ');
+        line.push_str(&a);
+    }
+    line
+}
+
+/// Every element of a merged manifest but the root `manifest`, one line each, sorted
+/// (T10.8vb): each permission and component ([`MANIFEST_KINDS`]) with everything inside it
+/// (intent filters, their actions, categories and data, meta-data) appended in order as
+/// ` >N element`, `N` its depth inside the component, so a nested element and a sibling never
+/// read alike; every other element (`application`, `uses-sdk`, `queries`, application-level
+/// `meta-data`, ...) on a line of its own with its attributes ([`manifest_element`]). Values are
+/// escaped ([`manifest_escape`]).
+///
+/// # Errors
+/// A manifest that does not read ([`xml_tags`]), a component inside a component, an unclosed
+/// element or a closing tag that closes nothing open.
+pub fn manifest_entries(manifest: &str) -> Result<Vec<String>, String> {
+    let tags = xml_tags(manifest)?;
+    let mut out: Vec<String> = Vec::new();
+    // The open elements, each with the entry (an index into `out`) it belongs to and its depth
+    // inside that entry's component (the component itself 0).
+    let mut open: Vec<(String, Option<(usize, usize)>)> = Vec::new();
+    for t in &tags {
+        if t.closing {
+            let (name, _) = open
+                .pop()
+                .ok_or_else(|| format!("</{}> closes nothing", t.name))?;
+            if name != t.name {
+                return Err(format!("</{}> closes <{name}>", t.name));
+            }
+            continue;
+        }
+        let within = open.iter().rev().find_map(|(_, e)| *e);
+        let entry = if MANIFEST_KINDS.contains(&t.name.as_str()) {
+            if within.is_some() {
+                return Err(format!("<{}> inside a component", t.name));
+            }
+            out.push(manifest_element(t));
+            Some((out.len() - 1, 0))
+        } else if let Some((e, depth)) = within {
+            out[e].push_str(&format!(" >{} ", depth + 1));
+            out[e].push_str(&manifest_element(t));
+            Some((e, depth + 1))
+        } else {
+            if t.name != "manifest" {
+                out.push(manifest_element(t));
+            }
+            None
+        };
+        if !t.empty {
+            open.push((t.name.clone(), entry));
+        }
+    }
+    if let Some((name, _)) = open.last() {
+        return Err(format!("<{name}> is never closed"));
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// The merged release manifest, exactly ([`manifest_entries`]): the application's and `uses-sdk`'s
+/// attributes, and every permission and component with what it holds. The app's own (INTERNET,
+/// the recording's five, the activity, the capture service and the share sheet's file
+/// provider), what Tauri's Android library and the AndroidX libraries add, and WorkManager's
+/// (T10.8vb) less its foreground service and its diagnostics receiver, which the app's manifest
+/// removes. WorkManager keeps `RECEIVE_BOOT_COMPLETED`, `WAKE_LOCK` and `ACCESS_NETWORK_STATE`
+/// (the coordinator, 2026-11-30). On API 23 and later WorkManager runs work through JobScheduler
+/// (`SystemJobService`). Its `RescheduleReceiver` is declared `enabled=false`; androidx.work
+/// 2.12.0 turns it on while it holds unfinished work (`UnfinishedWorkListenerKt`, read from the
+/// AAR), and at boot it only hands WorkManager the broadcast to reschedule the work WorkManager
+/// holds, the app's one unique work (earshot-android's `android_pins::background`).
+/// ProfileInstaller's receiver, exported under `android.permission.DUMP`, answers only the shell
+/// or the system. Read from the build's merged manifest on 2026-11-30 (androidx.work 2.12.0). A
+/// library that adds, drops or changes any of these fails the build until this list says so.
+pub const MANIFEST_ALLOWED: &[&str] = &[
+    "activity io.github.pitslug.earshot.MainActivity android:configChanges=orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode android:exported=true android:label=@string/main_activity_title android:launchMode=singleTask >1 intent-filter >2 action android.intent.action.MAIN >2 category android.intent.category.LAUNCHER",
+    "application android:allowBackup=false android:appComponentFactory=androidx.core.app.CoreComponentFactory android:dataExtractionRules=@xml/earshot_no_backup_extraction android:extractNativeLibs=true android:fullBackupContent=@xml/earshot_no_backup_rules android:icon=@mipmap/ic_launcher android:label=@string/app_name android:theme=@style/Theme.earshot_android android:usesCleartextTraffic=false",
+    "permission io.github.pitslug.earshot.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION android:protectionLevel=signature",
+    "provider androidx.core.content.FileProvider android:authorities=io.github.pitslug.earshot.fileprovider android:exported=false android:grantUriPermissions=true >1 meta-data android.support.FILE_PROVIDER_PATHS android:resource=@xml/file_paths",
+    "provider androidx.startup.InitializationProvider android:authorities=io.github.pitslug.earshot.androidx-startup android:exported=false >1 meta-data androidx.emoji2.text.EmojiCompatInitializer android:value=androidx.startup >1 meta-data androidx.work.WorkManagerInitializer android:value=androidx.startup >1 meta-data androidx.lifecycle.ProcessLifecycleInitializer android:value=androidx.startup >1 meta-data androidx.profileinstaller.ProfileInstallerInitializer android:value=androidx.startup",
+    "receiver androidx.profileinstaller.ProfileInstallReceiver android:directBootAware=false android:enabled=true android:exported=true android:permission=android.permission.DUMP >1 intent-filter >2 action androidx.profileinstaller.action.INSTALL_PROFILE >1 intent-filter >2 action androidx.profileinstaller.action.SKIP_FILE >1 intent-filter >2 action androidx.profileinstaller.action.SAVE_PROFILE >1 intent-filter >2 action androidx.profileinstaller.action.BENCHMARK_OPERATION",
+    "receiver androidx.work.impl.background.systemalarm.RescheduleReceiver android:directBootAware=false android:enabled=false android:exported=false >1 intent-filter >2 action android.intent.action.BOOT_COMPLETED",
+    "receiver androidx.work.impl.utils.ForceStopRunnable$BroadcastReceiver android:directBootAware=false android:enabled=true android:exported=false",
+    "service androidx.room.MultiInstanceInvalidationService android:directBootAware=true android:exported=false",
+    "service androidx.work.impl.background.systemjob.SystemJobService android:directBootAware=false android:enabled=@bool/enable_system_job_service_default android:exported=true android:permission=android.permission.BIND_JOB_SERVICE",
+    "service io.github.pitslug.earshot.CaptureService android:exported=false android:foregroundServiceType=microphone",
+    "uses-permission android.permission.ACCESS_NETWORK_STATE",
+    "uses-permission android.permission.FOREGROUND_SERVICE",
+    "uses-permission android.permission.FOREGROUND_SERVICE_MICROPHONE",
+    "uses-permission android.permission.INTERNET",
+    "uses-permission android.permission.POST_NOTIFICATIONS",
+    "uses-permission android.permission.RECEIVE_BOOT_COMPLETED",
+    "uses-permission android.permission.RECORD_AUDIO",
+    "uses-permission android.permission.WAKE_LOCK",
+    "uses-permission io.github.pitslug.earshot.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION",
+    "uses-sdk android:minSdkVersion=26 android:targetSdkVersion=37",
+];
+
+/// What differs between a merged manifest and `allowed` (each line one side only), plus every
+/// `tools:` attribute the merger left anywhere; empty when they agree exactly.
+#[must_use]
+pub fn manifest_allow_problems(manifest: &str, allowed: &[&str]) -> Vec<String> {
+    let found = match manifest_entries(manifest) {
+        Ok(f) => f,
+        Err(e) => return vec![format!("the manifest does not read: {e}")],
+    };
+    let mut problems = Vec::new();
+    if let Ok(tags) = xml_tags(manifest) {
+        for t in &tags {
+            for (k, _) in &t.attrs {
+                if k.starts_with("tools:") {
+                    problems.push(format!("{k} is left on <{}> by the merger", t.name));
+                }
+            }
+        }
+    }
+    for f in &found {
+        if !allowed.contains(&f.as_str()) {
+            problems.push(format!("not allowed: {f}"));
+        }
+    }
+    for a in allowed {
+        if !found.iter().any(|f| f == a) {
+            problems.push(format!("missing: {a}"));
+        }
+    }
+    let mut seen = BTreeSet::new();
+    for f in &found {
+        if !seen.insert(f) {
+            problems.push(format!("twice: {f}"));
+        }
+    }
+    problems
+}
+
+/// Fails unless the merged release manifest holds exactly [`MANIFEST_ALLOWED`] and no `tools:`
+/// attribute ([`manifest_allow_problems`]); returns how many entries it holds.
+///
+/// # Errors
+/// An unreadable manifest, or any problem.
+pub fn check_manifest_allowed(root: &Path) -> Result<usize> {
+    let path = merged_release_manifest(root);
+    let text =
+        std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    let problems = manifest_allow_problems(&text, MANIFEST_ALLOWED);
+    ensure!(
+        problems.is_empty(),
+        "the merged release manifest asks for or declares something not on \
+         android::MANIFEST_ALLOWED, or lacks something on it (T10.8vb):\n{}",
+        problems.join("\n")
+    );
+    Ok(MANIFEST_ALLOWED.len())
+}
+
 /// Builds the release APK and returns its path.
 ///
 /// The APK carries ONNX Runtime, llama.cpp's `.so` set and the NDK's C++ runtime beside the
@@ -1968,7 +2170,8 @@ pub fn check_backup_off(root: &Path) -> Result<()> {
 /// [`expected_entries`], each carried file with exactly its bytes ([`apk_carried_problems`]),
 /// the merged manifest must extract native libraries at install ([`extracts_native_libs`]) and
 /// turn backup off, with the linked resources holding only the app's rule files
-/// ([`check_backup_off`], T10.8j), the
+/// ([`check_backup_off`], T10.8j), and hold exactly the permissions and components of
+/// [`MANIFEST_ALLOWED`] with no `tools:` attribute ([`check_manifest_allowed`], T10.8vb), the
 /// app's library must export every JNI entry point ([`check_jni_exports`]), and no library may
 /// hold a second libc++ or a stray ggml export ([`check_symbols`]), and nothing in it may name
 /// the build machine ([`check_apk_paths`], T10.6f). An APK that fails any check after Gradle
@@ -2120,6 +2323,12 @@ fn build_checked(root: &Path, ndk: &Path, apk: &Path) -> Result<()> {
          package holds the rule files only as res/xml/{BACKUP_RULES}.xml and \
          res/xml/{EXTRACTION_RULES}.xml, with no other copy; and their merged text is the app's \
          own, excluding every domain from cloud backup, device transfer and the transfer to iOS"
+    );
+    let allowed = check_manifest_allowed(root)?;
+    eprintln!(
+        "xtask android: the merged manifest holds exactly the {allowed} permissions and \
+         components of android::MANIFEST_ALLOWED (WorkManager's foreground service and diagnostics \
+         receiver removed) and no tools: attribute"
     );
     let checked = check_jni_exports(root, ndk, apk)?;
     eprintln!("xtask android: the library exports all {checked} JNI entry points");
@@ -3162,12 +3371,13 @@ Symbol table '.dynsym' contains 7 entries:
         let mut listed = JNI_SOURCES.map(str::to_owned).to_vec();
         listed.sort();
         assert_eq!(found, listed);
-        // T10.3's two entry points, T10.4e's one, T10.5bb's one, T10.8c's one and T10.8va's one.
+        // T10.3's two entry points, T10.4e's one, T10.5bb's one, T10.8c's one, T10.8va's one and
+        // T10.8vb's one.
         let count: usize = JNI_SOURCES
             .iter()
             .map(|rel| jni_exports(&std::fs::read_to_string(root.join(rel)).unwrap()).len())
             .sum();
-        assert_eq!(count, 6);
+        assert_eq!(count, 7);
     }
 
     #[test]
@@ -3486,6 +3696,262 @@ Symbol table '.dynsym' contains 7 entries:
     </application>
 
 </manifest>"#;
+
+    /// A merged manifest with a permission, a service and a receiver with an intent filter.
+    const COMPONENTS_MANIFEST: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="io.github.pitslug.earshot" >
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <application android:allowBackup="false" >
+        <service
+            android:name="androidx.work.impl.background.systemjob.SystemJobService"
+            android:exported="true"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+        <receiver
+            android:name="androidx.work.impl.background.systemalarm.RescheduleReceiver"
+            android:enabled="false"
+            android:exported="false" >
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
+        <provider
+            android:name="androidx.startup.InitializationProvider"
+            android:authorities="io.github.pitslug.earshot.androidx-startup"
+            android:exported="false" >
+            <meta-data
+                android:name="androidx.work.WorkManagerInitializer"
+                android:value="androidx.startup" />
+        </provider>
+    </application>
+</manifest>"#;
+
+    /// [`COMPONENTS_MANIFEST`]'s entries, as [`manifest_entries`] lists them.
+    const COMPONENTS_ALLOWED: [&str; 6] = [
+        "application android:allowBackup=false",
+        "provider androidx.startup.InitializationProvider android:authorities=io.github.pitslug.earshot.androidx-startup android:exported=false >1 meta-data androidx.work.WorkManagerInitializer android:value=androidx.startup",
+        "receiver androidx.work.impl.background.systemalarm.RescheduleReceiver android:enabled=false android:exported=false >1 intent-filter >2 action android.intent.action.BOOT_COMPLETED",
+        "service androidx.work.impl.background.systemjob.SystemJobService android:exported=true android:permission=android.permission.BIND_JOB_SERVICE",
+        "uses-permission android.permission.INTERNET",
+        "uses-permission android.permission.RECEIVE_BOOT_COMPLETED",
+    ];
+
+    #[test]
+    fn android_merged_manifest_lists_every_permission_and_component() {
+        assert_eq!(
+            manifest_entries(COMPONENTS_MANIFEST).unwrap(),
+            COMPONENTS_ALLOWED
+        );
+        assert_eq!(
+            manifest_allow_problems(COMPONENTS_MANIFEST, &COMPONENTS_ALLOWED),
+            Vec::<String>::new()
+        );
+        // A component inside a component, an unclosed element and a stray closing tag do not
+        // read.
+        assert!(manifest_entries("<receiver a=\"b\"><service a=\"c\"/></receiver>").is_err());
+        assert!(manifest_entries("<application>").is_err());
+        assert!(manifest_entries("</application>").is_err());
+    }
+
+    #[test]
+    fn android_merged_manifest_entries_tell_nesting_and_values_apart() {
+        // An action inside the intent filter and one beside it read differently.
+        let nested = manifest_entries(
+            "<receiver android:name=\"r\"><intent-filter><action android:name=\"a\"/>\
+             </intent-filter></receiver>",
+        )
+        .unwrap();
+        let sibling = manifest_entries(
+            "<receiver android:name=\"r\"><intent-filter></intent-filter>\
+             <action android:name=\"a\"/></receiver>",
+        )
+        .unwrap();
+        assert_eq!(nested, ["receiver r >1 intent-filter >2 action a"]);
+        assert_eq!(sibling, ["receiver r >1 intent-filter >1 action a"]);
+        assert_ne!(nested, sibling);
+        // A value holding a space, `>` or `=` cannot pose as another attribute or element.
+        let spaced = manifest_entries(
+            "<receiver android:name=\"r\" android:label=\"x >1 action a\"></receiver>",
+        )
+        .unwrap();
+        assert_eq!(spaced, ["receiver r android:label=x%20%3E1%20action%20a"]);
+        let with_attr = manifest_entries(
+            "<receiver android:name=\"r\" android:label=\"x\" android:exported=\"true\"></receiver>",
+        )
+        .unwrap();
+        let in_value = manifest_entries(
+            "<receiver android:name=\"r\" android:label=\"x android:exported=true\"></receiver>",
+        )
+        .unwrap();
+        assert_ne!(with_attr, in_value);
+        assert_eq!(manifest_escape("a%b"), "a%25b");
+    }
+
+    #[test]
+    fn android_merged_manifest_allow_list_is_exact_both_ways() {
+        let problems = |text: &str, allowed: &[&str]| manifest_allow_problems(text, allowed);
+        // An entry missing from the manifest fails.
+        let without_receiver = format!(
+            "{}{}",
+            &COMPONENTS_MANIFEST[..COMPONENTS_MANIFEST.find("        <receiver").unwrap()],
+            &COMPONENTS_MANIFEST[COMPONENTS_MANIFEST.find("        <provider").unwrap()..]
+        );
+        assert_eq!(
+            problems(&without_receiver, &COMPONENTS_ALLOWED),
+            [format!("missing: {}", COMPONENTS_ALLOWED[2])]
+        );
+        // An extra permission fails.
+        let extra = COMPONENTS_MANIFEST.replace(
+            "    <application",
+            "    <uses-permission android:name=\"android.permission.CAMERA\" />\n    <application",
+        );
+        assert_eq!(
+            problems(&extra, &COMPONENTS_ALLOWED),
+            ["not allowed: uses-permission android.permission.CAMERA"]
+        );
+        // An element of a kind the list does not name fails, outside the application and inside.
+        let queries = COMPONENTS_MANIFEST.replace(
+            "    <application",
+            "    <queries><package android:name=\"com.example.other\" /></queries>\n    <application",
+        );
+        assert_eq!(
+            problems(&queries, &COMPONENTS_ALLOWED),
+            [
+                "not allowed: package com.example.other",
+                "not allowed: queries"
+            ]
+        );
+        let meta = COMPONENTS_MANIFEST.replace(
+            "        <service",
+            "        <meta-data android:name=\"x\" android:value=\"y\" />\n        <service",
+        );
+        assert_eq!(
+            problems(&meta, &COMPONENTS_ALLOWED),
+            ["not allowed: meta-data x android:value=y"]
+        );
+        // A changed or added application attribute fails both ways.
+        let debuggable = COMPONENTS_MANIFEST.replace(
+            "<application android:allowBackup=\"false\" >",
+            "<application android:allowBackup=\"false\" android:debuggable=\"true\" >",
+        );
+        assert_eq!(
+            problems(&debuggable, &COMPONENTS_ALLOWED),
+            [
+                "not allowed: application android:allowBackup=false android:debuggable=true",
+                "missing: application android:allowBackup=false"
+            ]
+        );
+        // WorkManager's foreground service left in fails.
+        let foreground = COMPONENTS_MANIFEST.replace(
+            "        <receiver",
+            "        <service android:name=\"androidx.work.impl.foreground.SystemForegroundService\" android:exported=\"false\" />\n        <receiver",
+        );
+        assert_eq!(
+            problems(&foreground, &COMPONENTS_ALLOWED),
+            [
+                "not allowed: service androidx.work.impl.foreground.SystemForegroundService android:exported=false"
+            ]
+        );
+        // A changed attribute or intent-filter action fails both ways.
+        let exported = COMPONENTS_MANIFEST.replacen(
+            "android:exported=\"false\" >\n            <intent-filter>",
+            "android:exported=\"true\" >\n            <intent-filter>",
+            1,
+        );
+        assert_ne!(exported, COMPONENTS_MANIFEST);
+        assert_eq!(problems(&exported, &COMPONENTS_ALLOWED).len(), 2);
+        let action = COMPONENTS_MANIFEST.replace(
+            "android.intent.action.BOOT_COMPLETED",
+            "android.intent.action.PACKAGE_ADDED",
+        );
+        assert_eq!(problems(&action, &COMPONENTS_ALLOWED).len(), 2);
+        // A stray tools: attribute anywhere fails, even with the entries otherwise equal.
+        let tools =
+            COMPONENTS_MANIFEST.replace("<intent-filter>", "<intent-filter tools:ignore=\"x\">");
+        let found = problems(&tools, &COMPONENTS_ALLOWED);
+        assert!(
+            found.contains(&"tools:ignore is left on <intent-filter> by the merger".to_owned()),
+            "{found:?}"
+        );
+        let removal = COMPONENTS_MANIFEST.replace(
+            "android.permission.BIND_JOB_SERVICE\" />",
+            "android.permission.BIND_JOB_SERVICE\" tools:node=\"remove\" />",
+        );
+        assert!(
+            problems(&removal, &COMPONENTS_ALLOWED)
+                .contains(&"tools:node is left on <service> by the merger".to_owned())
+        );
+        // A line given twice in the manifest fails.
+        let twice = COMPONENTS_MANIFEST.replace(
+            "    <application",
+            "    <uses-permission android:name=\"android.permission.INTERNET\" />\n    <application",
+        );
+        assert_eq!(
+            problems(&twice, &COMPONENTS_ALLOWED),
+            ["twice: uses-permission android.permission.INTERNET"]
+        );
+        // A manifest that does not read fails.
+        assert_eq!(problems("<manifest", &COMPONENTS_ALLOWED).len(), 1);
+    }
+
+    #[test]
+    fn android_manifest_allowed_is_sorted_and_keeps_work_managers_boot_receiver_only() {
+        let mut sorted = MANIFEST_ALLOWED.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted, MANIFEST_ALLOWED);
+        // The coordinator's rulings (2026-11-30): WorkManager's three permissions stay, its
+        // foreground service and diagnostics receiver do not, and no foreground service type
+        // but the microphone's.
+        for permission in [
+            "android.permission.RECEIVE_BOOT_COMPLETED",
+            "android.permission.WAKE_LOCK",
+            "android.permission.ACCESS_NETWORK_STATE",
+        ] {
+            assert!(
+                MANIFEST_ALLOWED.contains(&format!("uses-permission {permission}").as_str()),
+                "{permission}"
+            );
+        }
+        for removed in ["SystemForegroundService", "DiagnosticsReceiver"] {
+            assert!(
+                !MANIFEST_ALLOWED.iter().any(|l| l.contains(removed)),
+                "{removed}"
+            );
+        }
+        let typed: Vec<&&str> = MANIFEST_ALLOWED
+            .iter()
+            .filter(|l| l.contains("foregroundServiceType"))
+            .collect();
+        assert_eq!(typed.len(), 1, "{typed:?}");
+        assert!(typed[0].starts_with("service io.github.pitslug.earshot.CaptureService "));
+        // The application's attributes are pinned whole: backup off, no debuggable.
+        let apps: Vec<&&str> = MANIFEST_ALLOWED
+            .iter()
+            .filter(|l| l.starts_with("application "))
+            .collect();
+        assert_eq!(apps.len(), 1, "{apps:?}");
+        assert!(
+            apps[0].contains(" android:allowBackup=false "),
+            "{}",
+            apps[0]
+        );
+        assert!(!apps[0].contains("debuggable"), "{}", apps[0]);
+        // The one receiver that hears the boot is WorkManager's reschedule receiver, declared off
+        // (WorkManager turns it on while it holds work) and not exported.
+        let boot: Vec<&&str> = MANIFEST_ALLOWED
+            .iter()
+            .filter(|l| l.contains("BOOT_COMPLETED") && l.starts_with("receiver "))
+            .collect();
+        assert_eq!(boot.len(), 1, "{boot:?}");
+        assert_eq!(
+            *boot[0],
+            "receiver androidx.work.impl.background.systemalarm.RescheduleReceiver \
+             android:directBootAware=false android:enabled=false android:exported=false >1 \
+             intent-filter >2 action android.intent.action.BOOT_COMPLETED"
+        );
+    }
 
     #[test]
     fn android_merged_manifest_must_turn_backup_off() {

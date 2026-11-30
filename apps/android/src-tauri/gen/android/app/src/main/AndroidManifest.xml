@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
     <!-- INTERNET for the phone's network users alone (PLAN D26): model downloads (T10.4g) to
          the hosts of models/manifest.toml, and the sync relay the phone paired with (T10.8d,
          T10.8e), where meetings go only sealed. The summary endpoint the person chooses joins them
@@ -47,6 +48,18 @@
             android:name=".CaptureService"
             android:exported="false"
             android:foregroundServiceType="microphone" />
+
+        <!-- Background sync (T10.8vb, BackgroundSync.kt) runs as plain WorkManager work, never in
+             the foreground: WorkManager's foreground service is removed from the merged manifest,
+             and so is its exported diagnostics receiver, which would let a shell enqueue a
+             library's own work (the merger drops these elements and their node markers; `cargo
+             xtask android build` holds the merged release manifest to an exact list). -->
+        <service
+            android:name="androidx.work.impl.foreground.SystemForegroundService"
+            tools:node="remove" />
+        <receiver
+            android:name="androidx.work.impl.diagnostics.DiagnosticsReceiver"
+            tools:node="remove" />
 
         <!-- Long notes for the share sheet (T10.5, VaultPlugin.kt shareNoteFile): not exported;
              the read grant goes with the Intent to the app chosen only; paths in file_paths.xml. -->

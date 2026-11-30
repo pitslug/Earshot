@@ -1103,11 +1103,15 @@ pub const APK_CHECK_TIMEOUT: Duration = Duration::from_secs(150 * 60);
 /// check. A build that exits 0 without printing every one of them fails the Check, so a check
 /// dropped from `android build` cannot pass unnoticed (the lines are pinned to android.rs by a
 /// test).
-pub const APK_MARKERS: [(&str, &str); 5] = [
+pub const APK_MARKERS: [(&str, &str); 6] = [
     ("exact entries", "xtask android: the APK holds exactly "),
     (
         "backup off",
         "xtask android: the merged manifest turns backup off ",
+    ),
+    (
+        "manifest allow-list",
+        "xtask android: the merged manifest holds exactly ",
     ),
     ("JNI exports", "xtask android: the library exports all "),
     ("libc++", "xtask android: one libc++ "),
@@ -2473,6 +2477,9 @@ mod tests {
              assets/licences/, each carried file with the expected bytes",
             "xtask android: the merged manifest turns backup off (allowBackup=\"false\"); the \
              linked resource package holds the rule files only as res/xml/",
+            "xtask android: the merged manifest holds exactly the 21 permissions and components \
+             of android::MANIFEST_ALLOWED (WorkManager's foreground service and diagnostics \
+             receiver removed) and no tools: attribute",
             "xtask android: the library exports all 12 JNI entry points",
             "xtask android: one libc++ (libc++_shared.so) and no ggml or gguf export outside \
              llama.cpp's set",
@@ -2536,9 +2543,10 @@ mod tests {
 
     /// Each check `android build` makes of the APK, as `build_checked` calls it, in the order of
     /// [`APK_MARKERS`].
-    const CHECK_CALLS: [&str; 5] = [
+    const CHECK_CALLS: [&str; 6] = [
         "entries == want",
         "check_backup_off(root)",
+        "check_manifest_allowed(root)",
         "check_jni_exports(root, ndk, apk)",
         "check_symbols(ndk, &extracted_library_path(root), &files)",
         "check_apk_paths(apk, ",

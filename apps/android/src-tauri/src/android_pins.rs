@@ -1,11 +1,12 @@
 //! Pins between the Rust side of recording (T10.3), of the vault (T10.5bb, in `saf`) and of the
-//! vault folder (T10.5bc, in `vault`) and the files Android reads: the Kotlin service, plugins
+//! vault folder (T10.5bc, in `vault`), of background sync (T10.8vb, in `background`) and the files Android reads: the Kotlin service, plugins
 //! and documents object, the R8 rules, the manifest and the window's capabilities. A name that drifts on one side would fail only on the
 //! phone (an unlinked native method, a rejected start), so each is parsed and compared here.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+mod background;
 mod backup;
 mod keystore;
 mod saf;
@@ -308,7 +309,12 @@ fn pins_manifest_permissions_and_the_microphone_service() {
         ],
         "exactly these: INTERNET only for model downloads (T10.4g) and the paired sync relay (T10.8d)"
     );
-    let services = elements(&manifest, "service");
+    // The one service the app declares; WorkManager's foreground service is only removed
+    // (`background`, T10.8vb).
+    let services: Vec<_> = elements(&manifest, "service")
+        .into_iter()
+        .filter(|s| s.get("tools:node") != Some(&"remove"))
+        .collect();
     assert_eq!(services.len(), 1);
     let s = &services[0];
     assert_eq!(s["android:name"], ".CaptureService");
@@ -865,7 +871,7 @@ fn pins_device_readings_jni_names_and_bodies() {
     }
     // The activity hands over the context at each start (to the readings and to the phone's
     // secrets, T10.8c, whose `start` touches neither the Keystore nor a file) and does nothing
-    // else new.
+    // else new (background sync's `start` only hands Rust the context, pinned in `background`).
     assert_eq!(
         kotlin_body(
             &read(&format!("{KOTLIN_DIR}/MainActivity.kt")),
@@ -876,6 +882,7 @@ fn pins_device_readings_jni_names_and_bodies() {
             "super.onCreate(savedInstanceState)",
             "DeviceReadings.start(this)",
             "KeystoreSecrets.start(this)",
+            "BackgroundSync.start(this)",
         ]
     );
 }

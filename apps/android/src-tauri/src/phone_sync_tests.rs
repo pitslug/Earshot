@@ -1429,3 +1429,7 @@ mod summaries;
 // The process's shared state and the background pass (T10.8va), over these helpers.
 #[path = "phone_shared_tests.rs"]
 mod shared;
+
+/// T10.8vb: whether the background work is enqueued follows the phone's state.
+#[path = "phone_background_tests.rs"]
+mod background;

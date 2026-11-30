@@ -9,5 +9,6 @@ class MainActivity : TauriActivity() {
     super.onCreate(savedInstanceState)
     DeviceReadings.start(this)
     KeystoreSecrets.start(this)
+    BackgroundSync.start(this)
   }
 }
