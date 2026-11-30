@@ -2,7 +2,7 @@
 //! in-process relay with a fake helper (the second device, writing through a mock endpoint).
 //! Every name holds `offload`.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use earshot_core::model::{MeetingRepo, RequestState, SummaryRequestRepo};
@@ -170,13 +170,20 @@ fn helper_writes(
     )
 }
 
-/// How many continuations the phone's host started (each runs inline, so its work is done when
-/// the step returns: a deterministic witness).
-static INLINE_RUNS: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    /// How many continuations the phone's host started on this test's thread (each runs inline,
+    /// so its work is done when the step returns: a deterministic witness; per thread, so tests
+    /// running at once never count each other's).
+    static INLINE_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn inline_runs() -> usize {
+    INLINE_RUNS.with(std::cell::Cell::get)
+}
 
 fn inline(name: &'static str, body: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
     assert_eq!(name, CONTINUE_THREAD);
-    INLINE_RUNS.fetch_add(1, Ordering::SeqCst);
+    INLINE_RUNS.with(|c| c.set(c.get() + 1));
     body();
     Ok(())
 }
@@ -538,11 +545,11 @@ fn offload_asking_a_kept_local_meeting_is_declined_and_the_phone_writes_nothing(
     sync(&cb, &ca);
     assert_eq!(a.request(request).state, RequestState::Declined);
 
-    let before = INLINE_RUNS.load(Ordering::SeqCst);
+    let before = inline_runs();
     let host = phone_host(&a, inline);
     let r = a.step(&host);
     assert_eq!(r.written_here, 1, "the run was continued: {r:?}");
-    assert_eq!(INLINE_RUNS.load(Ordering::SeqCst), before + 1);
+    assert_eq!(inline_runs(), before + 1);
     let RunView::Ended(ended) = run_view(&a.svc.store(), m).unwrap() else {
         panic!("ended");
     };
@@ -961,13 +968,9 @@ fn offload_asking_a_death_after_the_request_leaves_it_to_the_hand_back() {
     let done = ask_pending(&a.svc, &writers, &CancelToken::new()).unwrap();
     assert_eq!(done.forgotten, 1, "{done:?}");
     assert_eq!(a.requests().len(), 1, "nothing new asked");
-    let before = INLINE_RUNS.load(Ordering::SeqCst);
+    let before = inline_runs();
     a.step(&phone_host(&a, inline));
-    assert_eq!(
-        INLINE_RUNS.load(Ordering::SeqCst),
-        before + 1,
-        "handed back"
-    );
+    assert_eq!(inline_runs(), before + 1, "handed back");
     let RunView::Ended(ended) = run_view(&a.svc.store(), m).unwrap() else {
         panic!("ended");
     };
@@ -1042,13 +1045,9 @@ fn offload_asking_a_run_ended_with_every_request_closed_asks_again() {
     let writers = ComputersOnly::new(a.vault(), None);
     ask_computers(&a.svc, m, &writers, &CancelToken::new()).unwrap();
     a.clock.advance_ms(crate::offload::CLAIM_WITHIN_MS + 1);
-    let before = INLINE_RUNS.load(Ordering::SeqCst);
+    let before = inline_runs();
     a.step(&phone_host(&a, inline));
-    assert_eq!(
-        INLINE_RUNS.load(Ordering::SeqCst),
-        before + 1,
-        "handed back"
-    );
+    assert_eq!(inline_runs(), before + 1, "handed back");
     let RunView::Ended(ended) = run_view(&a.svc.store(), m).unwrap() else {
         panic!("ended");
     };
@@ -1089,15 +1088,11 @@ fn offload_asking_a_continuation_that_never_ran_is_handed_back_after_a_restart()
     ));
     // A restart: a new process's offload step.
     let restarted = Offload::new();
-    let before = INLINE_RUNS.load(Ordering::SeqCst);
+    let before = inline_runs();
     restarted
         .step(&a.svc, &mut || None, &phone_host(&a, inline))
         .unwrap();
-    assert_eq!(
-        INLINE_RUNS.load(Ordering::SeqCst),
-        before + 1,
-        "handed back again"
-    );
+    assert_eq!(inline_runs(), before + 1, "handed back again");
     assert!(matches!(
         run_view(&a.svc.store(), m).unwrap(),
         RunView::Ended(_)
@@ -1157,7 +1152,9 @@ fn offload_asking_a_dead_continuation_is_resumed_once_at_start_up() {
         RunRecord::Read(run) if run.state == RunState::Continuing
     ));
     assert_eq!(
-        resume_continuations(&a.svc, &writers, &CancelToken::new()).unwrap(),
+        resume_continuations(&a.svc, &writers, &CancelToken::new())
+            .unwrap()
+            .resumed,
         1
     );
     let RunView::Ended(ended) = run_view(&a.svc.store(), m).unwrap() else {
@@ -1166,9 +1163,203 @@ fn offload_asking_a_dead_continuation_is_resumed_once_at_start_up() {
     assert_eq!(ended.outcome_of(0), Some(OutcomeWord::Declined));
     assert!(ended.outcome_of(1).is_some(), "the next computer was tried");
     assert_eq!(
-        resume_continuations(&a.svc, &writers, &CancelToken::new()).unwrap(),
+        resume_continuations(&a.svc, &writers, &CancelToken::new())
+            .unwrap()
+            .resumed,
         0,
         "once"
     );
     assert_eq!(a.requests().len(), 1);
+}
+
+/// A meeting whose run reads `continuing` with nothing running it: asked of `b`, declined, and the
+/// continuation died in its next lookup (the order's second computer is one nobody knows).
+fn dead_continuation(a: &Device, b: &Device, title: &str, seed: u64) -> EntityId {
+    let (ca, cb) = (a.client(), b.client());
+    let ghost = DeviceId::from_bytes([9; 16]);
+    order_of(
+        &a.svc,
+        vec![OrderStep::Computer(b.id()), OrderStep::Computer(ghost)],
+    );
+    let m = meeting(&a.svc, title, seed);
+    ask_computers(
+        &a.svc,
+        m,
+        &ComputersOnly::new(a.vault(), None),
+        &CancelToken::new(),
+    )
+    .unwrap();
+    let request = a
+        .requests()
+        .into_iter()
+        .find(|r| r.meeting_id == m)
+        .unwrap()
+        .id;
+    sync(&ca, &cb);
+    helper_writes(b, &|_| HelperWriter::Decline(reason::FAILED));
+    sync(&cb, &ca);
+    let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_summary_order(
+            &a.svc,
+            m,
+            RunStart::Continue {
+                request,
+                word: OutcomeWord::Declined,
+            },
+            &RunPlan {
+                writers: &DyingLookup,
+                local_not_now: &|| false,
+                order: None,
+            },
+            &CancelToken::new(),
+        )
+    }));
+    assert!(died.is_err());
+    assert!(matches!(
+        run_view(&a.svc.store(), m).unwrap(),
+        RunView::Unfinished(_)
+    ));
+    m
+}
+
+/// The run record's stored bytes.
+fn record_bytes(svc: &Services, meeting: EntityId) -> Option<Vec<u8>> {
+    svc.store()
+        .local_value(crate::summary_order::run::record_key(meeting).as_str())
+        .unwrap()
+}
+
+/// A meeting held by another job here is left for a later start (kept), and a later call, with
+/// the meeting free, resumes it.
+#[test]
+fn offload_asking_a_held_meeting_is_resumed_by_a_later_start() {
+    let relay = relay();
+    let (a, b) = pair(&relay);
+    let m = dead_continuation(&a, &b, "Invented planning", 84);
+    let writers = ComputersOnly::new(a.vault(), None);
+    {
+        let _held = a
+            .svc
+            .lease_meeting_alone(m, MeetingJob::Processing)
+            .unwrap();
+        let done = resume_continuations(&a.svc, &writers, &CancelToken::new()).unwrap();
+        assert_eq!(
+            done,
+            Resumed {
+                resumed: 0,
+                kept: 1,
+                unreadable: 0
+            }
+        );
+        assert!(matches!(
+            run_view(&a.svc.store(), m).unwrap(),
+            RunView::Unfinished(_)
+        ));
+    }
+    let done = resume_continuations(&a.svc, &writers, &CancelToken::new()).unwrap();
+    assert_eq!(done.resumed, 1, "{done:?}");
+    assert!(matches!(
+        run_view(&a.svc.store(), m).unwrap(),
+        RunView::Ended(_)
+    ));
+}
+
+/// `RunStart::Resume` goes on only with an order run that reads `continuing`: a waiting run, one
+/// still running (it died before its request) and a named run reading `continuing` are settled
+/// with nothing written (record bytes and requests unchanged).
+#[test]
+fn offload_asking_resume_ignores_waiting_running_and_named_runs() {
+    use crate::summary_order::run::{RunOrigin, decode, encode};
+    let relay = relay();
+    let (a, b) = pair(&relay);
+    let writers = ComputersOnly::new(a.vault(), None);
+    let resume = |m: EntityId| {
+        run_summary_order(
+            &a.svc,
+            m,
+            RunStart::Resume,
+            &super::plan(&writers),
+            &CancelToken::new(),
+        )
+    };
+    // Named, reading `continuing`: a dead continuation's record with its origin made named.
+    let named = dead_continuation(&a, &b, "Invented sync", 87);
+    let crate::summary_order::run::RunRecord::Read(mut run) =
+        decode(record_bytes(&a.svc, named).as_deref())
+    else {
+        panic!("reads");
+    };
+    run.origin = RunOrigin::Named;
+    crate::local::set(
+        &mut a.svc.store(),
+        &crate::summary_order::run::record_key(named),
+        &encode(&run),
+    )
+    .unwrap();
+    // Waiting.
+    order_of(&a.svc, vec![OrderStep::Computer(b.id())]);
+    let waiting = meeting(&a.svc, "Invented review", 85);
+    ask_computers(&a.svc, waiting, &writers, &CancelToken::new()).unwrap();
+    // Running: died before its request.
+    let running = meeting(&a.svc, "Invented standup", 86);
+    let order = SummaryOrder::new(vec![OrderStep::Computer(b.id())]).unwrap();
+    let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_summary_order(
+            &a.svc,
+            running,
+            RunStart::Order(order),
+            &RunPlan {
+                writers: &DyingLookup,
+                local_not_now: &|| false,
+                order: None,
+            },
+            &CancelToken::new(),
+        )
+    }));
+    assert!(died.is_err());
+    let requests = a.requests().len();
+    for m in [waiting, running, named] {
+        let before = record_bytes(&a.svc, m);
+        let out = resume(m);
+        assert!(out.settled, "{m}");
+        assert_eq!(record_bytes(&a.svc, m), before, "nothing written for {m}");
+    }
+    assert_eq!(a.requests().len(), requests, "nothing asked");
+}
+
+/// A meeting whose row does not read is counted and left; the next meeting is still resumed.
+#[test]
+fn offload_asking_an_unreadable_meeting_does_not_stop_the_others() {
+    let relay = relay();
+    let (a, b) = pair(&relay);
+    let damaged = dead_continuation(&a, &b, "Invented damaged", 88);
+    let fine = dead_continuation(&a, &b, "Invented fine", 89);
+    {
+        let c = rusqlite::Connection::open(a.svc.data.db_path()).unwrap();
+        let n = c
+            .execute(
+                "UPDATE meeting SET template = 'bogus' WHERE id = ?1",
+                [damaged.as_uuid().as_bytes().to_vec()],
+            )
+            .unwrap();
+        assert_eq!(n, 1);
+    }
+    let done = resume_continuations(
+        &a.svc,
+        &ComputersOnly::new(a.vault(), None),
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(
+        done,
+        Resumed {
+            resumed: 1,
+            kept: 0,
+            unreadable: 1
+        }
+    );
+    assert!(matches!(
+        run_view(&a.svc.store(), fine).unwrap(),
+        RunView::Ended(_)
+    ));
 }
