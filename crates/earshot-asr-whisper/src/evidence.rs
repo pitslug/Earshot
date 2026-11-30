@@ -234,6 +234,9 @@ impl log::Log for LogCapture {
         }
         let line = format!("{}", record.args());
         let line = line.trim_end().to_owned();
+        // Never on Android, whose stderr goes to logcat (T10.8 lane review): a log line is
+        // whisper.cpp's own text, and only the developer CLI turns the echo on.
+        #[cfg(not(target_os = "android"))]
         if self.echo.load(Ordering::Relaxed) {
             eprintln!("{line}");
         }

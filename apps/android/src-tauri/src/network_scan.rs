@@ -122,11 +122,9 @@ fn forbidden() -> Vec<String> {
         ("after_", "meeting"),
         ("Settings", "Writers"),
         ("Off", "load"),
-        // T10.8 closing review: the lower-case module and the host's offload seam (no summary
-        // offload on the phone, T10.9), the host's own first-device setup and the free device
-        // list, both of which connect.
-        ("off", "load::"),
-        ("set_offload_", "host"),
+        // T10.8 closing review: the host's own first-device setup and the free device list, both
+        // of which connect. (The offload module and the host's offload seam are reviewed lists
+        // of their own: `REVIEWED_OFFLOAD` and `SET_OFFLOAD_HOST`.)
         ("set_up_unless_", "set_up"),
         ("vault_", "devices("),
     ]
@@ -176,20 +174,31 @@ const HOST_THREAD_CALLS_NEVER: &[&str] = &[
 ];
 
 /// The pairing calls the phone makes (T10.8d), each exactly once in `phone_sync.rs`'s code: its
-/// join, its device list and its removal (since the T10.8 closing review the removal that starts
-/// no thread again once the screen has left).
+/// join, its device list and its removal (since the T10.8 lane review the removal that never
+/// starts the thread again: the screen lifecycle owns every start).
 const PAIRING_CALLS: &[&str] = &[
     concat!(".join_unless_", "set_up("),
-    concat!(".remove_this_", "device_while("),
+    concat!(".remove_this_", "device_no_restart("),
     concat!(".list_", "devices("),
 ];
 
-/// The host's other calls the phone never makes: the removal that restarts whatever the screen
-/// says, and setting up the first device (the computer's side, which connects).
+/// The host's other calls the phone never makes: the removal that starts the thread again itself
+/// (the desktop's), and setting up the first device (the computer's side, which connects).
 const HOST_CALLS_NEVER: &[&str] = &[
     concat!(".remove_this_", "device("),
     concat!(".set_up_unless_", "set_up("),
 ];
+
+/// The host's offload seam (T10.9): who does summary offload's work. Called exactly once, in
+/// [`SET_OFFLOAD_HOST_FILE`], once T10.9 makes the phone an offload host; until then in no file.
+const SET_OFFLOAD_HOST: &str = concat!(".set_offload_", "host(");
+
+/// The one file allowed to call [`SET_OFFLOAD_HOST`], exactly once: none today. T10.9 names it.
+const SET_OFFLOAD_HOST_FILE: Option<&str> = None;
+
+/// What the phone may name from the runtime's offload module (T10.9 adds its reviewed entry
+/// points here); the views' offload copy (`earshot_views::offload`) is not this module.
+const REVIEWED_OFFLOAD: &[&str] = &[];
 
 /// The host's public methods that open no connection and start, wake or stop no thread, each
 /// with why the phone may call it.
@@ -241,29 +250,93 @@ const SYNC_LOCAL: &[(&str, &str)] = &[
     ("repair_percent", "arithmetic"),
     ("start_repair", "writes the store"),
     ("backoff", "arithmetic"),
+    ("online", "arithmetic on a presence's age"),
 ];
 
+/// The public types of the runtime's sync module (other than the host) with public methods that
+/// open no connection, each with why. The two that can connect, the client and the thread, are
+/// forbidden words ([`forbidden`]) wherever the phone names them, so their methods need no list;
+/// `network_scan_classifies_every_sync_host_method_and_sync_function` checks every such type is
+/// one or the other. Crate-private types (the relay client, the cursor) cannot be named by the
+/// phone.
+const SYNC_LOCAL_TYPES: &[(&str, &str)] = &[
+    ("TickReport", "counts a tick reported"),
+    ("SyncChanges", "ids a tick changed"),
+    ("Peer", "a device's presence as read"),
+    ("SyncProblem", "a problem's word and kind"),
+    ("DeviceToken", "the token's bytes, on the device"),
+    ("AddressRefused", "an address refusal's copy"),
+    ("SyncSettings", "settings as read"),
+    ("ModelPlace", "a presence word"),
+    ("Beats", "presence bookkeeping, in process"),
+    ("RemovalRepaired", "the repair's counts"),
+    ("PairingOffer", "a code already offered"),
+    ("Superseder", "a signal between threads, in process"),
+];
+
+/// The connecting types of the sync module, each a forbidden word.
+const SYNC_CONNECTING_TYPES: &[&str] = &[concat!("Sync", "Client"), concat!("Sync", "Thread")];
+
+/// The public types declared in `text` (`pub struct`, `pub enum` or `pub trait` at the start of a
+/// line) whose own impl blocks in `text` hold public methods.
+fn public_types_with_methods(text: &str) -> Vec<String> {
+    let code = code_of(text);
+    let ident_end = |s: &str| {
+        s.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(s.len())
+    };
+    let mut declared = Vec::new();
+    for line in code.lines() {
+        for kind in ["pub struct ", "pub enum ", "pub trait "] {
+            if let Some(rest) = line.strip_prefix(kind) {
+                declared.push(rest[..ident_end(rest)].to_owned());
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for item in crate::shipped_scan::items(&code, "\nimpl") {
+        let header = item.lines().nth(1).unwrap_or_default();
+        if header.contains(" for ") {
+            continue;
+        }
+        let mut rest = header.trim_start_matches("impl").trim_start();
+        if rest.starts_with('<') {
+            rest = rest[rest.find('>').map_or(0, |i| i + 1)..].trim_start();
+        }
+        let name = rest[..ident_end(rest)].to_owned();
+        if declared.contains(&name) && !public_fns(item, "    ").is_empty() && !out.contains(&name)
+        {
+            out.push(name);
+        }
+    }
+    out
+}
+
 /// The names of the public functions in the shipped code of `text` written at the start of a
-/// line after exactly `indent` (`pub fn <name>`), in order: `""` for a module's own functions,
-/// four spaces for the methods of its impl blocks.
+/// line after exactly `indent` (`pub fn <name>`, also `pub const fn`, `pub async fn` and
+/// `pub unsafe fn` in any order), in order: `""` for a module's own functions, four spaces for
+/// the methods of its impl blocks. A `pub(crate)` or narrower function cannot be called by the
+/// phone and is not read.
 fn public_fns(text: &str, indent: &str) -> Vec<String> {
-    let code = format!(
-        "
-{}",
-        code_of(text)
-    );
-    let word = format!(
-        "
-{indent}{}",
-        concat!("pub ", "fn ")
-    );
-    code.match_indices(&word)
-        .map(|(at, _)| {
-            let rest = &code[at + word.len()..];
+    let code = format!("\n{}", code_of(text));
+    let start = format!("\n{indent}{}", concat!("pub", " "));
+    code.match_indices(&start)
+        .filter_map(|(at, _)| {
+            let mut rest = &code[at + start.len()..];
+            loop {
+                let next = ["const ", "async ", "unsafe "]
+                    .iter()
+                    .find_map(|q| rest.strip_prefix(q));
+                match next {
+                    Some(r) => rest = r.trim_start(),
+                    None => break,
+                }
+            }
+            let rest = rest.strip_prefix("fn ")?;
             let end = rest
                 .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
                 .unwrap_or(rest.len());
-            rest[..end].to_owned()
+            Some(rest[..end].to_owned())
         })
         .collect()
 }
@@ -290,6 +363,7 @@ fn unclassified_host(names: &[String]) -> Vec<String> {
                 || calls_name(HOST_THREAD_CALLS_NEVER, n)
                 || calls_name(PAIRING_CALLS, n)
                 || calls_name(HOST_CALLS_NEVER, n)
+                || calls_name(&[SET_OFFLOAD_HOST], n)
                 || forbidden_name(n))
         })
         .cloned()
@@ -303,6 +377,14 @@ fn unclassified_sync(names: &[String]) -> Vec<String> {
         .filter(|n| !(SYNC_LOCAL.iter().any(|(l, _)| l == n) || forbidden_name(n)))
         .cloned()
         .collect()
+}
+
+/// How often `code` (white space removed) names the removal other than as the host's method that
+/// never restarts: the free function, by path, imported or as a value, or the restarting method.
+fn free_removals(code: &str) -> usize {
+    let word = concat!("remove_this_", "device");
+    let method = concat!(".remove_this_", "device_no_restart(");
+    code.matches(word).count() - code.matches(method).count()
 }
 
 /// The shipped code of `text` through the shared reader (`shipped_scan::shipped`: every
@@ -379,6 +461,12 @@ fn network_requests_go_only_through_the_models_download_and_the_sync_relay() {
     for call in HOST_THREAD_CALLS_NEVER.iter().chain(HOST_CALLS_NEVER) {
         assert!(!code.contains(call), "phone_sync.rs calls {call}");
     }
+    // The removal is named only as the host's method: never the free function (which connects).
+    assert_eq!(
+        free_removals(&code),
+        0,
+        "phone_sync.rs names the free removal"
+    );
     // The start, the gone and the stop are made only by the screen lifecycle's host steps, so
     // they run on its thread: each sits inside `impl ScreenSteps for HostSteps`.
     let steps = shipped
@@ -496,13 +584,11 @@ fn network_scan_classifies_every_sync_host_method_and_sync_function() {
     for (name, _) in SYNC_LOCAL {
         assert!(sync.iter().any(|f| f == name), "no sync function {name}");
     }
-    // The new forbidden words are spelled as the runtime writes them.
+    // The new forbidden words, and the offload seam, are spelled as the runtime writes them.
     let host_text = std::fs::read_to_string(dir.join("host.rs")).unwrap();
     let mod_text = std::fs::read_to_string(dir.join("mod.rs")).unwrap();
     for (text, word) in [
         (&host_text, concat!("pub fn set_up_unless_", "set_up(")),
-        (&host_text, concat!("pub fn set_offload_", "host(")),
-        (&host_text, concat!("crate::off", "load::")),
         (&mod_text, concat!("pub fn vault_", "devices(")),
     ] {
         assert!(text.contains(word), "the runtime writes {word}");
@@ -510,6 +596,34 @@ fn network_scan_classifies_every_sync_host_method_and_sync_function() {
             forbidden().iter().any(|w| word.contains(w.as_str())),
             "{word} is forbidden"
         );
+    }
+    let seam = SET_OFFLOAD_HOST.trim_start_matches('.');
+    assert!(host_text.contains(&format!("pub fn {seam}")));
+    // Every public type of the module with public methods is classified: a connecting type is
+    // a forbidden word; any other has its reason.
+    let mut types = Vec::new();
+    for e in std::fs::read_dir(&dir).unwrap() {
+        let path = e.unwrap().path();
+        if path.extension().is_some_and(|x| x == "rs") && !is(&path, "host.rs") {
+            types.extend(public_types_with_methods(
+                &std::fs::read_to_string(&path).unwrap(),
+            ));
+        }
+    }
+    for t in SYNC_CONNECTING_TYPES {
+        assert!(types.iter().any(|x| x == t), "no type {t}");
+        assert!(forbidden().iter().any(|w| w == t), "{t} is forbidden");
+    }
+    let left: Vec<&String> = types
+        .iter()
+        .filter(|t| {
+            !SYNC_CONNECTING_TYPES.contains(&t.as_str())
+                && !SYNC_LOCAL_TYPES.iter().any(|(l, _)| l == t)
+        })
+        .collect();
+    assert!(left.is_empty(), "sync types on no list: {left:?}");
+    for (name, _) in SYNC_LOCAL_TYPES {
+        assert!(types.iter().any(|t| t == name), "no sync type {name}");
     }
 }
 
@@ -531,6 +645,95 @@ fn network_scan_classifier_reports_what_no_list_holds() {
     assert!(unclassified_sync(&["backoff".to_owned()]).is_empty());
     assert!(unclassified_sync(&[concat!("vault_", "devices").to_owned()]).is_empty());
     assert!(unclassified_host(&[concat!("set_up_unless_", "set_up").to_owned()]).is_empty());
+    // Every qualifier is read; a crate-private function is not.
+    let qualified = "pub const fn a() {}\npub async fn b() {}\npub unsafe fn c() {}\npub const unsafe fn d() {}\npub(crate) fn e() {}\npub struct S;\n";
+    assert_eq!(public_fns(qualified, ""), ["a", "b", "c", "d"]);
+    // A public type with a public method is listed once; a private type, a trait impl and a
+    // type with no public method are not.
+    let types = "pub struct A;\nimpl A {\n    pub fn x(&self) {}\n}\nimpl A {\n    pub const fn y(&self) {}\n}\npub struct B;\nimpl B {\n    fn z(&self) {}\n}\npub(crate) struct C;\nimpl C {\n    pub fn w(&self) {}\n}\nimpl std::fmt::Debug for A {\n    pub fn v(&self) {}\n}\npub enum D<'a> { X(&'a u8) }\nimpl<'a> D<'a> {\n    pub fn u(&self) {}\n}\n";
+    assert_eq!(public_types_with_methods(types), ["A", "D"]);
+}
+
+/// The views' offload module, whose copy the phone may name freely (not the runtime's module).
+const VIEWS_OFFLOAD: &str = concat!("earshot_views", "::");
+
+/// T10.8 lane review, for T10.9: the phone names nothing of the runtime's offload module but
+/// [`REVIEWED_OFFLOAD`] (empty today), and calls the host's offload seam only from
+/// [`SET_OFFLOAD_HOST_FILE`] (no file today), exactly once there. The views' offload copy stays
+/// free to import.
+#[test]
+fn phone_offload_names_only_reviewed_entry_points() {
+    let module = concat!("off", "load");
+    let mut named = Vec::new();
+    for (path, text) in phone_rust() {
+        if path.ends_with("network_scan.rs") {
+            continue;
+        }
+        named.extend(module_names(&text, module, &[VIEWS_OFFLOAD]));
+        let calls = calls_in(&code_of(&text)).matches(SET_OFFLOAD_HOST).count();
+        let named_file = SET_OFFLOAD_HOST_FILE.is_some_and(|f| is(&path, f));
+        let seam = SET_OFFLOAD_HOST
+            .trim_start_matches('.')
+            .trim_end_matches('(');
+        let mentions = calls_in(&code_of(&text)).matches(seam).count();
+        assert_eq!(
+            mentions,
+            calls,
+            "{} names the offload seam other than as a call",
+            path.display()
+        );
+        assert_eq!(
+            calls,
+            usize::from(named_file),
+            "{} calls the offload seam",
+            path.display()
+        );
+    }
+    named.sort();
+    named.dedup();
+    let left: Vec<&String> = named
+        .iter()
+        .filter(|n| !REVIEWED_OFFLOAD.contains(&n.as_str()))
+        .collect();
+    assert!(left.is_empty(), "offload names not reviewed: {left:?}");
+    // Controls: the runtime's module by path, imported or as a module is read; the views' copy
+    // is not; a seam call is counted once.
+    let read = |parts: &[&str]| module_names(&parts.concat(), module, &[VIEWS_OFFLOAD]);
+    assert_eq!(
+        read(&["use earshot_runtime::off", "load::{ask, Off", "load};"]),
+        ["ask", concat!("Off", "load")]
+    );
+    assert_eq!(
+        read(&["x = earshot_runtime::off", "load::ask(s);"]),
+        ["ask"]
+    );
+    assert_eq!(read(&["use earshot_runtime::off", "load;"]), ["<module>"]);
+    assert!(read(&["use earshot_views::off", "load::{COPY, view};"]).is_empty());
+    let planted = format!("fn f() {{\n    host{SET_OFFLOAD_HOST}h);\n}}\n");
+    assert_eq!(
+        calls_in(&code_of(&planted))
+            .matches(SET_OFFLOAD_HOST)
+            .count(),
+        1
+    );
+}
+
+/// The free-removal control: the free function by path, imported or as a value, and the
+/// restarting method are each counted; the phone's method is not.
+#[test]
+fn network_scan_finds_a_free_removal() {
+    let word = concat!("remove_this_", "device");
+    for (sample, n) in [
+        (format!("earshot_runtime::sync::{word}(&s, v)?;"), 1),
+        (format!("use earshot_runtime::sync::{word};"), 1),
+        (format!("let leave = sync::{word};"), 1),
+        (format!("host.{word}(&s)?;"), 1),
+        (format!("host.{word}_no_restart(&s)?;"), 0),
+        (format!("host\n    .{word}_no_restart(&s)?;"), 0),
+    ] {
+        let code = calls_in(&code_of(&format!("fn f() {{\n    {sample}\n}}\n")));
+        assert_eq!(free_removals(&code), n, "{sample}");
+    }
 }
 
 /// What the phone's Rust names of `in_person_meeting`, comment lines skipped: every identifier
@@ -539,7 +742,12 @@ fn network_scan_classifier_reports_what_no_list_holds() {
 /// m;`, `use ...::in_person_meeting;`) are named as `<alias ...>` / `<module>`, which no reviewed
 /// list holds: their later uses would not be seen.
 fn in_person_names(text: &str) -> Vec<String> {
-    let module = concat!("in_person", "_meeting");
+    module_names(text, concat!("in_person", "_meeting"), &[])
+}
+
+/// [`in_person_names`] for any `module`, skipping a naming directly after one of `not_after`
+/// (another crate's module of the same name, such as `earshot_views::offload`).
+fn module_names(text: &str, module: &str, not_after: &[&str]) -> Vec<String> {
     let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
     let mut out = Vec::new();
     let code: String = text
@@ -550,8 +758,9 @@ fn in_person_names(text: &str) -> Vec<String> {
     let mut rest = code.as_str();
     while let Some(at) = rest.find(module) {
         let before = rest[..at].chars().next_back();
+        let skipped = not_after.iter().any(|p| rest[..at].ends_with(p));
         rest = &rest[at + module.len()..];
-        if before.is_some_and(ident) || rest.starts_with(ident) {
+        if before.is_some_and(ident) || rest.starts_with(ident) || skipped {
             continue;
         }
         let Some(after) = rest.strip_prefix("::") else {
