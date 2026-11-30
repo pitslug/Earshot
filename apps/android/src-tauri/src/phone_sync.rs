@@ -602,19 +602,20 @@ impl PhoneSync {
     }
 
     /// Who hears what each tick brought, set before the first start: `emit` gets the screen's
-    /// event, and a tick that pulled a meeting deletion sweeps `shared_notes` on a thread of its
-    /// own (the store read and the deletes stay off the sync thread). `services` is the store
-    /// once open.
+    /// event, and a tick that pulled a meeting deletion sweeps the folder `shared_notes` names
+    /// at that tick (T10.8va: a screen may name it after a background run made the host) on a
+    /// thread of its own (the store read and the deletes stay off the sync thread). `services`
+    /// is the store once open.
     pub fn hear_changes(
         &self,
         emit: Arc<dyn Fn(&SyncEvent) + Send + Sync>,
-        shared_notes: Option<PathBuf>,
+        shared_notes: Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>,
         services: Arc<dyn Fn() -> Option<Services> + Send + Sync>,
     ) {
         self.host
             .set_change_listener(Arc::new(move |changes: &SyncChanges| {
                 emit(&sync_event(changes));
-                let Some(dir) = shared_notes.clone() else {
+                let Some(dir) = shared_notes() else {
                     return;
                 };
                 if changes.meetings.is_empty() {
@@ -768,7 +769,28 @@ impl PhoneSync {
         if cleaning.any() {
             return Background::Done;
         }
-        Background::of(self.pass(services, BACKGROUND_LIMIT, clock))
+        let outcome = self.pass(services, BACKGROUND_LIMIT, clock);
+        // The host answers Off also when the store or the vault could not be read (a Keystore
+        // not ready, or failing for a moment): the worker would then stop asking on a paired
+        // phone. Off stands only on a positive reading; anything else is run again later.
+        if outcome == PassOutcome::Off && !self.positively_off(services) {
+            return Background::Retry;
+        }
+        Background::of(outcome)
+    }
+
+    /// Whether sync reads off, or this phone reads as not paired (the vault read, and absent);
+    /// false when either could not be read.
+    fn positively_off(&self, services: &Services) -> bool {
+        let settings = {
+            let db = services.store();
+            earshot_runtime::sync::sync_settings(&db)
+        };
+        match settings {
+            Ok(s) if !s.on => true,
+            Ok(_) => matches!(self.host.vault().has(), Ok(false)),
+            Err(_) => false,
+        }
     }
 
     /// How many times the pass after a meeting waited for a pass on its way (tests).

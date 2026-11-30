@@ -321,7 +321,7 @@ fn damaged_phone_listener_is_set_before_the_first_start() {
     // calls only once it has the state.
     fn wired(lib: &str, shared: &str) -> bool {
         let hear = shared.find("sync.hear_damage(crate::damage_listener(Arc::clone(&slot)));");
-        let open = shared.find("crate::start_opening_with(&slot,open,spawn);");
+        let open = shared.find("crate::start_opening_with(&slot,open(),spawn);");
         let attach = shared.find("pub(crate)fnattach_screen(");
         let start = shared.find("sync.run_with_screen(");
         let scan = shared.find("crate::start_damage_scan(&shared.slot,spawn);");

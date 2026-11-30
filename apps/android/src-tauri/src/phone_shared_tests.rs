@@ -30,17 +30,23 @@ fn maker(
     let makes = Arc::clone(makes);
     move || {
         makes.fetch_add(1, Ordering::SeqCst);
-        let inner = crate::opener(Ok(data), crate::RECOVER);
+        let root = data.clone();
         Shared::new(
-            Box::new(move || {
+            Arc::new(move || {
                 opens.fetch_add(1, Ordering::SeqCst);
-                inner()
+                crate::opener(Ok(root.clone()), crate::RECOVER)
             }),
+            Some(data),
             sync,
             notes,
             crate::spawn_named,
         )
     }
+}
+
+/// An open that always fails (the data folder error).
+fn failing_open() -> crate::phone_shared::OpenWith {
+    Arc::new(|| Box::new(|| Err(crate::data_folder_error(None))))
 }
 
 /// A maker that must never run: the state was made already.
@@ -85,7 +91,13 @@ fn sync_shared_state_made_by_the_screen_is_the_background_runs() {
         &makes,
     ));
     let heard: Heard = Arc::default();
-    attach_screen(screen, emit_into(&heard), crate::spawn_named);
+    attach_screen(
+        screen,
+        Some(&dir.0.join("data")),
+        None,
+        emit_into(&heard),
+        crate::spawn_named,
+    );
     let svc = screen.slot.services(STORE_WAIT).unwrap();
     join(&svc, &sync, &url, computer.code()).unwrap();
     assert!(sync.lifecycle().unwrap().settled(SETTLE));
@@ -134,7 +146,13 @@ fn sync_shared_state_made_by_a_background_run_is_the_screens() {
     let screen = cell.get_or_init(never);
     assert!(same(background, screen));
     let heard: Heard = Arc::default();
-    attach_screen(screen, emit_into(&heard), crate::spawn_named);
+    attach_screen(
+        screen,
+        Some(&dir.0.join("data")),
+        None,
+        emit_into(&heard),
+        crate::spawn_named,
+    );
     wait_for("the screen's thread never ran", || sync.running());
     let theirs = earshot_views_testkit::call_meeting(&computer.svc, 202);
     computer_pulls(&computer);
@@ -209,7 +227,8 @@ fn sync_background_pass_is_off_unpaired_or_turned_off_and_retries_without_a_stor
     let without = maker(dir.0.join("none"), None, None, &opens, &makes)();
     assert_eq!(background_pass(&without, STORE_WAIT), Background::Off);
     let unopened = Shared::new(
-        Box::new(|| Err(crate::data_folder_error(None))),
+        failing_open(),
+        None,
         Some(phone_host()),
         None,
         crate::spawn_named,
@@ -217,11 +236,16 @@ fn sync_background_pass_is_off_unpaired_or_turned_off_and_retries_without_a_stor
     assert_eq!(background_pass(&unopened, STORE_WAIT), Background::Retry);
     // A store still opening past the wait: run again later.
     let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let rx = Arc::new(Mutex::new(rx));
     let opening = Shared::new(
-        Box::new(move || {
-            let _ = rx.recv();
-            Err(crate::data_folder_error(None))
+        Arc::new(move || {
+            let rx = Arc::clone(&rx);
+            Box::new(move || {
+                let _ = rx.lock().unwrap().recv();
+                Err(crate::data_folder_error(None))
+            })
         }),
+        None,
         Some(phone_host()),
         None,
         crate::spawn_named,
@@ -453,7 +477,24 @@ fn sync_shared_background_data_folder_is_tauris_app_data_dir() {
         body("app_cache_dir"),
         "pubfnapp_cache_dir(&self)->Result<PathBuf>{self.app_dir(AppDirectory::Cache,||self.call_resolve(\"getCacheDir\"))"
     );
-    // `app_dir` uses its default unless the app's config overrides it; this app's does not.
+    // `app_dir` returns that default as it is (nothing joined) unless the app's config overrides
+    // it, and with no override in the config it finds none; this app's config has none.
+    let module = std::fs::read_to_string(tauri.join("src/path/mod.rs")).unwrap();
+    let start = module
+        .find("pub(crate) fn app_dir(")
+        .expect("Tauri has no app_dir");
+    let rest = &module[start..];
+    let app_dir: String = rest[..rest.find("\n  }").unwrap()]
+        .split_whitespace()
+        .collect();
+    assert_eq!(
+        app_dir,
+        "pub(crate)fnapp_dir(&self,dir:AppDirectory,default:implFnOnce()->Result<PathBuf>,)->Result<PathBuf>{matchself.app_directory_override(dir)?{Some(path)=>Ok(path),None=>default(),}"
+    );
+    let squeezed: String = module.split_whitespace().collect();
+    assert!(squeezed.contains(
+        "fnapp_directory_override(&self,dir:AppDirectory)->Result<Option<PathBuf>>{letSome(config)=&self.app_handle().config().app.app_directories_overrideelse{returnOk(None);};"
+    ));
     let conf =
         std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tauri.conf.json"))
             .unwrap();
@@ -519,65 +560,113 @@ fn tauri_source() -> PathBuf {
         })
 }
 
-/// The shipped code of a file of this crate.
-fn shipped_of(name: &str) -> String {
-    let text =
-        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(name))
-            .unwrap();
-    crate::source_scan::blank(&crate::shipped_scan::shipped(&text))
-        .chars()
-        .filter(|c| !c.is_whitespace())
+/// Every shipped file of this crate (reached from `lib.rs` and `main.rs` through module
+/// declarations that are not test-only, the print scan's reader), as (file name, shipped code
+/// with comments and literals blanked and white space removed).
+fn shipped_files() -> Vec<(String, String)> {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let (shipped, _tests) =
+        crate::print_scan::declared_files(&[src.join("lib.rs"), src.join("main.rs")]);
+    shipped
+        .into_iter()
+        .map(|path| {
+            let text = std::fs::read_to_string(&path).unwrap();
+            let code = crate::source_scan::blank(&crate::shipped_scan::shipped(&text))
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            let name = path
+                .strip_prefix(&src)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            (name, code)
+        })
         .collect()
 }
 
+/// What makes a store, a host, the claims or the state, each to be made only in
+/// `phone_shared.rs` (the one cell's maker), and the cell taken by exactly the two entries.
+const MADE_ONCE: &[&str] = &[
+    concat!("PhoneSync::", "on_phone()"),
+    "StoreSlot::default()",
+    "Cleaning::default()",
+    "Shared::new(",
+];
+
+/// Whether `files` make the shared state only through the one cell (module docs of
+/// `phone_shared`): each of [`MADE_ONCE`] once, in `phone_shared.rs`; no host built another way;
+/// the cell taken once by `run()` and once by the background run; no direct store open.
+fn made_only_through_the_one_cell(files: &[(String, String)]) -> bool {
+    let count = |word: &str| -> Vec<(&str, usize)> {
+        files
+            .iter()
+            .map(|(n, c)| (n.as_str(), c.matches(word).count()))
+            .filter(|(_, k)| *k > 0)
+            .collect()
+    };
+    MADE_ONCE
+        .iter()
+        .all(|w| count(w) == [("phone_shared.rs", 1)])
+        && count(concat!("PhoneSync::", "new(")).is_empty()
+        && count(concat!("PhoneSync::", "with_timing(")).is_empty()
+        && count("SHARED.get_or_init(") == [("lib.rs", 1), ("phone_shared.rs", 1)]
+        && count("start_opening(").is_empty()
+        && count("start_opening_with(") == [("lib.rs", 1), ("phone_shared.rs", 2)]
+}
+
 /// The shared state is made in one place and reached through the one cell by both entries: the
-/// screen's setup and the background run. Controls: a second maker in `run()`, or a host or slot
-/// made outside the shared state, is refused.
+/// screen's setup and the background run, over every shipped file of the crate. Controls: a
+/// second taker, a host, a slot or the claims made in any other shipped file, or a direct open,
+/// is refused.
 #[test]
 fn sync_shared_state_is_made_only_through_the_one_cell() {
-    fn holds(lib: &str, shared: &str) -> bool {
-        let made = concat!("PhoneSync::", "on_phone()");
-        lib.matches("phone_shared::SHARED.get_or_init(").count() == 1
-            && lib.contains("phone_shared::production(root.clone(),cache.as_deref())")
-            && !lib.contains(made)
-            && !lib.contains("StoreSlot::default()")
-            && !lib.contains("Cleaning::default()")
-            && !lib.contains("start_opening(")
-            && shared.matches("SHARED.get_or_init(").count() == 1
-            && shared.matches(made).count() == 1
-            && shared.matches("Shared::new(").count() == 1
-            && shared.matches("StoreSlot::default()").count() == 1
-            && shared.contains("crate::start_opening_with(&slot,open,spawn);")
+    let mut files = shipped_files();
+    files.sort();
+    let names: Vec<&str> = files.iter().map(|(n, _)| n.as_str()).collect();
+    for expected in [
+        "lib.rs",
+        "main.rs",
+        "phone_shared.rs",
+        "phone_sync.rs",
+        "background_jni.rs",
+    ] {
+        assert!(names.contains(&expected), "{names:?}");
     }
-    let lib = shipped_of("lib.rs");
-    let shared = shipped_of("phone_shared.rs");
-    assert!(holds(&lib, &shared));
+    assert!(!names.iter().any(|n| n.ends_with("_tests.rs")), "{names:?}");
+    assert!(made_only_through_the_one_cell(&files));
+    let lib = &files.iter().find(|(n, _)| n == "lib.rs").unwrap().1;
     // The screen adds its own parts only after taking the state.
     let take = lib.find("phone_shared::SHARED.get_or_init(").unwrap();
     let attach = lib.find("phone_shared::attach_screen(").unwrap();
     assert!(take < attach);
     // The background run's entry takes the same cell.
-    assert!(
-        shared.contains(
-            "letshared=SHARED.get_or_init(||production(Ok(app_data_dir_of(data)),cache));"
-        )
-    );
-    let second = lib.replacen(
-        "letslot=",
-        "let_=phone_shared::SHARED.get_or_init(||phone_shared::production(root.clone(),cache.as_deref()));letslot=",
-        1,
-    );
-    assert!(!holds(&second, &shared));
-    let own_host = lib.replacen(
-        "letslot=",
-        concat!("let_=PhoneSync::", "on_phone();letslot="),
-        1,
-    );
-    assert!(!holds(&own_host, &shared));
-    assert!(!holds(
-        &lib.replacen("letslot=", "let_=StoreSlot::default();letslot=", 1),
-        &shared
+    let shared = &files
+        .iter()
+        .find(|(n, _)| n == "phone_shared.rs")
+        .unwrap()
+        .1;
+    assert!(shared.contains(
+        "letshared=SHARED.get_or_init(||production(Some(&app_data_dir_of(data)),cache));"
     ));
+    // Controls, each planted in another shipped file.
+    for planted in [
+        "let_=phone_shared::SHARED.get_or_init(||phone_shared::production(None,None));",
+        concat!("let_=PhoneSync::", "on_phone();"),
+        concat!("let_=PhoneSync::", "new(v);"),
+        "let_=StoreSlot::default();",
+        "let_=Cleaning::default();",
+        "let_=Shared::new(o,None,None,None,s);",
+        "start_opening(&slot,root);",
+    ] {
+        let mut changed = files.clone();
+        let other = changed
+            .iter_mut()
+            .find(|(n, _)| n == "phone_sync.rs")
+            .unwrap();
+        other.1.push_str(planted);
+        assert!(!made_only_through_the_one_cell(&changed), "{planted}");
+    }
 }
 
 /// The background run's JNI entry installs the panic hook before anything else, as `run()` does
@@ -625,4 +714,260 @@ fn sync_background_entry_installs_the_panic_hook_first() {
     let code: String = code.split_whitespace().collect();
     assert!(code.contains("ran.unwrap_or(Background::Retry).code()"));
     assert!(code.contains("crate::phone_shared::run_in_background("));
+}
+
+// ---- the review's findings (T10.8va) ----
+
+/// A vault over the real Keystore vault that can be made to fail to answer, as a Keystore not
+/// ready (before `KeystoreSecrets.nativeInit`) or failing for a moment does.
+struct FlakyVault {
+    inner: KeystoreVault<MemoryKeystore>,
+    failing: std::sync::atomic::AtomicBool,
+}
+
+impl FlakyVault {
+    fn fails(&self) -> bool {
+        self.failing.load(Ordering::SeqCst)
+    }
+}
+
+impl SyncVault for FlakyVault {
+    fn save(
+        &self,
+        key: &earshot_runtime::sync::VaultKey,
+        token: &earshot_runtime::sync::DeviceToken,
+    ) -> Result<(), earshot_runtime::sync::VaultError> {
+        self.inner.save(key, token)
+    }
+    fn has(&self) -> Result<bool, earshot_runtime::sync::VaultError> {
+        if self.fails() {
+            return Err(earshot_runtime::sync::VaultError::Store);
+        }
+        self.inner.has()
+    }
+    fn remove(&self) -> Result<(), earshot_runtime::sync::VaultError> {
+        self.inner.remove()
+    }
+    fn load(
+        &self,
+    ) -> Result<Option<earshot_runtime::sync::SyncSecrets>, earshot_runtime::sync::VaultError> {
+        if self.fails() {
+            return Err(earshot_runtime::sync::VaultError::Store);
+        }
+        self.inner.load()
+    }
+}
+
+/// A paired phone whose Keystore fails to answer runs again later; it is never told to stop
+/// asking (the host reads that as off). Off stands only on a positive reading: sync off, or the
+/// vault read and empty. Control: the same phone with its Keystore answering passes.
+#[test]
+fn sync_background_pass_with_a_failing_vault_runs_again_and_is_never_off() {
+    let env = relay();
+    let url = env.relay.url();
+    let computer = Computer::set_up(&url);
+    let dir = TempDir::new("shared-flaky");
+    let svc = open_services(&dir.0.join("data")).unwrap();
+    let vault = Arc::new(FlakyVault {
+        inner: KeystoreVault::new(Secrets::new(MemoryKeystore::default())),
+        failing: std::sync::atomic::AtomicBool::new(false),
+    });
+    let sync = PhoneSync::with_timing(Arc::clone(&vault) as Arc<dyn SyncVault>, quick());
+    let cleaning = Cleaning::default();
+    // Not paired with sync left off: off whatever the vault does.
+    assert_eq!(sync.pass_in_background(&svc, &cleaning), Background::Off);
+    vault.failing.store(true, Ordering::SeqCst);
+    assert_eq!(sync.pass_in_background(&svc, &cleaning), Background::Off);
+    vault.failing.store(false, Ordering::SeqCst);
+    // Sync on, not paired, the vault read and empty: off.
+    earshot_runtime::sync::set_sync_on(&svc, true).unwrap();
+    assert_eq!(sync.pass_in_background(&svc, &cleaning), Background::Off);
+    // Sync on, the vault failing: not known, so run again.
+    vault.failing.store(true, Ordering::SeqCst);
+    assert_eq!(sync.pass_in_background(&svc, &cleaning), Background::Retry);
+    vault.failing.store(false, Ordering::SeqCst);
+    join(&svc, &sync, &url, computer.code()).unwrap();
+    let made = earshot_views_testkit::call_meeting(&svc, 211);
+    vault.failing.store(true, Ordering::SeqCst);
+    assert_eq!(sync.pass_in_background(&svc, &cleaning), Background::Retry);
+    // Sync off is read from the store: off whatever the vault does.
+    earshot_runtime::sync::set_sync_on(&svc, false).unwrap();
+    assert_eq!(sync.pass_in_background(&svc, &cleaning), Background::Off);
+    earshot_runtime::sync::set_sync_on(&svc, true).unwrap();
+    // The control: the Keystore answers again and the run passes.
+    vault.failing.store(false, Ordering::SeqCst);
+    assert_eq!(sync.pass_in_background(&svc, &cleaning), Background::Done);
+    computer_pulls(&computer);
+    assert!(computer.lists(made.meeting));
+}
+
+/// An open that failed in a process a background run started is tried again by the next entry:
+/// the screen's attach, or the next background run; one state either way. Control: with nothing
+/// to try it again, the slot stays on its failure.
+#[test]
+fn sync_shared_state_tries_a_failed_open_again_at_the_next_entry() {
+    let dir = TempDir::new("shared-reopen");
+    // The data folder is a file at first: the open fails.
+    let data = dir.0.join("data");
+    std::fs::write(&data, "not a folder").unwrap();
+    let (opens, makes) = (Arc::default(), Arc::default());
+    let cell = SharedCell::new();
+    let background = cell.get_or_init(maker(
+        data.clone(),
+        Some(phone_host()),
+        None,
+        &opens,
+        &makes,
+    ));
+    assert_eq!(background_pass(background, STORE_WAIT), Background::Retry);
+    assert!(background.slot.services(STORE_WAIT).is_err());
+    // The control: nothing tried again, the failure stays.
+    std::fs::remove_file(&data).unwrap();
+    assert!(background.slot.services(STORE_WAIT).is_err());
+    assert_eq!(opens.load(Ordering::SeqCst), 1);
+    // The screen, later in the same process, tries it again.
+    let screen = cell.get_or_init(never);
+    assert!(same(background, screen));
+    let heard: Heard = Arc::default();
+    attach_screen(
+        screen,
+        Some(&data),
+        None,
+        emit_into(&heard),
+        crate::spawn_named,
+    );
+    assert!(
+        screen.slot.services(STORE_WAIT).is_ok(),
+        "the screen opened it"
+    );
+    assert_eq!(opens.load(Ordering::SeqCst), 2);
+    // An open that worked is never started again.
+    assert!(!screen.reopen_if_failed());
+    assert_eq!(background_pass(screen, STORE_WAIT), Background::Off);
+    assert_eq!(opens.load(Ordering::SeqCst), 2);
+    assert_eq!(makes.load(Ordering::SeqCst), 1);
+    screen.sync.as_ref().unwrap().close(CLOSE_WAIT);
+    // And the next background run tries a failed one again too.
+    let other = TempDir::new("shared-reopen-run");
+    let data = other.0.join("data");
+    std::fs::write(&data, "not a folder").unwrap();
+    let again = maker(data.clone(), Some(phone_host()), None, &opens, &makes)();
+    assert_eq!(background_pass(&again, STORE_WAIT), Background::Retry);
+    std::fs::remove_file(&data).unwrap();
+    assert_eq!(background_pass(&again, STORE_WAIT), Background::Off);
+    assert!(again.slot.services(STORE_WAIT).is_ok());
+}
+
+/// A background run given no cache folder leaves the shared notes unknown; the screen names
+/// them from its own cache folder. A folder already known is kept, and a screen whose data
+/// folder differs is told apart (it is reported).
+#[test]
+fn sync_shared_state_names_the_shared_notes_a_background_run_did_not_know() {
+    let dir = TempDir::new("shared-notes");
+    let data = dir.0.join("data");
+    let cache = dir.0.join("cache");
+    let (opens, makes) = (Arc::default(), Arc::default());
+    let shared = maker(data.clone(), Some(phone_host()), None, &opens, &makes)();
+    assert_eq!(shared.shared_notes(), None);
+    let heard: Heard = Arc::default();
+    attach_screen(
+        &shared,
+        Some(&data),
+        Some(&cache),
+        emit_into(&heard),
+        crate::spawn_named,
+    );
+    let notes = cache.join(crate::vault_folder::SHARED_NOTES_DIR);
+    assert_eq!(shared.shared_notes(), Some(notes.clone()));
+    shared.fill_shared_notes(dir.0.join("elsewhere"));
+    assert_eq!(shared.shared_notes(), Some(notes), "a known folder is kept");
+    assert!(!shared.data_differs(Some(&data)));
+    assert!(!shared.data_differs(None));
+    assert!(shared.data_differs(Some(&dir.0.join("another"))));
+    shared.sync.as_ref().unwrap().close(CLOSE_WAIT);
+}
+
+/// The end to end of the above: with no folder known a pulled deletion sweeps nothing; once a
+/// screen names it, the next pulled deletion sweeps it.
+#[test]
+fn sync_shared_state_sweeps_the_notes_the_screen_named() {
+    let env = relay();
+    let url = env.relay.url();
+    let computer = Computer::set_up(&url);
+    let dir = TempDir::new("shared-sweep");
+    let notes = dir
+        .0
+        .join("cache")
+        .join(crate::vault_folder::SHARED_NOTES_DIR);
+    std::fs::create_dir_all(notes.join("a")).unwrap();
+    let (opens, makes) = (Arc::default(), Arc::default());
+    let sync = phone_host();
+    let shared = maker(
+        dir.0.join("data"),
+        Some(Arc::clone(&sync)),
+        None,
+        &opens,
+        &makes,
+    )();
+    let svc = shared.slot.services(STORE_WAIT).unwrap();
+    join(&svc, &sync, &url, computer.code()).unwrap();
+    let first = earshot_views_testkit::call_meeting(&computer.svc, 212);
+    let second = earshot_views_testkit::call_meeting(&computer.svc, 213);
+    computer_pulls(&computer);
+    assert_eq!(background_pass(&shared, STORE_WAIT), Background::Done);
+    // The control: a deletion pulled with no folder known sweeps nothing.
+    computer.svc.delete_meeting(first.meeting).unwrap();
+    computer_pulls(&computer);
+    assert_eq!(background_pass(&shared, STORE_WAIT), Background::Done);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(std::fs::read_dir(&notes).unwrap().count(), 1);
+    // The screen names the folder; the next pulled deletion sweeps it.
+    shared.fill_shared_notes(notes.clone());
+    computer.svc.delete_meeting(second.meeting).unwrap();
+    computer_pulls(&computer);
+    assert_eq!(background_pass(&shared, STORE_WAIT), Background::Done);
+    wait_for("the pulled deletion never swept the shared notes", || {
+        std::fs::read_dir(&notes).unwrap().count() == 0
+    });
+}
+
+/// A meeting counts from before it starts (its microphone may be live, its id not yet known)
+/// until its Recording claim is held, so a background run never slips in between; a failed start
+/// releases it. Control: with no guard and no claim, nothing holds.
+#[test]
+fn sync_cleaning_counts_a_meeting_from_before_its_start() {
+    let cleaning = Arc::new(Cleaning::default());
+    assert!(!cleaning.any());
+    let starting = cleaning.starting();
+    assert!(cleaning.any(), "a meeting starting holds");
+    let id = earshot_core::identity::EntityId::from_bytes([7; 16]);
+    let claim = cleaning.claim(id, Phase::Recording).unwrap();
+    drop(starting);
+    assert!(cleaning.any(), "its claim holds from there");
+    drop(claim);
+    assert!(!cleaning.any());
+    // A failed start: the guard dropped with no claim.
+    drop(cleaning.starting());
+    assert!(!cleaning.any());
+    // The phone's meeting start takes the guard before the meeting starts and drops it only
+    // once the claim is held.
+    let text =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/phone_meeting.rs"))
+            .unwrap();
+    let code: String = crate::source_scan::blank(&crate::shipped_scan::shipped(&text))
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let guard = code.find("letstarting=self.cleaning.starting();");
+    let start = code.find("letsession=start_meeting(");
+    let claim = code.find("letclaim=self.cleaning.claim(session.meeting(),Phase::Recording);");
+    let release = code.find("drop(starting);");
+    assert!(
+        matches!(
+            (guard, start, claim, release),
+            (Some(g), Some(s), Some(c), Some(r)) if g < s && s < c && c < r
+        ),
+        "{guard:?} {start:?} {claim:?} {release:?}"
+    );
+    assert_eq!(code.matches(".starting()").count(), 1);
 }

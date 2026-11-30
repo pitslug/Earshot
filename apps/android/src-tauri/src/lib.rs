@@ -251,6 +251,19 @@ impl StoreSlot {
         self.changed.notify_all();
     }
 
+    /// Empties the slot when its open failed, so a new open can fill it (T10.8va: a failed open
+    /// is started again by the next entry); whether it did. An open on its way or one that worked
+    /// is left alone.
+    fn take_failed(&self) -> bool {
+        let mut state = self.lock();
+        if matches!(state.opened, Some(Err(_))) {
+            state.opened = None;
+            true
+        } else {
+            false
+        }
+    }
+
     /// The services once the open has finished, waiting at most `wait` for it.
     ///
     /// # Errors
@@ -1440,7 +1453,7 @@ pub fn run() {
             // and offload host, and the cleanup claims; made here, or already by a background
             // sync run (WorkManager, no screen) that came first in this process.
             let shared = phone_shared::SHARED
-                .get_or_init(|| phone_shared::production(root.clone(), cache.as_deref()));
+                .get_or_init(|| phone_shared::production(root.as_deref().ok(), cache.as_deref()));
             let slot = Arc::clone(&shared.slot);
             // Damaged items (T10.8e2b): what the banner and Repair show goes to this app's own
             // web view, counts and flags only.
@@ -1512,6 +1525,8 @@ pub fn run() {
             let handle = app.handle().clone();
             phone_shared::attach_screen(
                 shared,
+                root.as_deref().ok(),
+                cache.as_deref(),
                 Arc::new(move |e: &phone_sync::SyncEvent| {
                     use tauri::Emitter;
                     let _ = handle.emit(phone_sync::SYNC_EVENT, e);

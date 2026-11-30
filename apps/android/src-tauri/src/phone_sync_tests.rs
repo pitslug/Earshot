@@ -982,7 +982,10 @@ fn sync_phone_hears_changes_and_a_pulled_deletion_sweeps_the_shared_notes() {
     let svc = phone.svc.clone();
     phone.sync.hear_changes(
         Arc::new(move |e: &SyncEvent| told.lock().unwrap().push(e.clone())),
-        Some(notes.clone()),
+        {
+            let notes = notes.clone();
+            Arc::new(move || Some(notes.clone()))
+        },
         Arc::new(move || Some(svc.clone())),
     );
     let theirs = earshot_views_testkit::call_meeting(&computer.svc, 43);
@@ -1312,7 +1315,10 @@ fn sync_pass_after_cleanup_tells_a_pulled_deletion_and_sweeps_the_shared_notes()
     let svc = phone.svc.clone();
     phone.sync.hear_changes(
         Arc::new(move |e: &SyncEvent| told.lock().unwrap().push(e.clone())),
-        Some(notes.clone()),
+        {
+            let notes = notes.clone();
+            Arc::new(move || Some(notes.clone()))
+        },
         Arc::new(move || Some(svc.clone())),
     );
     let theirs = earshot_views_testkit::call_meeting(&computer.svc, 56);

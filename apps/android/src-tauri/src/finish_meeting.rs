@@ -19,6 +19,7 @@
 //!   with its result still to come.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use earshot_core::identity::EntityId;
@@ -59,8 +60,10 @@ pub enum Phase {
 }
 
 /// The meetings a cleanup runs on now, or will once they stop recording (module docs).
+/// The second field counts meetings starting (T10.8va): a recording before its meeting has an
+/// id ([`Cleaning::starting`]).
 #[derive(Debug, Default)]
-pub struct Cleaning(Mutex<BTreeMap<EntityId, Phase>>);
+pub struct Cleaning(Mutex<BTreeMap<EntityId, Phase>>, AtomicUsize);
 
 impl Cleaning {
     /// Claims `meeting` in `phase` until the claim is dropped; `None` while another claim holds
@@ -84,12 +87,22 @@ impl Cleaning {
 
     /// Whether any claim holds any meeting now: a meeting records or is cleaned up (T10.8va: the
     /// background sync pass waits for the next run instead of competing with it).
+    /// A meeting starting counts from [`Cleaning::starting`], before it has an id.
     pub fn any(&self) -> bool {
-        !self
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_empty()
+        self.1.load(Ordering::SeqCst) > 0
+            || !self
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
+    }
+
+    /// A meeting is starting (its microphone may be live already), until the guard is dropped:
+    /// taken before the meeting starts and dropped once its Recording claim is held, or on a
+    /// failed start, so [`Cleaning::any`] holds from the start on (T10.8va).
+    pub fn starting(self: &Arc<Self>) -> StartingClaim {
+        self.1.fetch_add(1, Ordering::SeqCst);
+        StartingClaim(Arc::clone(self))
     }
 
     /// The phase of `meeting`'s claim, if any.
@@ -99,6 +112,16 @@ impl Cleaning {
             .unwrap_or_else(PoisonError::into_inner)
             .get(&meeting)
             .copied()
+    }
+}
+
+/// A meeting starting, counted in [`Cleaning`] until dropped.
+#[derive(Debug)]
+pub struct StartingClaim(Arc<Cleaning>);
+
+impl Drop for StartingClaim {
+    fn drop(&mut self) {
+        self.0.1.fetch_sub(1, Ordering::SeqCst);
     }
 }
 

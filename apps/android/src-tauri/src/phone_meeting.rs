@@ -305,6 +305,9 @@ impl Meetings for PhoneMeetings {
         ready: Ready,
         source: MicSource<AndroidSource>,
     ) -> Result<Box<dyn Meeting>, PhoneError> {
+        // Counted as a meeting from here, before it has an id, so a background sync run sends
+        // nothing while it starts (T10.8va); a failed start drops it.
+        let starting = self.cleaning.starting();
         // Owned by the meeting, then its cleanup: whichever way it goes, its place ends.
         let ticket = TicketEnd::new(Arc::new(self.queue.enter()));
         let source = ProblemTap::new(source);
@@ -324,6 +327,7 @@ impl Meetings for PhoneMeetings {
         .map_err(|e| meeting_refusal(&e))?;
         // A new meeting: nothing else holds it, so the claim is always given.
         let claim = self.cleaning.claim(session.meeting(), Phase::Recording);
+        drop(starting);
         Ok(Box::new(PhoneMeeting {
             session,
             claim,
