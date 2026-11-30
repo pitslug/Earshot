@@ -240,7 +240,7 @@ fn store_sync_outbox_names_local_changes_in_stamp_order_until_sent() {
     changed.duration_ms = Some(61_000);
     e.store.put_meeting(changed).unwrap();
     assert_eq!(
-        e.store.outbox_sent(&sent).unwrap(),
+        e.store.outbox_sent(&sent, 0).unwrap(),
         1,
         "the track left, the meeting stayed"
     );
@@ -251,7 +251,7 @@ fn store_sync_outbox_names_local_changes_in_stamp_order_until_sent() {
         .iter()
         .map(|r| (r.table(), r.id(), r.meta().updated_at))
         .collect();
-    assert_eq!(e.store.outbox_sent(&sent).unwrap(), 1);
+    assert_eq!(e.store.outbox_sent(&sent, 0).unwrap(), 1);
     assert_eq!(e.store.outbox_len().unwrap(), 0);
     e.store.put_track(track(2, 1, at(T0 + 7, 0, HERE))).unwrap();
     assert_eq!(e.outbox_ids(), [id(2)]);
@@ -264,7 +264,7 @@ fn store_sync_later_stamp_wins_whole_rows_and_sends_nothing_back() {
         .put_meeting(meeting(1, "Local title", at(T0 + 5, 0, HERE)))
         .unwrap();
     e.store
-        .outbox_sent(&[("meeting", id(1), at(T0 + 5, 0, HERE))])
+        .outbox_sent(&[("meeting", id(1), at(T0 + 5, 0, HERE))], 0)
         .unwrap();
     // Older and equal remote copies change nothing.
     for older in [at(T0 + 4, 9, THERE), at(T0 + 5, 0, HERE)] {
@@ -622,7 +622,7 @@ fn store_sync_queue_everything_requeues_sent_rows_and_drops_held_ones() {
         .iter()
         .map(|r| (r.table(), r.id(), r.meta().updated_at))
         .collect();
-    assert_eq!(e.store.outbox_sent(&sent).unwrap(), 2);
+    assert_eq!(e.store.outbox_sent(&sent, 0).unwrap(), 2);
     assert_eq!(e.store.outbox_len().unwrap(), 0);
     // A row held under the old vault.
     let orphan = incoming(9, SyncedRow::Track(track(3, 7, at(T0 + 3, 0, THERE))));
@@ -669,7 +669,7 @@ fn store_sync_queue_every_row_keeps_held_rows_and_rolls_back_with_its_transactio
         .iter()
         .map(|r| (r.table(), r.id(), r.meta().updated_at))
         .collect();
-    assert_eq!(e.store.outbox_sent(&sent).unwrap(), 3);
+    assert_eq!(e.store.outbox_sent(&sent, 0).unwrap(), 3);
     let orphan = incoming(9, SyncedRow::Track(track(4, 7, at(T0 + 3, 0, THERE))));
     let a = e.apply(std::slice::from_ref(&orphan), &rules(false));
     assert_eq!(a.held, held(1, HoldReason::Parent));
@@ -706,7 +706,7 @@ fn store_sync_a_live_meeting_never_overwrites_a_deletion_here() {
         .iter()
         .map(|r| (r.table(), r.id(), r.meta().updated_at))
         .collect();
-    e.store.outbox_sent(&sent).unwrap();
+    e.store.outbox_sent(&sent, 0).unwrap();
     // Edited elsewhere after the deletion: a later stamp, live.
     let edited = incoming(
         1,

@@ -1487,7 +1487,9 @@ impl SyncClient {
         }
         report.superseded += resp.superseded.len();
         report.pushed += accepted;
-        self.services.guarded_write(|w| w.outbox_sent(&marks))?;
+        let sent_ms = self.services.clock.now_unix_ms();
+        self.services
+            .guarded_write(|w| w.outbox_sent(&marks, sent_ms))?;
         sent.extend(marks);
         // The relay's history, as this answer shows it. A relay from before T14.45 names no
         // epoch and no number from before the request; its highest number after storing the

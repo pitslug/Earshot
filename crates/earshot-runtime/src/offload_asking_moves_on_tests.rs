@@ -2,8 +2,8 @@
 //! fake helper, on the phone's hand clock (its `offload-times` readings). Every name holds
 //! `offload`.
 //!
-//! Where each window starts: when the phone's step first finds its request no longer waiting to
-//! be sent (it reached the relay), never at the ask. When it acts: only in a step after a tick
+//! Where each window starts: when the phone's request left its outbox (the store's sent-at, kept
+//! with the outbox row since T10.9d: it reached the relay), never at the ask. When it acts: only in a step after a tick
 //! that ended with no problem and pulled to the end (in these tests either the production pass,
 //! or `Offload::step` after the test's own ticks).
 
@@ -1050,5 +1050,141 @@ fn offload_asking_a_reset_sent_again_at_once_starts_the_window_again() {
         a.clock.advance_ms(2 * 60_000);
         let r = a.step(&host);
         assert_eq!(r.withdrawn, usize::from(!reset), "reset {reset}: {r:?}");
+    }
+}
+
+// ---- T10.9d: the sent-at kept with the outbox row ----
+
+/// The phone's host, with a vault reset run inside the step: on the `reset_on`th time the step
+/// asks whether this device writes no summary itself (each Requested request asks once, in
+/// creation order), a tick's reset queues every row again, as the sync thread's tick can while
+/// a screen step runs.
+struct ResetInside<'h> {
+    inner: &'h AskingHost,
+    svc: Services,
+    asked: std::sync::atomic::AtomicUsize,
+    reset_on: usize,
+}
+
+impl OffloadHost for ResetInside<'_> {
+    fn continue_run(&self, job: WriteHere) -> ContinueAnswer {
+        self.inner.continue_run(job)
+    }
+    fn write_for(&self, request: SummaryRequest) {
+        self.inner.write_for(request);
+    }
+    fn writing(&self) -> Vec<EntityId> {
+        self.inner.writing()
+    }
+    fn cancel_writing(&self, request: EntityId) {
+        self.inner.cancel_writing(request);
+    }
+    fn writes_no_summary_itself(&self) -> bool {
+        let n = 1 + self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if n == self.reset_on {
+            // The reset tick's own transaction (sync `judge_vault`'s `Reset` arm).
+            self.svc
+                .store()
+                .transaction(|tx| tx.queue_every_row().map(|_| ()))
+                .unwrap();
+        }
+        self.inner.writes_no_summary_itself()
+    }
+    fn could_run(&self, services: &Services, step: OrderStep) -> bool {
+        self.inner.could_run(services, step)
+    }
+    fn after_step(&self, relay_answered: bool) {
+        self.inner.after_step(relay_answered);
+    }
+}
+
+/// The review's first edge (T10.9d): a screen step that has just found the first request at
+/// the relay races a vault-reset tick (the reset lands while the same step looks at the second
+/// request, before it writes its readings); the requests are sent again later, with no step
+/// between. The first request's window runs from that second send, never from the first: the
+/// reset forgot the sent-at in its own transaction and the step writes no reading the reset
+/// could miss. The control: the same timeline without the reset withdraws it.
+#[test]
+fn offload_asking_a_step_racing_a_vault_reset_leaves_no_stale_sent_at() {
+    for reset in [false, true] {
+        let relay = relay();
+        let (a, b) = pair(&relay);
+        let c = third(&relay, &a);
+        order_of(
+            &a.svc,
+            vec![OrderStep::Computer(b.id()), OrderStep::Computer(c.id())],
+        );
+        let first_meeting = meeting(&a.svc, "Invented handover", 120);
+        let second_meeting = meeting(&a.svc, "Invented budget", 121);
+        let (first, _) = asked(&a, first_meeting);
+        let _second = asked(&a, second_meeting);
+        a.client().tick().unwrap();
+        let phone = phone_host(&a, inline);
+        let racing = ResetInside {
+            inner: &phone,
+            svc: a.svc.clone(),
+            asked: std::sync::atomic::AtomicUsize::new(0),
+            reset_on: if reset { 2 } else { 0 },
+        };
+        assert_eq!(a.step(&racing).withdrawn, 0);
+        assert_eq!(
+            racing.asked.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "the step looked at both requests"
+        );
+        assert_eq!(
+            a.svc.store().summary_request_queued(first).unwrap(),
+            reset,
+            "reset {reset}"
+        );
+        a.clock.advance_ms(ASKING_CLAIM_WITHIN_MS - 60_000);
+        a.client().tick().unwrap();
+        assert!(!a.svc.store().summary_request_queued(first).unwrap());
+        a.clock.advance_ms(2 * 60_000);
+        a.step(&phone);
+        assert_eq!(
+            a.request(first).state,
+            if reset {
+                RequestState::Requested
+            } else {
+                RequestState::Withdrawn
+            },
+            "reset {reset}"
+        );
+    }
+}
+
+/// The review's second edge (T10.9d): a join queues every row again and the process ends before
+/// anything else runs (the crash point between the old re-queue and its forgetting of the
+/// readings). The re-queue alone forgets when the request was sent, in the same statement, so
+/// once it is sent again its window runs from then. The control: no join withdraws.
+#[test]
+fn offload_asking_a_join_requeue_alone_forgets_the_sent_at() {
+    for join in [false, true] {
+        let relay = relay();
+        let (a, b) = pair(&relay);
+        let c = third(&relay, &a);
+        order_of(
+            &a.svc,
+            vec![OrderStep::Computer(b.id()), OrderStep::Computer(c.id())],
+        );
+        let m = meeting(&a.svc, "Invented handover", 122);
+        let (request, _) = asked(&a, m);
+        let host = phone_host(&a, inline);
+        reach(&a, &host);
+        a.clock.advance_ms(ASKING_CLAIM_WITHIN_MS - 60_000);
+        if join {
+            // `sync::setup::keep`'s re-queue, and nothing after it (the crash).
+            let clock = Arc::clone(&a.svc.clock);
+            let mut db = a.svc.store();
+            let (store, hlc) = db.parts();
+            store.queue_everything(hlc, &*clock).unwrap();
+        }
+        // Sent again before any step sees it queued.
+        a.client().tick().unwrap();
+        assert!(!a.svc.store().summary_request_queued(request).unwrap());
+        a.clock.advance_ms(2 * 60_000);
+        let r = a.step(&host);
+        assert_eq!(r.withdrawn, usize::from(!join), "join {join}: {r:?}");
     }
 }

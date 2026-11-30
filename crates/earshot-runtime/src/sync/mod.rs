@@ -864,13 +864,10 @@ pub(crate) fn observe_vault(
                     &DeviceRecord::SyncCursor.key(),
                     &encode_cursor_record(&next),
                 )?;
+                // Every request is to be sent again: queuing it forgets when it was last sent
+                // (the store's migration 12 trigger), so a phone's claim windows start again
+                // once it is (T10.9d), in this same transaction.
                 tx.queue_every_row()?;
-                // Every request is to be sent again: a phone's claim windows start again then
-                // (T10.9c review), in this same transaction.
-                let times = tx.local_value(crate::offload::OFFLOAD_TIMES_KEY)?;
-                if let Some(bytes) = crate::offload::times_without_reached(times.as_deref()) {
-                    local::set_guarded(tx, &DeviceRecord::OffloadTimes.key(), &bytes)?;
-                }
                 Ok(true)
             }
             VaultVerdict::TooOften => Err(SyncProblem::Server),

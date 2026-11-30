@@ -381,6 +381,27 @@ const V11: &str = "
 ALTER TABLE segment ADD COLUMN pass_run BLOB;
 ";
 
+/// Migration 12: when a row last left the outbox by a send (T10.9d), device-local like the
+/// outbox (no sync metadata). `sent_ms` is the device clock the caller of
+/// `Store::outbox_sent` passed; only summary requests are recorded (a phone's claim windows
+/// run from it). The trigger forgets the reading in the same statement that queues the row
+/// again (a vault reset, a join, a local write), so a reading is never older than the row's
+/// last trip to the relay; a pulled write, which queues and forgets the row in one savepoint,
+/// keeps it (`guarded::write_or_hold`). No backfill: a request sent before this migration has
+/// no reading until a step finds it out of the outbox.
+const V12: &str = "
+CREATE TABLE sync_sent (
+    tbl TEXT NOT NULL,
+    id BLOB NOT NULL,
+    sent_ms INTEGER NOT NULL,
+    PRIMARY KEY (tbl, id)
+) STRICT, WITHOUT ROWID;
+
+CREATE TRIGGER sync_outbox_requeue AFTER INSERT ON sync_outbox BEGIN
+    DELETE FROM sync_sent WHERE tbl = NEW.tbl AND id = NEW.id;
+END;
+";
+
 /// Tables with sync metadata (the HLC high-water mark is the greatest `updated_*` in them).
 pub(crate) const SYNCED_TABLES: [&str; 12] = [
     "meeting",
@@ -399,7 +420,7 @@ pub(crate) const SYNCED_TABLES: [&str; 12] = [
 
 /// The migrations, in order, with `{META}` expanded.
 pub(crate) fn migrations() -> Vec<String> {
-    [V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11]
+    [V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12]
         .iter()
         .map(|m| m.replace("{META}", META))
         .collect()
@@ -424,6 +445,7 @@ mod tests {
         "f10864a9858e63a54c715b4f181c53658c756f8b247de4b70b5f4e46e2ab2af4",
         "b9b652e25dd0447600dd2f29d1352b13ba8ab739c2f329dde00852dd0cc25487",
         "abd6ccc41ec257a3fc516c01ccb806099824ad1442d4fac078dbf458af9fb51e",
+        "6e89736f4dde2df4d1f957620126835dca273b13660bace0dc11479fbe4630bf",
     ];
 
     /// `(type, name, tbl_name, sql)` of every schema object, sorted.
@@ -674,6 +696,32 @@ mod tests {
         assert_eq!(version, 10);
     }
 
+    /// The committed schema-11 fixture (`tests/data/schema_v11.sql`, used by
+    /// `tests/outbox_sent_at.rs`) creates exactly the objects migrations 1 to 11 create, so
+    /// the sent-at migration (12) is tested on a real schema-11 database.
+    #[test]
+    fn store_sent_at_v11_fixture_has_exactly_the_schema_of_migrations_1_to_11() {
+        let fixture = rusqlite::Connection::open_in_memory().unwrap();
+        fixture
+            .execute_batch(include_str!("../tests/data/schema_v11.sql"))
+            .unwrap();
+        let fresh = rusqlite::Connection::open_in_memory().unwrap();
+        for m in &super::migrations()[..11] {
+            fresh.execute_batch(m).unwrap();
+        }
+        let want = objects(&fresh);
+        assert!(
+            want.iter().any(|o| o.1 == "segment"
+                && o.3.as_deref().is_some_and(|s| s.contains("pass_run"))),
+            "{want:?}"
+        );
+        assert_eq!(objects(&fixture), want);
+        let version: u32 = fixture
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 11);
+    }
+
     /// A voice sample row holds a body exactly when it is live (migration 9's `CHECK`): a
     /// tombstone with a vector, or a live row without its print, is refused by SQLite itself.
     #[test]
@@ -732,11 +780,26 @@ mod tests {
                  ORDER BY name",
             )
             .unwrap();
-        let got: Vec<(String, String, String)> = st
+        let mut got: Vec<(String, String, String)> = st
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap();
+        // Migration 12's one trigger on the outbox itself (T10.9d) feeds nothing.
+        let requeue = got
+            .iter()
+            .position(|(n, _, _)| n == "sync_outbox_requeue")
+            .map(|i| got.remove(i))
+            .expect("migration 12's trigger");
+        assert_eq!(requeue.1, "sync_outbox");
+        assert!(
+            requeue.2.contains("AFTER INSERT ON sync_outbox")
+                && requeue
+                    .2
+                    .contains("DELETE FROM sync_sent WHERE tbl = NEW.tbl AND id = NEW.id"),
+            "{}",
+            requeue.2
+        );
         let mut want: Vec<(String, String)> = Vec::new();
         for t in super::SYNCED_TABLES {
             want.push((format!("{t}_sync_insert"), t.to_owned()));

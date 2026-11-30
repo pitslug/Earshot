@@ -214,15 +214,17 @@ impl ServicesWrite<'_> {
         Ok(applied)
     }
 
-    /// [`earshot_store::Store::outbox_sent`] (its own guarded transaction) under this lock.
+    /// [`earshot_store::Store::outbox_sent`] (its own guarded transaction) under this lock,
+    /// at `sent_ms` on the device clock.
     ///
     /// # Errors
     /// As the store's.
     pub fn outbox_sent(
         &mut self,
         sent: &[(&str, EntityId, earshot_core::identity::HlcTimestamp)],
+        sent_ms: u64,
     ) -> Result<usize, earshot_store::StoreError> {
-        self.db.store.outbox_sent(sent)
+        self.db.store.outbox_sent(sent, sent_ms)
     }
 
     /// [`earshot_store::Store::flush_erasures`] under this lock.
