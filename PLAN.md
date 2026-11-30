@@ -3175,11 +3175,11 @@ Held from the review, with the reason (not done in this batch):
     - sync off or not set up: "Sync is off, so this meeting can't finish here. If you delete it and turn sync on again, it is also deleted on the device that recorded it, recording included. Delete it?"
     The case is decided in the runtime from the vault's device list and presence, never in the UI; the desktop's `deletion::ask` and a folder's delete-with-meetings take it; the phone has no deletion yet. Update `services.rs`'s `deletion_activity` doc (T14.26's "a meeting must always be deletable") to state the rule.
   - accept: `cargo test -p earshot-runtime delet`; `cargo test -p earshot-desktop --bin earshot delet`; `cmd /c pnpm -r test`; `cargo xtask ci`. Reviewed.
-- [ ] T10.8h2 A meeting syncs only once its recording has ended
+- [x] T10.8h2 A meeting syncs only once its recording has ended
   - deps: T10.8h
   - do: replaces T10.8h's option (b) (the owner, 2026-12-01: "other devices shouldn't know the meeting is happening until after the meeting is done and it syncs"; a meeting in progress on another device is not part of the spec). A push leaves out every row of a meeting recorded here that has no duration yet (the meeting, its tracks and every child row), so other devices first hear of it once its recording ends here, or once recovery finishes an interrupted one; the rows stay queued and go at the next push after that. Nothing else is held (summaries, edits and deletions happen only after the recording). T10.8h's handling of a meeting with no duration from another device stays for rows older builds pushed. A sync-spec change (docs/sync-spec.md).
   - accept: `cargo test -p earshot-runtime sync` through `LocalRelay` (a recording meeting's rows stay queued and are not pulled elsewhere; they arrive after the duration is written; an interrupted meeting arrives after recovery); `cargo test -p earshot-android`; `cargo xtask ci`. Reviewed (sync).
-- [ ] T10.8q Renaming the phone
+- [x] T10.8q Renaming the phone
   - deps: T10.8d
   - do: the phone's sync name can be changed, as a computer's can (T11.3db), through the same rename path; new copy goes to the owner before it is built (the owner, 2026-12-01: go ahead).
   - accept: `cargo test -p earshot-android`; `cmd /c pnpm -r test`; `cargo xtask android build`.
