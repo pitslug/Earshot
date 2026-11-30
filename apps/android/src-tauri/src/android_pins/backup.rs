@@ -221,19 +221,42 @@ fn pins_the_app_never_allows_backup() {
         "{:?}",
         app.keys()
     );
-    // The manifest's one merger instruction is the removal of WorkManager's foreground service
-    // (T10.8vb, the coordinator 2026-11-30; pinned in `background`), never one on the
-    // application; `cargo xtask android build` checks the merged release manifest keeps none.
+    // The manifest's only merger instructions are the two removals of WorkManager's foreground
+    // service and diagnostics receiver (T10.8vb, the coordinator 2026-11-30; pinned in
+    // `background`), never one on the application; `cargo xtask android build` checks the
+    // merged release manifest keeps none.
     let manifest = read("gen/android/app/src/main/AndroidManifest.xml");
-    let instructions: Vec<&str> = manifest
-        .match_indices(" tools:")
+    assert_eq!(
+        merger_instructions(&manifest),
+        ["tools:node=\"remove\"", "tools:node=\"remove\""]
+    );
+}
+
+/// Every `tools:` attribute of an XML text with its value, however it is preceded (a space, a
+/// line break, a tab or nothing), the `xmlns:tools` declaration aside.
+pub(super) fn merger_instructions(xml: &str) -> Vec<&str> {
+    xml.match_indices("tools:")
+        .filter(|(at, _)| !xml[..*at].ends_with("xmlns:"))
         .map(|(at, _)| {
-            let rest = &manifest[at + 1..];
-            &rest[..rest.find(['=', ' ', '>']).unwrap_or(rest.len())]
+            let rest = &xml[at..];
+            let end = rest
+                .find('"')
+                .and_then(|q| rest[q + 1..].find('"').map(|e| q + e + 2))
+                .unwrap_or(rest.len());
+            &rest[..end]
         })
-        .collect();
-    assert_eq!(instructions, ["tools:node"]);
-    assert!(manifest.contains("tools:node=\"remove\""));
+        .collect()
+}
+
+#[test]
+fn pins_merger_instructions_are_found_however_they_are_preceded() {
+    assert_eq!(
+        merger_instructions(
+            "<a xmlns:tools=\"t\"\n\ttools:node=\"remove\" b=\"1\"tools:replace=\"x\"/>"
+        ),
+        ["tools:node=\"remove\"", "tools:replace=\"x\""]
+    );
+    assert!(merger_instructions("<a xmlns:tools=\"t\"/>").is_empty());
 }
 
 #[test]

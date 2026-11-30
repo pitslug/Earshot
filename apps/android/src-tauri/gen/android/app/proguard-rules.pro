@@ -51,10 +51,13 @@
 }
 
 # Background sync (T10.8vb): WorkManager makes BackgroundSync by its class name with its
-# (Context, WorkerParameters) constructor, and the JVM finds its native nativePass by class and
-# method name (earshot-android's background_jni.rs), so R8 keeps the class, the constructor and
-# the native method.
+# (Context, WorkerParameters) constructor, the JVM finds its native nativeInit and nativePass by
+# class and method name, and Rust calls its static schedule and cancel by name over JNI
+# (earshot-android's background_jni.rs), so R8 keeps the class, the constructor, the native
+# methods and the two static ones.
 -keep class io.github.pitslug.earshot.BackgroundSync {
     public <init>(android.content.Context, androidx.work.WorkerParameters);
     native <methods>;
+    public static void schedule(android.content.Context);
+    public static void cancel(android.content.Context);
 }

@@ -115,6 +115,8 @@ impl Shared {
                 spawn,
             );
         }
+        // Every open, the first and any again after a failed one, refreshes the background work.
+        let open = refreshing(open, sync.clone());
         crate::start_opening_with(&slot, open(), spawn);
         Self {
             slot,
@@ -166,6 +168,25 @@ impl Shared {
     pub(crate) fn data_differs(&self, data: Option<&Path>) -> bool {
         matches!((self.data.as_deref(), data), (Some(mine), Some(theirs)) if mine != theirs)
     }
+}
+
+/// Opens made by `open`, each followed, once the store opened, by the background sync work
+/// scheduled or cancelled as the phone's state says (T10.8vb, `crate::background_work`), on the
+/// open's own thread. A panic there never fails the open.
+fn refreshing(open: OpenWith, sync: Option<Arc<PhoneSync>>) -> OpenWith {
+    Arc::new(move || -> Opener {
+        let inner = open();
+        let sync = sync.clone();
+        Box::new(move || {
+            let services = inner()?;
+            if let Some(sync) = &sync {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    sync.refresh_background(&services)
+                }));
+            }
+            Ok(services)
+        })
+    })
 }
 
 /// Holds the one [`Shared`] of a process.

@@ -47,6 +47,8 @@ pub mod crash;
 /// T10.8vb's).
 #[cfg(target_os = "android")]
 pub mod background_jni;
+/// Whether the background sync work is enqueued: every schedule and cancel decision (T10.8vb).
+pub mod background_work;
 /// Finishing a meeting whose cleanup did not complete (T10.4m).
 pub mod finish_meeting;
 /// The phone's models page: the folder, downloads, progress and removal (T10.4g).

@@ -17,32 +17,25 @@ import java.util.concurrent.TimeUnit
  * battery saver delay it as the platform does; there is no foreground service, notification,
  * exact alarm or battery-optimisation exemption.
  *
- * Glue only. [doWork] hands Rust the application context for the vault
- * (KeystoreSecrets.nativeInit) and runs one background pass in Rust (`nativePass`,
- * earshot-android's background_jni.rs) on the worker's own thread, which decides everything: the
- * pass goes only to the relay this phone paired with, and only while sync is on. Its answer is
- * [DONE], [RETRY] or [OFF] (sync is off or the phone is not paired), when the work cancels itself.
- * MainActivity schedules it each time the screen starts ([schedule], KEEP), so turning sync on
- * starts background passes at the next start of the screen, and turning it off or leaving stops
- * them at the next run, which sends nothing.
+ * Glue only; every decision is Rust's. Rust (earshot-android's background_jni.rs and
+ * background_work.rs) calls [schedule] and [cancel] from its own threads whenever the store opens,
+ * the phone joins a vault or leaves it, after reading whether this phone is paired with sync on;
+ * nothing in Kotlin schedules or cancels. [start] hands Rust the application context
+ * (MainActivity.onCreate, and the worker in a process WorkManager started). [doWork] hands the
+ * vault its context and runs one background pass in Rust (`nativePass`) on the worker's own
+ * thread; its answer is [RETRY] (run again later) or anything else (success).
  */
 class BackgroundSync(context: Context, params: WorkerParameters) : Worker(context, params) {
   override fun doWork(): Result {
     val code = try {
       System.loadLibrary(LIBRARY)
       KeystoreSecrets.nativeInit(applicationContext)
+      nativeInit(applicationContext)
       nativePass(applicationContext.dataDir.absolutePath, applicationContext.cacheDir.absolutePath)
     } catch (e: Throwable) {
       RETRY
     }
-    return when (code) {
-      DONE -> Result.success()
-      OFF -> {
-        cancel(applicationContext)
-        Result.success()
-      }
-      else -> Result.retry()
-    }
+    return if (code == RETRY) Result.retry() else Result.success()
   }
 
   companion object {
@@ -50,25 +43,45 @@ class BackgroundSync(context: Context, params: WorkerParameters) : Worker(contex
     private const val LOG_TAG = "earshot-sync"
     private const val NAME = "earshot-background-sync"
     private const val MINUTES = 15L
-    private const val DONE = 0
     private const val RETRY = 1
-    private const val OFF = 2
 
-    /** Enqueues the unique periodic work, keeping one already enqueued (main thread). */
-    fun schedule(context: Context) {
-      try {
-        val constraints = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
-        val request = PeriodicWorkRequest.Builder(BackgroundSync::class.java, MINUTES, TimeUnit.MINUTES).setConstraints(constraints).build()
-        WorkManager.getInstance(context).enqueueUniquePeriodicWork(NAME, ExistingPeriodicWorkPolicy.KEEP, request)
+    /** Whether the failure to start has been logged (main thread only, as [start]). */
+    private var failureLogged = false
+
+    /**
+     * Hands Rust the application context. MainActivity calls it in onCreate (main thread); it
+     * schedules nothing itself. Any failure (a Throwable) is caught and logged once, with fixed
+     * words.
+     */
+    fun start(context: Context) {
+      val started = try {
+        System.loadLibrary(LIBRARY)
+        nativeInit(context.applicationContext)
       } catch (e: Throwable) {
-        Log.e(LOG_TAG, "background sync could not be scheduled")
+        false
+      }
+      if (!started && !failureLogged) {
+        failureLogged = true
+        Log.e(LOG_TAG, "background sync is unavailable: it could not be started")
       }
     }
 
-    /** Cancels the unique periodic work. */
+    /** Enqueues the unique periodic work, keeping one already enqueued (Rust calls it). */
+    @JvmStatic
+    fun schedule(context: Context) {
+      val constraints = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
+      val request = PeriodicWorkRequest.Builder(BackgroundSync::class.java, MINUTES, TimeUnit.MINUTES).setConstraints(constraints).build()
+      WorkManager.getInstance(context).enqueueUniquePeriodicWork(NAME, ExistingPeriodicWorkPolicy.KEEP, request)
+    }
+
+    /** Cancels the unique periodic work (Rust calls it). */
+    @JvmStatic
     fun cancel(context: Context) {
       WorkManager.getInstance(context).cancelUniqueWork(NAME)
     }
+
+    @JvmStatic
+    private external fun nativeInit(context: Context): Boolean
 
     @JvmStatic
     private external fun nativePass(dataDir: String, cacheDir: String): Int

@@ -488,6 +488,8 @@ pub struct PhoneSync {
     host: Arc<SyncHost>,
     life: OnceLock<SyncLifecycle>,
     known: Arc<Known>,
+    /// Whether the background sync work is enqueued (T10.8vb): the process's own on the phone.
+    work: Arc<crate::background_work::BackgroundWork>,
     /// How many times the pass after a meeting found a pass on its way and waited (tests' witness).
     #[cfg(test)]
     waited: std::sync::atomic::AtomicU64,
@@ -555,6 +557,7 @@ impl PhoneSync {
             host,
             life: OnceLock::new(),
             known,
+            work: Arc::default(),
             #[cfg(test)]
             waited: std::sync::atomic::AtomicU64::new(0),
         }
@@ -594,7 +597,9 @@ impl PhoneSync {
     #[cfg(target_os = "android")]
     #[must_use]
     pub fn on_phone() -> Self {
-        Self::new(Arc::new(earshot_keystore_android::android::keystore_vault()))
+        let mut sync = Self::new(Arc::new(earshot_keystore_android::android::keystore_vault()));
+        sync.work = Arc::clone(crate::background_work::process());
+        sync
     }
 
     /// Whether the host's sync thread runs.
@@ -784,15 +789,34 @@ impl PhoneSync {
     /// Whether sync reads off, or this phone reads as not paired (the vault read, and absent);
     /// false when either could not be read.
     fn positively_off(&self, services: &Services) -> bool {
+        self.background_wanted(services) == Some(false)
+    }
+
+    /// Whether this phone is paired with sync on, so background sync should be enqueued
+    /// (T10.8vb): `Some(false)` when sync reads off or the phone reads as not paired, `Some(true)`
+    /// when both read as on, `None` when either could not be read.
+    pub fn background_wanted(&self, services: &Services) -> Option<bool> {
         let settings = {
             let db = services.store();
             earshot_runtime::sync::sync_settings(&db)
         };
         match settings {
-            Ok(s) if !s.on => true,
-            Ok(_) => matches!(self.host.vault().has(), Ok(false)),
-            Err(_) => false,
+            Ok(s) if !s.on => Some(false),
+            Ok(_) => self.host.vault().has().ok(),
+            Err(_) => None,
         }
+    }
+
+    /// Schedules or cancels the background sync work as this phone's state now says
+    /// (`crate::background_work`): called after every change of it, with the store's lock free.
+    pub fn refresh_background(&self, services: &Services) -> Option<bool> {
+        self.work.refresh(|| self.background_wanted(services))
+    }
+
+    /// The decisions this host's refreshes go through (tests attach a fake seam).
+    #[must_use]
+    pub fn background_work(&self) -> &Arc<crate::background_work::BackgroundWork> {
+        &self.work
     }
 
     /// How many times the pass after a meeting waited for a pass on its way (tests).
@@ -894,6 +918,8 @@ pub fn join(
     drop(code);
     match joined.map_err(sync_error)? {
         Join::Joined => {
+            // The background work goes on at once (T10.8vb).
+            sync.refresh_background(services);
             // Sync starts now when the screen is in front (it is: the person just joined), and the
             // view is read once the lifecycle has acted, so it says whether sync runs (off the
             // main thread: a command's own thread; at most JOIN_START_WAIT).
@@ -949,6 +975,8 @@ pub fn set_dictionary(
 /// Fixed copy of the problem; nothing is deleted when the relay cannot be told.
 pub fn remove(services: &Services, sync: &PhoneSync) -> Result<SyncView, PhoneError> {
     let removed = sync.host.remove_this_device_no_restart(services);
+    // The background work stops with sync, and stays when the removal failed (T10.8vb).
+    sync.refresh_background(services);
     if removed.is_err()
         && let Some(life) = sync.life.get()
     {

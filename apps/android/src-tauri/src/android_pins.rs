@@ -871,7 +871,7 @@ fn pins_device_readings_jni_names_and_bodies() {
     }
     // The activity hands over the context at each start (to the readings and to the phone's
     // secrets, T10.8c, whose `start` touches neither the Keystore nor a file) and does nothing
-    // else new (it schedules background sync in `onStart`, pinned in `background`).
+    // else new (background sync's `start` only hands Rust the context, pinned in `background`).
     assert_eq!(
         kotlin_body(
             &read(&format!("{KOTLIN_DIR}/MainActivity.kt")),
@@ -882,6 +882,7 @@ fn pins_device_readings_jni_names_and_bodies() {
             "super.onCreate(savedInstanceState)",
             "DeviceReadings.start(this)",
             "KeystoreSecrets.start(this)",
+            "BackgroundSync.start(this)",
         ]
     );
 }

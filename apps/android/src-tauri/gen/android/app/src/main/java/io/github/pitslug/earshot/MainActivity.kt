@@ -9,10 +9,6 @@ class MainActivity : TauriActivity() {
     super.onCreate(savedInstanceState)
     DeviceReadings.start(this)
     KeystoreSecrets.start(this)
-  }
-
-  override fun onStart() {
-    super.onStart()
-    BackgroundSync.schedule(this)
+    BackgroundSync.start(this)
   }
 }
