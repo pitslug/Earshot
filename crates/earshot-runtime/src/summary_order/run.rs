@@ -365,7 +365,24 @@ pub(crate) fn end_in_tx(
 /// Faults the tests inject inside the transactions this module names (each then rolls back).
 #[cfg(test)]
 pub(crate) mod fault {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        /// Runs once just before the next once-only start on this thread (T10.9a review).
+        static BEFORE_ONCE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    /// Runs `f` just before the next [`super::RunStart::OrderOnce`] start on this thread (a
+    /// witness: something that lands between the asker's decision and its start).
+    pub(crate) fn before_once(f: impl FnOnce() + 'static) {
+        BEFORE_ONCE.with(|b| *b.borrow_mut() = Some(Box::new(f)));
+    }
+
+    pub(crate) fn before_once_start() {
+        if let Some(f) = BEFORE_ONCE.with(|b| b.borrow_mut().take()) {
+            f();
+        }
+    }
 
     use crate::RuntimeError;
 
@@ -622,6 +639,10 @@ pub enum RunStart {
         /// The computer's outcome.
         word: OutcomeWord,
     },
+    /// The order, asked at most once per meeting (T10.9a: a device that writes no summary
+    /// itself): in the transaction that starts the run, nothing starts when [`settled_tx`] says
+    /// the meeting needs no ask; the outcome is then [`RunOutcome::settled`].
+    OrderOnce(SummaryOrder),
     /// A request asked before this version was handed back: written here with the order's first
     /// writer step under the meeting's privacy, as an ordinary re-summarise reads it.
     Legacy,
@@ -764,11 +785,25 @@ pub fn views(run: &SummaryRun) -> Vec<RunStepView> {
 }
 
 /// Starts `run` for `meeting`: replaces the record and withdraws every open request this device
-/// asked for the meeting, in one transaction.
-fn start(services: &Services, meeting: EntityId, run: &SummaryRun) -> Result<(), RuntimeError> {
+/// asked for the meeting, in one transaction. With `once` ([`RunStart::OrderOnce`]) first, in
+/// the same transaction, nothing at all when [`settled_tx`] says the meeting needs no ask: a
+/// summary synced in just before the start is seen. Whether the run started.
+fn start_checked(
+    services: &Services,
+    meeting: EntityId,
+    run: &SummaryRun,
+    once: bool,
+) -> Result<bool, RuntimeError> {
+    #[cfg(test)]
+    if once {
+        fault::before_once_start();
+    }
     let me = services.store().device();
     crate::edit::write(services, |tx, stamp| {
         crate::edit::live_meeting(&*tx, meeting)?;
+        if once && settled_tx(tx, meeting, me)? {
+            return Ok(false);
+        }
         for mut r in tx.summary_requests()? {
             if r.meeting_id == meeting
                 && r.asking_device == me
@@ -782,7 +817,45 @@ fn start(services: &Services, meeting: EntityId, run: &SummaryRun) -> Result<(),
                 tx.put_summary_request(r)?;
             }
         }
-        put_tx(tx, meeting, run)
+        put_tx(tx, meeting, run)?;
+        Ok(true)
+    })
+}
+
+/// Whether `meeting` needs no ask from a device that writes no summary itself (T10.9a,
+/// [`RunStart::OrderOnce`]): it has a current summary; a request this device asked for it exists
+/// (open, or closed: its hand-back owns what follows, and a closed one was answered); or its run
+/// waits on a computer, continues after a hand-back, or was ended by the user's Stop. A run still
+/// running (it died before its request) or ended any other way without a request (cancelled by
+/// the app closing, no computer could be asked) is asked again: a stop of the cleanup is not a
+/// refusal of the summary.
+///
+/// # Errors
+/// Store errors.
+pub(crate) fn settled_tx(
+    tx: &StoreTx<'_>,
+    meeting: EntityId,
+    me: DeviceId,
+) -> Result<bool, RuntimeError> {
+    if tx.current_summary_id(meeting)?.is_some() {
+        return Ok(true);
+    }
+    let asked = tx.summary_requests()?.iter().any(|r| {
+        r.meeting_id == meeting
+            && r.asking_device == me
+            && !r.meta.deleted
+            && crate::offload::authored(r)
+    });
+    if asked {
+        return Ok(true);
+    }
+    Ok(match read_tx(tx, meeting)? {
+        RunRecord::Read(run) => match run.state {
+            RunState::Waiting | RunState::Continuing => true,
+            RunState::Ended => run.stopped.is_some(),
+            RunState::Running => false,
+        },
+        RunRecord::Absent | RunRecord::Unreadable => false,
     })
 }
 
@@ -841,8 +914,9 @@ pub fn run_summary_order_reporting(
     on_change: &mut dyn FnMut(),
 ) -> RunOutcome {
     let privacy = crate::keep_local::summary_privacy(&services.store(), meeting);
+    let once = matches!(start_as, RunStart::OrderOnce(_));
     let mut run = match start_as {
-        RunStart::Order(order) => {
+        RunStart::Order(order) | RunStart::OrderOnce(order) => {
             let mut run = SummaryRun::new(RunOrigin::Order);
             for (i, (step, dropped)) in order.for_meeting(privacy).into_iter().enumerate() {
                 run.steps.push(step);
@@ -891,8 +965,16 @@ pub fn run_summary_order_reporting(
         if run.steps.is_empty() {
             run.state = RunState::Ended;
         }
-        if let Err(e) = start(services, meeting, &run) {
-            return RunOutcome::failed(e);
+        match start_checked(services, meeting, &run, once) {
+            Ok(true) => {}
+            Ok(false) => {
+                let mut out = RunOutcome::new(SummaryResult::Skipped {
+                    reason: SkipReason::NotRequested,
+                });
+                out.settled = true;
+                return out;
+            }
+            Err(e) => return RunOutcome::failed(e),
         }
         if run.state == RunState::Ended {
             return RunOutcome::new(SummaryResult::Skipped {
