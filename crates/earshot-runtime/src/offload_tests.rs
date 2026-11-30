@@ -1622,6 +1622,7 @@ fn offload_times_bytes_are_pinned() {
             state: "requested".into(),
             since_ms: 5,
             absent_since_ms: None,
+            reached_ms: None,
         },
     );
     times.closed.insert(
@@ -1645,6 +1646,24 @@ fn offload_times_bytes_are_pinned() {
     other.extend_from_slice(&want[4..]);
     assert_eq!(read_times(Some(&other)), Times::default());
     assert_eq!(read_times(None), Times::default());
+    // T10.9c: a reading of when the request reached the relay is written only when set, so the
+    // bytes above (no reading) are what earlier builds wrote.
+    let mut reached = Times::default();
+    reached.requests.insert(
+        "01900000-0000-7000-8000-000000000003".into(),
+        Since {
+            state: "requested".into(),
+            since_ms: 5,
+            absent_since_ms: None,
+            reached_ms: Some(9),
+        },
+    );
+    let mut want = 1u32.to_le_bytes().to_vec();
+    want.extend_from_slice(
+        br#"{"requests":{"01900000-0000-7000-8000-000000000003":{"state":"requested","since_ms":5,"absent_since_ms":null,"reached_ms":9}},"closed":{}}"#,
+    );
+    assert_eq!(encode_times(&reached), want);
+    assert_eq!(read_times(Some(&want)), reached);
 }
 
 /// A step's write merges: a reading an `ask` wrote after the step read is kept, a reading the
@@ -1655,6 +1674,7 @@ fn offload_times_merge_keeps_an_ask_meanwhile() {
         state: "requested".into(),
         since_ms: ms,
         absent_since_ms: None,
+        reached_ms: None,
     };
     let before: std::collections::BTreeMap<String, Since> =
         [("old".to_owned(), since(1)), ("kept".to_owned(), since(2))].into();
@@ -2679,7 +2699,14 @@ mod order_steps {
     fn after_tick(dev: &Device, host: &Recorder, rows_changed: bool) -> StepReport {
         let mut report = StepReport::default();
         dev.offload
-            .step_after_tick_into(&dev.svc, &mut || None, host, rows_changed, &mut report)
+            .step_after_tick_into(
+                &dev.svc,
+                &mut || None,
+                host,
+                rows_changed,
+                true,
+                &mut report,
+            )
             .unwrap();
         report
     }

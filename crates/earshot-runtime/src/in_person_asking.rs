@@ -90,7 +90,8 @@ pub(crate) fn production_ask(writers: impl AskWriters + 'static) -> Ask {
                     }
                 )
             );
-            if !busy {
+            // T10.9c: an ask that could not reach anyone stays pending for a later pass.
+            if !busy && !run.as_ref().is_some_and(|r| r.not_reached) {
                 let _ = clear_ask_pending(svc, meeting);
             }
             run

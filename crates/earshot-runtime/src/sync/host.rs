@@ -918,6 +918,7 @@ impl SyncHost {
                                 &step_services,
                                 pair,
                                 Some(&report),
+                                outcome.is_ok(),
                                 &steps,
                                 &|| !stopped.load(std::sync::atomic::Ordering::SeqCst),
                                 &mut step,

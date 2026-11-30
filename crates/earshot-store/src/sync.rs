@@ -1432,6 +1432,18 @@ impl Store {
         Ok(u64::try_from(n).unwrap_or(0))
     }
 
+    /// Whether this device's latest change of the summary request `id` still waits to be sent
+    /// (T10.9c: a phone's claim window starts only once its request has reached the relay).
+    ///
+    /// # Errors
+    /// Store errors.
+    pub fn summary_request_queued(&self, id: EntityId) -> Result<bool, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT 1 FROM sync_outbox WHERE tbl = 'summary_request' AND id = ?1",
+        )?;
+        Ok(stmt.exists([&id.as_uuid().as_bytes()[..]])?)
+    }
+
     /// How many rows [`Store::outbox_except`] would send with the same exclusions: what a
     /// device shows as waiting to send (a recording's rows and switched-off kinds wait
     /// for a reason of their own and are not behind).

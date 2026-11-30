@@ -182,7 +182,10 @@ fn inline_runs() -> usize {
 }
 
 fn inline(name: &'static str, body: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
-    assert_eq!(name, CONTINUE_THREAD);
+    assert!(
+        name == CONTINUE_THREAD || name == ASK_AGAIN_THREAD,
+        "{name}"
+    );
     INLINE_RUNS.with(|c| c.set(c.get() + 1));
     body();
     Ok(())
@@ -1034,8 +1037,10 @@ fn offload_asking_a_run_ended_without_a_request_is_asked_again() {
     assert!(again.is_some(), "asked again, not blocked by the ended run");
 }
 
-/// A run that ended with every request closed (withdrawn unclaimed after 90 s, and no step left),
-/// not by the user's Stop, is asked again: a closed request is no reason to stay unsummarised.
+/// A run that ended with every request closed (its last step withdrawn unclaimed after seven
+/// days, T10.9c, and no step left), not by the user's Stop, is asked again: a closed request is
+/// no reason to stay unsummarised. (While it moves on it is not:
+/// `offload_asking_recovery_asks_nothing_while_a_run_moves_on`.)
 #[test]
 fn offload_asking_a_run_ended_with_every_request_closed_asks_again() {
     let relay = relay();
@@ -1044,7 +1049,10 @@ fn offload_asking_a_run_ended_with_every_request_closed_asks_again() {
     let m = meeting(&a.svc, "Invented review", 81);
     let writers = ComputersOnly::new(a.vault(), None);
     ask_computers(&a.svc, m, &writers, &CancelToken::new()).unwrap();
-    a.clock.advance_ms(crate::offload::CLAIM_WITHIN_MS + 1);
+    // The request reaches the relay; its window starts at the step after (T10.9c).
+    a.client().tick().unwrap();
+    a.step(&phone_host(&a, never));
+    a.clock.advance_ms(crate::offload::ASKING_LAST_STEP_OPEN_MS);
     let before = inline_runs();
     a.step(&phone_host(&a, inline));
     assert_eq!(inline_runs(), before + 1, "handed back");
@@ -1363,6 +1371,10 @@ fn offload_asking_an_unreadable_meeting_does_not_stop_the_others() {
         RunView::Ended(_)
     ));
 }
+
+// T10.9c: the phone moves on from an unclaimed computer, with these devices and relay.
+#[path = "offload_asking_moves_on_tests.rs"]
+mod moves_on;
 
 // T10.10a: the phone's online service path, with these devices and relay.
 #[path = "offload_online_tests.rs"]

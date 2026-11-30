@@ -410,6 +410,39 @@ fn summaries_run_note_says_not_on_this_phone_only_on_the_phone() {
     );
 }
 
+/// T10.9c ruling: on the phone a one-step run whose computer left it (no reply) shows the
+/// existing "No summary. {steps}." note; the desktop keeps its banner and no note (the control).
+/// The same string is pinned in the UI suite (`PhoneSummaries.test.tsx`).
+#[test]
+fn summaries_run_note_of_one_computer_step_on_the_phone_says_no_summary() {
+    let desk = earshot_core::identity::DeviceId::from_bytes([4; 16]);
+    let views = [RunStepView {
+        step: OrderStep::Computer(desk),
+        result: StepResult::Moved(OutcomeWord::NoReply),
+    }];
+    let names = [(
+        desk,
+        earshot_views::summary_order::Named {
+            name: Some("Invented desk".into()),
+            writer: None,
+            place: None,
+        },
+    )]
+    .into();
+    let cx = StepContext::of(&Default::default(), names);
+    assert_eq!(
+        steps_text(&views, &cx.clone().on(Here::Phone)).as_deref(),
+        Some("No summary. Invented desk: no reply.")
+    );
+    assert_eq!(steps_text(&views, &cx), None, "the desktop: no note");
+    // A step not tried (the phone was offline) is no account of a run that moved on.
+    let untried = [RunStepView {
+        step: OrderStep::Computer(desk),
+        result: StepResult::NotTried,
+    }];
+    assert_eq!(steps_text(&untried, &cx.on(Here::Phone)), None);
+}
+
 /// A change already stored answers success even when reading the section again fails (AGENTS
 /// T11.6c): `None`, never a refusal; the change is in the store.
 #[test]

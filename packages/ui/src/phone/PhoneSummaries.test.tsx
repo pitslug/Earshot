@@ -400,6 +400,21 @@ describe("phone summaries", () => {
     expect(screen.queryByText(NO_WRITER)).toBeNull();
   });
 
+  it("phone summaries: a one-step run that ended unanswered says no summary, in the existing copy", async () => {
+    // T10.9c ruling: the same string the Rust suite pins
+    // (`summaries_run_note_of_one_computer_step_on_the_phone_says_no_summary`).
+    const note = fillCopy(ORDER_COPY.no_summary, {
+      steps: fillCopy(ORDER_COPY.step_outcome, { writer: "Invented desk", word: ORDER_COPY.words.no_reply }),
+    });
+    expect(note).toBe("No summary. Invented desk: no reply.");
+    const meetings = sampleMeetings(SAMPLE_NOW);
+    const item = meetings[1];
+    const details = { [item.id]: { ...sampleDetail(item), summary: null, summary_run: note, waiting_for: null } };
+    const { user } = renderPhone(phoneBase({ meetings, details }));
+    await openMeeting(user, item.title);
+    await untilShown(() => screen.getByText(note));
+  });
+
   it("phone summaries: the run note shows on the phone, in its words", async () => {
     const meetings = sampleMeetings(SAMPLE_NOW);
     const item = meetings[1];

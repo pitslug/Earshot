@@ -13,7 +13,9 @@
 //! the user): a named choice, never a silent fallback.
 //!
 //! [`Offload::step`] (run by the sync thread after each tick) then withdraws a request that is
-//! not claimed within [`CLAIM_WITHIN_MS`], or whose claiming helper's presence has been stale
+//! not claimed within [`CLAIM_WITHIN_MS`] (on a device that writes no summary itself,
+//! [`ASKING_CLAIM_WITHIN_MS`], or [`ASKING_LAST_STEP_OPEN_MS`] on its run's last step, T10.9c),
+//! or whose claiming helper's presence has been stale
 //! for [`STALE_AFTER_S`], and hands the meeting back to the host ([`OffloadHost::continue_run`]);
 //! a declined request is handed back the same way. Since T12.63a the meeting's run of the order
 //! of summary writers decides what a hand-back does ([`crate::summary_order::run`]): the same run
@@ -72,6 +74,21 @@ pub(crate) const OFFLOAD_DEVICE_KEY: &str = "settings/summary-offload-device";
 /// A request not claimed within this long (by this device's clock, from when it was asked) is
 /// withdrawn and written here: one poll each way with room (90 s, a judgement).
 pub const CLAIM_WITHIN_MS: u64 = 90_000;
+
+/// On a device that writes no summary itself (the phone, [`AskingHost`]), a request of a
+/// computer step that is not its run's last is left open this long for its claim, by this
+/// device's clock from when it asked (T10.9c, the owner: "if it can't access the first option
+/// within like 10 mins, it should move on to the second option"); unclaimed by then it is
+/// withdrawn and the run goes on with its next step. [`CLAIM_WITHIN_MS`] stays the rule of a
+/// device that writes its own summaries.
+pub const ASKING_CLAIM_WITHIN_MS: u64 = 10 * 60_000;
+
+/// On such a device, a request of its run's last step (a computer, with nothing to move on to)
+/// is left open this long for its claim, by this device's clock from when it asked (7 days, the
+/// coordinator's ruling, 2026-11-30: an asleep computer is the normal case); unclaimed by then it
+/// is withdrawn and the run ends with no summary. A claim made before either window ends is
+/// never timed out by them.
+pub const ASKING_LAST_STEP_OPEN_MS: u64 = 7 * 24 * 60 * 60_000;
 
 /// A claimed request whose helper has sent no presence for this long (the relay's age) is
 /// withdrawn and written here (5 minutes, a judgement).
@@ -463,6 +480,7 @@ fn ask_inner(
                 state: RequestState::Requested.name().to_owned(),
                 since_ms: now,
                 absent_since_ms: None,
+                reached_ms: None,
             },
         );
         crate::local::set_tx(tx, &DeviceRecord::OffloadTimes.key(), &encode_times(&times))?;
@@ -563,6 +581,12 @@ struct Since {
     since_ms: u64,
     /// When this device first found the helper's presence missing or unreadable (asker).
     absent_since_ms: Option<u64>,
+    /// When this device first found its request no longer waiting to be sent, after a pull
+    /// that read to the end (T10.9c: a device that writes no summary itself counts its claim
+    /// windows from here, so time it spent offline never uses one up). Kept across the request's
+    /// change of state; left out of the JSON when `None`, so older readings keep their bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reached_ms: Option<u64>,
 }
 
 /// The stored readings; none when absent or unreadable (the timers then start now: a wait can
@@ -844,7 +868,8 @@ pub fn decline(
 /// Why the asker writes a meeting's summary itself after asking a helper.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HereReason {
-    /// The helper did not claim the request within [`CLAIM_WITHIN_MS`].
+    /// The helper did not claim the request within [`CLAIM_WITHIN_MS`] (on a device that writes
+    /// no summary itself, [`ASKING_CLAIM_WITHIN_MS`] or [`ASKING_LAST_STEP_OPEN_MS`]).
     NotClaimed,
     /// The helper claimed it, then its presence went stale for [`STALE_AFTER_S`].
     HelperStale,
@@ -912,6 +937,24 @@ pub trait OffloadHost: Send + Sync {
     fn writing(&self) -> Vec<EntityId>;
     /// Stop writing `request`: its asker withdrew it ([`Writing::cancel`]).
     fn cancel_writing(&self, request: EntityId);
+    /// Whether this host's device writes no summary itself (T10.9c): only [`AskingHost`] says so.
+    /// Its requests then wait [`ASKING_CLAIM_WITHIN_MS`] for a claim, or
+    /// [`ASKING_LAST_STEP_OPEN_MS`] on its run's last step, in place of [`CLAIM_WITHIN_MS`].
+    fn writes_no_summary_itself(&self) -> bool {
+        false
+    }
+    /// Whether this host's writers could run `step` now (T10.9c review): a device that writes no
+    /// summary itself judges its run's last step by whether any later step is one it could
+    /// build, not by the record's shape (a kept meeting's implicit local step, an online service
+    /// it has no key for). Asked with no store lock held. Every step by default.
+    fn could_run(&self, _services: &Services, _step: crate::summary_order::OrderStep) -> bool {
+        true
+    }
+    /// Called after each offload step a sync thread or pass runs, with whether that tick's
+    /// relay answered (T10.9c): a device that writes no summary itself asks again, on a thread
+    /// of its own, the meetings whose ask could not reach anyone. Must return quickly. Nothing
+    /// by default.
+    fn after_step(&self, _relay_answered: bool) {}
 }
 
 /// The summaries a host is writing for other devices, each with its write's cancel token
@@ -1166,7 +1209,7 @@ impl Offload {
         host: &dyn OffloadHost,
         report: &mut StepReport,
     ) -> Result<(), RuntimeError> {
-        self.step_with(services, peers, host, false, report)
+        self.step_with(services, peers, host, false, true, report)
     }
 
     /// [`Self::step_into`] as the sync thread runs it after each tick (T14.50): the scan of every
@@ -1174,7 +1217,9 @@ impl Offload {
     /// request row has changed since (`rows_changed`: whether the tick wrote, deleted or
     /// repaired anything here, or cannot say; and the request table's mark, two aggregate reads)
     /// and this device's clock has not gone back. A skipped step does nothing, as the scan would
-    /// have, and `report` stays as it was.
+    /// have, and `report` stays as it was. `pulled_all`: the tick ended with no problem and its
+    /// pull read to the end; on a device that writes no summary itself only such a tick lets a
+    /// claim window act (T10.9c: it first learns of any claim made meanwhile).
     ///
     /// # Errors
     /// As [`Self::step_into`].
@@ -1184,12 +1229,13 @@ impl Offload {
         peers: &mut dyn FnMut() -> Option<Vec<Peer>>,
         host: &dyn OffloadHost,
         rows_changed: bool,
+        pulled_all: bool,
         report: &mut StepReport,
     ) -> Result<(), RuntimeError> {
         if !rows_changed && self.nothing_to_do(services) {
             return Ok(());
         }
-        self.step_with(services, peers, host, false, report)
+        self.step_with(services, peers, host, false, pulled_all, report)
     }
 
     /// Whether a scan now would find what the last one found: nothing ([`Idle`]). A mark that
@@ -1240,15 +1286,18 @@ impl Offload {
         host: &dyn OffloadHost,
         report: &mut StepReport,
     ) -> Result<(), RuntimeError> {
-        self.step_with(services, &mut || None, host, true, report)
+        self.step_with(services, &mut || None, host, true, false, report)
     }
 
+    /// `pulled_all`: whether a claim window of a device that writes no summary itself may act
+    /// (T10.9c, [`Self::step_after_tick_into`]).
     fn step_with(
         &self,
         services: &Services,
         peers: &mut dyn FnMut() -> Option<Vec<Peer>>,
         host: &dyn OffloadHost,
         sync_stopped: bool,
+        pulled_all: bool,
         report: &mut StepReport,
     ) -> Result<(), RuntimeError> {
         let (me, now) = (services.store().device(), services.clock.now_unix_ms());
@@ -1362,6 +1411,7 @@ impl Offload {
                     host,
                     report,
                     sync_stopped,
+                    pulled_all,
                 )
             } else {
                 self.as_helper(services, &s, now, offers, &mut times, host, report)
@@ -1395,15 +1445,43 @@ impl Offload {
                 state: r.state.name().to_owned(),
                 since_ms: now,
                 absent_since_ms: None,
+                reached_ms: None,
             });
         if entry.state != r.state.name() {
             *entry = Since {
                 state: r.state.name().to_owned(),
                 since_ms: now,
                 absent_since_ms: None,
+                // The request reached the relay once; a new state does not change that.
+                reached_ms: entry.reached_ms,
             };
         }
         entry.since_ms
+    }
+
+    /// This device's open reading for `r` ([`Self::since`] made it).
+    fn entry<'t>(times: &'t mut Times, r: &SummaryRequest) -> &'t mut Since {
+        times
+            .requests
+            .get_mut(&r.id.to_string())
+            .expect("since inserted it")
+    }
+
+    /// Whether `r` waits at its run's last step as `host` judges it (T10.9c review): no later
+    /// step left to try is one the host's writers could run. A record that does not wait on it
+    /// is not the last step. The record is read under the store lock; the host is asked with
+    /// the lock free.
+    fn last_step(
+        services: &Services,
+        host: &dyn OffloadHost,
+        r: &SummaryRequest,
+    ) -> Result<bool, RuntimeError> {
+        let Some(later) =
+            crate::summary_order::run::later_steps(&services.store(), r.meeting_id, r.id)?
+        else {
+            return Ok(false);
+        };
+        Ok(!later.into_iter().any(|step| host.could_run(services, step)))
     }
 
     /// This device's closed reading for `r`, first seen now when there is none.
@@ -1429,6 +1507,7 @@ impl Offload {
         host: &dyn OffloadHost,
         report: &mut StepReport,
         sync_stopped: bool,
+        pulled_all: bool,
     ) -> Result<(), RuntimeError> {
         let r = &s.request;
         let why = match r.state {
@@ -1439,6 +1518,36 @@ impl Offload {
                 report.withdrawn += 1;
                 report.meetings.insert(r.meeting_id);
                 HereReason::Withdrawn
+            }
+            RequestState::Requested if host.writes_no_summary_itself() => {
+                // T10.9c: the window starts once the request has reached the relay, and acts
+                // only after a tick whose pull read to the end (any claim made meanwhile is then
+                // known): time this device spends offline never uses a computer's window up.
+                Self::since(times, r, now);
+                let queued = services.store().summary_request_queued(r.id)?;
+                if queued {
+                    return Ok(());
+                }
+                let reached = *Self::entry(times, r).reached_ms.get_or_insert(now);
+                let waited = now.saturating_sub(reached);
+                if !pulled_all
+                    || waited < ASKING_CLAIM_WITHIN_MS
+                    || (waited < ASKING_LAST_STEP_OPEN_MS && Self::last_step(services, host, r)?)
+                {
+                    return Ok(());
+                }
+                if !move_request(
+                    services,
+                    r.id,
+                    RequestState::Requested,
+                    RequestState::Withdrawn,
+                    "",
+                )? {
+                    return Ok(());
+                }
+                report.withdrawn += 1;
+                report.meetings.insert(r.meeting_id);
+                HereReason::NotClaimed
             }
             RequestState::Requested => {
                 if now.saturating_sub(Self::since(times, r, now)) < CLAIM_WITHIN_MS {
@@ -1457,15 +1566,37 @@ impl Offload {
                 report.meetings.insert(r.meeting_id);
                 HereReason::NotClaimed
             }
+            // T10.9c ruling: a claim on the last step of a device that writes no summary itself
+            // is held to the last step's window from when the request reached the relay (not
+            // reset by the claim), whatever the helper's presence says; earlier steps keep the
+            // stale-helper rule below.
+            RequestState::Claimed
+                if host.writes_no_summary_itself() && Self::last_step(services, host, r)? =>
+            {
+                Self::since(times, r, now);
+                let reached = *Self::entry(times, r).reached_ms.get_or_insert(now);
+                if !pulled_all
+                    || now.saturating_sub(reached) < ASKING_LAST_STEP_OPEN_MS
+                    || !move_request(
+                        services,
+                        r.id,
+                        RequestState::Claimed,
+                        RequestState::Withdrawn,
+                        "",
+                    )?
+                {
+                    return Ok(());
+                }
+                report.withdrawn += 1;
+                report.meetings.insert(r.meeting_id);
+                HereReason::HelperStale
+            }
             RequestState::Claimed => {
                 Self::since(times, r, now);
                 let Some(peers) = peers else {
                     return Ok(());
                 };
-                let entry = times
-                    .requests
-                    .get_mut(&r.id.to_string())
-                    .expect("since inserted it");
+                let entry = Self::entry(times, r);
                 let stale = match presence_of(peers, r.target_device) {
                     HelperPresence::Seen { stale } => {
                         entry.absent_since_ms = None;
@@ -1746,9 +1877,10 @@ mod asking;
 #[cfg(test)]
 pub(crate) use asking::pending_ask_key;
 pub use asking::{
-    AskWriters, AskingHost, CONTINUE_THREAD, ComputersOnly, PEER_LOOKUP_LIMIT, PendingAsks,
-    Resumed, Spawn, ask_computers, ask_is_pending, ask_pending, choose_device_within,
-    clear_ask_pending, computer_steps, mark_ask_pending, resume_continuations,
+    ASK_AGAIN_THREAD, ASKING_PRESENCE_MAX_AGE, AskWriters, AskingHost, CONTINUE_THREAD,
+    ComputersOnly, PEER_LOOKUP_LIMIT, PendingAsks, Resumed, Spawn, ask_computers, ask_is_pending,
+    ask_pending, choose_device_within, clear_ask_pending, computer_steps, mark_ask_pending,
+    resume_continuations,
 };
 
 // The phone's one online service beside its computers (T10.10a): its own named path.
