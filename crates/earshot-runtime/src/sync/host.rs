@@ -510,6 +510,7 @@ impl SyncHost {
         };
         // A gone an earlier thread sent may still land after this thread's first beat: an
         // accepted limit, written at `say_gone`.
+        //
         // The new thread exists and has done nothing yet. Only now are the threads it takes
         // over from told: the running one (at once, not when the thread that joins it gets to
         // run) and any that was turned off and is still handing summaries back. Each starts no
@@ -629,10 +630,10 @@ impl SyncHost {
 
     /// Removes this device from sync ([`super::remove_this_device`]): the thread says gone (at
     /// most [`REMOVAL_GONE_WAIT`]) and is stopped and waited for first, under the lifecycle lock,
-    /// so no start slips in between the stop and the deletions. When the removal fails the device is still set up, and it carries on
-    /// syncing only if it was syncing: the thread starts again only when one was in place before
-    /// the stop (T10.8d review: a host that never started one, the phone before T10.8e, starts
-    /// none).
+    /// so no start slips in between the stop and the deletions. When the removal fails the
+    /// device is still set up, and it carries on syncing only if it was syncing: the thread
+    /// starts again only when one was in place before the stop (T10.8d review: a host that never
+    /// started one, the phone before T10.8e, starts none).
     ///
     /// # Errors
     /// The removal's problem; nothing is deleted when the server cannot be told.
