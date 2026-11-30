@@ -432,6 +432,37 @@ describe("First run wizard", () => {
       expect(screen.queryByText(remoteWarning("192.168.1.20"))).toBeNull();
     });
 
+    it("names a typed remote address over a different stored one, before Next saves it", async () => {
+      const s = setup({
+        onlineService: "endpoint",
+        summaryOrder: [{ kind: "Endpoint" }],
+        summaries: { settings: { provider: "OpenAiCompatible", url: "https://llm.example.com/v1", model: "a-model" } },
+      });
+      const form = within(await screen.findByRole("group", { name: "Your own server" }));
+      expect(await screen.findByText(remoteWarning("llm.example.com"))).toBeInTheDocument();
+      const address = form.getByRole("textbox", { name: /^Address/ });
+      await s.user.clear(address);
+      await s.user.type(address, "https://other-llm.example.org/v1");
+      // Where the transcript would go once Next saves it.
+      expect(screen.getByText(remoteWarning("other-llm.example.org"))).toBeInTheDocument();
+      expect(screen.queryByText(remoteWarning("llm.example.com"))).toBeNull();
+    });
+
+    it("says nothing while both the stored and the typed address are local", async () => {
+      const s = setup({
+        onlineService: "endpoint",
+        summaryOrder: [{ kind: "Endpoint" }],
+        summaries: { settings: { provider: "OpenAiCompatible", url: "http://192.168.1.20:8080/v1", model: "a-model" } },
+      });
+      const form = within(await screen.findByRole("group", { name: "Your own server" }));
+      const address = form.getByRole("textbox", { name: /^Address/ });
+      await s.user.clear(address);
+      await s.user.type(address, "http://10.0.0.5:8080/v1");
+      // Positive control: the typed address is in the form.
+      expect(address).toHaveValue("http://10.0.0.5:8080/v1");
+      expect(screen.queryByText(/is sent to|are sent to/)).toBeNull();
+    });
+
     it("Next saves a typed API key with the endpoint", async () => {
       const s = setup();
       await pickService(s, "AnthropicApi");
