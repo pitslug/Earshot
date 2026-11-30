@@ -655,13 +655,21 @@ pub fn set_dictionary(
 }
 
 /// Removes this phone from sync: the relay first, then the key, the token and the address.
-/// Meetings stay. A removal that fails starts a sync thread again only when one was running (the
-/// host's rule), so it never starts one with the screen away.
+/// Meetings stay. The host says gone before it stops the thread (T10.8 lane review) and never
+/// starts it again: when the removal fails the screen lifecycle acts on the screen again, so sync
+/// starts only from its own thread, only with the screen in front, and a hide heard during the
+/// removal leaves nothing running and nobody shown online.
 ///
 /// # Errors
 /// Fixed copy of the problem; nothing is deleted when the relay cannot be told.
 pub fn remove(services: &Services, sync: &PhoneSync) -> Result<SyncView, PhoneError> {
-    sync.host.remove_this_device(services).map_err(sync_error)?;
+    let removed = sync.host.remove_this_device_no_restart(services);
+    if removed.is_err()
+        && let Some(life) = sync.life.get()
+    {
+        life.again();
+    }
+    removed.map_err(sync_error)?;
     view(services, sync)
 }
 

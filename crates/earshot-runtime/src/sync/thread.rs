@@ -16,7 +16,13 @@
 //! progress cannot hold it up) and stops the regular beats; [`SyncThread::back`] after a resume
 //! makes the thread tick at once and beat after the first tick that reaches the relay.
 //! [`super::presence::Beats`] decides what is sent, behind one lock held across every presence
-//! send, so a gone and a beat never overtake each other.
+//! send, so a gone and a beat of one thread never overtake each other.
+//!
+//! A known limit (T10.8 fourth review): that lock is per thread. A gone sent by an earlier
+//! thread, even one whose wait timed out, can reach the relay after a new thread's first beat,
+//! and the relay orders presence by arrival only, so the other devices then show this device
+//! offline until its next beat ([`super::PRESENCE_EVERY`], 60 s). A per-device presence sequence
+//! on the relay would close it; it is not done.
 //!
 //! Summary offload (T11.3da): a thread started with [`SyncThread::start_offloading`] runs
 //! [`crate::offload::Offload::step`] after every tick, whatever its outcome (an unclaimed

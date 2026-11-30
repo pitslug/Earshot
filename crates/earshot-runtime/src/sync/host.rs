@@ -110,6 +110,12 @@ pub struct SyncHost {
     /// Tests: run once a page's client is built and before it is kept.
     #[cfg(test)]
     spare_built: Mutex<Option<SpareBuiltHook>>,
+    /// Tests: run by a removal after its thread has stopped and before it asks the relay.
+    #[cfg(test)]
+    before_removal: Mutex<Option<SpareBuiltHook>>,
+    /// Tests: how long a removal waits for its thread's gone ([`REMOVAL_GONE_WAIT`] unless set).
+    #[cfg(test)]
+    removal_gone_wait: Mutex<Duration>,
 }
 
 /// Tests: what runs between building a page's client and keeping it.
@@ -157,6 +163,10 @@ impl SyncHost {
             spares_made: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             spare_built: Mutex::new(None),
+            #[cfg(test)]
+            before_removal: Mutex::new(None),
+            #[cfg(test)]
+            removal_gone_wait: Mutex::new(REMOVAL_GONE_WAIT),
         }
     }
 
@@ -498,6 +508,8 @@ impl SyncHost {
             // summaries back. The next start tries again.
             return;
         };
+        // A gone an earlier thread sent may still land after this thread's first beat: an
+        // accepted limit, written at `say_gone`.
         // The new thread exists and has done nothing yet. Only now are the threads it takes
         // over from told: the running one (at once, not when the thread that joins it gets to
         // run) and any that was turned off and is still handing summaries back. Each starts no
@@ -615,9 +627,9 @@ impl SyncHost {
         self.stop_and_wait_locked();
     }
 
-    /// Removes this device from sync ([`super::remove_this_device`]): the thread is stopped and
-    /// waited for first, under the lifecycle lock, so no start slips in between the stop and
-    /// the deletions. When the removal fails the device is still set up, and it carries on
+    /// Removes this device from sync ([`super::remove_this_device`]): the thread says gone (at
+    /// most [`REMOVAL_GONE_WAIT`]) and is stopped and waited for first, under the lifecycle lock,
+    /// so no start slips in between the stop and the deletions. When the removal fails the device is still set up, and it carries on
     /// syncing only if it was syncing: the thread starts again only when one was in place before
     /// the stop (T10.8d review: a host that never started one, the phone before T10.8e, starts
     /// none).
@@ -625,9 +637,63 @@ impl SyncHost {
     /// # Errors
     /// The removal's problem; nothing is deleted when the server cannot be told.
     pub fn remove_this_device(&self, services: &Services) -> Result<(), SyncProblem> {
+        self.remove_locked(services, true)
+    }
+
+    /// [`Self::remove_this_device`] that never starts a thread again when the removal fails: the
+    /// host's own start path owns every start (T10.8 lane review). The phone's screen lifecycle
+    /// starts sync again itself when its screen is in front, so a removal that fails while the
+    /// screen has left never leaves a thread running, and no start happens outside the
+    /// lifecycle's thread, where a hide's gone and pause run one after the other.
+    ///
+    /// # Errors
+    /// As [`Self::remove_this_device`].
+    pub fn remove_this_device_no_restart(&self, services: &Services) -> Result<(), SyncProblem> {
+        self.remove_locked(services, false)
+    }
+
+    /// Tests: runs `hook` in the next removal after its thread has stopped (and said gone) and
+    /// before it asks the relay.
+    #[cfg(test)]
+    pub fn before_removal_request_for_test(&self, hook: SpareBuiltHook) {
+        *self
+            .before_removal
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(hook);
+    }
+
+    /// How long a removal waits for its thread's gone: [`REMOVAL_GONE_WAIT`] (tests may set it).
+    fn removal_gone_wait(&self) -> Duration {
+        #[cfg(test)]
+        return *self
+            .removal_gone_wait
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        #[cfg(not(test))]
+        REMOVAL_GONE_WAIT
+    }
+
+    /// Tests: a removal waits at most `wait` for its thread's gone.
+    #[cfg(test)]
+    pub fn set_removal_gone_wait_for_test(&self, wait: Duration) {
+        *self
+            .removal_gone_wait
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = wait;
+    }
+
+    /// A removal, starting the thread again after a failure when `restart` and one ran before.
+    fn remove_locked(&self, services: &Services, restart: bool) -> Result<(), SyncProblem> {
         // No start may slip in between the stop and the deletions.
         let _lifecycle = self.lifecycle();
         let was_syncing = self.slot().is_some();
+        // The thread stops syncing now, so it says gone first (T10.8 lane review), waited for at
+        // most `REMOVAL_GONE_WAIT`: a removal that then fails would otherwise leave the other
+        // devices showing this one online with nothing running, and one that succeeds is gone
+        // from their lists anyway. A thread started again after a failure says online itself.
+        if let Some(rx) = self.say_gone() {
+            let _ = rx.recv_timeout(self.removal_gone_wait());
+        }
         self.stop_and_wait_locked();
         // A bounded pass too: stopped and waited for, so none of its writes follows the
         // deletions.
@@ -638,10 +704,19 @@ impl SyncHost {
         }
         // The pages' own client was made for the address this computer is leaving.
         self.drop_spare();
+        #[cfg(test)]
+        if let Some(hook) = self
+            .before_removal
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            hook();
+        }
         let removed = super::remove_this_device(services, self.vault());
         if removed.is_err() {
-            // Still set up: carry on syncing, if it was.
-            if was_syncing {
+            // Still set up: carry on syncing, if it was and this host restarts here.
+            if was_syncing && restart {
                 self.start_locked(services);
             }
         } else {
@@ -889,6 +964,12 @@ impl SyncHost {
 
     /// [`Self::say_gone_within`] without the wait: the receiver hears once the send has
     /// finished; `None` when nothing is sent (no thread, or never seen online).
+    ///
+    /// A known limit (T10.8 fourth review): a gone sent by an earlier thread, even one whose wait
+    /// timed out, can reach the relay after a new thread's first beat, and the relay orders
+    /// presence by arrival only, so the other devices then show this one offline until its next
+    /// beat ([`super::PRESENCE_EVERY`], 60 s). A per-device presence sequence on the relay would
+    /// close it; it is not done.
     #[must_use]
     pub fn say_gone(&self) -> Option<std::sync::mpsc::Receiver<()>> {
         self.slot().as_ref().and_then(SyncThread::say_gone)
@@ -910,6 +991,10 @@ pub enum Join {
     /// This device was set up already: nothing was sent.
     AlreadySetUp,
 }
+
+/// How long a removal waits for its thread's gone presence before it stops the thread, at most
+/// (a judgement: the desktop's sleep wait and the phone's hide wait are the same 1.5 s).
+pub const REMOVAL_GONE_WAIT: Duration = Duration::from_millis(1500);
 
 /// How often a bounded pass's wait looks at its clock, at most.
 const PASS_LOOK: Duration = Duration::from_millis(20);

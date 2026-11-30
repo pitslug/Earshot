@@ -901,6 +901,71 @@ fn sync_host_pause_and_stop_tell_the_thread_to_stop_before_they_return() {
     }
 }
 
+/// T10.8 lane review: a removal says gone before it stops the thread and asks the relay, so a
+/// removal that then fails (the relay out of reach) leaves no device showing this one online.
+/// The host that does not restart (the phone) runs nothing afterwards; the one that does (the
+/// desktop) starts its thread again, which says online itself.
+#[test]
+fn sync_host_a_removal_says_gone_before_it_asks_the_relay() {
+    for restart in [false, true] {
+        let env = relay();
+        let url = env.relay.url();
+        let (a, b) = pair_for_pass(&url, "sync-host-remove-gone");
+        // Waits for the gone however loaded the host is: what is under test is the order
+        // (gone before the relay is asked), not the production wait's length.
+        b.host
+            .set_removal_gone_wait_for_test(Duration::from_secs(60));
+        b.host.start_if_on(&b.svc);
+        let b_device = b.svc.store().device();
+        let b_online = move |a: &Computer| {
+            devices(&a.svc, &a.host)
+                .unwrap()
+                .into_iter()
+                .any(|d| d.device == b_device && d.online)
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !b_online(&a) {
+            assert!(
+                Instant::now() < deadline,
+                "the other device never saw it online"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // After the thread stopped and before the relay is asked: what the other device sees,
+        // then the relay goes away so the removal fails.
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let seen_in_hook = Arc::clone(&seen);
+        let mut env = Some(env);
+        b.host.before_removal_request_for_test(Box::new(move || {
+            *seen_in_hook.lock().unwrap() = Some(b_online(&a));
+            drop(env.take());
+        }));
+        let removed = if restart {
+            b.host.remove_this_device(&b.svc)
+        } else {
+            b.host.remove_this_device_no_restart(&b.svc)
+        };
+        assert_eq!(removed, Err(SyncProblem::Unreachable));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            Some(false),
+            "the other device saw it gone before the relay was asked (restart {restart})"
+        );
+        assert_eq!(b.host.running(), restart, "restart {restart}");
+        assert!(b.vault.has().unwrap(), "still set up");
+        b.host.stop_thread_and_wait();
+    }
+}
+
+/// The removal's production wait for its gone, pinned apart from the test above (which sets a
+/// longer one so the order it checks does not depend on the host's load).
+#[test]
+fn sync_host_removal_gone_wait_is_one_and_a_half_seconds() {
+    assert_eq!(REMOVAL_GONE_WAIT, Duration::from_millis(1500));
+    let a = computer("sync-host-removal-wait");
+    assert_eq!(a.host.removal_gone_wait(), REMOVAL_GONE_WAIT);
+}
+
 // ---- T10.8g: one bounded pass ----
 
 /// The limit the pass tests give: never reached unless a test moves the hand clock.

@@ -864,6 +864,57 @@ fn sync_phone_with_the_screen_away_does_not_sync_while_the_process_lives() {
     host.stop_thread_and_wait();
 }
 
+/// T10.8 lane review: a failed removal never starts the sync thread itself; it asks the screen
+/// lifecycle to act again, so every start runs on the lifecycle's thread (where a hide's gone and
+/// pause run one after the other) and only with the screen in front. Here the lifecycle's steps
+/// touch no host: the thread that ran before the removal is not started again, and the
+/// lifecycle was asked once more.
+#[test]
+fn sync_phone_a_failed_removal_leaves_the_start_to_the_lifecycle() {
+    let (env, _computer, phone) = joined(quick());
+    let rec = Arc::new(Recorded::default());
+    let steps = Arc::clone(&rec) as Arc<dyn ScreenSteps>;
+    assert!(
+        phone
+            .sync
+            .life
+            .set(SyncLifecycle::new(steps, crate::spawn_named))
+            .is_ok()
+    );
+    let life = phone.sync.lifecycle().unwrap();
+    assert!(life.settled(SETTLE));
+    phone.sync.host.start_if_on(&phone.svc);
+    assert!(phone.sync.running());
+    let before = rec.screens().len();
+    drop(env);
+    let e = remove(&phone.svc, &phone.sync).unwrap_err();
+    assert_eq!(
+        e.message,
+        command_copy_in(SyncProblem::Unreachable, Wording::Phone)
+    );
+    assert!(!phone.sync.running(), "the removal started no thread");
+    assert!(life.settled(SETTLE));
+    assert_eq!(rec.screens().len(), before + 1, "the lifecycle acted again");
+    assert!(view(&phone.svc, &phone.sync).unwrap().set_up);
+}
+
+/// The control of the test above with the real lifecycle: the screen in front, a failed removal
+/// leaves sync running again (started by the lifecycle); with the screen away, nothing runs.
+#[test]
+fn sync_phone_a_failed_removal_syncs_again_only_with_the_screen_in_front() {
+    for screen in [Screen::Shown, Screen::Hidden] {
+        let (env, _computer, phone) = joined(quick());
+        let life = run_screen(&phone);
+        phone.sync.screen(screen);
+        assert!(life.settled(SETTLE));
+        drop(env);
+        assert!(remove(&phone.svc, &phone.sync).is_err());
+        assert!(life.settled(SETTLE));
+        assert_eq!(phone.sync.running(), screen == Screen::Shown, "{screen:?}");
+        phone.sync.close(CLOSE_WAIT);
+    }
+}
+
 /// T10.8f review: a meeting pulled from another device has no recording on the phone, and its
 /// detail says it was recorded elsewhere (`recorded_elsewhere`). The control: the phone's own
 /// meeting, after the same sync, does not say so.
