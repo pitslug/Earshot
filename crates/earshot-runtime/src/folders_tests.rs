@@ -14,11 +14,6 @@ use crate::MeetingJob;
 use crate::testutil::{TempDir, meeting, services};
 use crate::view::MeetingView;
 
-/// No sync facts read (T10.8t): no meeting not finished on another device is deleted.
-fn unknown() -> crate::delete::SyncFacts {
-    crate::delete::SyncFacts::Unknown
-}
-
 fn refused(r: Result<impl std::fmt::Debug, RuntimeError>) -> EditError {
     match r {
         Err(RuntimeError::Edit(e)) => e,
@@ -454,11 +449,7 @@ fn folders_two_deletions_in_a_row_do_not_collide() {
     let one = create(&svc, "One").unwrap();
     let two = create(&svc, "Two").unwrap();
     assert!(delete_keeping_meetings(&svc, one).unwrap().folder_deleted);
-    assert!(
-        delete_with_meetings(&svc, two, &unknown)
-            .unwrap()
-            .folder_deleted
-    );
+    assert!(delete_with_meetings(&svc, two).unwrap().folder_deleted);
     assert!(list(&svc).unwrap().is_empty());
     // Tombstones hold one cleared name and never count against a new name.
     create(&svc, "One").unwrap();
@@ -476,7 +467,7 @@ fn folders_delete_with_meetings_deletes_them_and_the_folder() {
     let f = create(&svc, "Retired").unwrap();
     move_meeting(&svc, a, Some(f)).unwrap();
     move_meeting(&svc, b, Some(f)).unwrap();
-    let done = delete_with_meetings(&svc, f, &unknown).unwrap();
+    let done = delete_with_meetings(&svc, f).unwrap();
     assert!(done.folder_deleted);
     assert_eq!(
         (
@@ -505,7 +496,7 @@ fn folders_delete_with_a_busy_meeting_leaves_the_folder_holding_it() {
     // A re-summarise or finishing holds the meeting: its deletion is refused MeetingBusy.
     let lease = svc.lease_meeting_for(busy, MeetingJob::Processing).unwrap();
 
-    let done = delete_with_meetings(&svc, f, &unknown).unwrap();
+    let done = delete_with_meetings(&svc, f).unwrap();
     assert_eq!(
         done,
         FolderDeletion {
@@ -527,7 +518,7 @@ fn folders_delete_with_a_busy_meeting_leaves_the_folder_holding_it() {
 
     // Once free, a second try finishes the job.
     drop(lease);
-    let done = delete_with_meetings(&svc, f, &unknown).unwrap();
+    let done = delete_with_meetings(&svc, f).unwrap();
     assert!(done.folder_deleted);
     assert_eq!((done.meetings_deleted, done.meetings_left), (1, 0));
     assert!(svc.store().meeting(busy).unwrap().unwrap().meta.deleted);
@@ -575,7 +566,7 @@ fn folders_keep_a_meeting_not_finished_on_another_device() {
         "reads as no folder"
     );
     crate::testutil::put_meeting_back(&svc, held_row);
-    let done = delete_with_meetings(&svc, f, &unknown).unwrap();
+    let done = delete_with_meetings(&svc, f).unwrap();
     assert_eq!(
         done,
         FolderDeletion {
@@ -593,7 +584,7 @@ fn folders_keep_a_meeting_not_finished_on_another_device() {
     crate::testutil::put_meeting_back(&svc, row);
     assert!(move_meeting(&svc, away, Some(g)).unwrap());
     assert!(move_meeting(&svc, away, Some(f)).unwrap());
-    let done = delete_with_meetings(&svc, f, &unknown).unwrap();
+    let done = delete_with_meetings(&svc, f).unwrap();
     assert!(done.folder_deleted);
     assert!(svc.store().meeting(away).unwrap().unwrap().meta.deleted);
     // What sync runs for a pulled tombstone is never refused for it.
@@ -603,32 +594,42 @@ fn folders_keep_a_meeting_not_finished_on_another_device() {
     assert!(svc.store().meeting(pulled).unwrap().unwrap().meta.deleted);
 }
 
-/// T10.8t: a folder's delete-with-meetings follows the deletion rule. A meeting not finished on
-/// another device goes when a case applies (here its device was removed from sync) and stays,
-/// with the folder, when none does (the just-missed control: its device seen a minute ago).
+/// T10.8t (the coordinator's ruling): a folder's delete-with-meetings leaves every meeting not
+/// finished on another device, even one a case applies to (its device removed from sync, as
+/// the desktop's own deletion would find), and the folder stays: such a meeting goes only
+/// through its own question. Control: the same meeting once its length arrived is deleted with
+/// the folder.
 #[test]
-fn folders_delete_with_meetings_deletes_a_stuck_meeting_only_when_a_case_applies() {
-    use crate::delete::SyncFacts;
+fn folders_delete_with_meetings_leaves_a_stuck_meeting_to_its_own_question() {
     let dir = TempDir::new("folders-delete-stuck");
     let (svc, _clock) = services(&dir);
     let away = meeting(&svc, "Away", 1);
     let f = create(&svc, "Stuck").unwrap();
     move_meeting(&svc, away, Some(f)).unwrap();
-    crate::testutil::unfinished_elsewhere(&svc, away);
-    let seen = || SyncFacts::Devices(vec![(crate::testutil::OTHER_DEVICE, 60)]);
-    let done = delete_with_meetings(&svc, f, &seen).unwrap();
-    assert_eq!((done.folder_deleted, done.meetings_left), (false, 1));
+    let row = crate::testutil::unfinished_elsewhere(&svc, away);
+    let removed = || crate::delete::SyncFacts::Devices(vec![]);
+    assert_eq!(
+        svc.stuck_deletion(away, &removed).unwrap(),
+        Some(crate::delete::StuckCase::Removed),
+        "a case applies"
+    );
+    let done = delete_with_meetings(&svc, f).unwrap();
+    assert_eq!(
+        (
+            done.folder_deleted,
+            done.meetings_deleted,
+            done.meetings_left
+        ),
+        (false, 0, 1)
+    );
     assert!(!svc.store().meeting(away).unwrap().unwrap().meta.deleted);
-    let asked = std::cell::Cell::new(0);
-    let removed = || {
-        asked.set(asked.get() + 1);
-        SyncFacts::Devices(vec![])
-    };
-    let done = delete_with_meetings(&svc, f, &removed).unwrap();
+    assert_eq!(names(&svc), ["Stuck"]);
+    // Control: its length arrived, so it is an ordinary meeting and goes with the folder.
+    crate::testutil::put_meeting_back(&svc, row);
+    let done = delete_with_meetings(&svc, f).unwrap();
     assert!(done.folder_deleted);
     assert_eq!(done.meetings_deleted, 1);
     assert!(svc.store().meeting(away).unwrap().unwrap().meta.deleted);
-    assert_eq!(asked.get(), 1, "the relay is asked once");
 }
 
 /// T14.26: a meeting deletion whose checkpoint another connection blocked (`Busy` after the
@@ -653,7 +654,7 @@ fn folders_delete_with_meetings_counts_busy_after_the_commit_as_deleted() {
         Err(RuntimeError::Store(earshot_store::StoreError::Busy(_)))
     ));
     assert!(svc.store().meeting(a).unwrap().unwrap().meta.deleted);
-    let done = delete_with_meetings(&svc, f, &unknown).unwrap();
+    let done = delete_with_meetings(&svc, f).unwrap();
     assert_eq!(
         done,
         FolderDeletion {
@@ -716,7 +717,7 @@ fn folders_a_meeting_moved_in_during_the_delete_loop_ends_unfiled() {
 
     // The hook runs with no lock held: moving here would deadlock otherwise.
     let mut moved = false;
-    let done = delete_with_meetings_then(&svc, f, &unknown, &mut |_| {
+    let done = delete_with_meetings_then(&svc, f, &mut |_| {
         if !moved {
             move_meeting(&svc, late, Some(f)).unwrap();
             moved = true;
@@ -745,7 +746,7 @@ fn folders_delete_of_an_unknown_folder_is_refused() {
     let (svc, _clock) = services(&dir);
     let ghost = EntityId::from_bytes([3; 16]);
     assert_eq!(
-        refused(delete_with_meetings(&svc, ghost, &unknown)),
+        refused(delete_with_meetings(&svc, ghost)),
         EditError::FolderNotFound(ghost)
     );
     assert_eq!(

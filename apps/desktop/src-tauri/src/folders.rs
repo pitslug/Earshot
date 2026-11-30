@@ -111,18 +111,15 @@ pub fn move_meeting(
 ///
 /// # Errors
 /// `invalid_id`, `folder_not_found`, `damaged` (a damaged meeting row on this
-/// computer, T14.64); store errors. `facts` decides a T10.8t case for a meeting not finished
-/// on another device (`crate::deletion::sync_facts`); deleting the folder's meetings is its
-/// question.
+/// computer, T14.64); store errors.
 pub fn delete(
     services: &Services,
     folder: &str,
     with_meetings: bool,
-    facts: &dyn Fn() -> earshot_runtime::delete::SyncFacts,
 ) -> Result<FolderDeleted, IpcError> {
     let folder = parse_id(folder)?;
     let done = if with_meetings {
-        folders::delete_with_meetings(services, folder, facts)?
+        folders::delete_with_meetings(services, folder)?
     } else {
         folders::delete_keeping_meetings(services, folder)?
     };
@@ -177,12 +174,7 @@ pub async fn delete_folder_keeping_meetings(
     folder: String,
 ) -> Result<FolderDeleted, IpcError> {
     let services = state.services()?;
-    blocking(move || {
-        delete(&services, &folder, false, &|| {
-            earshot_runtime::delete::SyncFacts::Unknown
-        })
-    })
-    .await
+    blocking(move || delete(&services, &folder, false)).await
 }
 
 /// Deletes a folder and its meetings. A meeting that is busy stays, and the folder stays with
@@ -191,15 +183,8 @@ pub async fn delete_folder_keeping_meetings(
 #[specta::specta]
 pub async fn delete_folder_with_meetings(
     state: State<'_, AppState>,
-    sync: State<'_, std::sync::Arc<crate::sync_settings::SyncHost>>,
     folder: String,
 ) -> Result<FolderDeleted, IpcError> {
     let services = state.services()?;
-    let host = std::sync::Arc::clone(&sync);
-    blocking(move || {
-        delete(&services, &folder, true, &|| {
-            crate::deletion::sync_facts(&services, &host)
-        })
-    })
-    .await
+    blocking(move || delete(&services, &folder, true)).await
 }

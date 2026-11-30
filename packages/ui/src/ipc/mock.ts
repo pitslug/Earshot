@@ -813,9 +813,8 @@ export function createMockIpc(data: MockIpcData = {}): Ipc {
     // T10.8h: a meeting not finished on another device is locked and kept as a recording is.
     recording: (id) => live !== null && live.row.id === id,
     unfinishedElsewhere,
-    // T10.8t: a stuck meeting with a case goes with its folder, as the runtime does.
-    busy: (id) =>
-      jobs.has(id) || (live !== null && live.row.id === id) || (unfinishedElsewhere(id) && data.stuck?.[id] === undefined),
+    // T10.8t: a stuck meeting stays whatever its case: only its own question deletes it.
+    busy: (id) => jobs.has(id) || (live !== null && live.row.id === id) || unfinishedElsewhere(id),
     remove: (id) => {
       meetings.splice(
         meetings.findIndex((m) => m.id === id),

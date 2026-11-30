@@ -385,18 +385,13 @@ pub fn delete_keeping_meetings(
 /// in the closing transaction of [`delete_keeping_meetings`] (a meeting moved in during the
 /// loop is unfiled, not deleted); otherwise the folder stays with what is left.
 ///
-/// A meeting not finished on another device is deleted only when a T10.8t case applies
-/// ([`Services::stuck_deletion`] over `facts`, asked at most once per call and only when such a
-/// meeting is met): the user asked to delete the folder's meetings, which is the question.
-///
 /// # Errors
 /// [`EditError::FolderNotFound`]; store errors outside the meeting deletions.
 pub fn delete_with_meetings(
     services: &Services,
     folder: EntityId,
-    facts: &dyn Fn() -> crate::delete::SyncFacts,
 ) -> Result<FolderDeletion, RuntimeError> {
-    delete_with_meetings_then(services, folder, facts, &mut |_| {})
+    delete_with_meetings_then(services, folder, &mut |_| {})
 }
 
 /// [`delete_with_meetings`], calling `after_each` (with no lock held) after each meeting's
@@ -404,22 +399,17 @@ pub fn delete_with_meetings(
 pub(crate) fn delete_with_meetings_then(
     services: &Services,
     folder: EntityId,
-    facts: &dyn Fn() -> crate::delete::SyncFacts,
     after_each: &mut dyn FnMut(EntityId),
 ) -> Result<FolderDeletion, RuntimeError> {
-    // Read once, when first needed: the relay is asked at most once per folder deletion.
-    let read = std::cell::OnceCell::new();
-    let once = || read.get_or_init(facts).clone();
     delete_with_meetings_using(
         services,
         folder,
         &mut |m| {
-            // Not deleted here while it has not finished on another device (T10.8h) and no
-            // T10.8t case applies: it counts as left, and the folder stays with it. A pulled
-            // tombstone still deletes it.
-            if services.deletion_activity(m)? == Some(MeetingActivity::UnfinishedElsewhere)
-                && services.stuck_deletion(m, &once)?.is_none()
-            {
+            // Not deleted here while it has not finished on another device (T10.8h): it counts
+            // as left, and the folder stays with it, even when a T10.8t case applies; such a
+            // meeting goes only through its own Delete / Keep question (the coordinator's
+            // ruling, 2026-11-30). A pulled tombstone still deletes it.
+            if services.deletion_activity(m)? == Some(MeetingActivity::UnfinishedElsewhere) {
                 return Err(EditError::UnfinishedElsewhere(m).into());
             }
             services.delete_meeting(m).map(drop)
