@@ -36,7 +36,20 @@
 //! sync turned off: gone is said once and nothing this phone asked is handed back. The two kind
 //! switches ask a running thread for a tick now. What a tick brought reaches the screen as ids
 //! only ([`SyncEvent`]), and a pulled meeting deletion sweeps the shared notes
-//! ([`sweep_shared_notes`]). No summary offload (T10.9).
+//! ([`sweep_shared_notes`]).
+//!
+//! Summaries (T10.9a, PLAN D19): the phone writes none itself. The host's offload seam is set
+//! here, before the first start ([`PhoneSync::ask_computers`]): the runtime's
+//! `offload::AskingHost`, which goes on with a meeting's run when a computer hands its request
+//! back (only computer steps, on a thread of its own under the meeting's lease) and declines any
+//! request addressed to the phone (`no_writer`). A meeting's cleanup asks through the same
+//! writers ([`PhoneSync::computers_only`]: they build no local or online writer; each peer
+//! lookup bounded). The names the other devices give themselves are kept in process
+//! ([`PhoneSync::names`]): from the presence the sync thread reads, the Sync page's device list
+//! and each lookup, so the meeting page's waiting banner names the computer with no request of
+//! its own. Stop ([`stop_waiting`]) withdraws the request and asks a running thread for a tick; its
+//! command is registered with the banner that calls it (T10.9b: the phone tour requires every
+//! registered command to be reached by the UI).
 //!
 //! One exception, T10.8g (the owner, 2026-11-30): once a meeting's cleanup ends, one bounded
 //! pass ([`PhoneSync::pass_after_cleanup`], the host's `pass_within`) sends what the meeting made, on
@@ -55,14 +68,19 @@
 //! [`PhoneSync::hear_changes`]'s listener as a thread's tick does. A Finish (T10.4m) runs no pass:
 //! it is started from the meeting page, so the app is open and its sync thread does the work.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
+use earshot_core::identity::DeviceId;
 use earshot_runtime::Services;
+use earshot_runtime::offload::{AskingHost, ComputersOnly};
 use earshot_runtime::sync::{
-    Join, PassOutcome, SyncChanges, SyncHost, SyncProblem, SyncTiming, SyncVault, check_address,
+    Heard, Join, PassOutcome, PresenceListener, SyncChanges, SyncHost, SyncProblem, SyncTiming,
+    SyncVault, check_address,
 };
+use earshot_views::summary_order::{Named, StepContext, stop_copy};
 use earshot_views::sync::{
     SyncDeviceView, SyncView, Wording, address_copy_in, command_copy_in, device_view, view_in,
 };
@@ -408,6 +426,50 @@ thread_local! {
 pub struct PhoneSync {
     host: Arc<SyncHost>,
     life: OnceLock<SyncLifecycle>,
+    known: Arc<Known>,
+}
+
+/// What the phone has heard its other devices say of themselves (T10.9a, the desktop's
+/// `offload::COMPUTERS`): in process only, never stored.
+#[derive(Debug, Default)]
+struct Known(Mutex<BTreeMap<DeviceId, Named>>);
+
+impl Known {
+    /// Remembers `device`; whether its name is new or changed. A writer kind or model place is
+    /// kept as heard (a device that stops offering loses them).
+    fn remember(
+        &self,
+        device: DeviceId,
+        name: Option<String>,
+        writer: Option<earshot_runtime::offload::WriterKind>,
+        place: Option<earshot_runtime::sync::ModelPlace>,
+    ) -> bool {
+        let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let known = all.entry(device).or_default();
+        let renamed = name.is_some() && known.name != name;
+        if name.is_some() {
+            known.name = name;
+        }
+        known.writer = writer;
+        known.place = place;
+        renamed
+    }
+
+    /// The devices of `heard` whose name was new or changed.
+    fn hear(&self, heard: &[Heard]) -> Vec<DeviceId> {
+        heard
+            .iter()
+            .filter(|h| self.remember(h.device, h.name.clone(), h.writer_kind, h.model_place))
+            .map(|h| h.device)
+            .collect()
+    }
+
+    fn names(&self) -> BTreeMap<DeviceId, Named> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
 }
 
 impl PhoneSync {
@@ -420,10 +482,46 @@ impl PhoneSync {
     /// A host with other thread timings (tests).
     #[must_use]
     pub fn with_timing(vault: Arc<dyn SyncVault>, timing: SyncTiming) -> Self {
+        let host = Arc::new(SyncHost::with_timing(vault, timing));
+        let known = Arc::new(Known::default());
+        // The names the other devices give themselves, whenever the thread reads presence for its
+        // own work, heard before any start.
+        host.set_presence_listener(Self::listener_of(&known));
         Self {
-            host: Arc::new(SyncHost::with_timing(vault, timing)),
+            host,
             life: OnceLock::new(),
+            known,
         }
+    }
+
+    fn listener_of(known: &Arc<Known>) -> PresenceListener {
+        let known = Arc::clone(known);
+        Arc::new(move |heard: &[Heard]| known.hear(heard))
+    }
+
+    /// The names this phone has heard its other devices give themselves (module docs).
+    #[must_use]
+    pub fn names(&self) -> BTreeMap<DeviceId, Named> {
+        self.known.names()
+    }
+
+    /// The writers a meeting's cleanup asks its computers with (T10.9a): no local or online
+    /// writer, each peer lookup bounded, what each lookup hears kept in [`Self::names`].
+    #[must_use]
+    pub fn computers_only(&self) -> ComputersOnly {
+        ComputersOnly::new(self.host.vault(), Some(Self::listener_of(&self.known)))
+    }
+
+    /// Makes the phone an offload host that writes nothing (T10.9a, module docs), before the
+    /// first start: a hand-back goes on with [`Self::computers_only`] on a thread `spawn` starts,
+    /// over the store `services` gives once open; a request addressed to the phone is declined.
+    pub fn ask_computers(
+        &self,
+        services: Arc<dyn Fn() -> Option<Services> + Send + Sync>,
+        spawn: earshot_runtime::offload::Spawn,
+    ) {
+        let host = AskingHost::new(services, self.computers_only(), spawn);
+        self.host.set_offload_host(Arc::new(host));
     }
 
     /// The host over the phone's Android Keystore vault.
@@ -582,13 +680,46 @@ pub fn view(services: &Services, sync: &PhoneSync) -> Result<SyncView, PhoneErro
 /// # Errors
 /// Fixed copy of the problem.
 pub fn devices(services: &Services, sync: &PhoneSync) -> Result<Vec<SyncDeviceView>, PhoneError> {
-    Ok(sync
-        .host
-        .list_devices(services)
-        .map_err(sync_error)?
-        .into_iter()
-        .map(device_view)
-        .collect())
+    let listed = sync.host.list_devices(services).map_err(sync_error)?;
+    // What each says of itself names it on the meeting page too (T10.9a).
+    for d in listed.iter().filter(|d| !d.this_device) {
+        sync.known
+            .remember(d.device, d.name.clone(), d.writer_kind, d.model_place);
+    }
+    Ok(listed.into_iter().map(device_view).collect())
+}
+
+/// The waiting banner's Stop (T10.9a, the desktop's `stop_waiting_summary`): withdraws this
+/// phone's request and ends the run waiting on it (`summary_order::run::stop_waiting`), then asks
+/// a running sync thread for a tick, so the withdrawal goes out at once. `None` when it stopped;
+/// else the desktop's fixed copy saying why nothing was stopped.
+///
+/// # Errors
+/// An unknown id or deleted meeting, a busy meeting; fixed copy of a store failure.
+pub fn stop_waiting(
+    services: &Services,
+    sync: &PhoneSync,
+    meeting: &str,
+) -> Result<Option<String>, PhoneError> {
+    use earshot_runtime::summary_order::run::StopAnswer;
+    let meeting = crate::parse_id(meeting)?;
+    let answer =
+        earshot_runtime::summary_order::run::stop_waiting(services, meeting).map_err(|e| {
+            crate::speaker_error(
+                earshot_views::ViewError::Runtime(e),
+                crate::CHANGE_FAILED_COPY,
+            )
+        })?;
+    if matches!(
+        answer,
+        StopAnswer::Stopped { .. } | StopAnswer::AlreadyWritten { .. }
+    ) {
+        sync.tick_soon();
+    }
+    Ok(stop_copy(
+        answer,
+        &StepContext::read(services, sync.names()),
+    ))
 }
 
 /// Joins the vault of the relay at `address` with a pairing code shown on another device. The

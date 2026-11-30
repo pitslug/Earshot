@@ -25,6 +25,7 @@
 //! [`join_with_code`]; [`remove_this_device`] undoes it.
 
 mod client;
+pub(crate) use client::TimeLeft;
 mod engine;
 pub mod host;
 mod presence;

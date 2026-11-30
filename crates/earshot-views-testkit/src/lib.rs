@@ -2,8 +2,10 @@
 //! runtime writes it, shared by the tests of earshot-views, the desktop and the phone. A
 //! dev-dependency only: the ci `net` step fails if a shipped crate depends on it normally
 //! (`net_guard::TEST_SUPPORT_PACKAGES`). Also a loopback proxy a test can shut
-//! ([`gate_proxy::GateProxy`], T10.8g), so the phone's tests name no socket type themselves.
+//! ([`gate_proxy::GateProxy`], T10.8g), so the phone's tests name no socket type themselves, and a
+//! computer that writes summaries for the phone ([`fake_helper::FakeHelper`], T10.9a).
 
+pub mod fake_helper;
 pub mod gate_proxy;
 
 use std::sync::Arc;

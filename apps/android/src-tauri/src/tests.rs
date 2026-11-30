@@ -276,7 +276,14 @@ fn phone_meeting_detail_reads_through_the_shared_builder() {
     let unknown = EntityId::from_bytes([9; 16]).to_string();
     let asker = {
         let (slot, unknown) = (Arc::clone(&slot), unknown.clone());
-        std::thread::spawn(move || detail_from(&slot, &unknown, Duration::from_secs(600)))
+        std::thread::spawn(move || {
+            detail_from(
+                &slot,
+                &unknown,
+                Duration::from_secs(600),
+                std::collections::BTreeMap::new(),
+            )
+        })
     };
     assert!(
         slot.wait_for_waiters(1, Duration::from_secs(60)),
@@ -287,7 +294,13 @@ fn phone_meeting_detail_reads_through_the_shared_builder() {
         asker.join().unwrap().unwrap_err(),
         PhoneError::from(ViewError::NotFound)
     );
-    let e = detail_from(&slot, "not an id", Duration::ZERO).unwrap_err();
+    let e = detail_from(
+        &slot,
+        "not an id",
+        Duration::ZERO,
+        std::collections::BTreeMap::new(),
+    )
+    .unwrap_err();
     assert_eq!(
         (e.kind.as_str(), e.message.as_str(), e.retryable),
         (
@@ -307,7 +320,13 @@ fn phone_meeting_detail_of_a_stored_meeting() {
     slot.fill(open_services(&dir.0.join("app-data")));
     let services = slot.services(Duration::ZERO).unwrap();
     let f = earshot_views_testkit::call_meeting(&services, 1);
-    let d = detail_from(&slot, &f.meeting.to_string(), Duration::ZERO).unwrap();
+    let d = detail_from(
+        &slot,
+        &f.meeting.to_string(),
+        Duration::ZERO,
+        std::collections::BTreeMap::new(),
+    )
+    .unwrap();
     assert_eq!(d.id, f.meeting.to_string());
     assert_eq!(d.header.title, "Vendor review");
     let lines: Vec<String> = d.transcript.iter().map(|r| r.segment_id.clone()).collect();
@@ -348,7 +367,13 @@ fn speakers_slot(dir: &TempDir, seed: u64) -> (StoreSlot, earshot_views_testkit:
 
 /// The name and person the detail shows for `speaker` now.
 fn card_of(slot: &StoreSlot, meeting: &str, speaker: EntityId) -> (String, Option<String>) {
-    let d = detail_from(slot, meeting, Duration::ZERO).unwrap();
+    let d = detail_from(
+        slot,
+        meeting,
+        Duration::ZERO,
+        std::collections::BTreeMap::new(),
+    )
+    .unwrap();
     let card = d
         .speakers
         .iter()
@@ -450,13 +475,13 @@ fn phone_a_meeting_recorded_on_another_device_says_so() {
     let dir = TempDir::new("elsewhere");
     let (slot, f) = speakers_slot(&dir, 26);
     let m = f.meeting.to_string();
-    let here = detail_from(&slot, &m, Duration::ZERO).unwrap();
+    let here = detail_from(&slot, &m, Duration::ZERO, std::collections::BTreeMap::new()).unwrap();
     assert!(!here.audio_kept && !here.recorded_elsewhere);
     earshot_views_testkit::recorded_on_another_device(
         &slot.services(Duration::ZERO).unwrap(),
         f.meeting,
     );
-    let d = detail_from(&slot, &m, Duration::ZERO).unwrap();
+    let d = detail_from(&slot, &m, Duration::ZERO, std::collections::BTreeMap::new()).unwrap();
     assert!(!d.audio_kept);
     assert!(d.recorded_elsewhere);
     let saved = save_from(
@@ -526,7 +551,7 @@ fn phone_ignore_and_unignore_a_voice() {
     let (slot, f) = speakers_slot(&dir, 24);
     let m = f.meeting.to_string();
     let ignored = |slot: &StoreSlot| {
-        detail_from(slot, &m, Duration::ZERO)
+        detail_from(slot, &m, Duration::ZERO, std::collections::BTreeMap::new())
             .unwrap()
             .speakers
             .iter()
@@ -1028,7 +1053,13 @@ fn phone_recovered_recordings_are_shown_until_the_screen_drew_them() {
     start_opening(&again, Ok(dir.0.join("app-data")));
     assert_eq!(recovered_from(&again, wait).unwrap(), []);
     // The meeting itself is there, with its saved audio.
-    let detail = detail_from(&again, &meeting.to_string(), wait).unwrap();
+    let detail = detail_from(
+        &again,
+        &meeting.to_string(),
+        wait,
+        std::collections::BTreeMap::new(),
+    )
+    .unwrap();
     assert!(detail.audio_kept);
 }
 

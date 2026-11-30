@@ -2475,3 +2475,82 @@ fn in_person_production_work_loads_onnx_before_the_final_pass_and_says_what_it_r
     assert_eq!(report.library_fallbacks, [Accelerator::Cuda]);
     assert_eq!(report.verdict(), CleanupVerdict::Done);
 }
+
+// ---- the cleanup that asks a computer (T10.9a) ----
+
+fn init_nothing(
+    _: &ModelDir,
+    _: &str,
+    _: &[Accelerator],
+    _: &mut dyn FnMut(Accelerator, &RuntimeError),
+) -> Result<PathBuf, RuntimeError> {
+    Ok(PathBuf::from("cpu-library"))
+}
+
+fn after_passing(
+    _: &Services,
+    _: &LiveOutcome,
+    run: &AfterMeeting<'_>,
+    _: &mut dyn FnMut(HostStep<'_>),
+) -> HostOutcome {
+    assert!(
+        run.summary.is_none() && run.order_run.is_none(),
+        "no writer"
+    );
+    done(HostPost::NothingToProcess)
+}
+
+fn after_failing(
+    _: &Services,
+    _: &LiveOutcome,
+    _: &AfterMeeting<'_>,
+    _: &mut dyn FnMut(HostStep<'_>),
+) -> HostOutcome {
+    HostOutcome::not_started(RuntimeError::Internal("the pass failed"))
+}
+
+/// The asking work runs the stored order's computer steps once the final pass has stored its
+/// transcript (here the computer is not reachable: sync is off, so the step is recorded and the
+/// run ends with nothing written), and asks nothing after a failed pass or with an order that
+/// holds no computer step.
+#[test]
+fn in_person_asking_work_asks_the_computers_after_the_final_pass() {
+    use crate::summary_order::run::{OutcomeWord, RunView, run_view};
+    use crate::summary_order::{OrderStep, SummaryOrder, set_summary_order};
+    let desk = earshot_core::identity::DeviceId::from_bytes([7; 16]);
+    let dir = TempDir::new("in-person-asking");
+    let (svc, _) = services(&dir);
+    let plan = plan_on(ThermalState::Cool, PowerSupply::Mains);
+    let models = ModelDir::new(dir.0.join("models"));
+    let writers =
+        crate::offload::ComputersOnly::new(Arc::new(crate::sync::MemoryVault::default()), None);
+    let run = |after: RunAfter| {
+        let outcome = recorded_in_room(&svc, &plan);
+        let work = super::asking::asking(
+            production_work_on(&models, &plan, init_nothing, after),
+            writers.clone(),
+        );
+        cleanup_now(&svc, &outcome, &plan, work, &*Fixed::cool(), &clocks());
+        outcome.meeting
+    };
+    // The default order (this device's local model): nothing is asked or recorded.
+    let m = run(after_passing);
+    assert!(matches!(run_view(&svc.store(), m).unwrap(), RunView::None));
+    set_summary_order(
+        &mut svc.store(),
+        &SummaryOrder::new(vec![OrderStep::LOCAL, OrderStep::Computer(desk)]).unwrap(),
+        None,
+    )
+    .unwrap();
+    // A failed pass asks nothing.
+    let m = run(after_failing);
+    assert!(matches!(run_view(&svc.store(), m).unwrap(), RunView::None));
+    // A pass that stored its transcript: the computer step, and only it, is tried.
+    let m = run(after_passing);
+    let RunView::Ended(ended) = run_view(&svc.store(), m).unwrap() else {
+        panic!("the run ended");
+    };
+    assert_eq!(ended.steps, [OrderStep::Computer(desk)]);
+    assert_eq!(ended.outcome_of(0), Some(OutcomeWord::Offline));
+    assert_eq!(ended.writer, None);
+}

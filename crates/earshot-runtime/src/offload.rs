@@ -1740,6 +1740,14 @@ pub fn write_for_request(
     }
 }
 
+// A device that writes no summary itself asks its computers (T10.9a).
+#[path = "offload_asking.rs"]
+mod asking;
+pub use asking::{
+    AskingHost, CONTINUE_THREAD, ComputersOnly, PEER_LOOKUP_LIMIT, Spawn, ask_computers,
+    choose_device_within, computer_steps,
+};
+
 #[cfg(test)]
 #[path = "offload_tests.rs"]
 mod tests;

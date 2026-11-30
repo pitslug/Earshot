@@ -1286,6 +1286,12 @@ fn drive(
     }
 }
 
+// The cleanup whose summary step asks a computer (T10.9a), a path of its own: the work above
+// stays the one that runs no summary at all.
+#[path = "in_person_asking.rs"]
+mod asking;
+pub use asking::production_work_asking;
+
 #[cfg(test)]
 #[path = "in_person_meeting_tests.rs"]
 mod tests;

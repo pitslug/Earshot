@@ -391,6 +391,28 @@ impl StepContext {
     }
 }
 
+/// The answer to the waiting banner's Stop (T14.66): `None` when it stopped (the page reads the
+/// meeting again and its run note says so), else fixed copy to show.
+#[must_use]
+pub fn stop_copy(
+    answer: earshot_runtime::summary_order::run::StopAnswer,
+    cx: &StepContext,
+) -> Option<String> {
+    use earshot_runtime::summary_order::run::StopAnswer;
+    match answer {
+        StopAnswer::Stopped { .. } => None,
+        StopAnswer::AlreadyWritten {
+            device: Some(device),
+        } => Some(fill(
+            &COPY.stop.already_written,
+            &[("device", &cx.device(device))],
+        )),
+        // Another device may have written it: no device is named.
+        StopAnswer::AlreadyWritten { device: None } => Some(COPY.stop.already_summarised.clone()),
+        StopAnswer::NotWaiting => Some(COPY.stop.not_waiting.clone()),
+    }
+}
+
 /// A step as a banner's subject.
 #[must_use]
 pub fn writer_name(step: OrderStep, cx: &StepContext) -> String {

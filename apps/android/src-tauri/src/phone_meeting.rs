@@ -18,8 +18,11 @@
 //!   [`screen_update`] (the hold's notes included), and the live transcript's lag is the backlog
 //!   the next meeting's cleanup reads. No live words reach the screen (the owner, 2026-11-28).
 //! - **Cleanup** (the [`CleanupFn`] the run hands over, run by the screen on a thread of its
-//!   own): `cleanup` with `production_work`, the only way outside the runtime to build its work,
-//!   which runs no summary writer (summaries on the phone are T10.4a), and a [`CleanupContext`]
+//!   own): `cleanup` with `production_work_asking` (T10.9a): `production_work`, the only way
+//!   outside the runtime to build its work, then asking the computers of the stored order to
+//!   write the summary through the sync writers (`PhoneSync::computers_only`, which build no
+//!   local or online writer; an order with no computer step asks nothing); the final pass itself
+//!   runs no summary writer. With a [`CleanupContext`]
 //!   of the phone's readings, the meeting's queue ticket, a stop token the app's exit cancels
 //!   ([`PhoneMeetings::stop_cleanups`]) and the recording meeting's backlog; a newer meeting's
 //!   needs reach it through that backlog (a re-transcription waits while a meeting falls behind)
@@ -47,11 +50,12 @@ use earshot_runtime::host::{self, ModelUse};
 use earshot_runtime::in_person_meeting::{
     CleanupClocks, CleanupContext, CleanupVerdict, DeviceReadings, FinishCheck, FinishPlan,
     InPersonPlan, Readings, Retranscription, load_onnx_for, plan_for_finish, plan_for_meeting,
-    production_work, run_session, start_meeting, unfinished_outcome,
+    production_work_asking, run_session, start_meeting, unfinished_outcome,
 };
 use earshot_runtime::live::{LiveConfig, LiveOutcome, LiveSession, RuntimeEvent};
 use earshot_runtime::meeting_queue::{MeetingQueue, TicketEnd};
 use earshot_runtime::model_names::HELPERS_MODEL;
+use earshot_runtime::offload::ComputersOnly;
 use earshot_runtime::{RuntimeError, Services};
 
 use crate::finish_meeting::{
@@ -157,16 +161,20 @@ pub struct PhoneMeetings {
     stops: Arc<Stops>,
     /// The meetings a cleanup runs on now (shared with the finishes).
     cleaning: Arc<Cleaning>,
+    /// The writers a cleanup asks its computers with (T10.9a).
+    asking: ComputersOnly,
 }
 
 impl PhoneMeetings {
     /// Meetings over the store in `slot`, the models in `models` taken through `jobs`, each
-    /// claimed in `cleaning` until its cleanup ends.
+    /// claimed in `cleaning` until its cleanup ends, each summary asked of a computer with
+    /// `asking`.
     pub(crate) fn new(
         slot: Arc<StoreSlot>,
         models: ModelDir,
         jobs: Arc<ModelJobs>,
         cleaning: Arc<Cleaning>,
+        asking: ComputersOnly,
     ) -> Self {
         Self {
             slot,
@@ -176,6 +184,7 @@ impl PhoneMeetings {
             backlogs: Arc::new(Backlogs::default()),
             stops: Arc::new(Stops::default()),
             cleaning,
+            asking,
         }
     }
 
@@ -210,6 +219,7 @@ impl PhoneMeetings {
             models: self.models.clone(),
             backlogs: Arc::clone(&self.backlogs),
             stops: Arc::clone(&self.stops),
+            asking: self.asking.clone(),
         }
     }
 }
@@ -219,6 +229,7 @@ struct CleanupParts {
     models: ModelDir,
     backlogs: Arc<Backlogs>,
     stops: Arc<Stops>,
+    asking: ComputersOnly,
 }
 
 impl CleanupParts {
@@ -236,6 +247,7 @@ impl CleanupParts {
             models,
             backlogs,
             stops,
+            asking,
         } = self;
         Box::new(move || {
             let Ready {
@@ -250,7 +262,7 @@ impl CleanupParts {
                 &services,
                 &outcome,
                 &plan,
-                production_work(&models, &plan),
+                production_work_asking(&models, &plan, asking),
                 &CleanupContext {
                     readings: &readings,
                     clocks: &clocks,
