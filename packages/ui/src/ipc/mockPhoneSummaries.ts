@@ -32,6 +32,8 @@ export type MockPhoneSummariesOptions = {
   keystoreFails?: boolean;
   /** Every change is stored, then its read fails: it answers `null`. */
   rereadFails?: boolean;
+  /** Every read without listing fails too (the section's fallback read after a change). */
+  quietReadFails?: boolean;
 };
 
 /** The mock with how many times the relay was asked for the computers. */
@@ -156,7 +158,12 @@ export function createMockPhoneSummaries(options: MockPhoneSummariesOptions = {}
 
   return {
     relayRequests: () => requests,
-    phoneSummaries: async (list) => view(list),
+    phoneSummaries: async (list) => {
+      if (!list && options.quietReadFails) {
+        throw new IpcFailure({ kind: "internal", message: "Earshot could not read its meetings. Try again.", retryable: false });
+      }
+      return view(list);
+    },
     setPhoneSummaryOrder: async (next, given) => {
       if (next.some((s) => s.kind === "ClaudeCode" || s.kind === "Codex")) refuse(ORDER_COPY.phone.agent_cli);
       if (next.length > 3) refuse(ORDER_COPY.refusals.too_many_steps);

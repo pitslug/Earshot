@@ -221,6 +221,43 @@ describe("phone summaries", () => {
     expect(ticked(region)).toEqual([]);
   });
 
+  it("phone summaries: a key stored whose section cannot be read is cleared from the field and the section says so", async () => {
+    const { user, calls } = renderPhone(undefined, {
+      steps: [{ kind: "Endpoint" }],
+      pick: "AnthropicApi",
+      endpoint: { url: "https://api.anthropic.com", model: "claude-invented" },
+      rereadFails: true,
+      quietReadFails: true,
+    });
+    const region = await openSummaries(user);
+    await untilShown(() => within(region).getByLabelText("API key"));
+    await user.type(within(region).getByLabelText("API key"), KEY);
+    await user.click(within(region).getByRole("button", { name: "Save key" }));
+    // Stored, then both reads failed: the typed key is gone, and the section says it could not
+    // be read; no refusal is shown for something saved.
+    await untilShown(() => within(region).getByText(ORDER_COPY.page.not_read));
+    expect(within(region).getByLabelText("API key")).toHaveValue("");
+    expect(document.body.innerHTML).not.toContain("SECRET93");
+    expect(calls).toContain("setPhoneApiKey");
+  });
+
+  it("phone summaries: with a remote address stored, typing a local one still names the stored host", async () => {
+    const { user } = renderPhone(undefined, {
+      steps: [{ kind: "Endpoint" }],
+      pick: "OwnServer",
+      endpoint: { url: "https://llm.example.test/v1", model: "invented" },
+    });
+    const region = await openSummaries(user);
+    await user.click(within(region).getByRole("button", { name: /^Your own server, / }));
+    const stored = fillCopy(REMOTE, { host: "llm.example.test" });
+    await untilShown(() => within(region).getByText(stored));
+    const address = within(region).getByRole("textbox", { name: "Address" });
+    await user.clear(address);
+    await user.type(address, "http://192.168.1.10:8080/v1");
+    // Meetings still go to the stored host until the new address is saved.
+    expect(within(region).getByText(stored)).toBeInTheDocument();
+  });
+
   it("phone summaries: an address on the local network needs no disclosure", async () => {
     const { user } = renderPhone(undefined, {
       pick: "OwnServer",

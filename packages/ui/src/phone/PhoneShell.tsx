@@ -2401,29 +2401,37 @@ function SummariesSection() {
   // One change at a time: the section as stored, or the refusal (fixed copy) and nothing. A
   // change's answer lists no computers (only the opening asks the relay), so the ones last
   // listed are kept; a change stored whose read failed is read again here without listing, and
-  // if that fails too the section says it could not be read (the change stands).
-  const apply = async (step: () => Promise<PhoneSummariesView | null>): Promise<PhoneSummariesView | null> => {
-    if (busyNow.current) return null;
+  // if that fails too the section says it could not be read: the change stands, and answers as
+  // stored (`stored: true` with no view), so a form clears what it saved (a typed key above all).
+  const apply = async (
+    step: () => Promise<PhoneSummariesView | null>,
+  ): Promise<{ stored: boolean; view: PhoneSummariesView | null }> => {
+    if (busyNow.current) return { stored: false, view: null };
     busyNow.current = true;
     setBusy(true);
     setNotice(null);
+    let v: PhoneSummariesView | null;
     try {
-      let v = await step();
+      v = await step();
+    } catch (e) {
+      setNotice(errorText(e));
+      busyNow.current = false;
+      setBusy(false);
+      return { stored: false, view: null };
+    }
+    try {
       if (v === null) {
         try {
           v = await ipc.phoneSummaries(false);
         } catch (e) {
           setReadError(errorText(e));
-          return null;
+          return { stored: true, view: null };
         }
       }
       const answered = v;
       setReadError(null);
       setView((last) => keepListed(answered, last));
-      return answered;
-    } catch (e) {
-      setNotice(errorText(e));
-      return null;
+      return { stored: true, view: answered };
     } finally {
       busyNow.current = false;
       setBusy(false);
@@ -2473,7 +2481,7 @@ function SummariesSection() {
     setEndpointRequest(0);
     setEndpointReveal(0);
     focusNext.current = { key: ONLINE_ROW, control: "picker" };
-    void apply(() => ipc.pickPhoneService(service)).then((v) => {
+    void apply(() => ipc.pickPhoneService(service)).then(({ view: v }) => {
       if (v !== null && endpointTicked && !v.steps.some((s) => s.step.kind === "Endpoint")) {
         setEndpointReveal((n) => n + 1);
       }
@@ -2484,12 +2492,12 @@ function SummariesSection() {
     if (view === null) return false;
     const fields = { url: change.url ?? view.endpoint.url, model: change.model ?? view.endpoint.model };
     setFull(false);
-    if (endpointTicked || hasEndpoint) return (await apply(() => ipc.setPhoneSummaryOrder(stored, fields))) !== null;
+    if (endpointTicked || hasEndpoint) return (await apply(() => ipc.setPhoneSummaryOrder(stored, fields))).stored;
     if (stored.length >= maxSteps) {
       setFull(true);
       return false;
     }
-    return (await apply(() => ipc.setPhoneSummaryOrder([...stored, { kind: "Endpoint" }], fields))) !== null;
+    return (await apply(() => ipc.setPhoneSummaryOrder([...stored, { kind: "Endpoint" }], fields))).stored;
   };
   const viewOf = (step: StepChoice): StepView | undefined =>
     view?.steps.find((v) => sameStep(v.step, step)) ?? view?.offered.find((v) => sameStep(v.step, step));
@@ -2614,7 +2622,7 @@ function SummariesSection() {
           state={{
             busy,
             keyError: null,
-            saveKey: async (key) => (await apply(() => ipc.setPhoneApiKey(key))) !== null,
+            saveKey: async (key) => (await apply(() => ipc.setPhoneApiKey(key))).stored,
             removeKey: async () => {
               await apply(() => ipc.removePhoneApiKey());
             },

@@ -426,14 +426,14 @@ export function EndpointForm({
   // Where the transcript would go: in the wizard the address being typed, as soon as it is one
   // (T12.79 review), else what is stored and in use.
   const typed = (wizard || discloseTyped) && edited ? endpointHost(url) : null;
-  const warnHost =
-    typed !== null
-      ? typed.local
-        ? null
-        : typed.host
-      : (inUse || discloseTyped) && settings.endpoint_host !== null && !settings.endpoint_local
-        ? settings.endpoint_host
-        : null;
+  // The stored address is where meetings go now: it is named whenever it is remote, also while
+  // a local one is typed over it; a typed remote address is named before it is saved only when
+  // the stored one needs no word (T10.9b review).
+  const storedHost =
+    (inUse || discloseTyped) && settings.endpoint_host !== null && !settings.endpoint_local
+      ? settings.endpoint_host
+      : null;
+  const warnHost = storedHost ?? (typed !== null && !typed.local ? typed.host : null);
   useSaveOnNext(saveOnNext, async () => {
     if (edited && (locked || !(await onUse({ url, model })))) return false;
     if (!anthropic || key.trim() === "") return true;

@@ -264,27 +264,8 @@ pub fn plain_http_to_itself(settings: &earshot_runtime::summary_settings::Summar
     if settings.provider != EndpointProvider::OpenAiCompatible {
         return false;
     }
-    if !settings
-        .url
-        .trim()
-        .to_ascii_lowercase()
-        .starts_with("http://")
-    {
-        return false;
-    }
-    let Some(host) = settings.endpoint_host() else {
-        return false;
-    };
-    if host.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    match host.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(a)) => a.is_loopback(),
-        Ok(std::net::IpAddr::V6(a)) => a
-            .to_ipv4_mapped()
-            .map_or(a.is_loopback(), |v4| v4.is_loopback()),
-        Err(_) => false,
-    }
+    // Parsed once, as the address check and the client read it (T10.9b review).
+    earshot_runtime::summary_settings::plain_http_to_loopback(&settings.url)
 }
 
 /// Why the API key was not stored, read or removed. Never holds the key.
