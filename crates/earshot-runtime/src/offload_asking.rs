@@ -187,6 +187,127 @@ fn plan(writers: &ComputersOnly) -> RunPlan<'_> {
     }
 }
 
+// ---- an ask the cleanup did not reach (T10.9a review) ----
+
+/// The version of a pending ask record (its whole value).
+const PENDING_VERSION: u32 = 1;
+
+/// `summary-ask-pending/<meeting>`: the meeting's cleanup will ask its computers and has not yet.
+pub(crate) fn pending_ask_key(meeting: EntityId) -> crate::local::LocalKey {
+    crate::local::MeetingRecord::SummaryAskPending.key(&[], meeting, &[])
+}
+
+/// Records that `meeting`'s cleanup will ask a computer for its summary (written before its final
+/// pass, so no moment exists with a stored final transcript and no record).
+///
+/// # Errors
+/// Store errors.
+pub fn mark_ask_pending(services: &Services, meeting: EntityId) -> Result<(), RuntimeError> {
+    crate::local::set(
+        &mut services.store(),
+        &pending_ask_key(meeting),
+        &PENDING_VERSION.to_le_bytes(),
+    )?;
+    Ok(())
+}
+
+/// Forgets `meeting`'s pending ask: it was asked, or it will not be.
+///
+/// # Errors
+/// Store errors.
+pub fn clear_ask_pending(services: &Services, meeting: EntityId) -> Result<(), RuntimeError> {
+    services
+        .store()
+        .delete_local_value(pending_ask_key(meeting).as_str())?;
+    Ok(())
+}
+
+/// Whether `meeting` has a pending ask.
+///
+/// # Errors
+/// Store errors.
+pub fn ask_is_pending(services: &Services, meeting: EntityId) -> Result<bool, RuntimeError> {
+    Ok(services
+        .store()
+        .local_value(pending_ask_key(meeting).as_str())?
+        .is_some())
+}
+
+/// What [`ask_pending`] did, by meeting count.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PendingAsks {
+    /// Asked now, or found nothing to ask (the order holds no computer step): forgotten.
+    pub asked: usize,
+    /// Forgotten without asking: the meeting is gone or already has a run of the order.
+    pub forgotten: usize,
+    /// Kept for later: the meeting is in use here, has no final transcript yet, or was busy.
+    pub kept: usize,
+}
+
+/// Start-up recovery of asks a cleanup did not reach (the process ended, the cleanup was
+/// stopped, or one of its steps was left): each pending meeting is asked through the same path
+/// as the cleanup ([`ask_computers`] with `writers`, under the meeting's lease), only when the
+/// meeting is live, reads [`crate::MeetingActivity::Ready`] here (nothing records or finishes
+/// it, and its final transcript is stored) and has no run record. A deleted meeting's record and
+/// one whose meeting already has a run are forgotten; anything else waits for the next start.
+///
+/// # Errors
+/// Store errors listing the records; a meeting's own errors keep its record and go on.
+pub fn ask_pending(
+    services: &Services,
+    writers: &ComputersOnly,
+    cancel: &CancelToken,
+) -> Result<PendingAsks, RuntimeError> {
+    use earshot_core::model::MeetingRepo;
+    let prefix = crate::local::MeetingRecord::SummaryAskPending.prefix();
+    let meetings: Vec<EntityId> = services
+        .store()
+        .local_keys()?
+        .iter()
+        .filter(|k| k.starts_with(prefix))
+        .filter_map(|k| crate::local::meeting_of(k))
+        .collect();
+    let mut done = PendingAsks::default();
+    for meeting in meetings {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let (live, has_run) = {
+            let db = services.store();
+            let live = db.meeting(meeting)?.is_some_and(|m| !m.meta.deleted);
+            let run = crate::summary_order::run::read(&db, meeting)?;
+            (
+                live,
+                !matches!(run, crate::summary_order::run::RunRecord::Absent),
+            )
+        };
+        if !live || has_run {
+            clear_ask_pending(services, meeting)?;
+            done.forgotten += 1;
+            continue;
+        }
+        if services.meeting_activity(meeting)? != Some(crate::MeetingActivity::Ready) {
+            done.kept += 1;
+            continue;
+        }
+        match ask_computers(services, meeting, writers, cancel) {
+            Some(RunOutcome {
+                summary:
+                    crate::summary_step::SummaryResult::Failed {
+                        error: RuntimeError::MeetingBusy(_),
+                        ..
+                    },
+                ..
+            }) => done.kept += 1,
+            _ => {
+                clear_ask_pending(services, meeting)?;
+                done.asked += 1;
+            }
+        }
+    }
+    Ok(done)
+}
+
 /// How the host starts a thread (a seam: tests make it fail).
 pub type Spawn = fn(&'static str, Box<dyn FnOnce() + Send>) -> std::io::Result<()>;
 

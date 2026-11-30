@@ -31,7 +31,9 @@
 //!   then asks the stored order's computers to write the summary (`offload::ComputersOnly`,
 //!   which builds no writer, pinned in the runtime): each lookup builds its own sync client,
 //!   whose allowlist is the paired relay only (the runtime's sync client, the same relay as
-//!   pairing), and its one request, redirect hops included, ends within `PEER_LOOKUP_LIMIT`; the
+//!   pairing), and its one request, redirect hops included, ends within `PEER_LOOKUP_LIMIT`. An
+//!   ask the cleanup did not reach is asked the same way at the next start (`lib.rs`'s
+//!   `start_ask_recovery`, `offload::ask_pending`). The
 //!   phone's offload host is set once, in `phone_sync.rs`
 //!   ([`phone_offload_names_only_reviewed_entry_points`]);
 //! - the app's Kotlin and Java, in every source set, names no connection API of its own
@@ -223,6 +225,15 @@ const REVIEWED_OFFLOAD: &[(&str, &str)] = &[
         "ask_computers",
         "the cleanup's summary step (its caller is `in_person_meeting::production_work_asking`), \
          named by the phone's tests only: the order's computer steps through `ComputersOnly`",
+    ),
+    (
+        "ask_pending",
+        "start-up recovery of asks a cleanup did not reach: the same computer steps through \
+         `ComputersOnly`, on a thread of its own once the store has opened",
+    ),
+    (
+        "mark_ask_pending",
+        "named by the phone's tests only: a pending ask for start-up recovery to find",
     ),
     ("Spawn", "how the host starts a thread, a type"),
     ("WriterKind", "a presence word, kept with a device's name"),

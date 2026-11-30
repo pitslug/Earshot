@@ -862,6 +862,43 @@ fn start_damage_scan(slot: &Arc<StoreSlot>, spawn: Spawn) {
     );
 }
 
+/// The thread start-up recovery of summary asks runs on.
+pub const ASK_RECOVERY_THREAD: &str = "earshot-summary-ask-recover";
+
+/// Start-up recovery of the summary asks a meeting's cleanup did not reach (T10.9a: the app
+/// ended or the cleanup was stopped while the ask waited behind a re-transcription), once the
+/// store has opened (after recording recovery), on a thread started by `spawn`: the runtime's
+/// `offload::ask_pending` with the phone's asking writers. Nothing when the store cannot be
+/// opened. Returns whether the thread started.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn start_ask_recovery(
+    slot: &Arc<StoreSlot>,
+    writers: earshot_runtime::offload::ComputersOnly,
+    spawn: Spawn,
+) -> bool {
+    let slot = Arc::clone(slot);
+    spawn(
+        ASK_RECOVERY_THREAD,
+        Box::new(move || {
+            loop {
+                match store_ready(&slot) {
+                    phone_sync::StoreReady::Open(services) => {
+                        let _ = earshot_runtime::offload::ask_pending(
+                            &services,
+                            &writers,
+                            &earshot_core::asr::CancelToken::new(),
+                        );
+                        return;
+                    }
+                    phone_sync::StoreReady::StillOpening => {}
+                    phone_sync::StoreReady::Failed => return,
+                }
+            }
+        }),
+    )
+    .is_ok()
+}
+
 /// Runs `step` with the store's damage scans and the store once it has opened (waiting at most
 /// `wait`), and the phone's sync host when this build has one.
 fn damage_step<T>(
@@ -1485,6 +1522,9 @@ pub fn run() {
             }
             start_opening(&slot, root);
             start_damage_scan(&slot, spawn_named);
+            // Summary asks a cleanup did not reach (T10.9a), once the store has opened.
+            #[cfg(target_os = "android")]
+            start_ask_recovery(&slot, sync.computers_only(), spawn_named);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

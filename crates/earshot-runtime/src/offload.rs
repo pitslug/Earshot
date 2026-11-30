@@ -1743,9 +1743,12 @@ pub fn write_for_request(
 // A device that writes no summary itself asks its computers (T10.9a).
 #[path = "offload_asking.rs"]
 mod asking;
+#[cfg(test)]
+pub(crate) use asking::pending_ask_key;
 pub use asking::{
-    AskingHost, CONTINUE_THREAD, ComputersOnly, PEER_LOOKUP_LIMIT, Spawn, ask_computers,
-    choose_device_within, computer_steps,
+    AskingHost, CONTINUE_THREAD, ComputersOnly, PEER_LOOKUP_LIMIT, PendingAsks, Spawn,
+    ask_computers, ask_is_pending, ask_pending, choose_device_within, clear_ask_pending,
+    computer_steps, mark_ask_pending,
 };
 
 #[cfg(test)]

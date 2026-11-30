@@ -1291,15 +1291,27 @@ fn drive(
             CleanupAction::Done(done) => {
                 report.outcome = Some(done);
                 // The summary (T10.9a): its own step, after the re-transcription completed or
-                // was dropped, only after a final pass that completed, with the queue place
-                // already ended (newer meetings never wait behind it), and never once stopped.
+                // was dropped, only after a final pass that completed and no step the watch
+                // left, and never once stopped. The queue place has already ended: the Wait arm
+                // ends it when the final pass answers, and no path reaches an ask without that
+                // answer (a final pass that never started is SpeakersFailed), so newer meetings
+                // never wait behind the ask. A left step or a stop keeps the pending ask for
+                // start-up recovery.
+                let left = Some(NoOutcome::Left);
+                let case =
+                    if report.speakers_missing == left || report.retranscription_missing == left {
+                        AskCase::StepLeft
+                    } else if done == CleanupOutcome::SpeakersFailed
+                        || report_of(report.speakers.as_ref()) != RunReport::Completed
+                    {
+                        AskCase::PassFailed
+                    } else {
+                        AskCase::Ask
+                    };
                 if let Some(ask) = ask
-                    && done != CleanupOutcome::SpeakersFailed
-                    && report_of(report.speakers.as_ref()) == RunReport::Completed
                     && !stop.is_cancelled()
                 {
-                    ticket.end();
-                    report.asked = ask(services, outcome.meeting, stop);
+                    report.asked = ask(services, outcome.meeting, stop, case);
                 }
                 report.stopped = stop.is_cancelled();
                 return report;
@@ -1312,9 +1324,9 @@ fn drive(
 // stays the one that runs no summary at all.
 #[path = "in_person_asking.rs"]
 mod asking;
-use asking::Ask;
 pub use asking::AskOutcome;
 pub use asking::production_work_asking;
+use asking::{Ask, AskCase};
 
 #[cfg(test)]
 #[path = "in_person_meeting_tests.rs"]

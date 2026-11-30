@@ -674,3 +674,61 @@ fn offload_asking_a_cancel_during_the_lookup_writes_no_request() {
     );
     assert_eq!(a.requests().len(), 1);
 }
+
+/// A pending ask for a meeting that already has a run of the order asks nothing (the run is the
+/// account; a second request would ask twice) and is forgotten; one for a meeting being worked on
+/// here waits for a later start.
+#[test]
+fn offload_asking_pending_ask_of_a_meeting_with_a_run_asks_nothing() {
+    let relay = relay();
+    let (a, b) = pair(&relay);
+    order_of(&a.svc, vec![OrderStep::Computer(b.id())]);
+    let m = meeting(&a.svc, "Invented planning", 69);
+    let writers = ComputersOnly::new(a.vault(), None);
+    ask_computers(&a.svc, m, &writers, &CancelToken::new()).unwrap();
+    assert_eq!(a.requests().len(), 1);
+    mark_ask_pending(&a.svc, m).unwrap();
+    let done = ask_pending(&a.svc, &writers, &CancelToken::new()).unwrap();
+    assert_eq!(
+        done,
+        PendingAsks {
+            asked: 0,
+            forgotten: 1,
+            kept: 0
+        }
+    );
+    assert_eq!(a.requests().len(), 1, "nothing asked twice");
+    assert!(!ask_is_pending(&a.svc, m).unwrap());
+    // A meeting being worked on here keeps its record.
+    let other = meeting(&a.svc, "Invented review", 70);
+    mark_ask_pending(&a.svc, other).unwrap();
+    {
+        let _lease = a
+            .svc
+            .lease_meeting_alone(other, MeetingJob::Processing)
+            .unwrap();
+        let done = ask_pending(&a.svc, &writers, &CancelToken::new()).unwrap();
+        assert_eq!(done.kept, 1);
+        assert!(ask_is_pending(&a.svc, other).unwrap());
+    }
+    assert_eq!(a.requests().len(), 1);
+}
+
+/// Meeting deletion sweeps a pending ask (a registry record); a record left for a meeting that
+/// is gone is forgotten by start-up recovery without asking.
+#[test]
+fn offload_asking_pending_ask_of_a_deleted_meeting_is_swept() {
+    let dir = TempDir::new("offload-asking-pending-deleted");
+    let (svc, _) = services(&dir);
+    let m = meeting(&svc, "Invented standup", 71);
+    mark_ask_pending(&svc, m).unwrap();
+    assert!(ask_is_pending(&svc, m).unwrap());
+    svc.delete_meeting(m).unwrap();
+    assert!(!ask_is_pending(&svc, m).unwrap(), "swept with the meeting");
+    // A record written after the deletion (no meeting reads live) is forgotten.
+    mark_ask_pending(&svc, m).unwrap();
+    let writers = ComputersOnly::new(Arc::new(MemoryVault::default()), None);
+    let done = ask_pending(&svc, &writers, &CancelToken::new()).unwrap();
+    assert_eq!(done.forgotten, 1);
+    assert!(!ask_is_pending(&svc, m).unwrap());
+}

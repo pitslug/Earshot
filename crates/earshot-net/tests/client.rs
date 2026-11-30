@@ -1081,3 +1081,40 @@ async fn time_left_bounds_a_slow_self_redirecting_request() {
     assert!(took < Duration::from_millis(3_000), "took {took:?}");
     assert!(audit.entries().len() < earshot_net::MAX_REDIRECTS + 1);
 }
+
+/// A hop's own timeout is cut to the time left: hop 0 redirects at once and hop 1 hangs far longer
+/// than the 1 s left (20 s, under a 60 s per-hop timeout), so the request ends near the limit on
+/// hop 1's cut timeout, with exactly the two hops recorded. The bound is a margin (a loaded host).
+#[tokio::test]
+async fn time_left_cuts_a_hanging_hops_timeout() {
+    let hops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = Arc::clone(&hops);
+    let server = TestServer::start(move |_| {
+        if seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            redirect(302, "/slow")
+        } else {
+            thread::sleep(Duration::from_secs(20));
+            ok("too late")
+        }
+    });
+    let (c, audit, _) = client(&[&server]);
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(1);
+    let left: earshot_net::TimeLeft =
+        Arc::new(move || deadline.saturating_duration_since(Instant::now()));
+    let err = c
+        .send(
+            NetRequest::get(server.url("/"))
+                .timeout(Duration::from_secs(60))
+                .time_left(left),
+        )
+        .await
+        .unwrap_err();
+    let took = start.elapsed();
+    assert!(
+        matches!(err, NetError::Transport(_) | NetError::TimeUp),
+        "{err:?}"
+    );
+    assert!(took < Duration::from_secs(5), "took {took:?}");
+    assert_eq!(audit.entries().len(), 2, "both hops recorded, once each");
+}

@@ -319,3 +319,36 @@ fn sync_phone_stop_sends_the_withdrawal_at_once() {
     });
     phone.sync.close(CLOSE_WAIT);
 }
+
+fn run_inline(_: &'static str, body: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    body();
+    Ok(())
+}
+
+/// Start-up recovery of an ask a cleanup did not reach (the app's `start_ask_recovery`, the
+/// production thread body run inline): the pending meeting is asked once through the phone's
+/// asking writers, and a second start asks nothing.
+#[test]
+fn sync_phone_start_up_asks_a_pending_meeting_once() {
+    let (_env, computer, phone) = joined(quick());
+    let _helper = helper_of(&computer);
+    let desk = id_of(&computer.svc);
+    let f = earshot_views_testkit::call_meeting(&phone.svc, 78);
+    order_of(&phone.svc, vec![OrderStep::Computer(desk)]);
+    earshot_runtime::offload::mark_ask_pending(&phone.svc, f.meeting).unwrap();
+    let slot = Arc::new(crate::StoreSlot::default());
+    slot.fill(Ok(phone.svc.clone()));
+    assert!(crate::start_ask_recovery(
+        &slot,
+        phone.sync.computers_only(),
+        run_inline
+    ));
+    let request = the_request(&phone);
+    assert!(crate::start_ask_recovery(
+        &slot,
+        phone.sync.computers_only(),
+        run_inline
+    ));
+    assert_eq!(the_request(&phone), request, "asked once");
+    assert!(detail(&phone, f.meeting).waiting_for.is_some());
+}
