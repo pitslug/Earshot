@@ -55,6 +55,13 @@ describe("phone sync", () => {
     expect(PHONE_SYNC.running).toBe("This phone syncs while Earshot is open on it, and stops when you leave the app.");
     expect(PHONE_SYNC.not_running).toBe("This phone is not syncing right now.");
     expect(PHONE_SYNC.remove).toBe("Remove this phone");
+    // The rename form (T10.8q): the label and hint are the owner's words (2026-12-01); the
+    // button is the desktop's existing "Save name", reused on the phone.
+    expect(PHONE_SYNC.name_label).toBe("This phone's name");
+    expect(PHONE_SYNC.name_explained).toBe("How your other devices show this phone. Leave it empty to use Phone.");
+    expect(PHONE_SYNC.name_save).toBe("Save name");
+    // The mock's phone default is the table's own name (pinned to `PHONE_NAME` in Rust).
+    expect(table.phone.own_name).toBe("Phone");
     for (const text of Object.values(PHONE_SYNC)) expect(text.toLowerCase()).not.toContain("this computer");
   });
 
@@ -146,6 +153,66 @@ describe("phone sync", () => {
     expect(calls).toEqual(
       expect.arrayContaining(["joinSync", "syncDevices", "setSyncDictionary", "setSyncVoiceprints", "removeSyncDevice"]),
     );
+  });
+
+  it("phone sync: renames this phone with its own button and shows a refusal under it (T10.8q)", async () => {
+    const { user, calls } = renderSync({ setUp: true, running: false });
+    const region = await openSync(user);
+    const form = await within(region).findByRole("form", { name: "This phone's name" });
+    const field = within(form).getByRole("textbox", { name: "This phone's name" });
+    // The phone's own name until renamed.
+    expect(field).toHaveValue("Phone");
+    expect(
+      within(form).getByText("How your other devices show this phone. Leave it empty to use Phone."),
+    ).toBeInTheDocument();
+    const save = within(form).getByRole("button", { name: "Save name" });
+    expect(save).toBeDisabled();
+    await user.clear(field);
+    await user.type(field, "x".repeat(65));
+    await user.click(save);
+    expect(await within(form).findByText(table.device_name_too_long)).toBeInTheDocument();
+    await user.clear(field);
+    await user.type(field, " Invented pocket ");
+    await user.click(within(form).getByRole("button", { name: "Save name" }));
+    await waitFor(() => expect(field).toHaveValue("Invented pocket"));
+    expect(within(form).queryByText(table.device_name_too_long)).toBeNull();
+    expect(within(form).getByRole("button", { name: "Save name" })).toBeDisabled();
+    // Empty goes back to the phone's own name, shown in the field, and Save turns off again.
+    await user.clear(field);
+    await user.click(within(form).getByRole("button", { name: "Save name" }));
+    await waitFor(() => expect(field).toHaveValue("Phone"));
+    expect(within(form).getByRole("button", { name: "Save name" })).toBeDisabled();
+    expect(calls.filter((c) => c === "setSyncDeviceName")).toHaveLength(3);
+    // This phone's row in the list stays "This phone".
+    const list = within(region).getByRole("list", { name: PHONE_SYNC.devices });
+    expect(within(list).getByText(PHONE_SYNC.this_device)).toBeInTheDocument();
+    expect(within(list).queryByText("Invented pocket")).toBeNull();
+  });
+
+  it("phone sync: takes no typing in the name while its save is in flight (T10.8q)", async () => {
+    const timer = createManualTimer(SAMPLE_NOW);
+    const base = createMockIpc({ now: SAMPLE_NOW, sync: { phone: true, setUp: true, running: false } });
+    let release = () => {};
+    const gate = new Promise<void>((r) => (release = r));
+    const saveName = base.setSyncDeviceName;
+    base.setSyncDeviceName = async (name) => {
+      await gate;
+      return saveName(name);
+    };
+    const ipc = phoneIpc(base, createMockPhoneVault(), createMockPhoneRecorder({ now: timer.now }));
+    const user = userEvent.setup();
+    render(<PhoneRoot ipc={ipc} timer={timer} />);
+    const region = await openSync(user);
+    const form = await within(region).findByRole("form", { name: PHONE_SYNC.name_label });
+    const field = within(form).getByRole("textbox", { name: PHONE_SYNC.name_label });
+    expect(field).toBeEnabled();
+    await user.clear(field);
+    await user.type(field, "Invented pocket");
+    await user.click(within(form).getByRole("button", { name: PHONE_SYNC.name_save }));
+    await waitFor(() => expect(field).toBeDisabled());
+    await act(async () => release());
+    await waitFor(() => expect(field).toBeEnabled());
+    expect(field).toHaveValue("Invented pocket");
   });
 
   it("phone sync: removing the phone is confirmed in place, and Cancel keeps it", async () => {

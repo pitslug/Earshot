@@ -172,8 +172,8 @@ pub fn clean_name(name: &str) -> Option<String> {
     (!cleaned.is_empty()).then_some(cleaned)
 }
 
-/// The name every phone gives itself (T10.8d; the phone has no way to rename itself yet, so two
-/// phones both list as "Phone"): a neutral word, never the person's name or the phone's model.
+/// The name every phone gives itself until it is renamed on its Sync screen (T10.8d, T10.8q):
+/// a neutral word, never the person's name or the phone's model.
 pub const PHONE_NAME: &str = "Phone";
 
 /// This device's own name: on Android always [`PHONE_NAME`]; elsewhere the computer's name as

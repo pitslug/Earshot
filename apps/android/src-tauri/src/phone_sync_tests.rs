@@ -1439,3 +1439,145 @@ mod shared;
 /// T10.8vb: whether the background work is enqueued follows the phone's state.
 #[path = "phone_background_tests.rs"]
 mod background;
+
+impl Computer {
+    /// The name the computer's device list gives the phone (from the phone's presence).
+    fn phone_name(&self) -> Option<String> {
+        self.devices()
+            .into_iter()
+            .find(|d| !d.this_device)
+            .and_then(|d| d.name)
+    }
+}
+
+/// T10.8q: the phone renames itself through the desktop's rule and the runtime's own setting;
+/// the name is trimmed, shows in the phone's view and reaches the computer's device list with the
+/// next presence (as a computer's rename does).
+#[test]
+fn sync_phone_renames_itself_and_the_computer_lists_the_new_name() {
+    let (_env, computer, phone) = joined(quick());
+    let life = run_screen(&phone);
+    assert!(life.settled(SETTLE));
+    wait_for("the computer never saw the phone", || {
+        computer.phone_name().is_some()
+    });
+    let renamed = set_device_name(&phone.svc, &phone.sync, "  Invented pocket ").unwrap();
+    assert_eq!(renamed.device_name, "Invented pocket");
+    assert_eq!(
+        earshot_runtime::sync::sync_settings(&phone.svc.store())
+            .unwrap()
+            .device_name,
+        "Invented pocket"
+    );
+    wait_for("the computer never heard the new name", || {
+        computer.phone_name().as_deref() == Some("Invented pocket")
+    });
+    // Empty goes back to the device's own name: on a phone `PHONE_NAME` ("Phone"), which the
+    // computer hears. On the build host the same rule gives the host's name, so this checks the
+    // rule (`own_name` for a phone gives `PHONE_NAME`).
+    let back = set_device_name(&phone.svc, &phone.sync, "   ").unwrap();
+    let own = earshot_runtime::sync::computer_name();
+    assert_eq!(back.device_name, own);
+    assert_eq!(
+        earshot_runtime::sync::own_name(true, Some("Invented desk".into())),
+        earshot_runtime::sync::PHONE_NAME
+    );
+    wait_for("the computer never heard the phone's own name", || {
+        computer.phone_name().as_deref() == Some(own.as_str())
+    });
+    phone.sync.close(CLOSE_WAIT);
+}
+
+/// T10.8q review: a stored rename answers success even when the read after it fails, with the
+/// stored name; a read failing before the write refuses and stores nothing (the control).
+#[test]
+fn sync_phone_rename_answers_success_when_the_read_after_it_fails() {
+    let phone = phone();
+    let reads = std::cell::Cell::new(0);
+    let failing = || PhoneError::new(SYNC_ERROR_KIND, "invented read failure", false);
+    let second_fails = || {
+        reads.set(reads.get() + 1);
+        if reads.get() == 1 {
+            view(&phone.svc, &phone.sync)
+        } else {
+            Err(failing())
+        }
+    };
+    let saved = set_device_name_reading(&phone.svc, " Invented pocket ", second_fails).unwrap();
+    assert_eq!(reads.get(), 2, "read before and after the write");
+    assert_eq!(saved.device_name, "Invented pocket");
+    assert_eq!(
+        view(&phone.svc, &phone.sync).unwrap().device_name,
+        "Invented pocket"
+    );
+    // Control: the first read failing refuses before anything is stored.
+    let e = set_device_name_reading(&phone.svc, "Invented other", || Err(failing())).unwrap_err();
+    assert_eq!(e.message, "invented read failure");
+    assert_eq!(
+        view(&phone.svc, &phone.sync).unwrap().device_name,
+        "Invented pocket"
+    );
+}
+
+/// T10.8q review: the phone's rename refusals map to the phone's errors: a long name is the
+/// shared copy with kind `invalid_setting`, a store or vault problem the phone's sync copy (the
+/// read-after-write rule is tested once, in earshot-views).
+#[test]
+fn sync_phone_rename_errors_are_the_phones() {
+    let long = rename_error(RenameRefused::TooLong);
+    assert_eq!(
+        (long.kind.as_str(), long.message.as_str()),
+        (INVALID_KIND, earshot_views::sync::DEVICE_NAME_TOO_LONG)
+    );
+    let store = rename_error(RenameRefused::Sync(SyncProblem::Store));
+    assert_eq!(store.kind, SYNC_ERROR_KIND);
+    assert_eq!(
+        store.message,
+        command_copy_in(SyncProblem::Store, Wording::Phone)
+    );
+}
+
+/// T10.8q review: the rename asks for no tick, because a tick sends no presence: with a long
+/// presence interval the computer still lists the old name after a rename while ticks run (the
+/// name waits for the next beat), so a nudge here could not be told apart by any test.
+#[test]
+fn sync_phone_rename_goes_out_with_the_next_presence_not_a_tick() {
+    let timing = SyncTiming {
+        tick: Duration::from_millis(50),
+        poll: Duration::from_millis(10),
+        presence: Duration::from_secs(600),
+    };
+    let (_env, computer, phone) = joined(timing);
+    let life = run_screen(&phone);
+    assert!(life.settled(SETTLE));
+    wait_for("the computer never saw the phone", || {
+        computer.phone_name().is_some()
+    });
+    let first = computer.phone_name();
+    set_device_name(&phone.svc, &phone.sync, "Invented pocket").unwrap();
+    let before = view(&phone.svc, &phone.sync).unwrap().last_success_unix_ms;
+    wait_for("no tick ran after the rename", || {
+        view(&phone.svc, &phone.sync).unwrap().last_success_unix_ms > before
+    });
+    assert_eq!(computer.phone_name(), first, "a tick carried the name");
+    phone.sync.close(CLOSE_WAIT);
+}
+
+/// T10.8q: a name over the limit is refused with the desktop's copy and nothing is stored.
+#[test]
+fn sync_phone_rename_refuses_a_long_name_with_the_shared_copy() {
+    let phone = phone();
+    set_device_name(&phone.svc, &phone.sync, "Invented pocket").unwrap();
+    let long = "x".repeat(earshot_runtime::sync::MAX_DEVICE_NAME + 1);
+    let e = set_device_name(&phone.svc, &phone.sync, &long).unwrap_err();
+    assert_eq!(e.kind, INVALID_KIND);
+    assert_eq!(e.message, earshot_views::sync::DEVICE_NAME_TOO_LONG);
+    assert_eq!(
+        table()["device_name_too_long"].as_str(),
+        Some(e.message.as_str())
+    );
+    assert_eq!(
+        view(&phone.svc, &phone.sync).unwrap().device_name,
+        "Invented pocket"
+    );
+}

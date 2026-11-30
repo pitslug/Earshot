@@ -192,14 +192,19 @@ function NameForm({ view, state }: { view: SyncView; state: SyncPageState }) {
       className={styles.form}
       onSubmit={(e) => {
         e.preventDefault();
-        void state.saveDeviceName(name).then((refused) => {
-          setError(refused);
-          if (refused === null) setName((n) => n.trim());
+        void state.saveDeviceName(name).then((answer) => {
+          if ("refused" in answer) {
+            setError(answer.refused);
+          } else {
+            setError(null);
+            setName(answer.saved);
+          }
         });
       }}
     >
       <Field label="This computer's name" hint={NAME_EXPLAINED} validationMessage={error ?? undefined}>
-        <Input value={name} onChange={(_, d) => setName(d.value)} />
+        {/* Not typed into while a save is in flight: the save's answer replaces the text. */}
+        <Input value={name} disabled={state.busy} onChange={(_, d) => setName(d.value)} />
       </Field>
       <Button type="submit" className={styles.action} disabled={state.busy || name.trim() === view.device_name}>
         Save name

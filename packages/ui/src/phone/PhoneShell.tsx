@@ -15,6 +15,8 @@ import {
   Body1Strong,
   Button,
   Caption1,
+  Field,
+  Input,
   MessageBar,
   MessageBarActions,
   MessageBarBody,
@@ -111,7 +113,7 @@ import {
 } from "../ipc";
 import { EndpointForm, type RowControl, ServicePicker, WriterRow } from "../settings/SummariesPage";
 import { type JoinState, JoinWithCodeForm, deviceState } from "../settings/SyncPage";
-import type { SyncForm } from "../settings/useSync";
+import type { NameSaved, SyncForm } from "../settings/useSync";
 
 /** What the recording screen says of what it records (T10.4: meetings are kept on the phone;
  * replaces T10.4h's interim line). */
@@ -2038,9 +2040,57 @@ export function phoneDeviceName(d: SyncDeviceView): string {
 
 const EMPTY_JOIN: SyncForm = { address: "", secret: "", error: null };
 
+/** This phone's name as its other devices show it (T10.8q), the desktop's name form: typed text
+ * saved with its own button, a refusal under the field, and once saved the name Rust stored (an
+ * empty field comes back as the phone's own name), so Save turns off again. */
+function PhoneNameForm({
+  view,
+  busy,
+  save,
+}: {
+  view: SyncView;
+  busy: boolean;
+  save: (name: string) => Promise<NameSaved>;
+}) {
+  const styles = useStyles();
+  const [name, setName] = useState(view.device_name);
+  const [error, setError] = useState<string | null>(null);
+  return (
+    <form
+      aria-label={PHONE_SYNC.name_label}
+      className={styles.syncForm}
+      onSubmit={(e) => {
+        e.preventDefault();
+        void save(name).then((answer) => {
+          if ("refused" in answer) {
+            setError(answer.refused);
+          } else {
+            setError(null);
+            setName(answer.saved);
+          }
+        });
+      }}
+    >
+      <Field label={PHONE_SYNC.name_label} hint={PHONE_SYNC.name_explained} validationMessage={error ?? undefined}>
+        {/* Not typed into while a save is in flight: the save's answer replaces the text. */}
+        <Input value={name} disabled={busy} onChange={(_, d) => setName(d.value)} />
+      </Field>
+      <div className={styles.buttons}>
+        <Button
+          type="submit"
+          className={styles.touchButton}
+          disabled={busy || name.trim() === view.device_name}
+        >
+          {PHONE_SYNC.name_save}
+        </Button>
+      </div>
+    </form>
+  );
+}
+
 /** Sync (T10.8d): join a vault one of the person's computers set up, with its pairing code (the
- * desktop's own form), then the server, the devices, the Dictionary and voiceprint switches and
- * removing this phone, confirmed in place. The typed code is cleared after every attempt. Since
+ * desktop's own form), then the server, the devices, this phone's name (T10.8q), the Dictionary
+ * and voiceprint switches and removing this phone, confirmed in place. The typed code is cleared after every attempt. Since
  * T10.8e sync runs while Earshot is open, and the section says whether it runs now, read again
  * every `SYNC_VIEW_POLL_MS` while the phone is paired. Nothing is shown until it is read. */
 function SyncSection({ timer }: { timer: Timer }) {
@@ -2131,6 +2181,19 @@ function SyncSection({ timer }: { timer: Timer }) {
       }
     },
   };
+  const saveName = async (name: string): Promise<NameSaved> => {
+    setBusy(true);
+    setError(null);
+    try {
+      const v = await ipc.setSyncDeviceName(name);
+      setView(v);
+      return { saved: v.device_name };
+    } catch (e) {
+      return { refused: errorText(e) };
+    } finally {
+      setBusy(false);
+    }
+  };
   const change = (step: () => Promise<SyncView>) => {
     if (busy) return;
     setBusy(true);
@@ -2199,6 +2262,7 @@ function SyncSection({ timer }: { timer: Timer }) {
               ))}
             </ul>
           )}
+          <PhoneNameForm view={view} busy={busy} save={saveName} />
           <Switch
             className={styles.radio}
             label="Sync Dictionary words"

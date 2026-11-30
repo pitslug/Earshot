@@ -31,7 +31,7 @@ export function offloadCopy(template: string, name: string | null, inline = fals
 /** The longest name the app keeps for this computer (characters). */
 export const MAX_DEVICE_NAME = 64;
 
-/** What the app says about a longer name (`sync_settings::DEVICE_NAME_TOO_LONG`, the table's
+/** What the app says about a longer name (`earshot_views::sync::DEVICE_NAME_TOO_LONG`, the table's
  * `device_name_too_long`). */
 export const DEVICE_NAME_TOO_LONG = table.device_name_too_long;
 
@@ -129,7 +129,8 @@ export interface SyncMockData {
   devices?: SyncDeviceView[];
   /** "Write summaries for my other computers" (default false). */
   offersSummaries?: boolean;
-  /** This computer's name (default "Desk"). */
+  /** This device's name (default "Desk", on the phone the table's `phone.own_name`, pinned to
+   * `PHONE_NAME` by earshot-views' tests). */
   deviceName?: string;
   /** The chosen helper's short id (default none). */
   helper?: string | null;
@@ -271,7 +272,9 @@ export function createSyncMock(data: SyncMockData = {}): SyncCommands {
   let devices = (data.devices ?? DEFAULT_DEVICES).map((d) => ({ ...d }));
   const now = data.now ?? Date.UTC(2026, 10, 2, 15, 0);
   let offersSummaries = data.offersSummaries ?? false;
-  let deviceName = data.deviceName ?? "Desk";
+  // What an empty name goes back to: the computer's own name, or `PHONE_NAME` on the phone.
+  const ownName = data.phone ? table.phone.own_name : "Desk";
+  let deviceName = data.deviceName ?? ownName;
   let helper: string | null = data.helper ?? null;
   // The computer each meeting was asked of (`offload::ask` keeps one open request per meeting).
   const asked = new Map<string, string>();
@@ -422,7 +425,7 @@ export function createSyncMock(data: SyncMockData = {}): SyncCommands {
       call("setSyncDeviceName");
       const t = name.trim();
       if ([...t].length > MAX_DEVICE_NAME) invalid(DEVICE_NAME_TOO_LONG);
-      deviceName = t === "" ? "Desk" : t;
+      deviceName = t === "" ? ownName : t;
       return view();
     },
     summaryHelpers: async () => {

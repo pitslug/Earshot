@@ -779,7 +779,7 @@ describe("phone shell", () => {
     5: ["startPhoneRecording", "stopPhoneRecording", "phoneRecordingNoteSeen", "appInfo", "exportPhoneMeeting"],
     6: ["phoneVault", "choosePhoneVault", "clearPhoneVault", "phoneModels", "removePhoneModel", "downloadPhoneModel", "stopPhoneModelDownload"],
     7: ["syncView", "joinSync", "syncDevices"],
-    8: ["setSyncDictionary", "setSyncVoiceprints", "removeSyncDevice"],
+    8: ["setSyncDictionary", "setSyncVoiceprints", "setSyncDeviceName", "removeSyncDevice"],
     9: ["thirdPartyNotices"],
     10: ["finishPhoneMeeting"],
     11: ["damagedItems", "repairFromSync"],
@@ -953,12 +953,17 @@ describe("phone shell", () => {
     return calls;
   });
 
-  tourPart(8, "Settings: Sync, both switches and removing the phone", async () => {
+  tourPart(8, "Settings: Sync, the phone's name, both switches and removing the phone", async () => {
     const { calls, user } = renderTour(false, false, true);
     await listLoaded();
     await user.click(within(nav()).getByRole("button", { name: "Settings" }));
     const sync = within(main()).getByRole("region", { name: "Sync" });
     await within(sync).findByText(PHONE_SYNC.this_device);
+    const name = within(sync).getByRole("form", { name: PHONE_SYNC.name_label });
+    await user.type(within(name).getByRole("textbox", { name: PHONE_SYNC.name_label }), " pocket");
+    await user.click(within(name).getByRole("button", { name: "Save name" }));
+    await waitFor(() => expect(calls).toContain("setSyncDeviceName"));
+    await waitFor(() => expect(within(sync).getByRole("switch", { name: "Sync Dictionary words" })).toBeEnabled());
     await user.click(within(sync).getByRole("switch", { name: "Sync Dictionary words" }));
     await user.click(within(sync).getByRole("switch", { name: "Sync voiceprints" }));
     await user.click(within(sync).getByRole("button", { name: PHONE_SYNC.remove }));

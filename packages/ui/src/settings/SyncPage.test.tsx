@@ -622,6 +622,31 @@ describe("the Sync page", () => {
     expect(within(list).getByText(`Writes summaries (${offload.writers.claude_code})`)).toBeInTheDocument();
   });
 
+  it("takes no typing in the name while its save is in flight (T10.8q)", async () => {
+    const timer = createManualTimer(1_000_000);
+    const base = createMockIpc({ meetings: [], timer, sync: { setUp: true, deviceName: "Desk" } });
+    let release = () => {};
+    const gate = new Promise<void>((r) => (release = r));
+    const saveName = base.setSyncDeviceName;
+    base.setSyncDeviceName = async (name) => {
+      await gate;
+      return saveName(name);
+    };
+    renderApp(base, { timer });
+    const user = userEvent.setup();
+    await openSettings(user, "Sync");
+    const form = await screen.findByRole("form", { name: "This computer's name" });
+    const field = within(form).getByRole("textbox", { name: "This computer's name" });
+    expect(field).toBeEnabled();
+    await user.clear(field);
+    await user.type(field, "Invented laptop");
+    await user.click(within(form).getByRole("button", { name: "Save name" }));
+    await waitFor(() => expect(field).toBeDisabled());
+    await act(async () => release());
+    await waitFor(() => expect(field).toBeEnabled());
+    expect(field).toHaveValue("Invented laptop");
+  });
+
   it("saves this computer's name with its own button and shows a refusal under it", async () => {
     const { user, calls } = await setup({ setUp: true, deviceName: "Desk" });
     const form = await screen.findByRole("form", { name: "This computer's name" });
@@ -639,6 +664,13 @@ describe("the Sync page", () => {
     await user.click(within(form).getByRole("button", { name: "Save name" }));
     await waitFor(() => expect(field).toHaveValue("Invented laptop"));
     expect(within(form).queryByText(DEVICE_NAME_TOO_LONG)).toBeNull();
-    expect(calls.filter((c) => c === "setSyncDeviceName")).toHaveLength(2);
+    expect(within(form).getByRole("button", { name: "Save name" })).toBeDisabled();
+    // Empty goes back to the computer's own name (the mock's "Desk"), shown in the field, and
+    // Save turns off again (T10.8q review).
+    await user.clear(field);
+    await user.click(within(form).getByRole("button", { name: "Save name" }));
+    await waitFor(() => expect(field).toHaveValue("Desk"));
+    expect(within(form).getByRole("button", { name: "Save name" })).toBeDisabled();
+    expect(calls.filter((c) => c === "setSyncDeviceName")).toHaveLength(3);
   });
 });

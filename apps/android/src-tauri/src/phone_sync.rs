@@ -96,7 +96,8 @@ use earshot_runtime::sync::{
 };
 use earshot_views::summary_order::{Named, StepContext, stop_copy};
 use earshot_views::sync::{
-    SyncDeviceView, SyncView, Wording, address_copy_in, command_copy_in, device_view, view_in,
+    DEVICE_NAME_TOO_LONG, RenameRefused, SyncDeviceView, SyncView, Wording, address_copy_in,
+    command_copy_in, device_view, set_device_name_then_read, view_in,
 };
 use serde::Serialize;
 use zeroize::Zeroize;
@@ -855,7 +856,8 @@ impl PhoneSync {
         self.host.passing()
     }
 
-    /// After a kind switch: a running thread ticks now, so the change goes out at once.
+    /// After a local change that goes out through the outbox (a kind switch, a withdrawn
+    /// request): a running thread ticks soon, so it goes out at once. A tick sends no presence.
     fn tick_soon(&self) {
         self.host.nudge();
     }
@@ -970,6 +972,39 @@ pub fn join(
             ALREADY_PAIRED_COPY,
             false,
         )),
+    }
+}
+
+/// Sets this phone's name as its other devices show it (T10.8q): the desktop's rename,
+/// [`earshot_views::sync::set_device_name_then_read`] (empty goes back to the phone's own name,
+/// `PHONE_NAME`; a stored name answers success even when the read after it fails; the name goes
+/// out with the next presence beat, so no tick is asked for).
+///
+/// # Errors
+/// Kind [`INVALID_KIND`] with the shared copy for a name over the limit, or fixed copy of a store
+/// or vault failure before the write; nothing is stored either way.
+pub fn set_device_name(
+    services: &Services,
+    sync: &PhoneSync,
+    name: &str,
+) -> Result<SyncView, PhoneError> {
+    set_device_name_reading(services, name, || view(services, sync))
+}
+
+/// [`set_device_name`] with the view read by `read` (a test seam: the read after the write can
+/// fail on its own).
+fn set_device_name_reading(
+    services: &Services,
+    name: &str,
+    read: impl Fn() -> Result<SyncView, PhoneError>,
+) -> Result<SyncView, PhoneError> {
+    set_device_name_then_read(services, name, read, rename_error)
+}
+
+fn rename_error(refused: RenameRefused) -> PhoneError {
+    match refused {
+        RenameRefused::TooLong => PhoneError::new(INVALID_KIND, DEVICE_NAME_TOO_LONG, false),
+        RenameRefused::Sync(p) => sync_error(p),
     }
 }
 

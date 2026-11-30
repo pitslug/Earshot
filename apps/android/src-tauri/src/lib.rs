@@ -1192,6 +1192,20 @@ async fn set_sync_voiceprints(
     .await
 }
 
+/// Sets this phone's name as its other devices show it (the desktop's `set_sync_device_name`,
+/// T10.8q).
+#[tauri::command]
+async fn set_sync_device_name(
+    app: tauri::AppHandle,
+    state: State<'_, PhoneState>,
+    name: String,
+) -> Result<earshot_views::sync::SyncView, PhoneError> {
+    with_sync(&app, &state, Job::Change, move |s, sync| {
+        phone_sync::set_device_name(s, sync, &name)
+    })
+    .await
+}
+
 /// Turns Dictionary sync on or off (the desktop's `set_sync_dictionary`).
 #[tauri::command]
 async fn set_sync_dictionary(
@@ -1795,6 +1809,7 @@ pub fn run() {
             join_sync,
             set_sync_voiceprints,
             set_sync_dictionary,
+            set_sync_device_name,
             remove_sync_device,
             damaged_items,
             repair_from_sync,
