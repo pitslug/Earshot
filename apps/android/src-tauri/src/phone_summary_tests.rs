@@ -368,6 +368,89 @@ fn sync_phone_start_up_asks_a_pending_meeting_once() {
     assert!(detail(&phone, f.meeting).waiting_for.is_some());
 }
 
+/// A relay, a computer set up on it and a phone joined to it whose clock is a hand clock (its
+/// `offload-times` readings and stamps).
+fn joined_on_hand_clock() -> (
+    Env,
+    Computer,
+    Phone,
+    Arc<earshot_core::identity::ManualClock>,
+) {
+    use earshot_core::identity::Clock;
+    let env = relay();
+    let url = env.relay.url();
+    let computer = Computer::set_up(&url);
+    let dir = TempDir::new("phone");
+    let data = earshot_store::DataDir::new(dir.0.join("data"));
+    data.create().unwrap();
+    let clock = Arc::new(earshot_core::identity::ManualClock::new(
+        earshot_runtime::SystemClock.now_unix_ms(),
+    ));
+    let svc = Services::new(
+        data.open_store().unwrap(),
+        data,
+        Arc::clone(&clock) as earshot_runtime::SharedClock,
+    )
+    .unwrap();
+    let vault = Arc::new(KeystoreVault::new(Secrets::new(MemoryKeystore::default())));
+    let sync = PhoneSync::with_timing(Arc::clone(&vault) as Arc<dyn SyncVault>, quick());
+    let phone = Phone {
+        svc,
+        sync,
+        vault,
+        _dir: dir,
+    };
+    join(&phone.svc, &phone.sync, &url, computer.code()).unwrap();
+    (env, computer, phone, clock)
+}
+
+/// T10.9c on the phone's own host (as `run()` sets it) and its background pass, on the phone's
+/// hand clock: a computer that does not claim is waited for past the desktop's 90 s and past ten
+/// minutes while it is the order's last step, and after seven days the request is withdrawn and
+/// the meeting page says there is no summary, in the existing note. The order's first step is a
+/// computer the vault does not list (moved on at once, `offline`), so the desk is the last step
+/// and the run note lists both. The phone wrote nothing.
+#[test]
+fn sync_phone_waits_for_its_last_computer_then_ends_with_no_summary() {
+    use earshot_runtime::offload::{ASKING_CLAIM_WITHIN_MS, ASKING_LAST_STEP_OPEN_MS};
+    let (_env, computer, phone, clock) = joined_on_hand_clock();
+    let helper = helper_of(&computer);
+    let desk = id_of(&computer.svc);
+    let gone = DeviceId::from_bytes([9; 16]);
+    let f = earshot_views_testkit::call_meeting(&phone.svc, 79);
+    order_of(
+        &phone.svc,
+        vec![OrderStep::Computer(gone), OrderStep::Computer(desk)],
+    );
+    ask(&phone, f.meeting).unwrap();
+    let request = the_request(&phone);
+    let svc = phone.svc.clone();
+    phone.sync.ask_computers(
+        Arc::new(move || Some(svc.clone())),
+        crate::phone_summaries::writers(phone.sync.computers_only(), online::no_keys(), None),
+        continue_inline,
+        CancelToken::new(),
+    );
+    let cleaning = crate::finish_meeting::Cleaning::default();
+    clock.advance_ms(ASKING_CLAIM_WITHIN_MS + 1);
+    let _ = phone.sync.pass_in_background(&phone.svc, &cleaning);
+    helper.sync();
+    assert_eq!(helper.request(request).0, "requested", "still open");
+    assert!(detail(&phone, f.meeting).waiting_for.is_some());
+    // Seven days after asking: withdrawn, and the run ends with no summary.
+    clock.advance_ms(ASKING_LAST_STEP_OPEN_MS - ASKING_CLAIM_WITHIN_MS - 1);
+    let _ = phone.sync.pass_in_background(&phone.svc, &cleaning);
+    let Ok(RunView::Ended(ended)) = run_view(&phone.svc.store(), f.meeting) else {
+        panic!("ended");
+    };
+    assert_eq!((ended.writer, ended.stopped), (None, None));
+    let page = detail(&phone, f.meeting);
+    assert_eq!(page.waiting_for, None);
+    assert!(page.summary.is_none(), "the phone wrote nothing");
+    let note = page.summary_run.expect("the run note");
+    assert!(note.starts_with("No summary."), "{note}");
+}
+
 // The one online service beside the computers (T10.10a), over these helpers.
 #[path = "phone_online_tests.rs"]
 mod online;

@@ -402,11 +402,12 @@ fn offload_online_a_kept_local_meeting_never_calls_the_endpoint() {
     assert_eq!(server.requests().len(), 1);
 }
 
-/// An order of a computer then the online service moves on at once when the computer is
-/// offline (T10.9c's ten minutes are not built yet) and writes with the service. The control: a
-/// computer that is online is asked, and the service is not called.
+/// An order of a computer then the online service (T10.9c): a computer that is offline (asleep)
+/// is asked all the same, and its request left open for ten minutes; unclaimed by then it is
+/// withdrawn and the run moves on to the service, which writes. Until then the service is not
+/// called.
 #[test]
-fn offload_online_moves_from_an_offline_computer_to_the_online_service() {
+fn offload_online_moves_from_an_unclaimed_computer_to_the_online_service() {
     let relay = relay();
     let (a, b) = pair(&relay);
     let server = MockServer::start(vec![reply("Written after the desk")]).unwrap();
@@ -417,27 +418,38 @@ fn offload_online_moves_from_an_offline_computer_to_the_online_service() {
         vec![OrderStep::Computer(b.id()), ENDPOINT],
     );
     let keys = Arc::new(Keys::default());
-    // The control first: the desk is online and is asked.
-    let asked = meeting(&a.svc, "", 87);
-    let run = ask_computers(&a.svc, asked, &writers(&a, &keys), &CancelToken::new()).unwrap();
-    assert!(
-        matches!(run.summary, SummaryResult::Offloaded { device, .. } if device == b.id()),
-        "{:?}",
-        run.summary
-    );
-    assert!(server.requests().is_empty());
-    // The desk goes away: the next meeting moves on to the service.
+    // The desk goes to sleep: it is asked all the same.
     b.client().send_presence(true).unwrap();
     let m = meeting(&a.svc, "", 88);
     let run = ask_computers(&a.svc, m, &writers(&a, &keys), &CancelToken::new()).unwrap();
-    assert!(
-        matches!(run.summary, SummaryResult::Stored { .. }),
-        "{:?}",
-        run.summary
+    let SummaryResult::Offloaded {
+        request, device, ..
+    } = run.summary
+    else {
+        panic!("{:?}", run.summary);
+    };
+    assert_eq!(device, b.id());
+    let svc = a.svc.clone();
+    let host = AskingHost::new(
+        Arc::new(move || Some(svc.clone())),
+        writers(&a, &keys),
+        inline,
     );
-    assert!(matches!(run.steps[0].result, StepResult::Moved(_)));
-    assert_eq!(run.steps[1].result, StepResult::Wrote);
-    all_to(&run, &server);
+    a.clock
+        .advance_ms(crate::offload::ASKING_CLAIM_WITHIN_MS - 1);
+    assert_eq!(a.step(&host).withdrawn, 0);
+    assert!(server.requests().is_empty(), "the service waits");
+    a.clock.advance_ms(1);
+    let before = inline_runs();
+    let r = a.step(&host);
+    assert_eq!((r.withdrawn, r.written_here), (1, 1), "{r:?}");
+    assert_eq!(inline_runs(), before + 1);
+    assert_eq!(a.request(request).state, RequestState::Withdrawn);
+    let RunView::Ended(ended) = run_view(&a.svc.store(), m).unwrap() else {
+        panic!("ended");
+    };
+    assert_eq!(ended.outcome_of(0), Some(OutcomeWord::NoReply));
+    assert_eq!(ended.writer, Some(1), "the service wrote it");
     assert_eq!(server.requests().len(), 1);
     assert_eq!(a.live_summaries(m), 1);
 }

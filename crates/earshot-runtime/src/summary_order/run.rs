@@ -1347,6 +1347,27 @@ pub(crate) fn waits_on(
     ))
 }
 
+/// Whether `meeting`'s record waits on `request` at its run's last step: no step after it is left
+/// to try (T10.9c: a device that writes no summary itself then leaves the request open for
+/// [`crate::offload::ASKING_LAST_STEP_OPEN_MS`]). A record that does not wait on it, or cannot
+/// be read, is not the last step.
+///
+/// # Errors
+/// Store errors.
+pub(crate) fn waits_on_last_step(
+    store: &Store,
+    meeting: EntityId,
+    request: EntityId,
+) -> Result<bool, RuntimeError> {
+    Ok(matches!(
+        read(store, meeting)?,
+        RunRecord::Read(run)
+            if run.waiting_on == Some(request)
+                && run.state == RunState::Waiting
+                && run.next_step(run.cursor).is_none()
+    ))
+}
+
 /// The computer stored the summary (its request is `Done`, arrived through sync): a record
 /// waiting on `request` is ended with that computer as the writer, in one transaction re-reading
 /// it. Returns whether it ended one.

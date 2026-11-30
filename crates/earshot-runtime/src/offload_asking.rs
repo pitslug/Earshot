@@ -14,6 +14,17 @@
 //!   request asked before the order of writers is settled, and a request addressed to this
 //!   device is declined [`reason::NO_WRITER`].
 //!
+//! The phone moves on from an unclaimed computer (T10.9c, docs/sync-spec.md 10.1): a computer
+//! step is asked even when the computer looks offline ([`decide_asking`]), and its request is
+//! left open for a claim for [`super::ASKING_CLAIM_WITHIN_MS`], or on the run's last step for
+//! [`super::ASKING_LAST_STEP_OPEN_MS`], by this device's clock from when it asked; unclaimed by
+//! then, the asker's offload step withdraws it and hands the run back (the next step, or the end
+//! with no summary), because [`AskingHost`] says it writes no summary itself
+//! ([`OffloadHost::writes_no_summary_itself`]). While the run is handed back its record still
+//! waits, so start-up recovery asks nothing meanwhile ([`RunStart::OrderOnce`]). The phone acts on
+//! these timers only when a pass runs (its screen's sync thread, or the background pass, which
+//! Android delays under Doze).
+//!
 //! A meeting kept on its device keeps today's rule: computer steps are asked, and a helper writes
 //! only with its own local model, else declines (`kept_local_no_model`).
 //!
@@ -54,9 +65,10 @@ pub(super) fn time_left(
     Arc::new(move || limit.saturating_sub(clock.since(begun)))
 }
 
-/// [`super::choose_device_now`] bounded by `limit` on `clock`: every hop of its request is given
-/// at most the time left, read again before each hop (nothing goes out once it has come), telling `heard` what the presence it read says
-/// of each device (the phone's names for its banner).
+/// [`super::choose_device_now`] bounded by `limit` on `clock`, deciding as [`decide_asking`]: every
+/// hop of its request is given at most the time left, read again before each hop (nothing goes
+/// out once it has come), telling `heard` what the presence it read says of each device (the
+/// phone's names for its banner).
 #[must_use]
 pub fn choose_device_within(
     services: &Services,
@@ -80,10 +92,46 @@ pub fn choose_device_within(
                 let said: Vec<_> = peers.iter().filter_map(crate::sync::Peer::heard).collect();
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| heard(&said)));
             }
-            decide(Some(device), Some(&peers), false)
+            decide_asking(device, &peers)
         }
         Err(_) => decide(Some(device), None, true),
     }
+}
+
+/// [`decide`] for a device that writes no summary itself (T10.9c): a computer whose presence
+/// reads but says it is offline (asleep, or not sent for a while) is asked all the same when that
+/// presence offers summaries with a writer, and its recording flag (from before it went quiet) is
+/// not read; the request then waits [`super::ASKING_CLAIM_WITHIN_MS`] (or, on the run's last
+/// step, [`super::ASKING_LAST_STEP_OPEN_MS`]) for its claim. An online computer, and one with no
+/// presence that reads, are decided as [`decide`] does (a computer that never said it writes
+/// summaries is not asked).
+#[must_use]
+pub(super) fn decide_asking(device: DeviceId, peers: &[crate::sync::Peer]) -> OffloadChoice {
+    let offline = peers
+        .iter()
+        .find(|p| p.device == device)
+        .filter(|p| !p.online)
+        .and_then(|p| p.presence.as_ref());
+    let Some(presence) = offline else {
+        return decide(Some(device), Some(peers), false);
+    };
+    let name = Some(presence.name.clone()).filter(|n| !n.is_empty());
+    let why = if !presence.offers_summaries {
+        super::Unavailable::NotOffering
+    } else if let Some(writer) = presence
+        .writer_kind
+        .as_deref()
+        .and_then(super::WriterKind::parse)
+    {
+        return OffloadChoice::Ask {
+            device,
+            name: name.unwrap_or_default(),
+            writer,
+        };
+    } else {
+        super::Unavailable::NoWriter
+    };
+    OffloadChoice::HereInstead { device, name, why }
 }
 
 /// The order's writers for a device that writes no summary itself (module docs).
@@ -522,6 +570,11 @@ impl OffloadHost for AskingHost {
     }
 
     fn cancel_writing(&self, _request: EntityId) {}
+
+    /// This device writes no summary itself: its requests wait for a claim as T10.9c says.
+    fn writes_no_summary_itself(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]

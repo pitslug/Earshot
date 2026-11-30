@@ -13,7 +13,9 @@
 //! the user): a named choice, never a silent fallback.
 //!
 //! [`Offload::step`] (run by the sync thread after each tick) then withdraws a request that is
-//! not claimed within [`CLAIM_WITHIN_MS`], or whose claiming helper's presence has been stale
+//! not claimed within [`CLAIM_WITHIN_MS`] (on a device that writes no summary itself,
+//! [`ASKING_CLAIM_WITHIN_MS`], or [`ASKING_LAST_STEP_OPEN_MS`] on its run's last step, T10.9c),
+//! or whose claiming helper's presence has been stale
 //! for [`STALE_AFTER_S`], and hands the meeting back to the host ([`OffloadHost::continue_run`]);
 //! a declined request is handed back the same way. Since T12.63a the meeting's run of the order
 //! of summary writers decides what a hand-back does ([`crate::summary_order::run`]): the same run
@@ -72,6 +74,21 @@ pub(crate) const OFFLOAD_DEVICE_KEY: &str = "settings/summary-offload-device";
 /// A request not claimed within this long (by this device's clock, from when it was asked) is
 /// withdrawn and written here: one poll each way with room (90 s, a judgement).
 pub const CLAIM_WITHIN_MS: u64 = 90_000;
+
+/// On a device that writes no summary itself (the phone, [`AskingHost`]), a request of a
+/// computer step that is not its run's last is left open this long for its claim, by this
+/// device's clock from when it asked (T10.9c, the owner: "if it can't access the first option
+/// within like 10 mins, it should move on to the second option"); unclaimed by then it is
+/// withdrawn and the run goes on with its next step. [`CLAIM_WITHIN_MS`] stays the rule of a
+/// device that writes its own summaries.
+pub const ASKING_CLAIM_WITHIN_MS: u64 = 10 * 60_000;
+
+/// On such a device, a request of its run's last step (a computer, with nothing to move on to)
+/// is left open this long for its claim, by this device's clock from when it asked (7 days, the
+/// coordinator's ruling, 2026-11-30: an asleep computer is the normal case); unclaimed by then it
+/// is withdrawn and the run ends with no summary. A claim made before either window ends is
+/// never timed out by them.
+pub const ASKING_LAST_STEP_OPEN_MS: u64 = 7 * 24 * 60 * 60_000;
 
 /// A claimed request whose helper has sent no presence for this long (the relay's age) is
 /// withdrawn and written here (5 minutes, a judgement).
@@ -844,7 +861,8 @@ pub fn decline(
 /// Why the asker writes a meeting's summary itself after asking a helper.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HereReason {
-    /// The helper did not claim the request within [`CLAIM_WITHIN_MS`].
+    /// The helper did not claim the request within [`CLAIM_WITHIN_MS`] (on a device that writes
+    /// no summary itself, [`ASKING_CLAIM_WITHIN_MS`] or [`ASKING_LAST_STEP_OPEN_MS`]).
     NotClaimed,
     /// The helper claimed it, then its presence went stale for [`STALE_AFTER_S`].
     HelperStale,
@@ -912,6 +930,12 @@ pub trait OffloadHost: Send + Sync {
     fn writing(&self) -> Vec<EntityId>;
     /// Stop writing `request`: its asker withdrew it ([`Writing::cancel`]).
     fn cancel_writing(&self, request: EntityId);
+    /// Whether this host's device writes no summary itself (T10.9c): only [`AskingHost`] says so.
+    /// Its requests then wait [`ASKING_CLAIM_WITHIN_MS`] for a claim, or
+    /// [`ASKING_LAST_STEP_OPEN_MS`] on its run's last step, in place of [`CLAIM_WITHIN_MS`].
+    fn writes_no_summary_itself(&self) -> bool {
+        false
+    }
 }
 
 /// The summaries a host is writing for other devices, each with its write's cancel token
@@ -1441,7 +1465,21 @@ impl Offload {
                 HereReason::Withdrawn
             }
             RequestState::Requested => {
-                if now.saturating_sub(Self::since(times, r, now)) < CLAIM_WITHIN_MS {
+                let waited = now.saturating_sub(Self::since(times, r, now));
+                if !host.writes_no_summary_itself() {
+                    if waited < CLAIM_WITHIN_MS {
+                        return Ok(());
+                    }
+                } else if waited < ASKING_CLAIM_WITHIN_MS
+                    || (waited < ASKING_LAST_STEP_OPEN_MS
+                        && crate::summary_order::run::waits_on_last_step(
+                            &services.store(),
+                            r.meeting_id,
+                            r.id,
+                        )?)
+                {
+                    // T10.9c: a device that writes nothing itself leaves the request open, even
+                    // to a computer that looks offline (an asleep computer is the normal case).
                     return Ok(());
                 }
                 if !move_request(

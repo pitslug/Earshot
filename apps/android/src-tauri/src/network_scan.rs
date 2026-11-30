@@ -276,6 +276,16 @@ const REVIEWED_OFFLOAD: &[(&str, &str)] = &[
          rows; Claude Code and Codex refused as not installed; the local model never built",
     ),
     (
+        "ASKING_CLAIM_WITHIN_MS",
+        "T10.9c: how long the phone's request of a computer step that is not the last stays \
+         open for a claim (10 minutes), a constant read by the phone's tests; sends nothing",
+    ),
+    (
+        "ASKING_LAST_STEP_OPEN_MS",
+        "T10.9c: how long the phone's request of its run's last step stays open for a claim \
+         (7 days), a constant read by the phone's tests; sends nothing",
+    ),
+    (
         "ask_computers",
         "the cleanup's summary step (its caller is `in_person_meeting::production_work_asking`), \
          named by the phone's tests only: the order's computer steps and online service through \
@@ -819,9 +829,15 @@ fn phone_offload_names_only_reviewed_entry_points() {
     for (name, _) in REVIEWED_OFFLOAD {
         assert!(named.iter().any(|n| n == name), "the phone names no {name}");
         assert!(
-            ["pub struct ", "pub enum ", "pub type ", "pub fn "]
-                .iter()
-                .any(|k| declared.contains(&format!("{k}{name}"))),
+            [
+                "pub struct ",
+                "pub enum ",
+                "pub type ",
+                "pub fn ",
+                "pub const "
+            ]
+            .iter()
+            .any(|k| declared.contains(&format!("{k}{name}"))),
             "the runtime declares no {name}"
         );
     }
