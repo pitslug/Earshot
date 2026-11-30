@@ -318,21 +318,34 @@ pub fn ask_pending(
     Ok(done)
 }
 
+/// What [`resume_continuations`] did, by meeting count.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Resumed {
+    /// Runs that went on from their own steps.
+    pub resumed: usize,
+    /// Left for a later start: the meeting was busy here, or its record moved on meanwhile.
+    pub kept: usize,
+    /// Meetings whose row or run record could not be read: left as they are, the others go on.
+    pub unreadable: usize,
+}
+
 /// Start-up recovery of continuations whose thread ended before them (T10.9a review: the process
 /// died inside [`AskingHost::continue_run`]'s thread after the hand-back recorded the run
 /// `continuing`). Nothing else resumes one: the asker's offload step settles a request whose run
 /// no longer waits on it. Each live meeting whose run reads `continuing` goes on from its own
 /// steps with `writers` ([`RunStart::Resume`]) under the meeting's lease; a run that moved on (it
 /// asked its next computer or ended) is no longer `continuing`, so a later start does nothing. A
-/// busy meeting waits for the next start. Returns how many runs went on.
+/// busy meeting waits for the next start. Only a device that writes no summary itself calls it:
+/// on the desktop a restart during `continuing` stays interrupted (docs/summary-order.md 4.3).
 ///
 /// # Errors
-/// Store errors listing or reading the records; a meeting's own errors go on to the next.
+/// Store errors listing the records. A meeting whose own row or record cannot be read is counted
+/// as [`Resumed::unreadable`] and the others go on.
 pub fn resume_continuations(
     services: &Services,
     writers: &ComputersOnly,
     cancel: &CancelToken,
-) -> Result<usize, RuntimeError> {
+) -> Result<Resumed, RuntimeError> {
     use crate::summary_order::run::{RunOrigin, RunRecord, RunState, read};
     use earshot_core::model::MeetingRepo;
     let prefix = crate::local::MeetingRecord::SummaryRun.prefix();
@@ -343,32 +356,41 @@ pub fn resume_continuations(
         .filter(|k| k.starts_with(prefix))
         .filter_map(|k| crate::local::meeting_of(k))
         .collect();
-    let mut resumed = 0;
+    let mut done = Resumed::default();
     for meeting in meetings {
         if cancel.is_cancelled() {
             break;
         }
-        let waiting = {
+        let waiting = (|| -> Result<bool, RuntimeError> {
             let db = services.store();
             let live = db.meeting(meeting)?.is_some_and(|m| !m.meta.deleted);
-            live && matches!(
-                read(&db, meeting)?,
-                RunRecord::Read(run)
-                    if run.state == RunState::Continuing && run.origin == RunOrigin::Order
-            )
-        };
-        if !waiting {
-            continue;
+            Ok(live
+                && matches!(
+                    read(&db, meeting)?,
+                    RunRecord::Read(run)
+                        if run.state == RunState::Continuing && run.origin == RunOrigin::Order
+                ))
+        })();
+        match waiting {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(_) => {
+                done.unreadable += 1;
+                continue;
+            }
         }
         let Ok(_lease) = services.lease_meeting_alone(meeting, MeetingJob::Processing) else {
+            done.kept += 1;
             continue;
         };
         let run = run_summary_order(services, meeting, RunStart::Resume, &plan(writers), cancel);
-        if !run.settled {
-            resumed += 1;
+        if run.settled {
+            done.kept += 1;
+        } else {
+            done.resumed += 1;
         }
     }
-    Ok(resumed)
+    Ok(done)
 }
 
 /// How the host starts a thread (a seam: tests make it fail).
