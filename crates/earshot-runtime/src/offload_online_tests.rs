@@ -677,9 +677,10 @@ fn offload_online_every_request_ends_within_the_limit() {
     }
 }
 
-/// A computer's hand-back goes on to the online step on the phone's host and writes there; a
-/// continuation the app's exit cancelled sends nothing; a kept meeting's hand-back never reaches
-/// the endpoint.
+/// A computer's hand-back goes on to the online step on the phone's host and writes there; once
+/// the app's exit has cancelled the host's token no continuation starts (T10.8vc: the run keeps
+/// waiting, for the next start's step to hand back) and nothing is sent; a kept meeting's
+/// hand-back never reaches the endpoint.
 #[test]
 fn offload_online_a_hand_back_moves_on_to_the_online_service() {
     let relay = relay();
@@ -702,8 +703,10 @@ fn offload_online_a_hand_back_moves_on_to_the_online_service() {
         )
         .stopped_by(stop)
     };
-    // `(seed, kept, stopped)`: the one that writes is last.
-    for (seed, kept, stopped) in [(101, false, true), (102, true, false), (103, false, false)] {
+    // `(seed, kept, stopped)`: the stopped one is last, so no later step hands its waiting run
+    // back again with a live token.
+    let mut written = 0;
+    for (seed, kept, stopped) in [(102, true, false), (103, false, false), (101, false, true)] {
         let m = meeting(&a.svc, "", seed);
         if kept {
             kept_local(&a.svc, m);
@@ -731,10 +734,19 @@ fn offload_online_a_hand_back_moves_on_to_the_online_service() {
         }
         let before = inline_runs();
         a.step(&host(stop));
-        assert_eq!(inline_runs(), before + 1, "handed back");
+        if stopped {
+            assert_eq!(inline_runs(), before, "no continuation started");
+            assert!(
+                matches!(run_view(&a.svc.store(), m), Ok(RunView::Waiting(_))),
+                "the run still waits"
+            );
+        } else {
+            assert_eq!(inline_runs(), before + 1, "handed back");
+        }
         let wrote = !kept && !stopped;
+        written += usize::from(wrote);
         assert_eq!(a.live_summaries(m), usize::from(wrote), "{seed}");
-        assert_eq!(server.requests().len(), usize::from(wrote), "{seed}");
+        assert_eq!(server.requests().len(), written, "{seed}");
     }
 }
 
