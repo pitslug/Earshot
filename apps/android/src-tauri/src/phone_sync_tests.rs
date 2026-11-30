@@ -701,7 +701,8 @@ fn sync_host_steps_start_only_while_shown_and_wait_for_the_store() {
     assert!(phone.sync.running());
     steps.hidden();
     assert!(!phone.sync.running());
-    // A store that failed to open: one look, nothing starts.
+    // A store that failed to open: looked at again while the screen stays (a later entry may
+    // open it, T10.8va), nothing starts, and it stops once the screen has gone.
     let failed = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&failed);
     let steps = HostSteps {
@@ -711,8 +712,12 @@ fn sync_host_steps_start_only_while_shown_and_wait_for_the_store() {
             StoreReady::Failed
         }),
     };
-    steps.shown(&|| true);
-    assert_eq!(failed.load(SeqCst), 1);
+    let checks = std::cell::Cell::new(0);
+    steps.shown(&|| {
+        checks.set(checks.get() + 1);
+        checks.get() < 4
+    });
+    assert_eq!(failed.load(SeqCst), 3);
     assert!(!phone.sync.running());
 }
 

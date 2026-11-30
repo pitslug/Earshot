@@ -247,7 +247,8 @@ pub enum StoreReady {
     Open(Services),
     /// Still opening (a long migration): asked again.
     StillOpening,
-    /// It could not be opened: nothing starts.
+    /// Its open failed (and has not been started again yet): looked at again, since a later
+    /// entry may start it again (T10.8va); the look waits for a change.
     Failed,
 }
 
@@ -263,7 +264,8 @@ pub const STORE_LOOK: Duration = Duration::from_secs(5);
 
 impl ScreenSteps for HostSteps {
     /// Waits for the store as long as the screen stays in front, so a store still opening when
-    /// the screen came forward still starts sync once it opens. A hide heard meanwhile is acted on
+    /// the screen came forward, or one whose failed open another entry starts again (T10.8va),
+    /// still starts sync once it opens. A hide heard meanwhile is acted on
     /// within one [`STORE_LOOK`]. A hide that lands between the last `still_shown` and the start
     /// lets the new thread run until that hide's pause, which may let one tick go out.
     fn shown(&self, still_shown: &dyn Fn() -> bool) {
@@ -281,8 +283,8 @@ impl ScreenSteps for HostSteps {
                     }
                     return;
                 }
-                StoreReady::StillOpening => {}
-                StoreReady::Failed => return,
+                // A failed open may be started again by a later entry (T10.8va).
+                StoreReady::StillOpening | StoreReady::Failed => {}
             }
         }
     }

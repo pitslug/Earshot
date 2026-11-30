@@ -971,3 +971,108 @@ fn sync_cleaning_counts_a_meeting_from_before_its_start() {
     );
     assert_eq!(code.matches(".starting()").count(), 1);
 }
+
+// ---- the re-review's gap: the screen's threads outlive a failed open (T10.8va) ----
+
+/// The screen-side threads whose bodies have returned, by name (only
+/// [`sync_screen_threads_outlive_a_failed_open`] spawns through [`spawn_recorded`]).
+static FINISHED: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+/// A named thread whose body's return is recorded in [`FINISHED`].
+fn spawn_recorded(name: &'static str, body: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            body();
+            FINISHED.lock().unwrap().push(name);
+        })
+        .map(drop)
+}
+
+/// The screen's own open fails (and its reopen at attach fails too); a background run later in
+/// the process opens the store. The screen's lifecycle, the start-up damage scan and the recovery
+/// of summary asks, which waited on the failed open instead of ending, then each run once:
+/// foreground sync starts and sends, the scan and the ask recovery finish. The control (the
+/// threads ending on a failed open, as before) never waits on it and ends before the reopen.
+#[test]
+fn sync_screen_threads_outlive_a_failed_open() {
+    let env = relay();
+    let url = env.relay.url();
+    let computer = Computer::set_up(&url);
+    let dir = TempDir::new("shared-outlive");
+    let data = dir.0.join("data");
+    let sync = phone_host();
+    let made = {
+        let svc = open_services(&data).unwrap();
+        join(&svc, &sync, &url, computer.code()).unwrap();
+        earshot_views_testkit::call_meeting(&svc, 214).meeting
+    };
+    let failing = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let opens = Arc::new(AtomicUsize::new(0));
+    let open: crate::phone_shared::OpenWith = {
+        let failing = Arc::clone(&failing);
+        let opens = Arc::clone(&opens);
+        let data = data.clone();
+        Arc::new(move || {
+            opens.fetch_add(1, Ordering::SeqCst);
+            if failing.load(Ordering::SeqCst) {
+                Box::new(|| Err(crate::data_folder_error(None)))
+            } else {
+                crate::opener(Ok(data.clone()), crate::RECOVER)
+            }
+        })
+    };
+    let shared = Shared::new(
+        open,
+        Some(data.clone()),
+        Some(Arc::clone(&sync)),
+        None,
+        crate::spawn_named,
+    );
+    // The open failed before the screen attaches; the screen's own reopen fails too.
+    assert!(shared.slot.services(STORE_WAIT).is_err());
+    let heard: Heard = Arc::default();
+    attach_screen(
+        &shared,
+        Some(&data),
+        None,
+        emit_into(&heard),
+        spawn_recorded,
+    );
+    assert!(shared.slot.services(STORE_WAIT).is_err());
+    assert_eq!(opens.load(Ordering::SeqCst), 2, "the screen tried again");
+    // Each of the screen's threads waits on the failed open rather than ending.
+    let threads = [
+        LIFECYCLE_THREAD,
+        "earshot-damage-start",
+        crate::ASK_RECOVERY_THREAD,
+    ];
+    let waited = shared
+        .slot
+        .wait_for_failure_waiters(&threads, Duration::from_secs(30));
+    let finished_early = FINISHED.lock().unwrap().clone();
+    assert!(waited, "ended instead of waiting: {finished_early:?}");
+    assert!(finished_early.is_empty(), "{finished_early:?}");
+    assert!(!sync.running());
+    // A background run later in the process opens it.
+    failing.store(false, Ordering::SeqCst);
+    assert_eq!(background_pass(&shared, STORE_WAIT), Background::Done);
+    assert_eq!(opens.load(Ordering::SeqCst), 3);
+    wait_for("foreground sync never started", || sync.running());
+    wait_for("the scan or the ask recovery never ran", || {
+        FINISHED.lock().unwrap().len() >= 2
+    });
+    let mut finished = FINISHED.lock().unwrap().clone();
+    finished.sort_unstable();
+    assert_eq!(
+        finished,
+        ["earshot-damage-start", crate::ASK_RECOVERY_THREAD],
+        "each once"
+    );
+    assert!(shared.slot.damage.made().is_some(), "the start-up scan ran");
+    wait_for("foreground sync never sent the meeting", || {
+        computer_pulls(&computer);
+        computer.lists(made)
+    });
+    sync.close(CLOSE_WAIT);
+}

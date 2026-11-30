@@ -237,6 +237,12 @@ struct SlotState {
     opened: Option<Result<Services, PhoneError>>,
     /// Commands waiting for the open now (the tests' witness).
     waiting: usize,
+    /// How many times the slot was filled or emptied for a new open (T10.8va: a thread that
+    /// found the open failed waits for it to change).
+    changes: u64,
+    /// The threads that waited on a failed open (the tests' witness, by thread name).
+    #[cfg(test)]
+    waited_on_failure: std::collections::BTreeSet<String>,
 }
 
 impl StoreSlot {
@@ -247,7 +253,12 @@ impl StoreSlot {
     /// Puts in the result of the open, once (a later fill changes nothing), and wakes every
     /// waiting command.
     fn fill(&self, opened: Result<Services, PhoneError>) {
-        self.lock().opened.get_or_insert(opened);
+        let mut state = self.lock();
+        if state.opened.is_none() {
+            state.opened = Some(opened);
+            state.changes += 1;
+        }
+        drop(state);
         self.changed.notify_all();
     }
 
@@ -258,10 +269,70 @@ impl StoreSlot {
         let mut state = self.lock();
         if matches!(state.opened, Some(Err(_))) {
             state.opened = None;
+            state.changes += 1;
+            drop(state);
+            self.changed.notify_all();
             true
         } else {
             false
         }
+    }
+
+    /// The store as a thread that waits for it finds it, waiting at most `wait`: open, still
+    /// opening, or failed. A failed open is waited on too (T10.8va): until it changes (another
+    /// entry starts it again) or `wait` passes, so a thread that looks again never spins.
+    fn ready_within(&self, wait: Duration) -> phone_sync::StoreReady {
+        match self.services(wait) {
+            Ok(services) => return phone_sync::StoreReady::Open(services),
+            Err(e) if e.kind == opening_error().kind => {
+                return phone_sync::StoreReady::StillOpening;
+            }
+            Err(_) => {}
+        }
+        let deadline = Instant::now() + wait;
+        let mut state = self.lock();
+        let seen = state.changes;
+        #[cfg(test)]
+        if let Some(name) = std::thread::current().name() {
+            state.waited_on_failure.insert(name.to_owned());
+            self.changed.notify_all();
+        }
+        while state.changes == seen && matches!(state.opened, Some(Err(_))) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            state = self
+                .changed
+                .wait_timeout(state, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        match &state.opened {
+            Some(Ok(services)) => phone_sync::StoreReady::Open(services.clone()),
+            Some(Err(_)) => phone_sync::StoreReady::Failed,
+            None => phone_sync::StoreReady::StillOpening,
+        }
+    }
+
+    /// Waits at most `limit` until every thread named in `names` has waited on a failed open;
+    /// whether they did (tests).
+    #[cfg(test)]
+    fn wait_for_failure_waiters(&self, names: &[&str], limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        let mut state = self.lock();
+        while !names.iter().all(|n| state.waited_on_failure.contains(*n)) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            state = self
+                .changed
+                .wait_timeout(state, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        true
     }
 
     /// The services once the open has finished, waiting at most `wait` for it.
@@ -864,7 +935,8 @@ fn damage_listener(slot: Arc<StoreSlot>) -> earshot_runtime::sync::DamageListene
 }
 
 /// The start-up scan (docs/sync-spec.md 17.2), once the store has opened and recovery has run,
-/// on a thread started by `spawn`; nothing when the store cannot be opened.
+/// on a thread started by `spawn`. A failed open is waited on, so an open another entry starts
+/// again later still scans (T10.8va); the thread waits for the life of the process otherwise.
 fn start_damage_scan(slot: &Arc<StoreSlot>, spawn: Spawn) {
     let slot = Arc::clone(slot);
     let _ = spawn(
@@ -876,8 +948,8 @@ fn start_damage_scan(slot: &Arc<StoreSlot>, spawn: Spawn) {
                         slot.damage.scans(&services).scan_soon();
                         return;
                     }
-                    phone_sync::StoreReady::StillOpening => {}
-                    phone_sync::StoreReady::Failed => return,
+                    // A failed open may be started again by a later entry (T10.8va).
+                    phone_sync::StoreReady::StillOpening | phone_sync::StoreReady::Failed => {}
                 }
             }
         }),
@@ -892,7 +964,8 @@ pub const ASK_RECOVERY_THREAD: &str = "earshot-summary-ask-recover";
 /// writers: continuations whose thread died with the process go on
 /// (`offload::resume_continuations`), then the asks a meeting's cleanup did not reach
 /// (`offload::ask_pending`: the app ended or the cleanup was stopped while the ask waited behind a
-/// re-transcription). Nothing when the store cannot be opened. Returns whether the thread started.
+/// re-transcription). A failed open is waited on, as the start-up scan does (T10.8va). Returns
+/// whether the thread started.
 fn start_ask_recovery(
     slot: &Arc<StoreSlot>,
     writers: earshot_runtime::offload::ComputersOnly,
@@ -914,8 +987,8 @@ fn start_ask_recovery(
                         let _ = earshot_runtime::offload::ask_pending(&services, &writers, &cancel);
                         return;
                     }
-                    phone_sync::StoreReady::StillOpening => {}
-                    phone_sync::StoreReady::Failed => return,
+                    // A failed open may be started again by a later entry (T10.8va).
+                    phone_sync::StoreReady::StillOpening | phone_sync::StoreReady::Failed => {}
                 }
             }
         }),
@@ -1407,19 +1480,17 @@ fn exiting(app: &tauri::AppHandle) {
     }
 }
 
-/// The store for the sync lifecycle's start (T10.8e): waits at most `phone_sync::STORE_LOOK`, so
-/// a hide heard meanwhile is acted on soon; still opening is asked again, a failed open is not.
+/// The store for the threads that wait for it (the sync lifecycle's start, T10.8e; the start-up
+/// scan; the recovery of summary asks): waits at most `phone_sync::STORE_LOOK`, so a hide heard
+/// meanwhile is acted on soon. Still opening and failed are both looked at again by the callers
+/// (T10.8va: a later entry may start a failed open again); a failed one waits for a change.
 fn store_ready(slot: &StoreSlot) -> phone_sync::StoreReady {
     store_ready_within(slot, phone_sync::STORE_LOOK)
 }
 
 /// [`store_ready`], waiting at most `wait`.
 fn store_ready_within(slot: &StoreSlot, wait: Duration) -> phone_sync::StoreReady {
-    match slot.services(wait) {
-        Ok(services) => phone_sync::StoreReady::Open(services),
-        Err(e) if e.kind == opening_error().kind => phone_sync::StoreReady::StillOpening,
-        Err(_) => phone_sync::StoreReady::Failed,
-    }
+    slot.ready_within(wait)
 }
 
 /// The screen came to the front or left (T10.8e): recorded for the sync lifecycle, which acts on
