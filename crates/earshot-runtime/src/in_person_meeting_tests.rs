@@ -2994,10 +2994,36 @@ fn in_person_asking_a_left_retranscription_asks_nothing_and_keeps_the_record() {
             run_done(HostPost::NothingToProcess)
         })
     });
-    // The production step (its StepLeft arm keeps the record).
+    // An order with a computer step, so an ask would write a run record (none must appear).
+    let desk = earshot_core::identity::DeviceId::from_bytes([7; 16]);
+    crate::summary_order::set_summary_order(
+        &mut svc.store(),
+        &crate::summary_order::SummaryOrder::new(vec![crate::summary_order::OrderStep::Computer(
+            desk,
+        )])
+        .unwrap(),
+        None,
+    )
+    .unwrap();
+    assert!(
+        crate::offload::computer_steps(
+            &crate::summary_order::summary_order(&svc.store()).unwrap().0
+        )
+        .is_some(),
+        "the stored order has a computer step"
+    );
+    // The production step (its StepLeft arm keeps the record), its case logged.
     let writers =
         crate::offload::ComputersOnly::new(Arc::new(crate::sync::MemoryVault::default()), None);
-    let w = super::asking::asking(w, writers);
+    let production = super::asking::production_ask(writers);
+    let cases = Arc::clone(&log);
+    let w = super::asking::asking_with(
+        w,
+        Box::new(move |svc, meeting, cancel, case| {
+            cases.lock().unwrap().push(format!("case {case:?}"));
+            production(svc, meeting, cancel, case)
+        }),
+    );
     let awake = HandClock::default();
     let watch = CleanupClocks {
         awake: awake.awake(),
@@ -3025,12 +3051,68 @@ fn in_person_asking_a_left_retranscription_asks_nothing_and_keeps_the_record() {
     awake.advance(AfterBounds::default().load);
     let report = driver.recv_timeout(WAIT).expect("the cleanup ends");
     assert_eq!(report.retranscription_missing, Some(NoOutcome::Left));
-    assert_eq!(
-        *log.lock().unwrap(),
-        ["speakers"],
-        "no re-transcription answer, no ask"
-    );
+    assert_eq!(*log.lock().unwrap(), ["speakers", "case StepLeft"]);
     assert!(report.asked.is_none());
+    assert!(matches!(
+        crate::summary_order::run::run_view(&svc.store(), outcome.meeting).unwrap(),
+        crate::summary_order::run::RunView::None
+    ));
     assert!(crate::offload::ask_is_pending(&svc, outcome.meeting).unwrap());
     release.send(()).unwrap();
+}
+
+/// The cleanup's ask meeting another asker that holds the meeting (start-up recovery deciding
+/// now) does nothing and keeps the pending record for that asker to settle. The other asker's
+/// lease is taken as the final pass ends and held past the cleanup.
+#[test]
+fn in_person_asking_a_busy_meeting_keeps_the_pending_record() {
+    use crate::summary_order::{OrderStep, SummaryOrder, set_summary_order};
+    let dir = TempDir::new("in-person-ask-busy");
+    let (svc, _) = services(&dir);
+    let desk = earshot_core::identity::DeviceId::from_bytes([7; 16]);
+    set_summary_order(
+        &mut svc.store(),
+        &SummaryOrder::new(vec![OrderStep::Computer(desk)]).unwrap(),
+        None,
+    )
+    .unwrap();
+    let plan = plan_on(ThermalState::Cool, PowerSupply::Mains);
+    let outcome = recorded_in_room(&svc, &plan);
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let held: Arc<Mutex<Option<crate::MeetingLease>>> = Arc::default();
+    let holder = Arc::clone(&held);
+    let mut work = storing_work(&log, false);
+    let pass = work.speakers;
+    work.speakers = Box::new(move |svc, outcome, cancel, progress| {
+        let host = pass(svc, outcome, cancel, progress);
+        *holder.lock().unwrap() = Some(
+            svc.lease_meeting_alone(outcome.meeting, crate::MeetingJob::Processing)
+                .unwrap(),
+        );
+        host
+    });
+    let writers =
+        crate::offload::ComputersOnly::new(Arc::new(crate::sync::MemoryVault::default()), None);
+    let work = super::asking::asking(work, writers);
+    let report = cleanup_now(&svc, &outcome, &plan, work, &*Fixed::cool(), &clocks());
+    assert!(
+        held.lock().unwrap().is_some(),
+        "the other asker holds the meeting"
+    );
+    let asked = report.asked.expect("the step answered");
+    assert!(
+        matches!(
+            asked.summary,
+            crate::summary_step::SummaryResult::Failed {
+                error: RuntimeError::MeetingBusy(_),
+                ..
+            }
+        ),
+        "{:?}",
+        asked.summary
+    );
+    assert!(
+        crate::offload::ask_is_pending(&svc, outcome.meeting).unwrap(),
+        "kept for the other asker"
+    );
 }

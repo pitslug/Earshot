@@ -155,13 +155,14 @@ pub fn computer_steps(order: &SummaryOrder) -> Option<SummaryOrder> {
 /// A run of `meeting`'s summary that only asks computers (module docs): the stored order, read
 /// now, its computer steps only, under the meeting's lease (taken here: the caller holds none).
 ///
-/// It asks at most once per meeting (T10.9a review): under the lease, before the run starts, it
-/// asks nothing when the meeting already has a current summary (written here or synced from
-/// another device), when a request this device asked for it is still open, or when its run of the
-/// order ended (a Stop, a decline with no step left, or any other recorded end). A run record
-/// still running is a run that died before its request: it is asked again. A second asker meets
-/// the first's lease (refused, busy) or, after it, its open request. `None` when nothing was
-/// asked: no computer step, or one of those.
+/// It asks at most once per meeting (T10.9a review), decided in the transaction that starts the
+/// run ([`RunStart::OrderOnce`], [`crate::summary_order::run::settled_tx`]), so a summary synced in
+/// just before the start is seen: nothing starts when the meeting has a current summary, a
+/// request this device asked (its hand-back owns what follows), a run that waits on a computer or
+/// continues after a hand-back, or a run the user's Stop ended. A run that died before its
+/// request, or ended without one any other way (the app closing mid-ask, no computer reachable),
+/// is asked again. A second asker meets the first's lease (refused, busy) or, after it, its
+/// request. `None` when nothing was asked: no computer step, or one of those.
 #[must_use]
 pub fn ask_computers(
     services: &Services,
@@ -177,44 +178,14 @@ pub fn ask_computers(
         Ok(lease) => lease,
         Err(e) => return Some(RunOutcome::from_error(e)),
     };
-    match already_settled(services, meeting) {
-        Ok(true) => return None,
-        Ok(false) => {}
-        Err(e) => return Some(RunOutcome::from_error(e)),
-    }
-    Some(run_summary_order(
+    let run = run_summary_order(
         services,
         meeting,
-        RunStart::Order(order),
+        RunStart::OrderOnce(order),
         &plan(writers),
         cancel,
-    ))
-}
-
-/// Whether `meeting` needs no ask (see [`ask_computers`]): a current summary, an open request
-/// this device asked, or a run of the order that ended.
-fn already_settled(services: &Services, meeting: EntityId) -> Result<bool, RuntimeError> {
-    use crate::summary_order::run::{RunRecord, RunState};
-    use earshot_core::model::{MeetingRepo, SummaryRequestRepo};
-    let db = services.store();
-    if db.current_summary_id(meeting)?.is_some() {
-        return Ok(true);
-    }
-    let me = db.device();
-    let open = db.summary_requests()?.iter().any(|r| {
-        r.meeting_id == meeting
-            && r.asking_device == me
-            && !r.meta.deleted
-            && r.state.is_open()
-            && super::authored(r)
-    });
-    if open {
-        return Ok(true);
-    }
-    Ok(matches!(
-        crate::summary_order::run::read(&db, meeting)?,
-        RunRecord::Read(run) if run.state == RunState::Ended
-    ))
+    );
+    (!run.settled).then_some(run)
 }
 
 fn plan(writers: &ComputersOnly) -> RunPlan<'_> {
@@ -277,7 +248,8 @@ pub struct PendingAsks {
     /// Asked now.
     pub asked: usize,
     /// Forgotten without asking: the meeting is gone, or [`ask_computers`] found nothing to ask
-    /// (no computer step, a summary, an open request or an ended run).
+    /// (no computer step, a summary, a request of this device, or a waiting, continuing or
+    /// stopped run).
     pub forgotten: usize,
     /// Kept for later: the meeting is in use here, has no final transcript yet, or was busy.
     pub kept: usize,

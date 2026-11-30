@@ -17,9 +17,10 @@
 //! the user's stop of the cleanup's work, which is not a refusal of the summary), panics, or a
 //! step is left: start-up recovery asks then ([`crate::offload::ask_pending`]). The record only
 //! means "maybe ask": the ask itself is once per meeting ([`crate::offload::ask_computers`] asks
-//! nothing for a meeting with a summary, an open request of this device or an ended run, decided
-//! under the meeting's lease), so a death mid-ask asks again, an existing summary or a Stop is
-//! never asked over, and recovery racing a Finish asks once.
+//! nothing for a meeting with a summary, a request of this device, or a run that waits,
+//! continues or was ended by the user's Stop, decided in the transaction that starts the run),
+//! so a death mid-ask asks again, an existing summary or a Stop is never asked over, and
+//! recovery racing a Finish asks once.
 
 use earshot_core::asr::CancelToken;
 use earshot_core::identity::EntityId;
@@ -63,36 +64,38 @@ pub fn production_work_asking(
 
 /// `work` with the production summary step over `writers`.
 pub(crate) fn asking(work: CleanupWork, writers: ComputersOnly) -> CleanupWork {
-    asking_with(
-        work,
-        Box::new(move |svc, meeting, cancel, case| match case {
-            AskCase::Ask => {
-                // At most once per meeting ([`ask_computers`]): a summary, an open request or an
-                // ended run asks nothing. Busy means another asker (start-up recovery) holds the
-                // meeting now and settles the record itself.
-                let run = ask_computers(svc, meeting, &writers, cancel);
-                let busy = matches!(
-                    &run,
-                    Some(r) if matches!(
-                        &r.summary,
-                        crate::summary_step::SummaryResult::Failed {
-                            error: crate::RuntimeError::MeetingBusy(_),
-                            ..
-                        }
-                    )
-                );
-                if !busy {
-                    let _ = clear_ask_pending(svc, meeting);
-                }
-                run
-            }
-            AskCase::PassFailed => {
+    asking_with(work, production_ask(writers))
+}
+
+/// The production summary step over `writers` (tests wrap it to watch its case).
+pub(crate) fn production_ask(writers: ComputersOnly) -> Ask {
+    Box::new(move |svc, meeting, cancel, case| match case {
+        AskCase::Ask => {
+            // At most once per meeting ([`ask_computers`]): a summary, a request of this
+            // device or a waiting, continuing or stopped run asks nothing. Busy means another
+            // asker (start-up recovery) holds the meeting now and settles the record itself.
+            let run = ask_computers(svc, meeting, &writers, cancel);
+            let busy = matches!(
+                &run,
+                Some(r) if matches!(
+                    &r.summary,
+                    crate::summary_step::SummaryResult::Failed {
+                        error: crate::RuntimeError::MeetingBusy(_),
+                        ..
+                    }
+                )
+            );
+            if !busy {
                 let _ = clear_ask_pending(svc, meeting);
-                None
             }
-            AskCase::StepLeft => None,
-        }),
-    )
+            run
+        }
+        AskCase::PassFailed => {
+            let _ = clear_ask_pending(svc, meeting);
+            None
+        }
+        AskCase::StepLeft => None,
+    })
 }
 
 /// `work` with the summary step `ask`, the pending record written as its final pass starts (a

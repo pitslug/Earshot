@@ -900,3 +900,120 @@ fn offload_asking_two_askers_ask_once() {
     assert_eq!(done.forgotten, 1, "{done:?}");
     assert_eq!(a.requests().len(), 1, "asked once");
 }
+
+/// A summary that lands after the asker took the meeting and before its run starts (sync applies
+/// with no lease: a desktop's re-summary arriving) is seen by the start itself: nothing is
+/// asked over it. The witness stores the summary at exactly that point.
+#[test]
+fn offload_asking_a_summary_arriving_just_before_the_start_is_not_asked_over() {
+    let relay = relay();
+    let (a, b) = pair(&relay);
+    order_of(&a.svc, vec![OrderStep::Computer(b.id())]);
+    let m = meeting(&a.svc, "Invented planning", 77);
+    let svc = a.svc.clone();
+    crate::summary_order::run::fault::before_once(move || store_a_summary(&svc, m));
+    let run = ask_computers(
+        &a.svc,
+        m,
+        &ComputersOnly::new(a.vault(), None),
+        &CancelToken::new(),
+    );
+    assert!(run.is_none(), "nothing asked: {:?}", run.map(|r| r.summary));
+    assert!(a.requests().is_empty(), "no request over the summary");
+    assert!(matches!(
+        run_view(&a.svc.store(), m).unwrap(),
+        RunView::None
+    ));
+}
+
+/// A death after the request was written and before the pending record was cleared: the
+/// computer's decline syncs back, start-up recovery asks nothing new (the request is the run's,
+/// and its hand-back owns what follows), and the phone's step then hands the run back.
+#[test]
+fn offload_asking_a_death_after_the_request_leaves_it_to_the_hand_back() {
+    let relay = relay();
+    let (a, b) = pair(&relay);
+    let (ca, cb) = (a.client(), b.client());
+    order_of(&a.svc, vec![OrderStep::Computer(b.id())]);
+    let m = meeting(&a.svc, "Invented review", 78);
+    let writers = ComputersOnly::new(a.vault(), None);
+    ask_computers(&a.svc, m, &writers, &CancelToken::new()).unwrap();
+    mark_ask_pending(&a.svc, m).unwrap();
+    sync(&ca, &cb);
+    assert_eq!(
+        helper_writes(&b, &|_| HelperWriter::Decline(reason::FAILED)),
+        HelperOutcome::Declined(reason::FAILED)
+    );
+    sync(&cb, &ca);
+    let done = ask_pending(&a.svc, &writers, &CancelToken::new()).unwrap();
+    assert_eq!(done.forgotten, 1, "{done:?}");
+    assert_eq!(a.requests().len(), 1, "nothing new asked");
+    let before = INLINE_RUNS.load(Ordering::SeqCst);
+    a.step(&phone_host(&a, inline));
+    assert_eq!(
+        INLINE_RUNS.load(Ordering::SeqCst),
+        before + 1,
+        "handed back"
+    );
+    let RunView::Ended(ended) = run_view(&a.svc.store(), m).unwrap() else {
+        panic!("ended");
+    };
+    assert_eq!(ended.outcome_of(0), Some(OutcomeWord::Declined));
+    assert_eq!(a.requests().len(), 1);
+}
+
+/// A run that ended without a request for any reason but the user's Stop is asked again: one
+/// cancelled during its lookup (the app closing mid-ask), and one whose computer could not be
+/// asked. (The Stop side: `offload_asking_a_stopped_run_is_not_asked_again`.)
+#[test]
+fn offload_asking_a_run_ended_without_a_request_is_asked_again() {
+    let relay = relay();
+    let (a, b) = pair(&relay);
+    order_of(&a.svc, vec![OrderStep::Computer(b.id())]);
+    let writers = ComputersOnly::new(a.vault(), None);
+    // Cancelled during the lookup.
+    let m = meeting(&a.svc, "Invented standup", 79);
+    let cancel = CancelToken::new();
+    let dying = CancelledDuringLookup {
+        inner: writers.clone(),
+        cancel: cancel.clone(),
+    };
+    let order = SummaryOrder::new(vec![OrderStep::Computer(b.id())]).unwrap();
+    let out = run_summary_order(
+        &a.svc,
+        m,
+        RunStart::Order(order),
+        &RunPlan {
+            writers: &dying,
+            local_not_now: &|| false,
+            order: None,
+        },
+        &cancel,
+    );
+    assert!(matches!(out.summary, SummaryResult::Cancelled));
+    assert!(matches!(
+        run_view(&a.svc.store(), m).unwrap(),
+        RunView::Ended(_)
+    ));
+    assert!(a.requests().is_empty());
+    mark_ask_pending(&a.svc, m).unwrap();
+    assert_eq!(
+        ask_pending(&a.svc, &writers, &CancelToken::new())
+            .unwrap()
+            .asked,
+        1
+    );
+    assert_eq!(a.requests().len(), 1, "asked again");
+    // No computer could be asked (one the vault does not know): ended, no request; asked again.
+    let ghost = DeviceId::from_bytes([9; 16]);
+    order_of(&a.svc, vec![OrderStep::Computer(ghost)]);
+    let other = meeting(&a.svc, "Invented sync", 80);
+    assert!(ask_computers(&a.svc, other, &writers, &CancelToken::new()).is_some());
+    assert_eq!(a.requests().len(), 1, "no request for the unknown computer");
+    assert!(matches!(
+        run_view(&a.svc.store(), other).unwrap(),
+        RunView::Ended(_)
+    ));
+    let again = ask_computers(&a.svc, other, &writers, &CancelToken::new());
+    assert!(again.is_some(), "asked again, not blocked by the ended run");
+}
