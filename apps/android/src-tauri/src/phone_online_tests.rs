@@ -451,3 +451,82 @@ fn sync_phone_online_stoppable_clock_jumps_ahead_once_stopped() {
         Duration::from_secs(5) + crate::phone_sync::AFTER_MEETING_LIMIT
     );
 }
+
+/// Start-up recovery waiting on a store that never opens ends once the process's exit is
+/// cancelled (within one look of `phone_sync::STORE_LOOK`), and not before.
+#[test]
+fn sync_phone_online_recovery_waiting_for_the_store_stops_with_the_app() {
+    let phone = phone();
+    let slot = Arc::new(crate::StoreSlot::default());
+    let stop = CancelToken::new();
+    let writers = crate::phone_summaries::writers(phone.sync.computers_only(), no_keys(), None);
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let waiting = stop.clone();
+    std::thread::spawn(move || {
+        let started = crate::start_ask_recovery(&slot, writers, waiting, run_inline);
+        let _ = done_tx.send(started);
+    });
+    // The control: nothing ends it while the app runs.
+    assert!(
+        done_rx.recv_timeout(Duration::from_millis(200)).is_err(),
+        "the wait ended with the app running"
+    );
+    stop.cancel();
+    let started = done_rx
+        .recv_timeout(crate::phone_sync::STORE_LOOK + Duration::from_secs(10))
+        .expect("the wait ended once the app stopped");
+    assert!(started);
+}
+
+/// The shipped code of `text` (test items left out, comments and literals blanked), with all
+/// white space removed.
+fn squeezed_code(text: &str) -> String {
+    crate::source_scan::blank(&crate::shipped_scan::shipped(text))
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect()
+}
+
+/// What makes [`Shared`]'s one exit token reach all three of its users: made once, then the
+/// push before an online summary, the offload host's continuations and start-up recovery take it.
+const ONE_EXIT: &[&str] = &[
+    "letstop=CancelToken::new();",
+    "push_first(sync,stop.clone())",
+    "spawn,stop.clone(),);",
+    "start_ask_recovery(&shared.slot,writers.clone(),shared.stop.clone(),spawn);",
+];
+
+/// Whether `shared` (squeezed `phone_shared.rs`) and `lib` (squeezed `lib.rs`) hand the one exit
+/// token to every user: one token made, each user given a clone of it, the field kept, and the
+/// screen's exit cancelling that same token.
+fn one_exit_token(shared: &str, lib: &str) -> bool {
+    shared.matches("CancelToken::new()").count() == 1
+        && ONE_EXIT.iter().all(|w| shared.matches(w).count() == 1)
+        && shared.contains("stop,writers,")
+        && lib.matches("AppStop(shared.stop.clone())").count() == 1
+        && lib.matches("stop.0.cancel();").count() == 1
+}
+
+/// A2 (T10.10a merge review): `Shared::new` makes one exit token and hands that same token to
+/// the push, the offload host and recovery; the screen's exit cancels it. Controls: a second
+/// token made, or any one user given a fresh token, is refused.
+#[test]
+fn sync_phone_online_one_exit_token_reaches_every_summary_run() {
+    let shared = squeezed_code(include_str!("phone_shared.rs"));
+    let lib = squeezed_code(include_str!("lib.rs"));
+    assert!(one_exit_token(&shared, &lib));
+    for user in &ONE_EXIT[1..] {
+        let fresh = user
+            .replace("shared.stop.clone()", "CancelToken::new()")
+            .replace("stop.clone()", "CancelToken::new()");
+        let changed = shared.replace(user, &fresh);
+        assert_ne!(changed, shared, "{user}");
+        assert!(!one_exit_token(&changed, &lib), "{user}");
+    }
+    let second = format!("{shared}letother=CancelToken::new();");
+    assert!(!one_exit_token(&second, &lib));
+    assert!(!one_exit_token(
+        &shared,
+        &lib.replace("stop.0.cancel();", "")
+    ));
+}

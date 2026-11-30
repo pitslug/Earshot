@@ -967,7 +967,8 @@ pub const ASK_RECOVERY_THREAD: &str = "earshot-summary-ask-recover";
 /// (`offload::resume_continuations`), then the asks a meeting's cleanup did not reach
 /// (`offload::ask_pending`: the app ended or the cleanup was stopped while the ask waited behind a
 /// re-transcription), both stopped by `stop` (the app's exit: either may be an online summary's
-/// requests, T10.10a). A failed open is waited on, as the start-up scan does (T10.8va). Returns
+/// requests, T10.10a). A failed open is waited on, as the start-up scan does (T10.8va), until
+/// `stop` is cancelled (looked at before each wait of at most `phone_sync::STORE_LOOK`). Returns
 /// whether the thread started.
 fn start_ask_recovery(
     slot: &Arc<StoreSlot>,
@@ -980,6 +981,10 @@ fn start_ask_recovery(
         ASK_RECOVERY_THREAD,
         Box::new(move || {
             loop {
+                // The process's exit ends the wait too, not only the work (T10.10a review).
+                if stop.is_cancelled() {
+                    return;
+                }
                 match store_ready(&slot) {
                     phone_sync::StoreReady::Open(services) => {
                         let cancel = stop;
