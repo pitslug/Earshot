@@ -469,8 +469,10 @@ impl OffloadHost for AskingHost {
             // A request asked before the order of writers: this device has no writer to write it.
             return ContinueAnswer::Settled;
         };
-        // Stopped (the app's exit): no continuation starts, so none ends the run as cancelled;
-        // the run keeps waiting and the next start's step hands it back again (T10.8vc).
+        // Stopped (the app's exit): no continuation starts, so the run keeps waiting and the next
+        // start's step hands it back again (T10.8vc). An exit landing after this check (or during
+        // a continuation already running) can still end the run as cancelled: a narrow window
+        // while the process is ending, accepted (T10.8vc review).
         if self.stop.is_cancelled() {
             return ContinueAnswer::Refused;
         }
