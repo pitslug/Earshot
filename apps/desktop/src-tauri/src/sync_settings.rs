@@ -296,7 +296,9 @@ pub fn set_offer_summaries(
 }
 
 /// Sets this computer's name as the other computers show it; empty goes back to the computer's
-/// own name.
+/// own name. The name reaches them with the next presence beat (within `PRESENCE_EVERY` while
+/// sync runs); no tick is asked for, because a tick sends no presence and a rename puts nothing
+/// in the outbox (T10.8q).
 ///
 /// # Errors
 /// [`IpcError::invalid`] for a name the shared rule refuses
@@ -310,7 +312,6 @@ pub fn set_device_name(
         return Err(IpcError::invalid(refused));
     }
     earshot_runtime::sync::set_device_name(services, name).map_err(sync_error)?;
-    host.nudge();
     view(services, host)
 }
 
