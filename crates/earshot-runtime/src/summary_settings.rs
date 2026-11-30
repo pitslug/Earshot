@@ -34,12 +34,17 @@
 //!   system's credential store and hands it over at use time through [`ApiKeyStore`]
 //!   (PLAN T7.4g). Nothing here stores or prints it. It goes only where it was saved for
 //!   (T14.31): an Anthropic address over plain http is refused unless it is this computer
-//!   ([`earshot_net::is_loopback_url`]; the LAN is not enough for a key), and beside the
-//!   credential (never in it) `settings/anthropic-key-address` holds the host and port of the
-//!   address the key was saved for ([`bind_api_key`]). A key whose address differs from the
-//!   one in the settings reads as no key ([`api_key_bound`]): the summary is skipped with the
-//!   no-key banner and the page asks for the key again. A key saved before T14.31 has no
-//!   address and counts as saved for [`ANTHROPIC_DEFAULT_URL`] only. What this guards
+//!   ([`earshot_net::is_loopback_url`]; the LAN is not enough for a key). The key's record
+//!   names the host and port of the address it was saved for ([`KeyRecord`], T10.10c), and
+//!   `settings/anthropic-key-address` mirrors that address for the page ([`bind_address`]).
+//!   A key whose address differs from the one in the settings reads as no key: the mirror
+//!   decides before the key is read ([`api_key_bound`], [`key_need`]), and the record's own
+//!   address decides after it is read ([`endpoint_with_key`]), so a settings change and
+//!   change back while the key is read (A, B, then A again) never sends a key saved for B to
+//!   A. The summary is then skipped with the no-key banner and the page asks for the key
+//!   again. A key saved before T10.10c has no address in its record and goes by the mirror
+//!   alone, as before ([`SavedKey::unaddressed`]); one saved before T14.31 has neither and
+//!   counts as saved for [`ANTHROPIC_DEFAULT_URL`] only. What this guards
 //!   against is a changed address (a typo, a later edit, another provider's address), not a
 //!   process that can edit the store: the bound address sits in the same store as the
 //!   endpoint, so whatever can rewrite one can rewrite both. The key is bound to the address
@@ -86,7 +91,8 @@ pub const SUMMARY_CODEX_MODEL_KEY: &str = "settings/summary-codex-model";
 /// `local_state` key of the effort Claude Code is asked for (T12.18).
 pub const SUMMARY_CLAUDE_CODE_EFFORT_KEY: &str = "settings/summary-claude-code-effort";
 /// `local_state` key of the address the Anthropic API key was saved for (T14.31): `host:port`
-/// as [`key_address`] gives it, never the key. Written only by [`bind_api_key`] and
+/// as [`key_address`] gives it, never the key; the mirror of the address the key's own record
+/// names (T10.10c). Written only by [`bind_address`] (through [`bind_api_key`] too) and
 /// [`unbind_api_key`].
 pub const ANTHROPIC_KEY_ADDRESS_KEY: &str = "settings/anthropic-key-address";
 
@@ -320,14 +326,168 @@ impl fmt::Display for ApiKeyError {
 impl std::error::Error for ApiKeyError {}
 
 /// Where the app keeps the Anthropic API key (Windows Credential Manager in the desktop
-/// app, a fake in tests). Read only when a summary service is built.
+/// app, Android Keystore on the phone, a fake in tests). Read only when a summary service is
+/// built.
 pub trait ApiKeyStore {
-    /// The saved key, `None` when there is none.
+    /// The saved key with the address it was saved for, `None` when there is none: one read of
+    /// one record ([`KeyRecord`]), so the key and its address always belong together.
     ///
     /// # Errors
     /// The store failed ([`ApiKeyError::Store`], [`ApiKeyError::Unsupported`]).
-    fn anthropic_key(&self) -> Result<Option<ApiKey>, ApiKeyError>;
+    fn anthropic_key(&self) -> Result<Option<SavedKey>, ApiKeyError>;
 }
+
+/// A saved Anthropic API key and the address it was saved for (T10.10c), as one read of the
+/// key record gives them. `Debug` shows the address and never the key ([`ApiKey`] is
+/// redacted).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedKey {
+    key: ApiKey,
+    address: Option<String>,
+}
+
+impl SavedKey {
+    /// `key` saved for `address` (`host:port`, as [`key_address`] gives it).
+    #[must_use]
+    pub fn for_address(key: ApiKey, address: impl Into<String>) -> Self {
+        Self {
+            key,
+            address: Some(address.into()),
+        }
+    }
+
+    /// `key` from a record saved before T10.10c, which names no address: it counts as saved
+    /// for the address `settings/anthropic-key-address` binds ([`endpoint_with_key`]).
+    #[must_use]
+    pub fn unaddressed(key: ApiKey) -> Self {
+        Self { key, address: None }
+    }
+
+    /// The address the record names, `None` for a record from before T10.10c.
+    #[must_use]
+    pub fn address(&self) -> Option<&str> {
+        self.address.as_deref()
+    }
+
+    /// The key itself.
+    #[must_use]
+    pub fn into_key(self) -> ApiKey {
+        self.key
+    }
+}
+
+/// The version of the key record [`KeyRecord`] writes (T10.10c).
+pub const KEY_RECORD_VERSION: u32 = 1;
+
+/// [`KeyRecord::new`] writes each version byte as one `char`, which is one UTF-8 byte only
+/// below 0x80, and the reader tells versioned records from old ones by a first byte below 0x20.
+const _: () = assert!(KEY_RECORD_VERSION > 0 && KEY_RECORD_VERSION < 0x20);
+
+/// The bytes a credential store keeps for the Anthropic API key (T10.10c): the key together
+/// with the address it was saved for, so a read can never pair a key with another save's
+/// address. The one format of both apps (Windows Credential Manager's blob; the phone's
+/// Keystore item `api-key`, encrypted there with the item's name bound, as before):
+///
+/// `version u32 LE (1) | address UTF-8 | 0x00 | key UTF-8`
+///
+/// A record from before T10.10c is the key's text alone. Every key ever saved passed
+/// [`checked_key`] (no control character), so its first byte is never below 0x20, while a
+/// versioned record's is (version 1 is `01 00 00 00`): the two cannot be confused. The bytes
+/// are wiped when the record is dropped; `Debug` shows nothing of them.
+pub struct KeyRecord(String);
+
+impl KeyRecord {
+    /// The record of `key` (after [`checked_key`]) saved for `address` ([`anthropic_key_address`]).
+    ///
+    /// # Errors
+    /// [`ApiKeyError::Invalid`] for a key [`checked_key`] refuses; [`ApiKeyError::Store`] for an
+    /// address that is empty or holds a control character (fixed words, never the key).
+    pub fn new(address: &str, key: &str) -> Result<Self, ApiKeyError> {
+        let key = checked_key(key)?;
+        if address.is_empty() || address.chars().any(char::is_control) {
+            return Err(ApiKeyError::Store(KEY_ADDRESS_UNUSABLE.to_owned()));
+        }
+        let mut text = String::with_capacity(4 + address.len() + 1 + key.len());
+        // The version's bytes are ASCII (U+0001 and U+0000; a const assert beside `KEY_RECORD_VERSION`), so each is
+        // one UTF-8 byte, the record stays a `String` and is wiped with
+        // `earshot_net::wipe_string`.
+        for b in KEY_RECORD_VERSION.to_le_bytes() {
+            text.push(char::from(b));
+        }
+        text.push_str(address);
+        text.push('\0');
+        text.push_str(key);
+        Ok(Self(text))
+    }
+
+    /// The bytes to store.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+}
+
+impl Drop for KeyRecord {
+    fn drop(&mut self) {
+        earshot_net::wipe_string(&mut self.0);
+    }
+}
+
+impl fmt::Debug for KeyRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("KeyRecord(<redacted>)")
+    }
+}
+
+/// Why a stored key record cannot be read: damaged, or written by a newer version. Each app
+/// words it as before (the desktop: a store error asking to save the key again; the phone: no
+/// key, as a damaged item).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnreadableKeyRecord;
+
+/// The key and address `bytes` hold ([`KeyRecord`]): `None` for an empty record, a key with no
+/// address for a record from before T10.10c. A record of white space only reads as `None`, as
+/// such a blob did before T10.10c.
+///
+/// # Errors
+/// [`UnreadableKeyRecord`]: not UTF-8, an unknown version, no address, a control character, or
+/// a blank key in a versioned record.
+pub fn read_key_record(bytes: &[u8]) -> Result<Option<SavedKey>, UnreadableKeyRecord> {
+    let Some(&first) = bytes.first() else {
+        return Ok(None);
+    };
+    let text = std::str::from_utf8(bytes).map_err(|_| UnreadableKeyRecord)?;
+    // Before T10.10c a blank blob was no key (`ApiKey::new` gave `None`); it still is. A
+    // versioned record never is white space (U+0001 is not).
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    if first >= 0x20 {
+        // A record from before T10.10c: the key alone (`ApiKey::new` trims, as before).
+        return ApiKey::new(text)
+            .map(|k| Some(SavedKey::unaddressed(k)))
+            .ok_or(UnreadableKeyRecord);
+    }
+    let rest = text
+        .strip_prefix(VERSION_1_PREFIX)
+        .ok_or(UnreadableKeyRecord)?;
+    let (address, key) = rest.split_once('\0').ok_or(UnreadableKeyRecord)?;
+    if address.is_empty()
+        || address.chars().any(char::is_control)
+        || key.chars().any(char::is_control)
+    {
+        return Err(UnreadableKeyRecord);
+    }
+    let key = ApiKey::new(key).ok_or(UnreadableKeyRecord)?;
+    Ok(Some(SavedKey::for_address(key, address)))
+}
+
+/// [`KEY_RECORD_VERSION`] 1 as the record's first four characters.
+const VERSION_1_PREFIX: &str = "\u{1}\0\0\0";
+
+/// Why a key record could not be made for an address (fixed words; a usable address, as
+/// [`anthropic_key_address`] gives it, never reaches it).
+const KEY_ADDRESS_UNUSABLE: &str = "the Anthropic address cannot be read";
 
 /// Longest API key accepted, in bytes (Credential Manager allows 2560 for a generic blob; the
 /// phone's Keystore keeps the same limit).
@@ -401,11 +561,53 @@ pub fn endpoint_with_key(
         // A key saved for another address is never read or sent: it asks to be saved again.
         KeyNeed::NotBound => EndpointSetup::NoKey(ApiKeyError::Missing),
         KeyNeed::Bound => match keys.anthropic_key() {
-            Ok(Some(key)) => EndpointSetup::Config(settings.endpoint_config(Some(key))),
-            Ok(None) => EndpointSetup::NoKey(ApiKeyError::Missing),
+            Ok(Some(saved)) if saved_for(&saved, settings) => {
+                EndpointSetup::Config(settings.endpoint_config(Some(saved.into_key())))
+            }
+            // A key saved for another address than `settings` names (T10.10c): the record says
+            // so whatever the settings and their mirror did while it was read.
+            Ok(Some(_) | None) => EndpointSetup::NoKey(ApiKeyError::Missing),
             Err(e) => EndpointSetup::NoKey(e),
         },
     }
+}
+
+/// Whether `saved` may be sent under `settings`, which [`key_need`] found bound (T10.10c): a
+/// record that names an address only to that address. A record from before T10.10c names
+/// none and goes by the binding [`key_need`] read, as before: every save of this version
+/// writes a record that names its address, so the bytes of an old record were not written by
+/// a save interleaved with this read. It is upgraded to an addressed record at the next save.
+///
+/// A known limit (the coordinator, 2026-11-30): an old record and the mirror can already
+/// disagree on disk, left by an older version's key-then-bind order (the key written, the
+/// address never bound, or bound to settings changed in between). Such a record is still read
+/// as saved for the mirror's address, as that version did, until the key is saved again.
+fn saved_for(saved: &SavedKey, settings: &SummarySettings) -> bool {
+    match saved.address() {
+        Some(address) => key_address(anthropic_address(settings)).is_some_and(|a| a == address),
+        None => true,
+    }
+}
+
+/// Whether the page may say a key is saved for the Anthropic address of `settings`: what a
+/// summary would decide ([`key_need`] then [`endpoint_with_key`]'s record check), with `bound`
+/// being [`api_key_bound`] read for the same `settings`. Reads the key store only when bound,
+/// so call it with no store lock held (one Credential Manager or Keystore read). The key read
+/// is dropped (and wiped) here; only the answer leaves.
+///
+/// # Errors
+/// The key store failing, as a summary's read would.
+pub fn key_saved(
+    settings: &SummarySettings,
+    bound: bool,
+    keys: &dyn ApiKeyStore,
+) -> Result<bool, ApiKeyError> {
+    if !bound {
+        return Ok(false);
+    }
+    Ok(keys
+        .anthropic_key()?
+        .is_some_and(|saved| saved_for(&saved, settings)))
 }
 
 /// The endpoint's configuration under `settings`: OpenAI-compatible with no key; Anthropic with
@@ -431,7 +633,7 @@ pub fn endpoint_setup(
 pub struct NoApiKeys;
 
 impl ApiKeyStore for NoApiKeys {
-    fn anthropic_key(&self) -> Result<Option<ApiKey>, ApiKeyError> {
+    fn anthropic_key(&self) -> Result<Option<SavedKey>, ApiKeyError> {
         Ok(None)
     }
 }
@@ -522,16 +724,35 @@ fn anthropic_address(settings: &SummarySettings) -> &str {
     }
 }
 
-/// Records that the API key just saved belongs to the Anthropic address of `settings` (module
-/// docs; call it after the key itself is stored, so a failed write here never binds an older
-/// key to a new address).
+/// The address (`host:port`) a key saved under `settings` is saved for: the one its record
+/// names ([`KeyRecord::new`]) and [`bind_address`] mirrors.
+///
+/// # Errors
+/// [`RuntimeError::Internal`] when the address cannot be read (stored settings were checked,
+/// so it can).
+pub fn anthropic_key_address(settings: &SummarySettings) -> Result<String, RuntimeError> {
+    key_address(anthropic_address(settings)).ok_or(RuntimeError::Internal(KEY_ADDRESS_UNUSABLE))
+}
+
+/// Mirrors the Anthropic address of `settings` as the saved key's ([`anthropic_key_address`]
+/// then [`bind_address`]; tests and callers that saved the key under these settings).
 ///
 /// # Errors
 /// Store errors.
 pub fn bind_api_key(store: &mut Store, settings: &SummarySettings) -> Result<(), RuntimeError> {
-    let address = key_address(anthropic_address(settings)).ok_or(RuntimeError::Internal(
-        "the Anthropic address cannot be read",
-    ))?;
+    bind_address(store, &anthropic_key_address(settings)?)
+}
+
+/// Mirrors in `settings/anthropic-key-address` the address the key just saved names in its
+/// own record (module docs). Call it after the record is stored, with the address the record
+/// was made with, so a failed write here never binds an older key to a new address. The mirror
+/// is what the page reads ([`api_key_bound`]) and decides whether the key is read at all
+/// ([`key_need`]); whether a key read is sent is decided by the record's own address
+/// ([`endpoint_with_key`], T10.10c).
+///
+/// # Errors
+/// Store errors.
+pub fn bind_address(store: &mut Store, address: &str) -> Result<(), RuntimeError> {
     crate::local::set(
         store,
         &DeviceRecord::AnthropicKeyAddress.key(),

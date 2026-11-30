@@ -58,9 +58,11 @@ impl FakeKeys {
 }
 
 impl ApiKeyStore for FakeKeys {
-    fn anthropic_key(&self) -> Result<Option<ApiKey>, ApiKeyError> {
+    fn anthropic_key(&self) -> Result<Option<SavedKey>, ApiKeyError> {
         self.reads.set(self.reads.get() + 1);
-        self.answer.clone().map(|k| k.and_then(ApiKey::new))
+        self.answer
+            .clone()
+            .map(|k| k.and_then(ApiKey::new).map(SavedKey::unaddressed))
     }
 }
 
@@ -1207,4 +1209,146 @@ fn summary_settings_host_codex_is_checked_and_never_falls_back() {
         host::SummaryPlan::ClaudeCode(_)
     ));
     assert_eq!(p.calls.get(), 0);
+}
+
+// ---- T10.10c: the key record names its address ----
+
+/// A key store holding one record's bytes, as Credential Manager or the Keystore would.
+struct RecordKeys(Vec<u8>);
+
+impl ApiKeyStore for RecordKeys {
+    fn anthropic_key(&self) -> Result<Option<SavedKey>, ApiKeyError> {
+        read_key_record(&self.0).map_err(|_| ApiKeyError::Store("unreadable".into()))
+    }
+}
+
+/// The record's bytes are pinned: version 1 little-endian, the address, a zero byte, the key.
+#[test]
+fn summary_settings_key_record_bytes_are_pinned() {
+    let record = KeyRecord::new("api.anthropic.com:443", "  sk-ant-invented-key-1  ").unwrap();
+    assert_eq!(
+        record.as_bytes(),
+        b"\x01\x00\x00\x00api.anthropic.com:443\x00sk-ant-invented-key-1"
+    );
+    assert_eq!(KEY_RECORD_VERSION, 1);
+    assert_eq!(format!("{record:?}"), "KeyRecord(<redacted>)");
+    // The key's form is the one rule; an unusable address is refused with fixed words.
+    assert!(matches!(
+        KeyRecord::new("api.anthropic.com:443", "two words"),
+        Err(ApiKeyError::Invalid(_))
+    ));
+    for address in ["", "a\0b:443", "a\nb:443"] {
+        let e = KeyRecord::new(address, SECRET).unwrap_err();
+        assert!(matches!(e, ApiKeyError::Store(_)), "{e:?}");
+        assert!(!format!("{e} {e:?}").contains(SECRET));
+    }
+}
+
+/// A record reads back as its key and address; a record from before T10.10c (the key's text
+/// alone) as the key with no address; anything else is unreadable, never a guess.
+#[test]
+fn summary_settings_key_record_reads_old_and_new_and_refuses_the_rest() {
+    let record = KeyRecord::new("[::1]:8080", SECRET).unwrap();
+    let saved = read_key_record(record.as_bytes()).unwrap().unwrap();
+    assert_eq!(saved.address(), Some("[::1]:8080"));
+    assert!(!format!("{saved:?}").contains(SECRET));
+    assert_eq!(Some(saved.into_key()), ApiKey::new(SECRET));
+    // Before T10.10c: the key alone, trimmed as before.
+    let old = read_key_record(format!(" {SECRET}\n").as_bytes())
+        .unwrap()
+        .unwrap();
+    assert_eq!(old.address(), None);
+    assert_eq!(Some(old.into_key()), ApiKey::new(SECRET));
+    assert_eq!(read_key_record(b"").unwrap(), None);
+    // White space only was no key before T10.10c, and still is.
+    for blank in [&b"   "[..], b" \n\t "] {
+        assert_eq!(read_key_record(blank).unwrap(), None, "{blank:?}");
+    }
+    for bad in [
+        &[0xff, 0xfe][..],
+        b"\x01\x00\x00\x00a\nb:443\x00sk-ant-invented",
+        b"\x02\x00\x00\x00api.anthropic.com:443\x00sk-ant-newer",
+        b"\x01\x00\x00",
+        b"\x01\x00\x00\x00api.anthropic.com:443",
+        b"\x01\x00\x00\x00\x00sk-ant-no-address",
+        b"\x01\x00\x00\x00api.anthropic.com:443\x00   ",
+        b"\x01\x00\x00\x00api.anthropic.com:443\x00sk-ant\x00more",
+    ] {
+        assert_eq!(read_key_record(bad), Err(UnreadableKeyRecord), "{bad:?}");
+    }
+}
+
+/// The A-B-A case at its rule: the settings name A and the binding read for them said A, but
+/// the record read names B (saved while the settings showed B): the key is not used. Controls:
+/// a record saved for A works, and so does a record from before T10.10c on the binding read.
+#[test]
+fn summary_settings_key_is_sent_only_to_the_address_its_record_names() {
+    let a = endpoint(
+        EndpointProvider::Anthropic,
+        "https://a.example.invalid",
+        "m",
+    );
+    let for_a = KeyRecord::new("a.example.invalid:443", SECRET).unwrap();
+    let for_b = KeyRecord::new("b.example.invalid:443", SECRET).unwrap();
+    let setup = |bytes: &[u8]| endpoint_with_key(&a, KeyNeed::Bound, &RecordKeys(bytes.to_vec()));
+    assert!(matches!(
+        setup(for_b.as_bytes()),
+        EndpointSetup::NoKey(ApiKeyError::Missing)
+    ));
+    assert!(matches!(setup(for_a.as_bytes()), EndpointSetup::Config(_)));
+    assert!(matches!(setup(SECRET.as_bytes()), EndpointSetup::Config(_)));
+    // The address is compared as `key_address` gives it (the scheme's port filled in).
+    let a_port = endpoint(
+        EndpointProvider::Anthropic,
+        "https://a.example.invalid:443",
+        "m",
+    );
+    assert!(matches!(
+        endpoint_with_key(
+            &a_port,
+            KeyNeed::Bound,
+            &RecordKeys(for_a.as_bytes().to_vec())
+        ),
+        EndpointSetup::Config(_)
+    ));
+}
+
+/// The desktop's path (`host::summary_from_settings`, which holds the store across the read):
+/// with the binding at A, a record saved for B is not used, a record saved for A is.
+#[test]
+fn summary_settings_host_refuses_a_key_whose_record_names_another_address() {
+    let dir = TempDir::new("summary-settings-key-record");
+    let mut db = store(&dir);
+    let a = endpoint(
+        EndpointProvider::Anthropic,
+        "https://a.example.invalid",
+        "m",
+    );
+    save(&mut db, &a).unwrap();
+    bind_api_key(&mut db, &a).unwrap();
+    let plan = |bytes: Vec<u8>| {
+        host::summary_from_settings(
+            &db,
+            CPU,
+            &machine(),
+            &RecordKeys(bytes),
+            crate::keep_local::SummaryPrivacy::Writer,
+        )
+        .unwrap()
+    };
+    let b = plan(
+        KeyRecord::new("b.example.invalid:443", SECRET)
+            .unwrap()
+            .as_bytes()
+            .to_vec(),
+    );
+    assert!(b.request.remote.is_none());
+    assert_eq!(b.request.no_key, Some(ApiKeyError::Missing));
+    let a = plan(
+        KeyRecord::new("a.example.invalid:443", SECRET)
+            .unwrap()
+            .as_bytes()
+            .to_vec(),
+    );
+    assert!(a.request.remote.is_some());
 }

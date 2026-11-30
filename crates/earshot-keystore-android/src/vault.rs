@@ -12,7 +12,9 @@
 //! [`VaultError::Store`], which the sync loop retries. Before the Kotlin side's init (and off
 //! Android) every call fails with `Store`.
 
-use earshot_runtime::summary_settings::{ApiKey, ApiKeyError, ApiKeyStore};
+use earshot_runtime::summary_settings::{
+    ApiKeyError, ApiKeyStore, KeyRecord, SavedKey, read_key_record,
+};
 use earshot_runtime::sync::{DeviceToken, SyncSecrets, SyncVault, VaultError, VaultKey};
 
 use zeroize::Zeroize;
@@ -110,12 +112,14 @@ impl<C: Calls> SyncVault for KeystoreVault<C> {
 /// Where the phone keeps the online summary service's API key (T10.10): the desktop's
 /// `KeyVault` shape, never read back by a window.
 pub trait ApiKeyVault: ApiKeyStore + Send + Sync {
-    /// Stores `key` (trimmed), replacing an earlier one.
+    /// Stores `key` (trimmed), replacing an earlier one, as saved for `address`
+    /// (`summary_settings::anthropic_key_address`), in one record ([`KeyRecord`], T10.10c).
     ///
     /// # Errors
-    /// [`ApiKeyError::Invalid`] for an empty key or one over [`MAX_API_KEY_BYTES`] (nothing
-    /// stored); [`ApiKeyError::Store`] with fixed words.
-    fn save(&self, key: &str) -> Result<(), ApiKeyError>;
+    /// [`ApiKeyError::Invalid`] for an empty key, one over [`MAX_API_KEY_BYTES`] or one
+    /// `summary_settings::checked_key` refuses (nothing stored); [`ApiKeyError::Store`] with
+    /// fixed words.
+    fn save(&self, key: &str, address: &str) -> Result<(), ApiKeyError>;
     /// Whether a key that reads is stored.
     ///
     /// # Errors
@@ -154,22 +158,20 @@ fn store_failed() -> ApiKeyError {
 }
 
 impl<C: Calls> ApiKeyStore for KeystoreApiKeys<C> {
-    fn anthropic_key(&self) -> Result<Option<ApiKey>, ApiKeyError> {
+    fn anthropic_key(&self) -> Result<Option<SavedKey>, ApiKeyError> {
         let Read::Secret(bytes) = self.secrets.get(Item::ApiKey).map_err(|_| store_failed())?
         else {
             return Ok(None);
         };
-        // Not UTF-8, or blank: not a key (`bytes` is wiped when dropped; `ApiKey::new` wipes
-        // the copy it is given).
-        let Ok(text) = std::str::from_utf8(&bytes) else {
-            return Ok(None);
-        };
-        Ok(ApiKey::new(text.to_owned()))
+        // A record that does not read (not UTF-8, a blank key, another version): no key, as a
+        // damaged item (`bytes` is wiped when dropped; `ApiKey::new` wipes the copy it is
+        // given).
+        Ok(read_key_record(&bytes).ok().flatten())
     }
 }
 
 impl<C: Calls> ApiKeyVault for KeystoreApiKeys<C> {
-    fn save(&self, key: &str) -> Result<(), ApiKeyError> {
+    fn save(&self, key: &str, address: &str) -> Result<(), ApiKeyError> {
         let key = key.trim();
         if key.is_empty() {
             return Err(ApiKeyError::Invalid("the key is empty"));
@@ -177,8 +179,11 @@ impl<C: Calls> ApiKeyVault for KeystoreApiKeys<C> {
         if key.len() > MAX_API_KEY_BYTES {
             return Err(ApiKeyError::Invalid("the key is too long"));
         }
+        // The key and its address in one record (T10.10c), wrapped as the item `api-key` with
+        // the item's name bound as before; the record is wiped when dropped.
+        let record = KeyRecord::new(address, key)?;
         self.secrets
-            .put(Item::ApiKey, key.as_bytes())
+            .put(Item::ApiKey, record.as_bytes())
             .map_err(|_| store_failed())
     }
 
