@@ -122,36 +122,6 @@ fn pass(a: &Device, host: &SyncHost) -> PassOutcome {
     )
 }
 
-/// A relay taken down and brought back on its address with its data.
-struct Restartable {
-    relay: Option<LocalRelay>,
-    port: u16,
-    dir: TempDir,
-}
-
-impl Restartable {
-    fn of(relay: TestRelay) -> Self {
-        let TestRelay { relay, _dir: dir } = relay;
-        Self {
-            port: relay.addr().port(),
-            relay: Some(relay),
-            dir,
-        }
-    }
-    fn down(&mut self) {
-        drop(self.relay.take());
-    }
-    fn up(&mut self) {
-        let server = RelayServer::open(&Config {
-            setup_secret: SECRET.into(),
-            data: self.dir.0.join("relay"),
-            listen: "127.0.0.1:0".parse().unwrap(),
-        })
-        .unwrap();
-        self.relay = Some(LocalRelay::start_on(server, self.port).unwrap());
-    }
-}
-
 fn helper_service(svc: &Services, server: &MockServer) -> HelperWriter {
     HelperWriter::Write(
         Box::new(
@@ -895,4 +865,94 @@ fn offload_asking_recovery_asks_nothing_while_a_run_moves_on() {
     assert_eq!(open.len(), 1);
     assert_eq!(open[0].target_device, c.id());
     assert_eq!(a.requests().len(), 2);
+}
+
+// ---- the review of the rulings ----
+
+/// The phone's writers with every lookup out of time: the relay cannot be reached.
+fn offline_writers(a: &Device, hand: &earshot_proc::HandClock) -> ComputersOnly {
+    ComputersOnly::new(a.vault(), None).bounded_by(Duration::ZERO, hand.awake())
+}
+
+/// The blocking finding: a continuation whose thread died with the process, resumed at a start
+/// with no network, ends where it could not reach anyone and keeps its ask pending (written with
+/// that end); back online, the next pass asks once, and a later pass asks nothing more.
+#[test]
+fn offload_asking_a_dead_continuation_resumed_offline_is_asked_once_back_online() {
+    let relay = relay();
+    let (a, b) = pair(&relay);
+    let m = dead_continuation(&a, &b, "Invented standup", 114);
+    assert!(!ask_is_pending(&a.svc, m).unwrap(), "no pending ask");
+    let hand = earshot_proc::HandClock::default();
+    let done =
+        resume_continuations(&a.svc, &offline_writers(&a, &hand), &CancelToken::new()).unwrap();
+    assert_eq!(done.resumed, 1, "{done:?}");
+    let run = ended(&a, m);
+    assert_eq!((run.writer, run.stopped), (None, None));
+    assert!(ask_is_pending(&a.svc, m).unwrap(), "pending with its end");
+    let before = a.requests().len();
+    let host = phone_sync(&a, inline);
+    assert!(matches!(pass(&a, &host), PassOutcome::Done(Ok(()))));
+    assert_eq!(a.requests().len(), before + 1, "asked once");
+    assert_eq!(open_requests(&a, m)[0].target_device, b.id());
+    assert!(!ask_is_pending(&a.svc, m).unwrap());
+    assert!(matches!(pass(&a, &host), PassOutcome::Done(Ok(()))));
+    assert_eq!(a.requests().len(), before + 1, "and only once");
+}
+
+/// The crash point between the two old writes: a fault after the run's end is written and
+/// before its pending ask rolls both back, so the record is as it was (continuing, resumed by
+/// the next start) and nothing is half done; without the fault both are written.
+#[test]
+fn offload_asking_a_fault_between_the_end_and_the_pending_ask_writes_neither() {
+    let relay = relay();
+    let (a, b) = pair(&relay);
+    let m = dead_continuation(&a, &b, "Invented planning", 115);
+    let hand = earshot_proc::HandClock::default();
+    crate::summary_order::run::fault::fail_not_reached();
+    resume_continuations(&a.svc, &offline_writers(&a, &hand), &CancelToken::new()).unwrap();
+    assert!(
+        matches!(run_view(&a.svc.store(), m).unwrap(), RunView::Unfinished(_)),
+        "still continuing"
+    );
+    assert!(!ask_is_pending(&a.svc, m).unwrap());
+    // The next start resumes it; with no fault both are written.
+    resume_continuations(&a.svc, &offline_writers(&a, &hand), &CancelToken::new()).unwrap();
+    ended(&a, m);
+    assert!(ask_is_pending(&a.svc, m).unwrap());
+}
+
+/// The third advisory: a vault reset queues the request again; its window starts again once it
+/// is back at the relay, never from the old reading. The control: the same timeline without the
+/// reset withdraws.
+#[test]
+fn offload_asking_a_request_queued_again_starts_its_window_again() {
+    for reset in [false, true] {
+        let relay = relay();
+        let (a, b) = pair(&relay);
+        let c = third(&relay, &a);
+        order_of(
+            &a.svc,
+            vec![OrderStep::Computer(b.id()), OrderStep::Computer(c.id())],
+        );
+        let m = meeting(&a.svc, "Invented handover", 116);
+        let (request, _) = asked(&a, m);
+        let host = phone_host(&a, inline);
+        reach(&a, &host);
+        a.clock.advance_ms(ASKING_CLAIM_WITHIN_MS - 60_000);
+        if reset {
+            {
+                let clock = Arc::clone(&a.svc.clock);
+                let mut db = a.svc.store();
+                let (store, hlc) = db.parts();
+                store.queue_everything(hlc, &*clock).unwrap();
+            }
+            assert!(a.svc.store().summary_request_queued(request).unwrap());
+            a.step(&host);
+            reach(&a, &host);
+        }
+        a.clock.advance_ms(2 * 60_000);
+        let r = a.step(&host);
+        assert_eq!(r.withdrawn, usize::from(!reset), "reset {reset}: {r:?}");
+    }
 }

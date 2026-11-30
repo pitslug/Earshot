@@ -581,10 +581,12 @@ struct Since {
     since_ms: u64,
     /// When this device first found the helper's presence missing or unreadable (asker).
     absent_since_ms: Option<u64>,
-    /// When this device first found its request no longer waiting to be sent, after a pull
-    /// that read to the end (T10.9c: a device that writes no summary itself counts its claim
-    /// windows from here, so time it spent offline never uses one up). Kept across the request's
-    /// change of state; left out of the JSON when `None`, so older readings keep their bytes.
+    /// When this device's offload step first found its request no longer waiting to be sent
+    /// (after any tick: the relay has it), set by a device that writes no summary itself
+    /// (T10.9c), which counts its claim windows from here, so time it spent offline never uses
+    /// one up; a window acts only after a tick that pulled to the end. Cleared whenever the step
+    /// finds the request queued again (a vault reset). Kept across the request's change of
+    /// state; left out of the JSON when `None`, so older readings keep their bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reached_ms: Option<u64>,
 }
@@ -1526,6 +1528,9 @@ impl Offload {
                 Self::since(times, r, now);
                 let queued = services.store().summary_request_queued(r.id)?;
                 if queued {
+                    // Not (or no longer: a vault reset queues every row again) at the relay:
+                    // the window starts again once it is.
+                    Self::entry(times, r).reached_ms = None;
                     return Ok(());
                 }
                 let reached = *Self::entry(times, r).reached_ms.get_or_insert(now);
@@ -1874,6 +1879,7 @@ pub fn write_for_request(
 // A device that writes no summary itself asks its computers (T10.9a).
 #[path = "offload_asking.rs"]
 mod asking;
+pub(crate) use asking::mark_ask_pending_tx;
 #[cfg(test)]
 pub(crate) use asking::pending_ask_key;
 pub use asking::{

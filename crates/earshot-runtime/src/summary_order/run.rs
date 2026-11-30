@@ -403,6 +403,21 @@ pub(crate) mod fault {
     }
 
     thread_local! {
+        /// Fails the next `not_reached` end on this thread after its record is written and
+        /// before its pending ask (the transaction then rolls back).
+        static NOT_REACHED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Fails the next `not_reached` end on this thread (T10.9c review).
+    pub(crate) fn fail_not_reached() {
+        NOT_REACHED.with(|f| f.set(true));
+    }
+
+    pub(crate) fn take_not_reached() -> bool {
+        NOT_REACHED.with(|f| f.replace(false))
+    }
+
+    thread_local! {
         /// Fails the next stop on this thread after its withdrawal is written.
         static STOP: Cell<bool> = const { Cell::new(false) };
     }
@@ -613,6 +628,13 @@ pub trait StepWriters {
     /// on (T10.9c: a device that writes no summary itself, whose being offline must never cost a
     /// step). Never by default: the desktop moves on.
     fn holds_when_offline(&self) -> bool {
+        false
+    }
+    /// Whether this device cannot reach its relay now (T10.9c review: an online writer whose
+    /// connection could not be made holds the run only when the device itself is offline; an
+    /// endpoint down while the relay answers is a writer failure that moves on). Asked only
+    /// after such a failure, when [`Self::holds_when_offline`]. Never by default.
+    fn relay_unreachable(&self, _services: &Services) -> bool {
         false
     }
 }
@@ -1072,19 +1094,46 @@ fn ended(
 }
 
 /// Ends `run` at the step it is on, not tried and with no outcome, because this device could not
-/// reach anyone ([`RunOutcome::not_reached`]): settled again by a later ask
-/// ([`settled_tx`] reads an ended run that was not stopped as one to ask again).
+/// reach anyone ([`RunOutcome::not_reached`]), and records the meeting's ask as pending in the
+/// same transaction, whoever ran it (the cleanup, a continuation, start-up recovery): a later
+/// ask settles it ([`settled_tx`] reads an ended run that was not stopped as one to ask again).
+/// A failure writes neither, leaving the record as it was (a running or continuing run, which
+/// recovery asks or resumes).
 fn not_reached(
     services: &Services,
     meeting: EntityId,
-    run: SummaryRun,
+    mut run: SummaryRun,
     mut out: RunOutcome,
 ) -> RunOutcome {
     out.not_reached = true;
     out.summary = SummaryResult::Skipped {
         reason: SkipReason::NotRequested,
     };
-    ended(services, meeting, run, out)
+    run.state = RunState::Ended;
+    run.waiting_on = None;
+    run.cursor = run.cursor.min(run.steps.len());
+    let written = services
+        .store()
+        .transaction(|tx| -> Result<(), RuntimeError> {
+            if !put_own_tx(tx, meeting, &run)? {
+                // Another run owns the meeting now: it asks for itself.
+                return Ok(());
+            }
+            #[cfg(test)]
+            if fault::take_not_reached() {
+                return Err(RuntimeError::Internal(
+                    "a fault between the end and the mark",
+                ));
+            }
+            crate::offload::mark_ask_pending_tx(tx, meeting)
+        });
+    if let Err(error) = written {
+        out.summary = SummaryResult::Failed {
+            retryable: error.is_retryable(),
+            error,
+        };
+    }
+    out.with_steps(&run)
 }
 
 /// Whether an online writer's failure left nothing sent: a connection that could not be made,
@@ -1218,7 +1267,8 @@ fn run_steps(
                             // for a later ask.
                             SummaryResult::Failed { error, .. }
                                 if plan.writers.holds_when_offline()
-                                    && nothing_sent(&error, &service.audit_log().entries()) =>
+                                    && nothing_sent(&error, &service.audit_log().entries())
+                                    && plan.writers.relay_unreachable(services) =>
                             {
                                 return not_reached(services, meeting, run, out);
                             }
