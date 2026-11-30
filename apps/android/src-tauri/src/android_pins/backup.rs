@@ -221,8 +221,19 @@ fn pins_the_app_never_allows_backup() {
         "{:?}",
         app.keys()
     );
+    // The manifest's one merger instruction is the removal of WorkManager's foreground service
+    // (T10.8vb, the coordinator 2026-11-30; pinned in `background`), never one on the
+    // application; `cargo xtask android build` checks the merged release manifest keeps none.
     let manifest = read("gen/android/app/src/main/AndroidManifest.xml");
-    assert!(!manifest.contains("xmlns:tools"));
+    let instructions: Vec<&str> = manifest
+        .match_indices(" tools:")
+        .map(|(at, _)| {
+            let rest = &manifest[at + 1..];
+            &rest[..rest.find(['=', ' ', '>']).unwrap_or(rest.len())]
+        })
+        .collect();
+    assert_eq!(instructions, ["tools:node"]);
+    assert!(manifest.contains("tools:node=\"remove\""));
 }
 
 #[test]

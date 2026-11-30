@@ -49,3 +49,12 @@
 -keep class io.github.pitslug.earshot.KeystoreSecrets {
     public static <methods>;
 }
+
+# Background sync (T10.8vb): WorkManager makes BackgroundSync by its class name with its
+# (Context, WorkerParameters) constructor, and the JVM finds its native nativePass by class and
+# method name (earshot-android's background_jni.rs), so R8 keeps the class, the constructor and
+# the native method.
+-keep class io.github.pitslug.earshot.BackgroundSync {
+    public <init>(android.content.Context, androidx.work.WorkerParameters);
+    native <methods>;
+}
