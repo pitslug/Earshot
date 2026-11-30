@@ -1692,7 +1692,7 @@ fn sync_joining_sends_rows_that_went_to_no_vault_yet() {
             .iter()
             .map(|r| (r.table(), r.id(), r.meta().updated_at))
             .collect();
-        db.outbox_sent(&sent).unwrap();
+        db.outbox_sent(&sent, 0).unwrap();
         assert_eq!(db.outbox_len().unwrap(), 0);
     }
     set_up_first_device(&a.svc, &*a.vault, &relay.relay.url(), SECRET).unwrap();

@@ -287,7 +287,7 @@ fn store_offload_the_asker_keeps_its_withdrawal() {
     let mine = request(1, 5, RequestState::Withdrawn, at(T0 + 10, ASKER));
     e.store.put_summary_request(mine.clone()).unwrap();
     e.store
-        .outbox_sent(&[("summary_request", mine.id, mine.meta.updated_at)])
+        .outbox_sent(&[("summary_request", mine.id, mine.meta.updated_at)], 0)
         .unwrap();
 
     let older = request(1, 5, RequestState::Claimed, at(T0 + 5, TARGET));

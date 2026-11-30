@@ -1622,7 +1622,6 @@ fn offload_times_bytes_are_pinned() {
             state: "requested".into(),
             since_ms: 5,
             absent_since_ms: None,
-            reached_ms: None,
         },
     );
     times.closed.insert(
@@ -1646,24 +1645,32 @@ fn offload_times_bytes_are_pinned() {
     other.extend_from_slice(&want[4..]);
     assert_eq!(read_times(Some(&other)), Times::default());
     assert_eq!(read_times(None), Times::default());
-    // T10.9c: a reading of when the request reached the relay is written only when set, so the
-    // bytes above (no reading) are what earlier builds wrote.
-    let mut reached = Times::default();
-    reached.requests.insert(
+}
+
+/// T10.9d: a T10.9c build wrote `reached_ms` into a request's reading; the reading still reads
+/// (the field ignored, the rest kept) and is written back without it. When a request reached
+/// the relay is the store's sent-at now, kept with its outbox row.
+#[test]
+fn offload_times_from_t10_9c_read_without_reached() {
+    let mut old = 1u32.to_le_bytes().to_vec();
+    old.extend_from_slice(
+        br#"{"requests":{"01900000-0000-7000-8000-000000000003":{"state":"requested","since_ms":5,"absent_since_ms":null,"reached_ms":9}},"closed":{}}"#,
+    );
+    let mut want = Times::default();
+    want.requests.insert(
         "01900000-0000-7000-8000-000000000003".into(),
         Since {
             state: "requested".into(),
             since_ms: 5,
             absent_since_ms: None,
-            reached_ms: Some(9),
         },
     );
-    let mut want = 1u32.to_le_bytes().to_vec();
-    want.extend_from_slice(
-        br#"{"requests":{"01900000-0000-7000-8000-000000000003":{"state":"requested","since_ms":5,"absent_since_ms":null,"reached_ms":9}},"closed":{}}"#,
+    assert_eq!(read_times(Some(&old)), want);
+    let mut again = 1u32.to_le_bytes().to_vec();
+    again.extend_from_slice(
+        br#"{"requests":{"01900000-0000-7000-8000-000000000003":{"state":"requested","since_ms":5,"absent_since_ms":null}},"closed":{}}"#,
     );
-    assert_eq!(encode_times(&reached), want);
-    assert_eq!(read_times(Some(&want)), reached);
+    assert_eq!(encode_times(&want), again);
 }
 
 /// A step's write merges: a reading an `ask` wrote after the step read is kept, a reading the
@@ -1674,7 +1681,6 @@ fn offload_times_merge_keeps_an_ask_meanwhile() {
         state: "requested".into(),
         since_ms: ms,
         absent_since_ms: None,
-        reached_ms: None,
     };
     let before: std::collections::BTreeMap<String, Since> =
         [("old".to_owned(), since(1)), ("kept".to_owned(), since(2))].into();

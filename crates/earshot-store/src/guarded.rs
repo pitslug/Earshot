@@ -114,6 +114,12 @@ const UNHOLD_SQL: &str =
     "DELETE FROM sync_pending WHERE key = ?1 AND (wall_ms, logical, node) <= (?2, ?3, ?4)";
 /// Removes a row's outbox entry.
 const OUTBOX_FORGET_SQL: &str = "DELETE FROM sync_outbox WHERE tbl = ?1 AND id = ?2";
+/// Records when a row left the outbox by a send (migration 12, T10.9d).
+const RECORD_SENT_SQL: &str = "INSERT INTO sync_sent (tbl, id, sent_ms) VALUES (?1, ?2, ?3) \
+     ON CONFLICT (tbl, id) DO UPDATE SET sent_ms = excluded.sent_ms";
+/// A row's sent-at, only while it is out of the outbox.
+const SENT_KEPT_SQL: &str = "SELECT s.sent_ms FROM sync_sent s WHERE s.tbl = ?1 AND s.id = ?2 \
+     AND NOT EXISTS (SELECT 1 FROM sync_outbox o WHERE o.tbl = ?1 AND o.id = ?2)";
 
 /// Each SQL constant of this module and the one function allowed to use it (the scan test
 /// reads this list from the source).
@@ -142,6 +148,8 @@ pub const SQL_OWNERS: &[(&str, &str)] = &[
     ("HOLD_SQL", "hold"),
     ("UNHOLD_SQL", "unhold"),
     ("OUTBOX_FORGET_SQL", "outbox_forget"),
+    ("RECORD_SENT_SQL", "record_sent"),
+    ("SENT_KEPT_SQL", "sent_kept"),
 ];
 
 /// The statements a guarded path runs that stay in their own module (T14.47's in
@@ -840,6 +848,46 @@ fn outbox_forget(c: &Connection, table: &str, id: EntityId) -> Result<usize, Sto
         .execute(params![table, &id.as_uuid().as_bytes()[..]])?)
 }
 
+fn record_sent(c: &Connection, table: &str, id: EntityId, sent_ms: u64) -> Result<(), StoreError> {
+    c.prepare_cached(RECORD_SENT_SQL)?.execute(params![
+        table,
+        &id.as_uuid().as_bytes()[..],
+        i64_of(sent_ms)?
+    ])?;
+    Ok(())
+}
+
+/// A row's sent-at while it is out of the outbox; a stored value that does not read as a
+/// time counts as none (the step then records its own).
+fn sent_kept(c: &Connection, table: &str, id: EntityId) -> Result<Option<u64>, StoreError> {
+    use rusqlite::OptionalExtension;
+    let ms = c
+        .query_row(
+            SENT_KEPT_SQL,
+            params![table, &id.as_uuid().as_bytes()[..]],
+            |r| Ok(r.get_ref(0)?.as_i64().ok()),
+        )
+        .optional()?;
+    Ok(ms.flatten().and_then(|ms| u64::try_from(ms).ok()))
+}
+
+/// Writes a pulled row's outbox entry away while keeping its sent-at (T10.9d): the row's
+/// trigger queues it and this forgets it in one savepoint, which is no trip to the relay, so a
+/// row that was out of the outbox before keeps the reading migration 12's trigger dropped.
+/// `kept` is [`sent_kept`] read before the write.
+fn forget_pulled(
+    c: &Connection,
+    table: &str,
+    id: EntityId,
+    kept: Option<u64>,
+) -> Result<(), StoreError> {
+    outbox_forget(c, table, id)?;
+    if let Some(ms) = kept {
+        record_sent(c, table, id, ms)?;
+    }
+    Ok(())
+}
+
 /// What [`GuardedTx::write_or_hold`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Written {
@@ -1521,9 +1569,10 @@ impl GuardedTx<'_, '_> {
     /// Store errors other than a missing parent.
     pub(crate) fn write_or_hold(&mut self, row: &SyncedRow) -> Result<Written, StoreError> {
         let sp = self.tx.conn.savepoint()?;
+        let kept = sent_kept(&sp, row.table(), row.id())?;
         match crate::repo::put_synced(&sp, row) {
             Ok(()) => {
-                outbox_forget(&sp, row.table(), row.id())?;
+                forget_pulled(&sp, row.table(), row.id(), kept)?;
                 sp.commit()?;
                 Ok(Written::Written)
             }
@@ -1598,6 +1647,44 @@ impl GuardedTx<'_, '_> {
     /// Store errors.
     pub(crate) fn outbox_forget(&mut self, table: &str, id: EntityId) -> Result<usize, StoreError> {
         outbox_forget(self.c(), table, id)
+    }
+
+    /// Records that the row left the outbox by a send at `sent_ms` (device clock, T10.9d).
+    ///
+    /// # Errors
+    /// Store errors.
+    pub(crate) fn record_sent(
+        &mut self,
+        table: &str,
+        id: EntityId,
+        sent_ms: u64,
+    ) -> Result<(), StoreError> {
+        record_sent(self.c(), table, id, sent_ms)
+    }
+
+    /// The row's sent-at while it is out of the outbox ([`sent_kept`]).
+    ///
+    /// # Errors
+    /// Store errors.
+    pub(crate) fn sent_kept(
+        &mut self,
+        table: &str,
+        id: EntityId,
+    ) -> Result<Option<u64>, StoreError> {
+        sent_kept(self.c(), table, id)
+    }
+
+    /// [`forget_pulled`]: a pulled row's entry forgotten, its sent-at `kept`.
+    ///
+    /// # Errors
+    /// Store errors.
+    pub(crate) fn forget_pulled(
+        &mut self,
+        table: &str,
+        id: EntityId,
+        kept: Option<u64>,
+    ) -> Result<(), StoreError> {
+        forget_pulled(self.c(), table, id, kept)
     }
 
     /// The row keys H1 and H2 hold (docs/sync-spec.md 15.4).
@@ -2018,8 +2105,9 @@ pub(crate) fn apply_page<C: Clock + ?Sized>(
                 Withdrawal::TakeIt => {
                     // Written as it came: only the asker writes a withdrawal, so this device
                     // never stamps one of its own here.
+                    let kept = g.sent_kept(row.table(), row.id())?;
                     g.put_synced(row)?;
-                    let _ = g.outbox_forget(row.table(), row.id())?;
+                    g.forget_pulled(row.table(), row.id(), kept)?;
                     g.unhold(inc)?;
                     let _ = hlc.observe(inc.stamp, clock);
                     out.written += 1;

@@ -329,6 +329,19 @@ impl Device {
         assert!(tables.iter().any(|t| t == "person") && tables.iter().any(|t| t == "sync_outbox"));
         tables
             .into_iter()
+            // Migration 12's sent-at table (T10.9d) is filled only by a send, which these runs
+            // never make: it is checked empty and left out, so the digest pins exactly the
+            // tables it pinned before.
+            .filter(|t| {
+                if t != "sync_sent" {
+                    return true;
+                }
+                let n: i64 = c
+                    .query_row("SELECT count(*) FROM sync_sent", [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(n, 0, "nothing was sent");
+                false
+            })
             .map(|t| {
                 let mut st = c.prepare(&format!("SELECT * FROM \"{t}\"")).unwrap();
                 let n = st.column_count();

@@ -1210,23 +1210,33 @@ pub(crate) fn segment_plan(
 
 /// [`Store::outbox_sent`]'s transaction (docs/sync-spec.md 16.5 item 16): each row's stamp is
 /// read from its three `updated_*` columns alone, so a row damaged after its send leaves its
-/// entry queued (it is unsendable anyway) instead of failing the tick.
+/// entry queued (it is unsendable anyway) instead of failing the tick. A summary request that
+/// leaves the outbox has `sent_ms` recorded with it in the same transaction (migration 12,
+/// T10.9d; [`Store::summary_request_sent_at`]).
 ///
 /// # Errors
 /// Store errors.
 pub(crate) fn outbox_sent_in(
     g: &mut GuardedTx<'_, '_>,
     sent: &[(&str, EntityId, HlcTimestamp)],
+    sent_ms: u64,
 ) -> Result<usize, StoreError> {
     let mut gone = 0;
     for (table, id, stamp) in sent {
         if SYNCED_TABLES.contains(table) && g.updated_at_lenient(table, *id)? == Some(Some(*stamp))
         {
-            gone += g.outbox_forget(table, *id)?;
+            let left = g.outbox_forget(table, *id)?;
+            if left > 0 && *table == SENT_AT_TABLE {
+                g.record_sent(table, *id, sent_ms)?;
+            }
+            gone += left;
         }
     }
     Ok(gone)
 }
+
+/// The one table whose rows' sent-at is recorded (T10.9d: a phone's claim windows).
+const SENT_AT_TABLE: &str = "summary_request";
 
 /// Counts a sample a repair erased and names its meeting (read in the repair's own query), so
 /// a window showing that meeting reloads.
@@ -1432,8 +1442,7 @@ impl Store {
         Ok(u64::try_from(n).unwrap_or(0))
     }
 
-    /// Whether this device's latest change of the summary request `id` still waits to be sent
-    /// (T10.9c: a phone's claim window starts only once its request has reached the relay).
+    /// Whether this device's latest change of the summary request `id` still waits to be sent.
     ///
     /// # Errors
     /// Store errors.
@@ -1442,6 +1451,46 @@ impl Store {
             "SELECT 1 FROM sync_outbox WHERE tbl = 'summary_request' AND id = ?1",
         )?;
         Ok(stmt.exists([&id.as_uuid().as_bytes()[..]])?)
+    }
+
+    /// When the summary request `id` left this device's outbox (device clock, as the push
+    /// passed it to [`Store::outbox_sent`]), or `None` while it waits to be sent (T10.9d: a
+    /// phone's claim windows run from it). Queuing the row again forgets the reading in the
+    /// same statement (migration 12's trigger), so a reset, a join or a failed push can never
+    /// leave an older reading behind. A request out of the outbox with no reading (sent before
+    /// migration 12, or its waiting copy here replaced by a pulled one) gets `now_ms`, written
+    /// in this one transaction, so it reads the same at every later step.
+    ///
+    /// # Errors
+    /// Store errors.
+    pub fn summary_request_sent_at(
+        &mut self,
+        id: EntityId,
+        now_ms: u64,
+    ) -> Result<Option<u64>, StoreError> {
+        let now = i64::try_from(now_ms)
+            .map_err(|_| StoreError::Corrupt("a device time past i64".into()))?;
+        self.immediate(|tx| {
+            let key = &id.as_uuid().as_bytes()[..];
+            // Only out of the outbox: the insert's own condition, so it can never record a
+            // row that is queued.
+            tx.conn.execute(
+                "INSERT INTO sync_sent (tbl, id, sent_ms) SELECT ?1, ?2, ?3 \
+                 WHERE NOT EXISTS (SELECT 1 FROM sync_outbox WHERE tbl = ?1 AND id = ?2) \
+                 ON CONFLICT (tbl, id) DO NOTHING",
+                params![SENT_AT_TABLE, key, now],
+            )?;
+            let ms: Option<i64> = tx
+                .conn
+                .query_row(
+                    "SELECT s.sent_ms FROM sync_sent s WHERE s.tbl = ?1 AND s.id = ?2 \
+                     AND NOT EXISTS (SELECT 1 FROM sync_outbox o WHERE o.tbl = ?1 AND o.id = ?2)",
+                    params![SENT_AT_TABLE, key],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(ms.and_then(|ms| u64::try_from(ms).ok()))
+        })
     }
 
     /// How many rows [`Store::outbox_except`] would send with the same exclusions: what a
@@ -1489,17 +1538,18 @@ impl Store {
         Ok(total)
     }
 
-    /// Marks rows as sent: each `(table, id, stamp)` leaves the outbox only if the row still
-    /// has the `updated_at` that was sent, so a change made while it was on the way is sent
-    /// next time. Returns how many left.
+    /// Marks rows as sent at `sent_ms` (device clock): each `(table, id, stamp)` leaves the
+    /// outbox only if the row still has the `updated_at` that was sent, so a change made while
+    /// it was on the way is sent next time. Returns how many left.
     ///
     /// # Errors
     /// Store errors.
     pub fn outbox_sent(
         &mut self,
         sent: &[(&str, EntityId, HlcTimestamp)],
+        sent_ms: u64,
     ) -> Result<usize, StoreError> {
-        self.guarded_immediate(|g| outbox_sent_in(g, sent))
+        self.guarded_immediate(|g| outbox_sent_in(g, sent, sent_ms))
     }
 
     /// Every held row, in sequence order. Reads every sealed body: the sync client reads held

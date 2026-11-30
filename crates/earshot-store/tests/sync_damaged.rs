@@ -753,7 +753,7 @@ fn store_sync_damaged_outbox_sent_keeps_a_row_damaged_after_its_send() {
         .collect();
     assert_eq!(sent.len(), 2);
     d.sql("UPDATE person SET updated_wall = -1 WHERE id = ?1", 10);
-    let gone = d.store.outbox_sent(&sent).unwrap();
+    let gone = d.store.outbox_sent(&sent, 0).unwrap();
     assert_eq!(gone, 1, "only the undamaged row left the outbox");
     let c = rusqlite::Connection::open(&d.path).unwrap();
     let queued = |n: u8| -> bool {

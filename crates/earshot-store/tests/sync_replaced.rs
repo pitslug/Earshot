@@ -200,7 +200,7 @@ impl Env {
             .iter()
             .map(|r| (r.table(), r.id(), r.meta().updated_at))
             .collect();
-        self.store.outbox_sent(&marks).unwrap();
+        self.store.outbox_sent(&marks, 0).unwrap();
     }
 
     /// Row `n`'s `updated_at` (wall, logical), read in SQL, so a damaged row elsewhere in the
@@ -819,7 +819,7 @@ fn sync_replaced_a_restamp_during_a_push_keeps_the_rows_queued() {
         rewrite(&mut e, n, "edited line");
     }
     // The page's answer comes back.
-    e.store.outbox_sent(&marks).unwrap();
+    e.store.outbox_sent(&marks, 0).unwrap();
     for n in 10..14 {
         assert!(e.queued(n), "{n} goes again above the lines");
     }

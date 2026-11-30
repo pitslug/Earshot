@@ -480,7 +480,6 @@ fn ask_inner(
                 state: RequestState::Requested.name().to_owned(),
                 since_ms: now,
                 absent_since_ms: None,
-                reached_ms: None,
             },
         );
         crate::local::set_tx(tx, &DeviceRecord::OffloadTimes.key(), &encode_times(&times))?;
@@ -581,15 +580,9 @@ struct Since {
     since_ms: u64,
     /// When this device first found the helper's presence missing or unreadable (asker).
     absent_since_ms: Option<u64>,
-    /// When this device's offload step first found its request no longer waiting to be sent
-    /// (after any tick: the relay has it), set by a device that writes no summary itself
-    /// (T10.9c), which counts its claim windows from here, so time it spent offline never uses
-    /// one up; a window acts only after a tick that pulled to the end. Cleared wherever every
-    /// row is queued again ([`times_without_reached`]: a vault reset, a join) and whenever the
-    /// step finds the request queued. Kept across the request's change of
-    /// state; left out of the JSON when `None`, so older readings keep their bytes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    reached_ms: Option<u64>,
+    // T10.9c's `reached_ms` lived here; a T10.9c build's readings still hold it and it is
+    // ignored on read (`offload_times_from_t10_9c_read_without_reached`): when a request
+    // reached the relay is now the store's sent-at, kept with its outbox row (T10.9d).
 }
 
 /// The stored readings; none when absent or unreadable (the timers then start now: a wait can
@@ -638,19 +631,6 @@ fn store_step_times(
         &encode_times(&stored),
     )?;
     Ok(())
-}
-
-/// `offload-times` with every reading of when a request reached the relay forgotten, or `None`
-/// when it holds none (T10.9c review): written wherever every row is queued again (a vault reset,
-/// a join), so a phone's claim window starts again once its request is back at the relay, even
-/// when the request is sent again before any offload step sees it queued.
-pub(crate) fn times_without_reached(bytes: Option<&[u8]>) -> Option<Vec<u8>> {
-    let mut times = read_times(bytes);
-    let mut changed = false;
-    for since in times.requests.values_mut() {
-        changed |= since.reached_ms.take().is_some();
-    }
-    changed.then(|| encode_times(&times))
 }
 
 /// Drops the readings of `meeting`'s requests, open and closed (T12.70): called by
@@ -1461,15 +1441,12 @@ impl Offload {
                 state: r.state.name().to_owned(),
                 since_ms: now,
                 absent_since_ms: None,
-                reached_ms: None,
             });
         if entry.state != r.state.name() {
             *entry = Since {
                 state: r.state.name().to_owned(),
                 since_ms: now,
                 absent_since_ms: None,
-                // The request reached the relay once; a new state does not change that.
-                reached_ms: entry.reached_ms,
             };
         }
         entry.since_ms
@@ -1539,15 +1516,13 @@ impl Offload {
                 // T10.9c: the window starts once the request has reached the relay, and acts
                 // only after a tick whose pull read to the end (any claim made meanwhile is then
                 // known): time this device spends offline never uses a computer's window up.
+                // When it reached the relay is the store's sent-at, kept with its outbox row
+                // (T10.9d): none while it waits to be sent, and queuing it again (a vault reset,
+                // a join) forgets it in the same statement.
                 Self::since(times, r, now);
-                let queued = services.store().summary_request_queued(r.id)?;
-                if queued {
-                    // Not (or no longer: a vault reset queues every row again) at the relay:
-                    // the window starts again once it is.
-                    Self::entry(times, r).reached_ms = None;
+                let Some(reached) = services.store().summary_request_sent_at(r.id, now)? else {
                     return Ok(());
-                }
-                let reached = *Self::entry(times, r).reached_ms.get_or_insert(now);
+                };
                 let waited = now.saturating_sub(reached);
                 if !pulled_all
                     || waited < ASKING_CLAIM_WITHIN_MS
@@ -1593,7 +1568,9 @@ impl Offload {
                 if host.writes_no_summary_itself() && Self::last_step(services, host, r)? =>
             {
                 Self::since(times, r, now);
-                let reached = *Self::entry(times, r).reached_ms.get_or_insert(now);
+                let Some(reached) = services.store().summary_request_sent_at(r.id, now)? else {
+                    return Ok(());
+                };
                 if !pulled_all
                     || now.saturating_sub(reached) < ASKING_LAST_STEP_OPEN_MS
                     || !move_request(
