@@ -210,9 +210,12 @@ impl ScreenSteps for HostSteps {
         }
     }
 
+    /// Gone is said first outside the host's lifecycle lock (a join or a removal may hold it
+    /// across requests), then the pause says it for a thread that has not (one a failed removal
+    /// started meanwhile) before stopping it.
     fn hidden(&self) {
         self.sync.say_gone_within(HIDDEN_GONE_WAIT);
-        self.sync.pause();
+        self.sync.pause(HIDDEN_GONE_WAIT);
     }
 }
 
@@ -656,12 +659,21 @@ pub fn set_dictionary(
 
 /// Removes this phone from sync: the relay first, then the key, the token and the address.
 /// Meetings stay. A removal that fails starts a sync thread again only when one was running (the
-/// host's rule), so it never starts one with the screen away.
+/// host's rule) and the screen is still in front once it has failed (T10.8 closing review: a hide
+/// heard during the removal waits for it, and would find a new thread it never said gone for), so
+/// it never starts one with the screen away.
 ///
 /// # Errors
 /// Fixed copy of the problem; nothing is deleted when the relay cannot be told.
 pub fn remove(services: &Services, sync: &PhoneSync) -> Result<SyncView, PhoneError> {
-    sync.host.remove_this_device(services).map_err(sync_error)?;
+    let shown = || {
+        sync.life
+            .get()
+            .is_some_and(|life| life.screen() == Screen::Shown)
+    };
+    sync.host
+        .remove_this_device_while(services, &shown)
+        .map_err(sync_error)?;
     view(services, sync)
 }
 

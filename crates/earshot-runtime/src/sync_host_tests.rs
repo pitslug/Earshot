@@ -825,7 +825,7 @@ fn sync_host_pause_says_gone_once_and_hands_nothing_back() {
         a.host.say_gone_within(Duration::from_secs(10));
         let before = presence_sends(&client);
         if pause {
-            a.host.pause();
+            a.host.pause(Duration::from_secs(10));
         } else {
             a.host.stop_soon();
         }
@@ -879,7 +879,7 @@ fn sync_host_pause_and_stop_tell_the_thread_to_stop_before_they_return() {
         }
         a.host.hold_stops_for_test();
         if pause {
-            a.host.pause();
+            a.host.pause(Duration::from_secs(10));
         } else {
             a.host.stop_soon();
         }
@@ -898,6 +898,70 @@ fn sync_host_pause_and_stop_tell_the_thread_to_stop_before_they_return() {
             "nothing went out"
         );
         a.host.release_stop_for_test();
+    }
+}
+
+/// T10.8 closing review: a thread in the slot that has not said gone (one started after the
+/// host's own gone found the slot empty, by a removal that failed while the screen left) says it
+/// when paused, and the pause waits for the send, so the other devices stop showing it online.
+#[test]
+fn sync_host_pause_says_gone_for_a_thread_that_has_not() {
+    let env = relay();
+    let a = computer("sync-host-pause-unsaid");
+    crate::sync::set_up_first_device(&a.svc, &*a.vault, &env.relay.url(), SECRET).unwrap();
+    // Beats an hour apart: after the first announcement no beat is in flight, so the one send
+    // the pause adds is its gone.
+    let host = SyncHost::with_timing(
+        Arc::clone(&a.vault) as Arc<dyn SyncVault>,
+        SyncTiming {
+            tick: Duration::from_millis(100),
+            poll: Duration::from_millis(10),
+            presence: Duration::from_secs(3600),
+        },
+    );
+    host.start_if_on(&a.svc);
+    let client = host.thread_client_for_test().expect("a thread runs");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while presence_sends(&client) == 0 {
+        assert!(Instant::now() < deadline, "never announced");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Hold the join, so nothing comes from the stopping thread after the pause returns.
+    host.hold_stops_for_test();
+    let before = presence_sends(&client);
+    host.pause(Duration::from_secs(30));
+    assert!(!host.running());
+    assert_eq!(
+        presence_sends(&client),
+        before + 1,
+        "the pause said gone, and waited for it"
+    );
+    host.release_stop_for_test();
+}
+
+/// T10.8 closing review: after a failed removal a host that was syncing starts again only when
+/// `keep_syncing` says so, asked once the removal has failed (the phone: its screen in front).
+#[test]
+fn sync_host_a_failed_removal_restarts_only_while_the_host_wants_it() {
+    for want in [false, true] {
+        let env = relay();
+        let a = computer("sync-host-remove-fails-away");
+        set_up(&a.svc, &a.host, &env.relay.url(), SECRET).unwrap();
+        assert!(a.host.running());
+        drop(env);
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let keep = || {
+            asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            want
+        };
+        assert_eq!(
+            a.host.remove_this_device_while(&a.svc, &keep),
+            Err(SyncProblem::Unreachable)
+        );
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(a.host.running(), want, "keep_syncing {want}");
+        assert!(a.vault.has().unwrap(), "still set up");
+        a.host.stop_thread_and_wait();
     }
 }
 

@@ -39,6 +39,10 @@ extern crate earshot_device_android;
 /// The phone's real model files (T10.4g): the one network path of the phone.
 #[cfg(target_os = "android")]
 pub mod android_models;
+
+/// The panic hook, installed first in `run()`: a panic prints its place, never its message.
+pub mod crash;
+
 /// Finishing a meeting whose cleanup did not complete (T10.4m).
 pub mod finish_meeting;
 /// The phone's models page: the folder, downloads, progress and removal (T10.4g).
@@ -1364,6 +1368,7 @@ fn screen(app: &tauri::AppHandle, screen: phone_sync::Screen) {
 /// Starts the app: the entry point Android calls, and `main` on a desktop build.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    crash::install_panic_hook();
     let builder = tauri::Builder::default();
     let builder = builder.plugin(navigation::plugin());
     #[cfg(target_os = "android")]
@@ -1526,9 +1531,10 @@ pub fn run() {
             } => screen(app, phone_sync::Screen::Hidden),
             _ => {}
         }),
-        Err(e) => {
-            // Nothing else can report it: the window never opened.
-            eprintln!("earshot-android: the app could not start: {e}");
+        Err(_) => {
+            // Nothing else can report it: the window never opened. Fixed words only: Tauri's
+            // error can name paths, and stderr goes to logcat (`crash`'s module docs).
+            eprintln!("earshot-android: the app could not start");
             std::process::exit(1);
         }
     }
@@ -1545,6 +1551,9 @@ mod network_scan;
 
 #[cfg(test)]
 mod shipped_scan;
+
+#[cfg(test)]
+mod print_scan;
 
 // The runtime's source-scan reader, the same file compiled here (T10.8k): the runtime keeps it
 // private to its own tests.

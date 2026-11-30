@@ -864,6 +864,47 @@ fn sync_phone_with_the_screen_away_does_not_sync_while_the_process_lives() {
     host.stop_thread_and_wait();
 }
 
+/// T10.8 closing review: a removal that fails while the screen has left starts no sync thread
+/// behind it (the hide's pause waits for the removal and would stop a new thread it never said
+/// gone for). The control: with the screen in front the failed removal carries on syncing.
+#[test]
+fn sync_phone_a_failed_removal_with_the_screen_away_starts_no_thread() {
+    for screen in [Screen::Hidden, Screen::Shown] {
+        let (env, _computer, phone) = joined(quick());
+        // A lifecycle whose steps touch no host, so the screen it records is all that changes;
+        // the thread is started here as the screen's start would.
+        let rec = Arc::new(Recorded::default());
+        let steps = Arc::clone(&rec) as Arc<dyn ScreenSteps>;
+        assert!(
+            phone
+                .sync
+                .life
+                .set(SyncLifecycle::new(steps, crate::spawn_named))
+                .is_ok()
+        );
+        let life = phone.sync.lifecycle().unwrap();
+        assert!(life.settled(SETTLE));
+        phone.sync.host.start_if_on(&phone.svc);
+        assert!(phone.sync.running());
+        phone.sync.screen(screen);
+        assert!(life.settled(SETTLE));
+        assert!(phone.sync.running(), "the recorded steps paused nothing");
+        drop(env);
+        let e = remove(&phone.svc, &phone.sync).unwrap_err();
+        assert_eq!(
+            e.message,
+            command_copy_in(SyncProblem::Unreachable, Wording::Phone)
+        );
+        assert_eq!(
+            phone.sync.running(),
+            screen == Screen::Shown,
+            "after a failed removal with the screen {screen:?}"
+        );
+        assert!(view(&phone.svc, &phone.sync).unwrap().set_up);
+        phone.sync.host.stop_thread_and_wait();
+    }
+}
+
 /// T10.8f review: a meeting pulled from another device has no recording on the phone, and its
 /// detail says it was recorded elsewhere (`recorded_elsewhere`). The control: the phone's own
 /// meeting, after the same sync, does not say so.

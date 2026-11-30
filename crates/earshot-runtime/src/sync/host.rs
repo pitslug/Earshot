@@ -546,8 +546,18 @@ impl SyncHost {
     /// thread of its own (on the phone, nothing made after a hide goes out). It is remembered as
     /// a thread turned off is, so a thread started later supersedes it and a paused thread
     /// finishing a tick never steps after the new one.
-    pub fn pause(&self) {
+    ///
+    /// A thread that has not said gone says it first, waiting at most `gone_wait` (T10.8 closing
+    /// review): one started under the lifecycle lock after the host's own
+    /// [`Self::say_gone_within`] found the slot empty (a removal that failed while the screen
+    /// left) would otherwise stop with the other devices still showing it online. A thread that
+    /// said gone already sends nothing again ([`SyncThread::say_gone`] says it once).
+    pub fn pause(&self, gone_wait: Duration) {
         let _lifecycle = self.lifecycle();
+        let gone = self.slot().as_ref().and_then(SyncThread::say_gone);
+        if let Some(rx) = gone {
+            let _ = rx.recv_timeout(gone_wait);
+        }
         let old = self.slot().take();
         if let Some(t) = &old {
             t.request_stop(false);
@@ -625,6 +635,21 @@ impl SyncHost {
     /// # Errors
     /// The removal's problem; nothing is deleted when the server cannot be told.
     pub fn remove_this_device(&self, services: &Services) -> Result<(), SyncProblem> {
+        self.remove_this_device_while(services, &|| true)
+    }
+
+    /// [`Self::remove_this_device`], with the restart after a failed removal of a host that was
+    /// syncing also asking `keep_syncing`, under the lifecycle lock, once the removal has failed
+    /// (T10.8 closing review): the phone passes whether its screen is in front, so a removal that
+    /// fails while the screen has left starts no thread behind it.
+    ///
+    /// # Errors
+    /// As [`Self::remove_this_device`].
+    pub fn remove_this_device_while(
+        &self,
+        services: &Services,
+        keep_syncing: &dyn Fn() -> bool,
+    ) -> Result<(), SyncProblem> {
         // No start may slip in between the stop and the deletions.
         let _lifecycle = self.lifecycle();
         let was_syncing = self.slot().is_some();
@@ -640,8 +665,8 @@ impl SyncHost {
         self.drop_spare();
         let removed = super::remove_this_device(services, self.vault());
         if removed.is_err() {
-            // Still set up: carry on syncing, if it was.
-            if was_syncing {
+            // Still set up: carry on syncing, if it was and the host still wants it.
+            if was_syncing && keep_syncing() {
                 self.start_locked(services);
             }
         } else {
