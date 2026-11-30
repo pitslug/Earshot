@@ -1207,6 +1207,203 @@ fn sync_host_pass_limit_on_a_wall_clock_counts_a_sleep() {
     wait_until("the stopped pass never ended", || !b.host.passing());
 }
 
+// ---- T10.8vc: a bounded pass that runs the offload step ----
+
+/// An offload host that counts the steps' scans (every scan asks it what it writes first) and the
+/// hand-backs it is given, refusing each.
+#[derive(Default)]
+struct CountsSteps {
+    scans: std::sync::atomic::AtomicUsize,
+    handed: std::sync::atomic::AtomicUsize,
+}
+
+impl CountsSteps {
+    fn scans(&self) -> usize {
+        self.scans.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn handed(&self) -> usize {
+        self.handed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl crate::offload::OffloadHost for CountsSteps {
+    fn writing(&self) -> Vec<earshot_core::identity::EntityId> {
+        self.scans.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Vec::new()
+    }
+    fn cancel_writing(&self, _request: earshot_core::identity::EntityId) {}
+    fn continue_run(&self, _: crate::offload::WriteHere) -> crate::offload::ContinueAnswer {
+        self.handed
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        crate::offload::ContinueAnswer::Refused
+    }
+    fn write_for(&self, _: earshot_core::model::SummaryRequest) {}
+}
+
+/// `c`'s offload host, counting.
+fn counting(c: &Computer) -> Arc<CountsSteps> {
+    let host = Arc::new(CountsSteps::default());
+    c.host
+        .set_offload_host(Arc::clone(&host) as Arc<dyn crate::offload::OffloadHost>);
+    host
+}
+
+/// The pass that offloads runs the step after its tick; the plain pass (the pass after a
+/// meeting, the control) runs none, though the same host is set.
+#[test]
+fn sync_host_pass_offloading_runs_the_step_and_the_plain_pass_does_not() {
+    let env = relay();
+    let (_a, b) = pair_for_pass(&env.relay.url(), "sync-pass-step");
+    let host = counting(&b);
+    let clock = earshot_proc::HandClock::default();
+    assert_eq!(
+        b.host.pass_within(&b.svc, PASS_LIMIT, &clock.awake()),
+        PassOutcome::Done(Ok(()))
+    );
+    assert_eq!(host.scans(), 0, "the plain pass runs no step");
+    assert_eq!(
+        b.host
+            .pass_offloading_within(&b.svc, PASS_LIMIT, &clock.awake()),
+        PassOutcome::Done(Ok(()))
+    );
+    assert_eq!(host.scans(), 1, "the pass that offloads stepped once");
+    assert!(!b.host.passing() && !b.host.running());
+}
+
+/// Sync off, or this device not set up: the pass that offloads sends nothing and runs no step.
+/// The control: the same device with sync on steps.
+#[test]
+fn sync_host_pass_offloading_runs_no_step_with_sync_off_or_unpaired() {
+    let env = relay();
+    let clock = earshot_proc::HandClock::default();
+    let lone = computer("sync-pass-step-unpaired");
+    let lone_host = counting(&lone);
+    assert_eq!(
+        lone.host
+            .pass_offloading_within(&lone.svc, PASS_LIMIT, &clock.awake()),
+        PassOutcome::Off
+    );
+    assert_eq!(lone_host.scans(), 0);
+    let (_a, b) = pair_for_pass(&env.relay.url(), "sync-pass-step-off");
+    let host = counting(&b);
+    crate::sync::set_sync_on(&b.svc, false).unwrap();
+    assert_eq!(
+        b.host
+            .pass_offloading_within(&b.svc, PASS_LIMIT, &clock.awake()),
+        PassOutcome::Off
+    );
+    assert_eq!(host.scans(), 0, "sync off: no step");
+    crate::sync::set_sync_on(&b.svc, true).unwrap();
+    assert_eq!(
+        b.host
+            .pass_offloading_within(&b.svc, PASS_LIMIT, &clock.awake()),
+        PassOutcome::Done(Ok(()))
+    );
+    assert_eq!(host.scans(), 1, "the control: sync on, it steps");
+}
+
+/// A pass told to stop during its tick (here sync turned off) runs no step: the step looks at the
+/// stop under the step lock. The control is the test above, where the same pass steps.
+#[test]
+fn sync_host_pass_offloading_told_to_stop_runs_no_step() {
+    let env = relay();
+    let (_a, b) = pair_for_pass(&env.relay.url(), "sync-pass-step-stop");
+    let host = counting(&b);
+    let b = Arc::new(b);
+    let in_tick = Arc::downgrade(&b);
+    b.host.in_pass_tick_for_test(Arc::new(move || {
+        if let Some(b) = in_tick.upgrade() {
+            b.host.stop_soon();
+        }
+    }));
+    let clock = earshot_proc::HandClock::default();
+    assert_eq!(
+        b.host
+            .pass_offloading_within(&b.svc, PASS_LIMIT, &clock.awake()),
+        PassOutcome::TakenOver
+    );
+    assert_eq!(host.scans(), 0, "a stopped pass runs no step");
+}
+
+/// The order inside the pass: tick, then step. A computer's decline that reaches this device only
+/// through the pass's own tick is handed back by the same pass's step (a step before the tick
+/// would find nothing to hand back).
+#[test]
+fn sync_host_pass_offloading_hands_back_a_decline_it_pulled() {
+    let env = relay();
+    let (a, b) = pair_for_pass(&env.relay.url(), "sync-pass-step-decline");
+    let host = counting(&b);
+    let clock = earshot_proc::HandClock::default();
+    let m = crate::testutil::meeting(&b.svc, "Asked of the other computer", 81);
+    let request = crate::offload::ask(&b.svc, m, a.svc.store().device())
+        .unwrap()
+        .expect("the request was written");
+    // The request goes out; the other device, offering nothing, declines it and sends that.
+    assert_eq!(
+        b.host.pass_within(&b.svc, PASS_LIMIT, &clock.awake()),
+        PassOutcome::Done(Ok(()))
+    );
+    pull_once(&a);
+    crate::offload::Offload::new()
+        .step(&a.svc, &mut || None, &CountsSteps::default())
+        .unwrap();
+    pull_once(&a);
+    let declined = |svc: &Services| {
+        use earshot_core::model::SummaryRequestRepo;
+        svc.store()
+            .summary_requests()
+            .unwrap()
+            .into_iter()
+            .any(|r| r.id == request && r.state == earshot_core::model::RequestState::Declined)
+    };
+    assert!(declined(&a.svc), "the other device declined");
+    assert!(!declined(&b.svc), "not yet heard here");
+    assert_eq!(
+        b.host
+            .pass_offloading_within(&b.svc, PASS_LIMIT, &clock.awake()),
+        PassOutcome::Done(Ok(()))
+    );
+    assert!(declined(&b.svc), "the pass's tick pulled the decline");
+    assert_eq!(host.handed(), 1, "the same pass's step handed the run back");
+}
+
+/// What the step writes goes out in the same pass: a request this device is asked, pulled by the
+/// pass's tick and declined by its step (it offers nothing), reaches the asker with no later
+/// tick here.
+#[test]
+fn sync_host_pass_offloading_sends_what_its_step_wrote() {
+    let env = relay();
+    let (a, b) = pair_for_pass(&env.relay.url(), "sync-pass-step-send");
+    let _host = counting(&a);
+    let clock = earshot_proc::HandClock::default();
+    let m = crate::testutil::meeting(&b.svc, "Asked of the first computer", 82);
+    let request = crate::offload::ask(&b.svc, m, a.svc.store().device())
+        .unwrap()
+        .expect("the request was written");
+    pull_once(&b);
+    assert_eq!(
+        a.host
+            .pass_offloading_within(&a.svc, PASS_LIMIT, &clock.awake()),
+        PassOutcome::Done(Ok(()))
+    );
+    assert_eq!(
+        a.svc.store().outbox_len().unwrap(),
+        0,
+        "nothing left to send"
+    );
+    pull_once(&b);
+    use earshot_core::model::SummaryRequestRepo;
+    let seen = b
+        .svc
+        .store()
+        .summary_requests()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == request)
+        .unwrap();
+    assert_eq!(seen.state, earshot_core::model::RequestState::Declined);
+}
+
 /// The calls that keep a vault, by name: only the checked join and set up, which hold the
 /// lifecycle lock, and the worker (a headless device with no host) may call them.
 const VAULT_KEEPERS: [&str; 2] = ["set_up_first_device", "join_with_code"];

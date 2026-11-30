@@ -1397,12 +1397,18 @@ fn sync_pass_after_cleanup_is_wired_to_the_recording_screens_cleanups() {
     assert!(code.contains(".with_after_cleanup(after),"));
     assert_eq!(code.matches(".pass_after_cleanup(").count(), 1);
     // The phone's one call of the host's pass (`PhoneSync::pass`) serves the pass after a meeting
-    // and, since T10.8va, the background run, each with its own limit.
+    // (and the push before an online summary), which runs no offload step; since T10.8vc the
+    // background run makes the one call of the pass with the offload step
+    // (`PhoneSync::pass_offloading`). Each with its own limit.
     let phone_sync = squeezed(include_str!("phone_sync.rs"));
     assert!(phone_sync.contains("self.host.pass_within(services,limit,clock)"));
     assert_eq!(phone_sync.matches(".pass_within(").count(), 1);
+    assert!(phone_sync.contains("self.host.pass_offloading_within(services,limit,clock)"));
+    assert_eq!(phone_sync.matches(".pass_offloading_within(").count(), 1);
     assert!(phone_sync.contains("self.pass(services,AFTER_MEETING_LIMIT,clock)"));
-    assert!(phone_sync.contains("self.pass(services,BACKGROUND_LIMIT,clock)"));
+    assert!(phone_sync.contains("self.pass_offloading(services,BACKGROUND_LIMIT,clock)"));
+    assert_eq!(phone_sync.matches("self.pass_offloading(").count(), 1);
+    assert!(!phone_sync.contains("self.pass(services,BACKGROUND_LIMIT,clock)"));
     // On the awake clock (AGENTS M14), never a clock that counts a sleep.
     assert!(
         phone_sync

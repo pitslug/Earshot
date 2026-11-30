@@ -25,7 +25,7 @@ use std::sync::Arc;
 
 use earshot_core::asr::CancelToken;
 use earshot_keystore_android::ApiKeyVault;
-use earshot_runtime::offload::{ComputersAndOnline, ComputersOnly};
+use earshot_runtime::offload::{ComputersAndOnline, ComputersOnly, StopSource};
 use earshot_runtime::summary_order::{
     OrderStep, Service, SummaryOrder, SummaryOrderError, WriterStep, online_service,
     set_online_service, set_summary_order,
@@ -62,11 +62,14 @@ pub fn writers(
 /// The phone's step before an online summary (T10.10a review): the bounded pass after a
 /// meeting (`PhoneSync::pass_after_cleanup_on`, the paired relay only, at most its own limit),
 /// so the finished meeting's rows reach the user's other devices before the summary's requests,
-/// however long the endpoint takes. `stop` (the app's exit) ends it: nothing starts once it is
-/// cancelled, and a pass on its way ends within the host's look interval ([`stoppable_clock`]).
-/// Held weakly: the sync host owns these writers.
+/// however long the endpoint takes. The token `stop` gives when it runs (the app's exit, T10.8vc:
+/// read at each run, so one renewed after an exit is the one taken) ends it: nothing starts once
+/// it is cancelled, and a pass on its way ends within the host's look interval
+/// ([`stoppable_clock`]). Run from a background pass's continuation, it finds that pass on its
+/// way, waits for it (which has pushed the rows) and passes once more. Held weakly: the sync
+/// host owns these writers.
 #[must_use]
-pub fn push_first(sync: &Arc<PhoneSync>, stop: CancelToken) -> BeforeOnline {
+pub fn push_first(sync: &Arc<PhoneSync>, stop: StopSource) -> BeforeOnline {
     push_first_on(sync, stop, earshot_proc::AwakeClock::system())
 }
 
@@ -74,19 +77,27 @@ pub fn push_first(sync: &Arc<PhoneSync>, stop: CancelToken) -> BeforeOnline {
 #[must_use]
 pub fn push_first_on(
     sync: &Arc<PhoneSync>,
-    stop: CancelToken,
+    stop: StopSource,
     clock: earshot_proc::AwakeClock,
 ) -> BeforeOnline {
     let sync = Arc::downgrade(sync);
-    let clock = stoppable_clock(clock, stop.clone());
     Arc::new(move |services: &Services| {
+        let stop = stop();
         if stop.is_cancelled() {
             return;
         }
         if let Some(sync) = sync.upgrade() {
+            let clock = stoppable_clock(clock.clone(), stop);
             let _ = sync.pass_after_cleanup_on(services, &clock);
         }
     })
+}
+
+/// A [`StopSource`] that always gives `stop` (tests).
+#[cfg(test)]
+#[must_use]
+pub(crate) fn fixed_stop(stop: CancelToken) -> StopSource {
+    Arc::new(move || stop.clone())
 }
 
 /// `clock`, read a whole pass limit ahead once `stop` is cancelled: the bounded pass reads it

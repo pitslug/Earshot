@@ -1483,7 +1483,7 @@ fn exiting(app: &tauri::AppHandle) {
     }
     // Summary runs outside a cleanup (start-up recovery, continuations; T10.10a).
     if let Some(stop) = app.try_state::<AppStop>() {
-        stop.0.cancel();
+        stop.0.exit();
     }
     #[cfg(target_os = "android")]
     if let Some(host) = app.try_state::<MeetingsHost>() {
@@ -1495,10 +1495,10 @@ fn exiting(app: &tauri::AppHandle) {
     }
 }
 
-/// The process's exit as a token (T10.10a review): `phone_shared::Shared::stop`, cancelled by
-/// [`exiting`], so start-up recovery's and every continuation's summary run, and the push before
-/// an online summary, stop with the app.
-struct AppStop(earshot_core::asr::CancelToken);
+/// The process's exit (T10.10a review): `phone_shared::Shared::stop`, whose token [`exiting`]
+/// cancels, so start-up recovery's and every continuation's summary run, and the push before an
+/// online summary, stop with the app (a background run after it renews the token, T10.8vc).
+struct AppStop(Arc<phone_shared::ExitStop>);
 
 /// The store for the threads that wait for it (the sync lifecycle's start, T10.8e; the start-up
 /// scan; the recovery of summary asks): waits at most `phone_sync::STORE_LOOK`, so a hide heard
@@ -1560,7 +1560,7 @@ pub fn run() {
                 slot: Arc::clone(&slot),
             });
             // The process's exit, for summary runs outside a cleanup (T10.10a).
-            app.manage(AppStop(shared.stop.clone()));
+            app.manage(AppStop(Arc::clone(&shared.stop)));
             if let Some(sync) = &shared.sync {
                 app.manage(Arc::clone(sync));
             }

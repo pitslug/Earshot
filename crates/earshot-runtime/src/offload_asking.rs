@@ -429,12 +429,16 @@ pub type Spawn = fn(&'static str, Box<dyn FnOnce() + Send>) -> std::io::Result<(
 /// The name of a continuation's thread.
 pub const CONTINUE_THREAD: &str = "earshot-summary-continue";
 
+/// Where a continuation takes the token that stops it, read as each continuation starts (T10.8vc:
+/// the phone's exit token, which a background run after the app's exit renews).
+pub type StopSource = Arc<dyn Fn() -> CancelToken + Send + Sync>;
+
 /// The offload host of a device that writes no summary itself (module docs).
 pub struct AskingHost {
     services: Arc<dyn Fn() -> Option<Services> + Send + Sync>,
     writers: Arc<dyn AskWriters>,
     spawn: Spawn,
-    stop: CancelToken,
+    stop: StopSource,
 }
 
 impl AskingHost {
@@ -450,14 +454,21 @@ impl AskingHost {
             services,
             writers: Arc::new(writers),
             spawn,
-            stop: CancelToken::new(),
+            stop: Arc::new(CancelToken::new),
         }
     }
 
     /// This host with every continuation it starts cancelled by `stop` (T10.10a review: the app's
     /// exit; a continuation may now be an endpoint's request).
     #[must_use]
-    pub fn stopped_by(mut self, stop: CancelToken) -> Self {
+    pub fn stopped_by(self, stop: CancelToken) -> Self {
+        self.stopped_by_current(Arc::new(move || stop.clone()))
+    }
+
+    /// This host with each continuation cancelled by the token `stop` gives as it starts
+    /// (T10.8vc): a token replaced later stops only the continuations started after.
+    #[must_use]
+    pub fn stopped_by_current(mut self, stop: StopSource) -> Self {
         self.stop = stop;
         self
     }
@@ -477,7 +488,7 @@ impl OffloadHost for AskingHost {
             return ContinueAnswer::Refused;
         };
         let writers = Arc::clone(&self.writers);
-        let stop = self.stop.clone();
+        let stop = (self.stop)();
         let started = (self.spawn)(
             CONTINUE_THREAD,
             Box::new(move || {

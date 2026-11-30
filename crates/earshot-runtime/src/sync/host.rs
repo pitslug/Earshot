@@ -18,7 +18,10 @@
 //! at a limit on the awake clock, never a standing thread. The wire is bounded too, not only the
 //! wait: every hop of a request, redirects included, is given at most the time left, read again
 //! before each hop (T10.9a review), so a request ends by the limit; nothing is sent once the pass
-//! is told to stop, and a pulled page that arrives after the stop is not applied.
+//! is told to stop, and a pulled page that arrives after the stop is not applied. A pass that
+//! offloads ([`SyncHost::pass_offloading_within`], T10.8vc: the phone's background run) also runs
+//! summary offload's step after its tick, as a thread does, so summary requests move on with no
+//! thread running.
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -28,7 +31,7 @@ use super::{
     SyncClient, SyncDevice, SyncProblem, SyncThread, SyncTiming, SyncVault,
 };
 use crate::Services;
-use crate::offload::OffloadHost;
+use crate::offload::{Offload, OffloadHost, StepReport};
 
 /// Printed when a start-up step before the sync thread (the ignore copy or the removal repair)
 /// panicked; fixed words, and the steps after it still run.
@@ -91,6 +94,10 @@ pub struct SyncHost {
     /// The bounded pass on its way, if any ([`Self::pass_within`]). Taken alone, never with
     /// the slot or the store.
     pass: Mutex<Option<RunningPass>>,
+    /// The offload state the bounded passes that offload share ([`Self::pass_offloading_within`],
+    /// T10.8vc): one per host, so a request is handed to the offload host once per process
+    /// across passes, as one thread's steps hand it once.
+    pass_offload: Arc<Offload>,
     /// Tests: what runs inside a pass's tick, with the tick lock held.
     #[cfg(test)]
     pass_in_tick: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -150,6 +157,7 @@ impl SyncHost {
             spare: Mutex::new(None),
             spare_generation: std::sync::atomic::AtomicU64::new(0),
             pass: Mutex::new(None),
+            pass_offload: Arc::new(Offload::new()),
             #[cfg(test)]
             pass_in_tick: Mutex::new(None),
             #[cfg(test)]
@@ -798,7 +806,8 @@ impl SyncHost {
     /// started meanwhile ([`Self::start_if_on`]) or sync turned off ([`Self::stop_soon`]) tells
     /// the pass to stop, and a removal waits for it as well. A pause leaves it running (it says
     /// no presence and hands nothing back). Ticks on one store never run at once, whoever runs
-    /// them ([`SyncClient::tick_reporting`]). The pass runs no offload step.
+    /// them ([`SyncClient::tick_reporting`]). The pass runs no offload step (the pass after a
+    /// meeting: its cleanup has just asked); [`Self::pass_offloading_within`] does.
     ///
     /// Decided under the lifecycle lock, so no join, removal or start slips in between the
     /// decision and the pass's registration; never held while the pass runs.
@@ -807,6 +816,41 @@ impl SyncHost {
         services: &Services,
         limit: Duration,
         clock: &earshot_proc::AwakeClock,
+    ) -> PassOutcome {
+        self.pass_with(services, limit, clock, false)
+    }
+
+    /// [`Self::pass_within`] that also runs summary offload's step (T10.8vc: the phone's
+    /// background run), with the offload host set by [`Self::set_offload_host`] (none set: no
+    /// step) and one offload state kept by this host across its passes. In the pass's own thread,
+    /// in this order: the tick (push, then pull, so the step reads the claims, answers and
+    /// hand-backs just pulled); the step, as a sync thread runs it after its tick (under the
+    /// store's step lock, so it never steps beside a thread or another pass, and only while the
+    /// pass has not been told to stop: the limit, a thread started or sync turned off skips it),
+    /// not after a tick that ended on a problem that stops sync (the next sync thread hands back
+    /// what this device asked, as it does for any such problem); then, when the step wrote
+    /// anything (a withdrawal, a decline, a run handed back), one more tick, so what it wrote goes
+    /// out in this pass rather than the next. Every request of the step and the second tick is
+    /// given at most the time the pass has left, as the first tick's are. The pass stays on its
+    /// way ([`Self::passing`]) until all three have ended, so a pass asked for meanwhile (a
+    /// continuation's push before an online summary) answers [`PassOutcome::AlreadyPassing`] and
+    /// waits for this one. Work the step hands to the offload host runs on the host's own
+    /// threads, under the host's own bounds and stop, not this pass's limit.
+    pub fn pass_offloading_within(
+        &self,
+        services: &Services,
+        limit: Duration,
+        clock: &earshot_proc::AwakeClock,
+    ) -> PassOutcome {
+        self.pass_with(services, limit, clock, true)
+    }
+
+    fn pass_with(
+        &self,
+        services: &Services,
+        limit: Duration,
+        clock: &earshot_proc::AwakeClock,
+        offloading: bool,
     ) -> PassOutcome {
         let begun = clock.now();
         let (stop, done) = {
@@ -845,6 +889,18 @@ impl SyncHost {
                 }
             };
             let stop = client.stop_flag();
+            let stopped = Arc::clone(&stop);
+            // Read now, under the lifecycle lock: a host set later serves the next pass.
+            let offload = if offloading {
+                self.offload
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone()
+                    .map(|host| (Arc::clone(&self.pass_offload), host))
+            } else {
+                None
+            };
+            let step_services = services.clone();
             let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let ended_here = Arc::clone(&ended);
             let (tx, done) = std::sync::mpsc::channel();
@@ -853,9 +909,34 @@ impl SyncHost {
                 .spawn(move || {
                     let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let (report, outcome) = client.tick_reporting();
-                        // What the tick changed here reaches the host's listener, as a thread's
-                        // tick does (a pulled meeting deletion sweeps the phone's shared notes).
-                        if let Some(changes) = SyncChanges::after(Some(&report), None) {
+                        let mut step = StepReport::default();
+                        if let Some(pair) = &offload
+                            && !matches!(&outcome, Err(p) if p.stops())
+                        {
+                            let steps = super::engine::step_lock(client.device());
+                            super::thread::step_after_tick(
+                                &client,
+                                &step_services,
+                                pair,
+                                Some(&report),
+                                &steps,
+                                &|| !stopped.load(std::sync::atomic::Ordering::SeqCst),
+                                &mut step,
+                            );
+                        }
+                        // What the tick changed here, and what the step wrote as an asker,
+                        // reach the host's listener together, as after a thread's tick (a
+                        // pulled meeting deletion sweeps the phone's shared notes).
+                        let stepped = offload.is_some().then_some(&step);
+                        if let Some(changes) = SyncChanges::after(Some(&report), stepped) {
+                            client.tell_changes(&changes);
+                        }
+                        if outcome.is_err() || !step_wrote(&step) {
+                            return outcome;
+                        }
+                        // What the step wrote goes out in this pass.
+                        let (again, outcome) = client.tick_reporting();
+                        if let Some(changes) = SyncChanges::after(Some(&again), None) {
                             client.tell_changes(&changes);
                         }
                         outcome
@@ -1004,6 +1085,14 @@ struct RunningPass {
     stop: Arc<std::sync::atomic::AtomicBool>,
     ended: Arc<std::sync::atomic::AtomicBool>,
     join: std::thread::JoinHandle<()>,
+}
+
+/// Whether an offload step wrote anything a second tick of its pass should send: a request
+/// claimed, declined or withdrawn, a meeting handed back to be written here, or a meeting whose
+/// waiting changed here as its asker.
+fn step_wrote(step: &StepReport) -> bool {
+    step.claimed + step.declined + step.withdrawn + step.written_here > 0
+        || !step.meetings.is_empty()
 }
 
 /// What a pass's ended tick means: a pass told to stop by anyone else was taken over.

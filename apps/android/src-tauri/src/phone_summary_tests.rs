@@ -152,7 +152,7 @@ fn run_asking(phone: &Phone, spawn: earshot_runtime::offload::Spawn) -> &SyncLif
         Arc::new(move || Some(svc.clone())),
         crate::phone_summaries::writers(phone.sync.computers_only(), online::no_keys(), None),
         spawn,
-        CancelToken::new(),
+        crate::phone_summaries::fixed_stop(CancelToken::new()),
     );
     run_screen(phone)
 }

@@ -1747,7 +1747,7 @@ mod asking;
 pub(crate) use asking::pending_ask_key;
 pub use asking::{
     AskWriters, AskingHost, CONTINUE_THREAD, ComputersOnly, PEER_LOOKUP_LIMIT, PendingAsks,
-    Resumed, Spawn, ask_computers, ask_is_pending, ask_pending, choose_device_within,
+    Resumed, Spawn, StopSource, ask_computers, ask_is_pending, ask_pending, choose_device_within,
     clear_ask_pending, computer_steps, mark_ask_pending, resume_continuations,
 };
 

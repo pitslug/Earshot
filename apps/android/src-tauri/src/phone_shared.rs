@@ -29,9 +29,11 @@
 //!
 //! Not made by a background run: the recovery of summary asks (`crate::start_ask_recovery`). It
 //! is offload work (asking computers, each lookup on the wire, or since T10.10a a summary written
-//! with the one online service), which the background pass takes up only in T10.8vc, and it would run on a thread of its own past the worker's run, which Android
-//! may freeze as soon as the run ends. It still runs once per process: a screen opened later in
-//! the same process runs it from its setup.
+//! with the one online service) on a thread of its own, started once per process: a screen
+//! opened later in the same process runs it from its setup. The background pass runs the offload
+//! step itself (T10.8vc): claims, hand-backs and their continuations move while the app is in the
+//! background, the continuations on threads of their own that Android may freeze once the
+//! worker's run ends and that go on when it thaws, within their own bounds.
 //!
 //! The data folder a background run is given is Android's `Context.dataDir`, which is what
 //! Tauri's `app_data_dir()` resolves to on Android (no identifier is joined to it in Tauri 2.12:
@@ -65,9 +67,10 @@ pub struct Shared {
     pub(crate) sync: Option<Arc<PhoneSync>>,
     /// The meetings that start, record or are cleaned up now.
     pub(crate) cleaning: Arc<Cleaning>,
-    /// The process's exit (T10.10a): cancelled by the screen's `exiting`; stops start-up
-    /// recovery, every continuation and the push before an online summary.
-    pub(crate) stop: CancelToken,
+    /// The process's exit (T10.10a): its token is cancelled by the screen's `exiting`, which
+    /// stops start-up recovery, every continuation and the push before an online summary; a
+    /// background run after the exit renews it ([`ExitStop`], T10.8vc).
+    pub(crate) stop: Arc<ExitStop>,
     /// The phone's summary writers (T10.10a, `phone_summaries::writers`): what the offload host,
     /// the meetings' cleanups and start-up recovery ask with. `None` without a sync host.
     pub(crate) writers: Option<ComputersAndOnline>,
@@ -95,7 +98,7 @@ impl Shared {
         spawn: Spawn,
     ) -> Self {
         let slot = Arc::new(StoreSlot::default());
-        let stop = CancelToken::new();
+        let stop = ExitStop::new();
         let emit: Arc<Mutex<Option<Emit>>> = Arc::default();
         let notes = Arc::new(Mutex::new(shared_notes));
         if let Some(sync) = &sync {
@@ -126,7 +129,7 @@ impl Shared {
             crate::phone_summaries::writers(
                 sync.computers_only(),
                 crate::phone_summaries::phone_keys(),
-                Some(crate::phone_summaries::push_first(sync, stop.clone())),
+                Some(crate::phone_summaries::push_first(sync, stop.source())),
             )
         });
         if let (Some(sync), Some(writers)) = (&sync, &writers) {
@@ -137,7 +140,7 @@ impl Shared {
                 Arc::new(move || open_slot.services(Duration::ZERO).ok()),
                 writers.clone(),
                 spawn,
-                stop.clone(),
+                stop.source(),
             );
         }
         // Every open, the first and any again after a failed one, then decides the background work
@@ -195,6 +198,58 @@ impl Shared {
     /// known).
     pub(crate) fn data_differs(&self, data: Option<&Path>) -> bool {
         matches!((self.data.as_deref(), data), (Some(mine), Some(theirs)) if mine != theirs)
+    }
+}
+
+/// The process's exit token (T10.10a), one per process: start-up recovery, every continuation the
+/// offload host starts and the push before an online summary each take the token in force when
+/// they start ([`Self::token`], [`Self::source`]), and the screen's exit cancels it
+/// ([`Self::exit`]), which stops all of them.
+///
+/// The one reset (T10.8vc): Android may keep the process after the screen exited, and WorkManager
+/// then runs background passes in it, whose offload steps hand runs back to continue. A cancelled
+/// token would stop each of those before it began, so a background run renews a cancelled token
+/// before its pass ([`Self::renew_after_exit`]): what the exit stopped stays stopped (each run
+/// kept its own clone), and only the runs started from then on take the new token, which the
+/// next exit cancels in turn. Nothing else renews it: a screen run in the same process after an
+/// exit keeps the cancelled one, as before.
+pub(crate) struct ExitStop(Mutex<CancelToken>);
+
+impl ExitStop {
+    /// The process's one exit token, not cancelled.
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self(Mutex::new(CancelToken::new())))
+    }
+
+    fn held(&self) -> std::sync::MutexGuard<'_, CancelToken> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The token in force now.
+    pub(crate) fn token(&self) -> CancelToken {
+        self.held().clone()
+    }
+
+    /// The token in force whenever it is asked, for the runs that start later.
+    pub(crate) fn source(self: &Arc<Self>) -> earshot_runtime::offload::StopSource {
+        let stop = Arc::clone(self);
+        Arc::new(move || stop.token())
+    }
+
+    /// The app is closing: the token in force is cancelled.
+    pub(crate) fn exit(&self) {
+        self.held().cancel();
+    }
+
+    /// A background run is about to pass: a token cancelled by an earlier exit is replaced by a
+    /// new one. Whether it replaced one.
+    pub(crate) fn renew_after_exit(&self) -> bool {
+        let mut held = self.held();
+        if !held.is_cancelled() {
+            return false;
+        }
+        *held = CancelToken::new();
+        true
     }
 }
 
@@ -304,19 +359,21 @@ pub(crate) fn attach_screen(
     if let Some(writers) = &shared.writers {
         // Summary asks a cleanup did not reach (T10.9a), once the store has opened, stopped by
         // the process's exit (T10.10a).
-        crate::start_ask_recovery(&shared.slot, writers.clone(), shared.stop.clone(), spawn);
+        crate::start_ask_recovery(&shared.slot, writers.clone(), shared.stop.token(), spawn);
     }
 }
 
-/// One background run over `shared`: an open that failed is started again, then it waits at
-/// most `wait` for the store and runs one bounded pass ([`PhoneSync::pass_in_background`]). Off
-/// when this build has no sync; run again later when the store did not open in time or could
-/// not be opened.
+/// One background run over `shared`: an open that failed is started again, the exit token is
+/// renewed if a screen's exit cancelled it ([`ExitStop::renew_after_exit`]: the pass's offload
+/// step may hand runs back to continue), then it waits at most `wait` for the store and runs one
+/// bounded pass with the offload step ([`PhoneSync::pass_in_background`]). Off when this build
+/// has no sync; run again later when the store did not open in time or could not be opened.
 pub(crate) fn background_pass(shared: &Shared, wait: Duration) -> Background {
     let Some(sync) = &shared.sync else {
         return Background::Off;
     };
     shared.reopen_if_failed();
+    shared.stop.renew_after_exit();
     match shared.slot.services(wait) {
         Ok(services) => sync.pass_in_background(&services, &shared.cleaning),
         Err(_) => Background::Retry,

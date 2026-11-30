@@ -13,8 +13,8 @@ use earshot_runtime::summary_step::{SkipReason, SummaryResult};
 
 use super::*;
 use crate::phone_summaries::{
-    Endpoint, PhoneKeyError, PhoneOrderError, PhoneService, has_api_key, online_view, pick_service,
-    remove_api_key, set_api_key, set_order,
+    Endpoint, PhoneKeyError, PhoneOrderError, PhoneService, fixed_stop, has_api_key, online_view,
+    pick_service, remove_api_key, set_api_key, set_order,
 };
 
 const KEY: &str = "sk-ant-an-invented-phone-key-SECRET88";
@@ -334,7 +334,8 @@ fn sync_phone_online_rows_reach_the_computer_before_a_slow_summary() {
     ));
     for (seed, first) in [(111, false), (112, true)] {
         let f = earshot_views_testkit::call_meeting(&phone.svc, seed);
-        let before = first.then(|| crate::phone_summaries::push_first(&pusher, CancelToken::new()));
+        let before = first
+            .then(|| crate::phone_summaries::push_first(&pusher, fixed_stop(CancelToken::new())));
         let writers =
             crate::phone_summaries::writers(phone.sync.computers_only(), Arc::clone(&keys), before);
         let svc = phone.svc.clone();
@@ -416,11 +417,11 @@ fn sync_phone_online_push_stops_with_the_app() {
     // Cancelled first: nothing starts.
     let stopped = CancelToken::new();
     stopped.cancel();
-    crate::phone_summaries::push_first(&pusher, stopped)(&phone.svc);
+    crate::phone_summaries::push_first(&pusher, fixed_stop(stopped))(&phone.svc);
     assert!(seen_rx.try_recv().is_err(), "no pass started");
     // Cancelled while the pass waits on the relay.
     let stop = CancelToken::new();
-    let hook = crate::phone_summaries::push_first(&pusher, stop.clone());
+    let hook = crate::phone_summaries::push_first(&pusher, fixed_stop(stop.clone()));
     let svc = phone.svc.clone();
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -488,28 +489,50 @@ fn squeezed_code(text: &str) -> String {
 }
 
 /// What makes [`Shared`]'s one exit token reach all three of its users: made once, then the
-/// push before an online summary, the offload host's continuations and start-up recovery take it.
+/// push before an online summary and the offload host's continuations take the token in force as
+/// each runs, start-up recovery the token in force at the screen's setup.
 const ONE_EXIT: &[&str] = &[
-    "letstop=CancelToken::new();",
-    "push_first(sync,stop.clone())",
-    "spawn,stop.clone(),);",
-    "start_ask_recovery(&shared.slot,writers.clone(),shared.stop.clone(),spawn);",
+    "letstop=ExitStop::new();",
+    "push_first(sync,stop.source())",
+    "spawn,stop.source(),);",
+    "start_ask_recovery(&shared.slot,writers.clone(),shared.stop.token(),spawn);",
 ];
 
+/// The only tokens [`crate::phone_shared::ExitStop`] makes: the first, and one renewal that
+/// replaces only a cancelled token (T10.8vc).
+const EXIT_TOKENS: &[&str] = &[
+    "Arc::new(Self(Mutex::new(CancelToken::new())))",
+    "if!held.is_cancelled(){returnfalse;}*held=CancelToken::new();",
+];
+
+/// The one renewal: a background run's, before its pass (T10.8vc).
+const RENEWAL: &str = "shared.stop.renew_after_exit();";
+
 /// Whether `shared` (squeezed `phone_shared.rs`) and `lib` (squeezed `lib.rs`) hand the one exit
-/// token to every user: one token made, each user given a clone of it, the field kept, and the
-/// screen's exit cancelling that same token.
+/// token to every user: one token made, renewed only by a background run and only once cancelled,
+/// each user given the token in force, the field kept, and the screen's exit cancelling it.
 fn one_exit_token(shared: &str, lib: &str) -> bool {
-    shared.matches("CancelToken::new()").count() == 1
+    shared.matches("CancelToken::new()").count() == EXIT_TOKENS.len()
+        && EXIT_TOKENS.iter().all(|w| shared.matches(w).count() == 1)
         && ONE_EXIT.iter().all(|w| shared.matches(w).count() == 1)
+        && shared.matches(".renew_after_exit(").count() == 1
+        && shared.matches(RENEWAL).count() == 1
+        && shared
+            .split_once("pub(crate)fnbackground_pass(")
+            .is_some_and(|(_, rest)| {
+                rest.split_once("pub(crate)fn")
+                    .is_some_and(|(body, _)| body.contains(RENEWAL))
+            })
         && shared.contains("stop,writers,")
-        && lib.matches("AppStop(shared.stop.clone())").count() == 1
-        && lib.matches("stop.0.cancel();").count() == 1
+        && !lib.contains("renew_after_exit")
+        && lib.matches("AppStop(Arc::clone(&shared.stop))").count() == 1
+        && lib.matches("stop.0.exit();").count() == 1
 }
 
-/// A2 (T10.10a merge review): `Shared::new` makes one exit token and hands that same token to
-/// the push, the offload host and recovery; the screen's exit cancels it. Controls: a second
-/// token made, or any one user given a fresh token, is refused.
+/// A2 (T10.10a merge review, T10.8vc): `Shared::new` makes one exit token and hands it to the
+/// push, the offload host and recovery; the screen's exit cancels it; only a background run renews
+/// a cancelled one. Controls: a second token made, any one user given a fresh token, a renewal
+/// that does not wait for a cancel, a second renewal, or none, is refused.
 #[test]
 fn sync_phone_online_one_exit_token_reaches_every_summary_run() {
     let shared = squeezed_code(include_str!("phone_shared.rs"));
@@ -517,16 +540,279 @@ fn sync_phone_online_one_exit_token_reaches_every_summary_run() {
     assert!(one_exit_token(&shared, &lib));
     for user in &ONE_EXIT[1..] {
         let fresh = user
-            .replace("shared.stop.clone()", "CancelToken::new()")
-            .replace("stop.clone()", "CancelToken::new()");
+            .replace("shared.stop.token()", "CancelToken::new()")
+            .replace("stop.source()", "fixed_stop(CancelToken::new())");
         let changed = shared.replace(user, &fresh);
         assert_ne!(changed, shared, "{user}");
         assert!(!one_exit_token(&changed, &lib), "{user}");
     }
     let second = format!("{shared}letother=CancelToken::new();");
     assert!(!one_exit_token(&second, &lib));
+    let always = shared.replace("if!held.is_cancelled(){returnfalse;}", "");
+    assert_ne!(always, shared);
+    assert!(!one_exit_token(&always, &lib));
+    let unrenewed = shared.replace(RENEWAL, "");
+    assert_ne!(unrenewed, shared);
+    assert!(!one_exit_token(&unrenewed, &lib));
     assert!(!one_exit_token(
         &shared,
-        &lib.replace("stop.0.cancel();", "")
+        &format!("{lib}shared.stop.renew_after_exit();")
     ));
+    assert!(!one_exit_token(&shared, &lib.replace("stop.0.exit();", "")));
+}
+
+// ---- T10.8vc: the background pass runs the offload step ----
+
+/// How long a background run waits for the store in these tests (a failing case only).
+const STORE_WAIT: Duration = Duration::from_secs(30);
+
+/// A phone in its process's shared state (`phone_shared::Shared`, as `production` makes it: the
+/// production opener with recovery first, its sync host with the offload host and the phone's
+/// writers, every summary run stopped by the one exit token), threads started by `spawn`, joined
+/// to a computer that offers summaries, with an order of that computer then the user's own server
+/// at `server`, and one meeting asked of the computer by its cleanup and sent by a background run.
+/// The computer then stops offering, declines it (`not_offered`) and sends the decline.
+struct Declined {
+    _env: Env,
+    computer: Computer,
+    _helper: FakeHelper,
+    sync: Arc<PhoneSync>,
+    shared: crate::phone_shared::Shared,
+    svc: Services,
+    meeting: EntityId,
+    _dir: TempDir,
+}
+
+fn declined(seed: u64, spawn: crate::Spawn, server: &MockServer) -> Declined {
+    let env = relay();
+    let url = env.relay.url();
+    let computer = Computer::set_up(&url);
+    let helper = helper_of(&computer);
+    let dir = TempDir::new("background-asks");
+    let vault = Arc::new(KeystoreVault::new(Secrets::new(MemoryKeystore::default())));
+    let sync = Arc::new(PhoneSync::with_timing(vault as Arc<dyn SyncVault>, quick()));
+    let root = dir.0.join("data");
+    let opened = root.clone();
+    let shared = crate::phone_shared::Shared::new(
+        Arc::new(move || crate::opener(Ok(opened.clone()), crate::RECOVER)),
+        Some(root),
+        Some(Arc::clone(&sync)),
+        None,
+        spawn,
+    );
+    let svc = shared.slot.services(STORE_WAIT).unwrap();
+    join(&svc, &sync, &url, computer.code()).unwrap();
+    let desk = id_of(&computer.svc);
+    pick_service(&svc, PhoneService::OwnServer).unwrap();
+    set_order(
+        &svc,
+        vec![OrderStep::Computer(desk), ENDPOINT],
+        Some(Endpoint {
+            url: server.endpoint().as_str().to_owned(),
+            model: "invented-model".to_owned(),
+        }),
+    )
+    .unwrap();
+    let meeting = earshot_views_testkit::call_meeting(&svc, seed).meeting;
+    let writers = shared.writers.clone().unwrap();
+    let run = earshot_runtime::offload::ask_computers(&svc, meeting, &writers, &CancelToken::new())
+        .expect("a step to run");
+    assert_eq!(run.steps[0].result, StepResult::Asked);
+    let request = svc.store().summary_requests().unwrap()[0].id;
+    assert_eq!(
+        crate::phone_shared::background_pass(&shared, STORE_WAIT),
+        Background::Done
+    );
+    helper.sync();
+    earshot_runtime::sync::set_offer_summaries(&computer.svc, false).unwrap();
+    assert!(helper.step().is_empty(), "nothing claimed");
+    helper.sync();
+    assert_eq!(
+        helper.request(request),
+        ("declined".into(), "not_offered".into())
+    );
+    assert!(server.requests().is_empty(), "nothing written yet");
+    Declined {
+        _env: env,
+        computer,
+        _helper: helper,
+        sync,
+        shared,
+        svc,
+        meeting,
+        _dir: dir,
+    }
+}
+
+/// Whether `d`'s meeting holds a summary titled `title`.
+fn summarised(d: &Declined, title: &str) -> bool {
+    crate::meeting_detail(
+        &d.svc,
+        d.meeting,
+        std::collections::BTreeMap::new(),
+        &crate::phone_damage::PhoneDamage::default().reports(&d.svc),
+    )
+    .unwrap()
+    .summary
+    .is_some_and(|s| s.title == title)
+}
+
+/// T10.10a review: the exit token is one per process, cancelled by the screen's exit. A
+/// background run in a process whose screen has exited still runs its offload work: its pass's
+/// step hands the declined run back and the continuation (stopped by the token in force) goes on
+/// to the online service and writes the summary. The control is removing the renewal from
+/// `background_pass`: the continuation then takes the cancelled token and asks nothing.
+#[test]
+fn sync_phone_background_run_after_the_screen_exited_still_continues_a_run() {
+    let server = MockServer::start(vec![openai("Written after the exit")]).unwrap();
+    let d = declined(131, crate::spawn_named, &server);
+    // The screen exits (`exiting`), and the process lives on.
+    d.shared.stop.exit();
+    let before = d.shared.stop.token();
+    assert!(before.is_cancelled());
+    assert_eq!(
+        crate::phone_shared::background_pass(&d.shared, STORE_WAIT),
+        Background::Done
+    );
+    wait_for("the continuation never wrote the summary", || {
+        summarised(&d, "Written after the exit")
+    });
+    assert_eq!(server.requests().len(), 1);
+    // What the exit stopped stays stopped: the old token was not revived.
+    assert!(before.is_cancelled());
+    assert!(!d.shared.stop.token().is_cancelled());
+    // The next exit cancels the renewed token.
+    d.shared.stop.exit();
+    assert!(d.shared.stop.token().is_cancelled());
+}
+
+/// With sync turned off a background run passes nothing and runs no offload step: the declined
+/// run is not handed back and nothing is written. The control: sync on again, the next run
+/// hands it back and the summary is written. (Not paired: the runtime's
+/// `sync_host_pass_offloading_runs_no_step_with_sync_off_or_unpaired`.)
+#[test]
+fn sync_phone_background_run_with_sync_off_runs_no_offload_step() {
+    use earshot_runtime::summary_order::run::{RunView, run_view};
+    let server = MockServer::start(vec![openai("Written once sync is on")]).unwrap();
+    let d = declined(134, crate::spawn_named, &server);
+    earshot_runtime::sync::set_sync_on(&d.svc, false).unwrap();
+    assert_eq!(
+        crate::phone_shared::background_pass(&d.shared, STORE_WAIT),
+        Background::Off
+    );
+    assert!(!d.sync.passing());
+    assert!(
+        matches!(run_view(&d.svc.store(), d.meeting), Ok(RunView::Waiting(_))),
+        "still waiting for the computer: nothing handed back"
+    );
+    assert!(server.requests().is_empty());
+    earshot_runtime::sync::set_sync_on(&d.svc, true).unwrap();
+    assert_eq!(
+        crate::phone_shared::background_pass(&d.shared, STORE_WAIT),
+        Background::Done
+    );
+    wait_for("the continuation never wrote the summary", || {
+        summarised(&d, "Written once sync is on")
+    });
+}
+
+/// The phone's sync host, for the continuation hook ([`hold_the_pass`]).
+static HELD_SYNC: Mutex<Option<Arc<PhoneSync>>> = Mutex::new(None);
+
+/// Set by [`hold_the_pass`] when the continuation's push answered "already passing" while the
+/// background pass was held in its step.
+static PUSH_WAITED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the computer held the second meeting while the pass was held (what the pass's tick had
+/// already sent).
+static ROWS_BEFORE_PUSH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What [`hold_the_pass`] asks of the computer while it holds the pass.
+type HeldCheck = Box<dyn Fn() -> bool + Send>;
+
+/// The computer's look [`hold_the_pass`] runs.
+static HELD_CHECK: Mutex<Option<HeldCheck>> = Mutex::new(None);
+
+/// A spawn seam that, for a continuation (started by the background pass's step, on the pass's
+/// own thread), starts it on a thread of its own and holds the pass there until the
+/// continuation's push before the online step has answered "already passing" (bounded), noting
+/// meanwhile whether the pass's tick had sent the rows. Every other thread starts as production's.
+fn hold_the_pass(name: &'static str, body: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    crate::spawn_named(name, body)?;
+    if name != "earshot-summary-continue" {
+        return Ok(());
+    }
+    let Some(sync) = HELD_SYNC.lock().unwrap().clone() else {
+        return Ok(());
+    };
+    if let Some(check) = HELD_CHECK.lock().unwrap().as_ref() {
+        ROWS_BEFORE_PUSH.store(check(), std::sync::atomic::Ordering::SeqCst);
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while std::time::Instant::now() < deadline {
+        if sync.waited_for_pass() == 1 {
+            PUSH_WAITED.store(true, std::sync::atomic::Ordering::SeqCst);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
+}
+
+/// T10.10a review: the online step's push (`push_first`) run by a continuation the background
+/// pass's step started answers "already passing" (the pass is still on its way: its step has not
+/// returned), and the background pass itself carried the rows: a meeting made before the pass is
+/// on the computer before the push has sent anything. Then the order: the endpoint is asked only
+/// after the background pass ended. The control is ending the pass before its step: the push
+/// then passes itself at once and never waits.
+#[test]
+fn sync_phone_background_continuation_push_waits_for_the_pass_that_carried_the_rows() {
+    let (asked_tx, asked_rx) = std::sync::mpsc::channel::<bool>();
+    let asked_tx = Mutex::new(asked_tx);
+    let passing_seen: Arc<Mutex<Option<Arc<PhoneSync>>>> = Arc::default();
+    let seen = Arc::clone(&passing_seen);
+    let server = MockServer::start_with(move |_| {
+        let passing = seen.lock().unwrap().as_ref().is_some_and(|s| s.passing());
+        let _ = asked_tx.lock().unwrap().send(passing);
+        openai("Written after the pass")
+    })
+    .unwrap();
+    let d = declined(132, hold_the_pass, &server);
+    *passing_seen.lock().unwrap() = Some(Arc::clone(&d.sync));
+    *HELD_SYNC.lock().unwrap() = Some(Arc::clone(&d.sync));
+    // A meeting the phone made since its last pass: only this background pass can send it before
+    // the continuation's push.
+    let later = earshot_views_testkit::call_meeting(&d.svc, 133).meeting;
+    let computer_svc = d.computer.svc.clone();
+    let computer_vault = Arc::clone(&d.computer.vault) as Arc<dyn SyncVault>;
+    *HELD_CHECK.lock().unwrap() = Some(Box::new(move || {
+        // The computer pulls from the relay on a client of its own, not through the phone.
+        FakeHelper::new(&computer_svc, Arc::clone(&computer_vault), "Desk", "Unused").sync();
+        lists(&computer_svc, later)
+    }));
+    assert_eq!(d.sync.waited_for_pass(), 0);
+    assert_eq!(
+        crate::phone_shared::background_pass(&d.shared, STORE_WAIT),
+        Background::Done
+    );
+    let passing_when_asked = asked_rx.recv_timeout(Duration::from_secs(60));
+    *HELD_SYNC.lock().unwrap() = None;
+    *HELD_CHECK.lock().unwrap() = None;
+    let passing_when_asked = passing_when_asked.expect("the endpoint was asked");
+    assert!(
+        PUSH_WAITED.load(std::sync::atomic::Ordering::SeqCst),
+        "the push answered already passing while the background pass was on its way"
+    );
+    assert_eq!(d.sync.waited_for_pass(), 1);
+    assert!(
+        ROWS_BEFORE_PUSH.load(std::sync::atomic::Ordering::SeqCst),
+        "the background pass carried the rows before the push sent anything"
+    );
+    assert!(
+        !passing_when_asked,
+        "the endpoint was asked after the pass ended"
+    );
+    wait_for("the summary was never stored", || {
+        summarised(&d, "Written after the pass")
+    });
 }
