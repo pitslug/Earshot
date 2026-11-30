@@ -1239,7 +1239,7 @@ async fn with_summaries<T: Send + 'static>(
     kind: Job,
     step: impl FnOnce(
         &Services,
-        Option<&phone_sync::PhoneSync>,
+        Option<&dyn phone_summary_page::Computers>,
         &dyn keystore::ApiKeyVault,
     ) -> Result<T, PhoneError>
     + Send
@@ -1250,7 +1250,10 @@ async fn with_summaries<T: Send + 'static>(
         .map(|s| Arc::clone(&s));
     off_main(state, kind, move |slot| {
         let keys = phone_summaries::phone_keys();
-        step(&slot.services(OPEN_WAIT)?, sync.as_deref(), &*keys)
+        let sync = sync
+            .as_deref()
+            .map(|s| s as &dyn phone_summary_page::Computers);
+        step(&slot.services(OPEN_WAIT)?, sync, &*keys)
     })
     .await
 }
@@ -1271,55 +1274,71 @@ async fn phone_summaries(
 }
 
 /// Stores the order of `steps` (computers and the online service), with the endpoint's address
-/// and model when `endpoint` is given.
+/// and model when `endpoint` is given. Answers the section read without listing, or `None` when
+/// that read failed (the change is stored).
 #[tauri::command]
 async fn set_phone_summary_order(
     app: tauri::AppHandle,
     state: State<'_, PhoneState>,
     steps: Vec<phone_summary_page::StepChoice>,
     endpoint: Option<phone_summaries::Endpoint>,
-) -> Result<phone_summary_page::PhoneSummariesView, PhoneError> {
+) -> Result<Option<phone_summary_page::PhoneSummariesView>, PhoneError> {
     with_summaries(&app, &state, Job::Change, move |s, sync, keys| {
-        phone_summary_page::set_order(s, sync, keys, &steps, endpoint)
+        phone_summary_page::set_order(s, &steps, endpoint, &|s| {
+            phone_summary_page::reread(s, sync, keys)
+        })
     })
     .await
 }
 
-/// Picks the one online service (the Anthropic API or your own server).
+/// Picks the one online service (the Anthropic API or your own server); answers as
+/// `set_phone_summary_order` does.
 #[tauri::command]
 async fn pick_phone_service(
     app: tauri::AppHandle,
     state: State<'_, PhoneState>,
     service: phone_summary_page::ServiceChoice,
-) -> Result<phone_summary_page::PhoneSummariesView, PhoneError> {
+) -> Result<Option<phone_summary_page::PhoneSummariesView>, PhoneError> {
     with_summaries(&app, &state, Job::Change, move |s, sync, keys| {
-        phone_summary_page::pick(s, sync, keys, service)
+        phone_summary_page::pick(s, service, &|s| phone_summary_page::reread(s, sync, keys))
     })
     .await
 }
 
-/// Stores the Anthropic API key in Android Keystore. The argument is held wiped-on-drop from
-/// here and handed over without a copy, so every way out wipes it; the answer never holds it.
+/// Stores the Anthropic API key in Android Keystore; answers as `set_phone_summary_order` does,
+/// never with the key. The `String` this command receives is held wiped-on-drop from here and
+/// handed over without a copy, so every way out of Rust wipes it (`set_api_key` wipes what it is
+/// given).
+///
+/// What this cannot reach: the copies made before Rust receives the argument. Tauri's IPC buffer
+/// (the request body and its JSON) is not wiped, on Android or on a desktop build, and on Android
+/// the invoke passes through the web view's JavaScript and an immutable `java.lang.String`, which
+/// no code can wipe; those copies stay until the runtime reuses their memory.
 #[tauri::command]
 async fn set_phone_api_key(
     app: tauri::AppHandle,
     state: State<'_, PhoneState>,
     key: String,
-) -> Result<phone_summary_page::PhoneSummariesView, PhoneError> {
+) -> Result<Option<phone_summary_page::PhoneSummariesView>, PhoneError> {
     let mut key = zeroize::Zeroizing::new(key);
     with_summaries(&app, &state, Job::Change, move |s, sync, keys| {
-        phone_summary_page::save_key(s, sync, keys, std::mem::take(&mut *key))
+        phone_summary_page::save_key(s, keys, std::mem::take(&mut *key), &|s| {
+            phone_summary_page::reread(s, sync, keys)
+        })
     })
     .await
 }
 
-/// Removes the Anthropic API key.
+/// Removes the Anthropic API key; answers as `set_phone_summary_order` does.
 #[tauri::command]
 async fn remove_phone_api_key(
     app: tauri::AppHandle,
     state: State<'_, PhoneState>,
-) -> Result<phone_summary_page::PhoneSummariesView, PhoneError> {
-    with_summaries(&app, &state, Job::Change, phone_summary_page::remove_key).await
+) -> Result<Option<phone_summary_page::PhoneSummariesView>, PhoneError> {
+    with_summaries(&app, &state, Job::Change, |s, sync, keys| {
+        phone_summary_page::remove_key(s, keys, &|s| phone_summary_page::reread(s, sync, keys))
+    })
+    .await
 }
 
 // ---- the recording screen (T10.4h) ----

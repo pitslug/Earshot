@@ -179,6 +179,10 @@ export type PhoneSummariesView = {
   devices_problem: string | null;
   endpoint: { provider: ProviderChoice; url: string; model: string };
   anthropic_url: string;
+  /** The stored address's host (`null` without a usable address): what the disclosure names. */
+  endpoint_host: string | null;
+  /** Whether the stored address is this device or the local network (no disclosure then). */
+  endpoint_local: boolean;
   key_saved: boolean;
   key_problem: string | null;
   agent_cli_note: string | null;
@@ -186,19 +190,24 @@ export type PhoneSummariesView = {
 
 /** Who writes the phone's summaries (earshot-android's `phone_summaries`,
  * `set_phone_summary_order`, `pick_phone_service`, `set_phone_api_key`, `remove_phone_api_key`,
- * T10.9b). Each answers the section as stored. */
+ * T10.9b). Only the section's opening lists the computers (a request to the relay); a change
+ * answers the section read without listing, or `null` when that read failed (the change is
+ * stored all the same). */
 export interface PhoneSummariesIpc {
   /** The section as it is now; the relay is asked for the computers (while sync is on) only
    * when `computers` (a meeting's page reads the order alone). */
   phoneSummaries(computers: boolean): Promise<PhoneSummariesView>;
   /** Stores the order of `steps`, with the endpoint's address and model when given. */
-  setPhoneSummaryOrder(steps: StepChoice[], endpoint: { url: string; model: string } | null): Promise<PhoneSummariesView>;
+  setPhoneSummaryOrder(
+    steps: StepChoice[],
+    endpoint: { url: string; model: string } | null,
+  ): Promise<PhoneSummariesView | null>;
   /** Picks the one online service. */
-  pickPhoneService(service: PhoneServiceChoice): Promise<PhoneSummariesView>;
+  pickPhoneService(service: PhoneServiceChoice): Promise<PhoneSummariesView | null>;
   /** Stores the Anthropic API key in Android Keystore; it is never sent back. */
-  setPhoneApiKey(key: string): Promise<PhoneSummariesView>;
+  setPhoneApiKey(key: string): Promise<PhoneSummariesView | null>;
   /** Removes the Anthropic API key. */
-  removePhoneApiKey(): Promise<PhoneSummariesView>;
+  removePhoneApiKey(): Promise<PhoneSummariesView | null>;
 }
 
 /** The summaries commands, by their names in `PhoneSummariesIpc`. */

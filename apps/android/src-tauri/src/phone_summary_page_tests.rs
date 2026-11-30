@@ -22,6 +22,9 @@ const KEY_HINT: &str = "Kept in this phone's secure storage, never in Earshot's 
 const AGENT_CLI: &str = "Claude Code and Codex run only on a computer. Choose the Anthropic API or your own server to write summaries on this phone.";
 const NOT_ON_PHONE: &str = "not on this phone";
 const UNREADABLE: &str = "This phone's secure storage could not be read. Try again.";
+const STOPPED: &str = "You stopped this summary and asked {device} to stop writing it.";
+const SERVER_HINT: &str = "The server's API address without /chat/completions, for example http://192.168.1.10:8080/v1 for a server on your local network. Plain http only to the local network.";
+const REMOTE: &str = "The meeting's transcript, title, speaker names and notes are sent to {host}. Nothing else leaves this phone.";
 
 struct TempDir(PathBuf);
 
@@ -107,6 +110,49 @@ fn endpoint(url: &str) -> Option<Endpoint> {
     })
 }
 
+// The change commands as the app runs them (the section read again without listing), answering
+// the section; a test that the answer can be `None` calls the module's own functions.
+
+fn reread_with(keys: &Keys) -> impl Fn(&Services) -> Result<PhoneSummariesView, PhoneError> + '_ {
+    move |s| super::reread(s, None, keys)
+}
+
+fn set_order(
+    svc: &Services,
+    _sync: Option<()>,
+    keys: &Keys,
+    steps: &[StepChoice],
+    endpoint: Option<Endpoint>,
+) -> Result<PhoneSummariesView, PhoneError> {
+    super::set_order(svc, steps, endpoint, &reread_with(keys)).map(|v| v.expect("read again"))
+}
+
+fn pick(
+    svc: &Services,
+    _sync: Option<()>,
+    keys: &Keys,
+    service: ServiceChoice,
+) -> Result<PhoneSummariesView, PhoneError> {
+    super::pick(svc, service, &reread_with(keys)).map(|v| v.expect("read again"))
+}
+
+fn save_key(
+    svc: &Services,
+    _sync: Option<()>,
+    keys: &Keys,
+    key: String,
+) -> Result<PhoneSummariesView, PhoneError> {
+    super::save_key(svc, keys, key, &reread_with(keys)).map(|v| v.expect("read again"))
+}
+
+fn remove_key(
+    svc: &Services,
+    _sync: Option<()>,
+    keys: &Keys,
+) -> Result<PhoneSummariesView, PhoneError> {
+    super::remove_key(svc, keys, &reread_with(keys)).map(|v| v.expect("read again"))
+}
+
 /// The keys `value` holds at its top level, sorted.
 fn keys_of(value: &serde_json::Value) -> Vec<String> {
     let mut keys: Vec<String> = value.as_object().unwrap().keys().cloned().collect();
@@ -124,6 +170,9 @@ fn summaries_page_copy_is_the_owners_words() {
     assert_eq!(p.agent_cli, AGENT_CLI);
     assert_eq!(p.not_on_this_phone, NOT_ON_PHONE);
     assert_eq!(p.key_unreadable, UNREADABLE);
+    assert_eq!(p.stopped_note, STOPPED);
+    assert_eq!(p.server_hint, SERVER_HINT);
+    assert_eq!(p.remote_warning, REMOTE);
     assert_eq!(key_unreadable(), UNREADABLE);
     assert_eq!(agent_cli(), AGENT_CLI);
 }
@@ -351,4 +400,97 @@ fn summaries_run_note_says_not_on_this_phone_only_on_the_phone() {
         steps_text(&views, &cx).unwrap(),
         "No summary. Claude Code: not installed; Codex: not installed."
     );
+}
+
+/// A change already stored answers success even when reading the section again fails (AGENTS
+/// T11.6c): `None`, never a refusal; the change is in the store.
+#[test]
+fn summaries_page_a_stored_change_never_answers_as_a_refusal() {
+    let (_dir, svc) = store("stored");
+    let keys = Keys::default();
+    let failing = |_: &Services| -> Result<PhoneSummariesView, PhoneError> {
+        Err(PhoneError::new("internal", crate::READ_FAILED_COPY, false))
+    };
+    assert_eq!(
+        super::pick(&svc, ServiceChoice::AnthropicApi, &failing).unwrap(),
+        None
+    );
+    assert_eq!(
+        super::set_order(
+            &svc,
+            &[desk(), StepChoice::Endpoint],
+            endpoint("https://api.anthropic.com"),
+            &failing
+        )
+        .unwrap(),
+        None
+    );
+    assert_eq!(
+        super::save_key(&svc, &keys, KEY.to_owned(), &failing).unwrap(),
+        None
+    );
+    let stored = page(&svc, None, &keys).unwrap();
+    assert_eq!(stored.online.service, Some(ServiceChoice::AnthropicApi));
+    assert_eq!(stored.steps.len(), 2);
+    assert!(stored.key_saved);
+    assert_eq!(super::remove_key(&svc, &keys, &failing).unwrap(), None);
+    assert!(!page(&svc, None, &keys).unwrap().key_saved);
+    // Control: a refusal is still a refusal, read or not.
+    assert!(super::set_order(&svc, &[StepChoice::Codex], None, &failing).is_err());
+}
+
+/// The section's shape is the shared table's, which the UI's tests read too.
+#[test]
+fn summaries_page_view_keys_are_the_shared_tables() {
+    let table: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../fixtures/ui/phone_summaries_view_cases.json"
+    ))
+    .unwrap();
+    let names = |key: &str| -> Vec<String> {
+        let mut v: Vec<String> = table[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| k.as_str().unwrap().to_owned())
+            .collect();
+        v.sort();
+        v
+    };
+    let (_dir, svc) = store("shape");
+    let view = serde_json::to_value(page(&svc, None, &Keys::default()).unwrap()).unwrap();
+    assert_eq!(keys_of(&view), names("keys"));
+    assert_eq!(keys_of(&view["endpoint"]), names("endpoint_keys"));
+}
+
+/// The disclosure names the real host, also under the Anthropic API with an address of the
+/// user's own (review advisory 1); a local-network address needs none.
+#[test]
+fn summaries_page_names_the_real_host_for_the_disclosure() {
+    let (_dir, svc) = store("host");
+    let keys = Keys::default();
+    pick(&svc, None, &keys, ServiceChoice::AnthropicApi).unwrap();
+    let view = set_order(
+        &svc,
+        None,
+        &keys,
+        &[StepChoice::Endpoint],
+        endpoint("https://claude-gateway.example.test"),
+    )
+    .unwrap();
+    assert_eq!(
+        view.endpoint_host.as_deref(),
+        Some("claude-gateway.example.test")
+    );
+    assert!(!view.endpoint_local);
+    pick(&svc, None, &keys, ServiceChoice::OwnServer).unwrap();
+    let local = set_order(
+        &svc,
+        None,
+        &keys,
+        &[StepChoice::Endpoint],
+        endpoint("http://192.168.1.10:8080/v1"),
+    )
+    .unwrap();
+    assert_eq!(local.endpoint_host.as_deref(), Some("192.168.1.10"));
+    assert!(local.endpoint_local);
 }

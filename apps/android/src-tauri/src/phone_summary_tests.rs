@@ -126,6 +126,16 @@ fn sync_phone_stop_withdraws_the_request_and_nothing_is_written() {
     let stopped = stop_waiting(&phone.svc, &phone.sync, &f.meeting.to_string()).unwrap();
     assert_eq!(stopped, None, "it stopped");
     assert_eq!(detail(&phone, f.meeting).waiting_for, None);
+    // The run note in the phone's own words (T10.9b): no Re-summarise on the phone.
+    let note = detail(&phone, f.meeting)
+        .summary_run
+        .expect("the run note says it was stopped");
+    assert!(
+        note.starts_with("You stopped this summary and asked ")
+            && note.contains(" to stop writing it.")
+            && !note.contains("Re-summarise"),
+        "{note}"
+    );
     // Stop again: nothing waits, in the desktop's copy.
     let again = stop_waiting(&phone.svc, &phone.sync, &f.meeting.to_string()).unwrap();
     assert!(again.is_some());
@@ -361,3 +371,7 @@ fn sync_phone_start_up_asks_a_pending_meeting_once() {
 // The one online service beside the computers (T10.10a), over these helpers.
 #[path = "phone_online_tests.rs"]
 mod online;
+
+// The Summaries section's computers through the relay (T10.9b review).
+#[path = "phone_summary_page_relay_tests.rs"]
+mod page;

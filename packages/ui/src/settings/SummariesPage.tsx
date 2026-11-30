@@ -340,6 +340,10 @@ export type EndpointFormSettings = Pick<SummarySettingsView, "anthropic_url" | "
   value: Pick<SummarySettingsValue, "provider" | "url" | "model">;
 };
 
+/** The desktop's own server address hint. */
+const DESKTOP_SERVER_HINT =
+  "The server's API address without /chat/completions, for example http://127.0.0.1:8080/v1 for a server on this computer. Plain http only to this computer or the local network.";
+
 /** The desktop's API key hint. */
 const DESKTOP_KEY_HINT =
   "Kept in Windows Credential Manager, never in Earshot's database. It is sent only to the Anthropic address above.";
@@ -361,7 +365,9 @@ export function EndpointForm({
   revealRequest,
   saveOnNext,
   keyHint = DESKTOP_KEY_HINT,
-  warnRemote = true,
+  serverHint = DESKTOP_SERVER_HINT,
+  disclosure = remoteWarning,
+  discloseTyped = false,
 }: {
   state: EndpointFormState;
   settings: EndpointFormSettings;
@@ -380,8 +386,13 @@ export function EndpointForm({
   saveOnNext?: SaveOnNext;
   /** The API key field's hint. */
   keyHint?: string;
-  /** Whether the warning for an address off this computer shows. */
-  warnRemote?: boolean;
+  /** The own server's address hint. */
+  serverHint?: string;
+  /** The disclosure of an address off this device's network (the phone's own words, T10.9b). */
+  disclosure?: (host: string) => string;
+  /** The disclosure follows the typed address as soon as it names a host, and shows for a stored
+   * address before it is ticked (the phone, T10.9b: before the service can be ticked). */
+  discloseTyped?: boolean;
 }) {
   const styles = useStyles();
   const stored = settings.value;
@@ -414,14 +425,13 @@ export function EndpointForm({
   const edited = !onlyPrefill && (url !== stored.url || model !== stored.model);
   // Where the transcript would go: in the wizard the address being typed, as soon as it is one
   // (T12.79 review), else what is stored and in use.
-  const typed = wizard && edited ? endpointHost(url) : null;
-  const warnHost = !warnRemote
-    ? null
-    : typed !== null
+  const typed = (wizard || discloseTyped) && edited ? endpointHost(url) : null;
+  const warnHost =
+    typed !== null
       ? typed.local
         ? null
         : typed.host
-      : inUse && settings.endpoint_host !== null && !settings.endpoint_local
+      : (inUse || discloseTyped) && settings.endpoint_host !== null && !settings.endpoint_local
         ? settings.endpoint_host
         : null;
   useSaveOnNext(saveOnNext, async () => {
@@ -456,7 +466,7 @@ export function EndpointForm({
           hint={
             anthropic
               ? `The API address without a path, usually ${settings.anthropic_url}.`
-              : "The server's API address without /chat/completions, for example http://127.0.0.1:8080/v1 for a server on this computer. Plain http only to this computer or the local network."
+              : serverHint
           }
         >
           <Input
@@ -491,7 +501,7 @@ export function EndpointForm({
       )}
       {warnHost !== null && (
         <MessageBar intent="warning">
-          <MessageBarBody>{remoteWarning(warnHost)}</MessageBarBody>
+          <MessageBarBody>{disclosure(warnHost)}</MessageBarBody>
         </MessageBar>
       )}
       {anthropic && (

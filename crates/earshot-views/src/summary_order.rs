@@ -277,6 +277,12 @@ pub struct PhoneTexts {
     pub not_on_this_phone: String,
     /// Android Keystore could not be read.
     pub key_unreadable: String,
+    /// The run note after Stop (`{device}`; the phone has no Re-summarise).
+    pub stopped_note: String,
+    /// The own server's address hint (the UI's).
+    pub server_hint: String,
+    /// The disclosure of an endpoint off the local network (`{host}`; the UI's).
+    pub remote_warning: String,
 }
 
 /// The moved steps of `views` before `upto`, joined (`step_outcome`, `joiner`).
@@ -671,8 +677,13 @@ pub fn run_note_stopped(
                     _ => None,
                 });
             // Mid-sentence: a computer not known is named in lower case.
+            // The phone's own words: it has no Re-summarise (T10.9b).
+            let template = match cx.here {
+                Here::Computer => &COPY.stopped_note,
+                Here::Phone => &COPY.phone.stopped_note,
+            };
             let mut note = fill(
-                &COPY.stopped_note,
+                template,
                 &[(
                     "device",
                     &device.map_or_else(

@@ -11,6 +11,9 @@
 //!   address. The key itself never enters a view or an error. Steps the phone does not run (the
 //!   local model, which a fresh store's default order holds, and the agent CLIs) are not shown,
 //!   so a save of the page's order leaves them out.
+//! - The relay is asked for the computers only when the section opens ([`page`]); a change
+//!   answers with the section read without listing ([`reread`]), or with nothing when that read
+//!   fails, because the change is already stored ([`answer`]).
 //! - Every refusal is fixed copy: the desktop's order and settings refusals (from
 //!   `summary_order_cases.json` and the runtime's reasons as sentences), the phone's words for
 //!   Android Keystore failing ([`key_unreadable`]) and for a step the phone cannot run.
@@ -212,6 +215,10 @@ pub struct PhoneSummariesView {
     pub endpoint: EndpointView,
     /// The Anthropic API address, offered when the address is empty.
     pub anthropic_url: String,
+    /// The stored address's host, `null` without a usable address: what the disclosure names.
+    pub endpoint_host: Option<String>,
+    /// Whether the stored address is this device or the local network (no disclosure then).
+    pub endpoint_local: bool,
     /// Whether an Anthropic key is saved for the address (never the key).
     pub key_saved: bool,
     /// [`key_unreadable`] when Android Keystore could not be read.
@@ -220,25 +227,52 @@ pub struct PhoneSummariesView {
     pub agent_cli_note: Option<String>,
 }
 
-/// The computers the vault lists as offering summaries, with the names the phone has heard
-/// (`devices` asks the relay, and remembers what each says). Nothing is asked while sync is off
-/// or not set up.
+/// What the page asks of the phone's sync (production: [`PhoneSync`]): whether sync is set up
+/// and on, the vault's devices from the relay (one request each call), and the names heard.
+pub trait Computers {
+    /// Whether sync is set up and on (read from this device only, no request).
+    fn on(&self, services: &Services) -> bool;
+    /// The vault's devices, asked of the relay.
+    ///
+    /// # Errors
+    /// Fixed copy of the problem.
+    fn devices(
+        &self,
+        services: &Services,
+    ) -> Result<Vec<earshot_views::sync::SyncDeviceView>, PhoneError>;
+    /// The computers' names, kinds and places heard so far.
+    fn names(&self) -> BTreeMap<DeviceId, Named>;
+}
+
+impl Computers for PhoneSync {
+    fn on(&self, services: &Services) -> bool {
+        crate::phone_sync::view(services, self).is_ok_and(|v| v.set_up && v.on)
+    }
+    fn devices(
+        &self,
+        services: &Services,
+    ) -> Result<Vec<earshot_views::sync::SyncDeviceView>, PhoneError> {
+        crate::phone_sync::devices(services, self)
+    }
+    fn names(&self) -> BTreeMap<DeviceId, Named> {
+        PhoneSync::names(self)
+    }
+}
+
+/// The computers the vault lists as offering summaries (never this phone), with the names the
+/// phone has heard. The relay is asked only when `list` and while sync is set up and on.
 fn listed(
     services: &Services,
-    sync: Option<&PhoneSync>,
+    sync: Option<&dyn Computers>,
     list: bool,
 ) -> (Vec<DeviceId>, Option<String>, BTreeMap<DeviceId, Named>) {
     let Some(sync) = sync else {
         return (Vec::new(), None, BTreeMap::new());
     };
-    if !list {
+    if !list || !sync.on(services) {
         return (Vec::new(), None, sync.names());
     }
-    let on = crate::phone_sync::view(services, sync).is_ok_and(|v| v.set_up && v.on);
-    if !on {
-        return (Vec::new(), None, sync.names());
-    }
-    match crate::phone_sync::devices(services, sync) {
+    match sync.devices(services) {
         Ok(devices) => (
             devices
                 .iter()
@@ -301,20 +335,21 @@ fn runs_here(step: OrderStep) -> bool {
 /// Fixed copy of a store failure.
 pub fn page(
     services: &Services,
-    sync: Option<&PhoneSync>,
+    sync: Option<&dyn Computers>,
     keys: &dyn ApiKeyVault,
 ) -> Result<PhoneSummariesView, PhoneError> {
     page_listing(services, sync, keys, true)
 }
 
-/// [`page`], asking the relay for the computers only when `list` (a meeting's page needs only the
-/// stored order, T10.9b: no request).
+/// [`page`], asking the relay for the computers only when `list`: the section's opening. A
+/// meeting's page and the answer to every change read without listing (the section keeps the
+/// computers it last listed), so a relay that does not answer never holds up a tick.
 ///
 /// # Errors
 /// Fixed copy of a store failure.
 pub fn page_listing(
     services: &Services,
-    sync: Option<&PhoneSync>,
+    sync: Option<&dyn Computers>,
     keys: &dyn ApiKeyVault,
     list: bool,
 ) -> Result<PhoneSummariesView, PhoneError> {
@@ -355,10 +390,12 @@ pub fn page_listing(
                 EndpointProvider::Anthropic => ProviderChoice::Anthropic,
                 EndpointProvider::OpenAiCompatible => ProviderChoice::OpenAiCompatible,
             },
-            url: settings.url,
-            model: settings.model,
+            url: settings.url.clone(),
+            model: settings.model.clone(),
         },
         anthropic_url: ANTHROPIC_DEFAULT_URL.to_owned(),
+        endpoint_host: settings.endpoint_host(),
+        endpoint_local: settings.endpoint_is_local(),
         key_saved: online.key_saved,
         key_problem: online.key_unreadable.then(|| key_unreadable().to_owned()),
         agent_cli_note: online.agent_cli_picked.then(|| agent_cli().to_owned()),
@@ -443,66 +480,85 @@ pub fn key_error(e: PhoneKeyError) -> PhoneError {
     }
 }
 
+/// How the section is read after a change (production: [`reread`]).
+pub type Reread<'a> = &'a dyn Fn(&Services) -> Result<PhoneSummariesView, PhoneError>;
+
+/// The section after a change: read without asking the relay.
+///
+/// # Errors
+/// Fixed copy of a store failure.
+pub fn reread(
+    services: &Services,
+    sync: Option<&dyn Computers>,
+    keys: &dyn ApiKeyVault,
+) -> Result<PhoneSummariesView, PhoneError> {
+    page_listing(services, sync, keys, false)
+}
+
+/// The answer to a change already stored: the section read again, or `None` when that read
+/// failed (the change stands: it never answers as a refusal, AGENTS T11.6c).
+fn answer(services: &Services, read: Reread<'_>) -> Option<PhoneSummariesView> {
+    read(services).ok()
+}
+
 /// Stores the order of `steps`, with the endpoint's address and model when `endpoint` is given,
-/// then reads the page again.
+/// then reads the section again without listing ([`answer`]).
 ///
 /// # Errors
 /// Fixed copy of the refusal (nothing stored).
 pub fn set_order(
     services: &Services,
-    sync: Option<&PhoneSync>,
-    keys: &dyn ApiKeyVault,
     steps: &[StepChoice],
     endpoint: Option<Endpoint>,
-) -> Result<PhoneSummariesView, PhoneError> {
+    read: Reread<'_>,
+) -> Result<Option<PhoneSummariesView>, PhoneError> {
     let steps = steps
         .iter()
         .map(StepChoice::step)
         .collect::<Result<Vec<_>, _>>()?;
     crate::phone_summaries::set_order(services, steps, endpoint).map_err(phone_order_error)?;
-    page(services, sync, keys)
+    Ok(answer(services, read))
 }
 
-/// Picks `service` as the one online service, then reads the page again.
+/// Picks `service` as the one online service, then reads the section again ([`answer`]).
 ///
 /// # Errors
 /// Fixed copy of the refusal (nothing stored).
 pub fn pick(
     services: &Services,
-    sync: Option<&PhoneSync>,
-    keys: &dyn ApiKeyVault,
     service: ServiceChoice,
-) -> Result<PhoneSummariesView, PhoneError> {
+    read: Reread<'_>,
+) -> Result<Option<PhoneSummariesView>, PhoneError> {
     crate::phone_summaries::pick_service(services, service.phone()).map_err(order_error)?;
-    page(services, sync, keys)
+    Ok(answer(services, read))
 }
 
-/// Stores the Anthropic API key (`key` is wiped inside, on every path), then reads the page
-/// again. The answer never holds the key.
+/// Stores the Anthropic API key (`key` is wiped inside, on every path), then reads the section
+/// again ([`answer`]). The answer never holds the key.
 ///
 /// # Errors
 /// Fixed copy of the refusal; the key is never in it.
 pub fn save_key(
     services: &Services,
-    sync: Option<&PhoneSync>,
     keys: &dyn ApiKeyVault,
     key: String,
-) -> Result<PhoneSummariesView, PhoneError> {
+    read: Reread<'_>,
+) -> Result<Option<PhoneSummariesView>, PhoneError> {
     crate::phone_summaries::set_api_key(services, keys, key).map_err(key_error)?;
-    page(services, sync, keys)
+    Ok(answer(services, read))
 }
 
-/// Removes the Anthropic API key, then reads the page again.
+/// Removes the Anthropic API key, then reads the section again ([`answer`]).
 ///
 /// # Errors
 /// Fixed copy of the refusal.
 pub fn remove_key(
     services: &Services,
-    sync: Option<&PhoneSync>,
     keys: &dyn ApiKeyVault,
-) -> Result<PhoneSummariesView, PhoneError> {
+    read: Reread<'_>,
+) -> Result<Option<PhoneSummariesView>, PhoneError> {
     crate::phone_summaries::remove_api_key(services, keys).map_err(key_error)?;
-    page(services, sync, keys)
+    Ok(answer(services, read))
 }
 
 #[cfg(test)]

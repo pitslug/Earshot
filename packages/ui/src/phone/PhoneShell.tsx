@@ -2340,6 +2340,14 @@ export const PHONE_SERVICES: readonly PhoneServiceChoice[] = ["AnthropicApi", "O
 /** The online row's key (the desktop's `ONLINE_ROW_KEY`). */
 const ONLINE_ROW = "online";
 
+/** `next` with the computers `last` listed that `next` does not hold (a change's answer lists
+ * none: only the section's opening asks the relay). */
+export function keepListed(next: PhoneSummariesView, last: PhoneSummariesView | null): PhoneSummariesView {
+  if (last === null) return next;
+  const kept = last.offered.filter((o) => !next.offered.some((n) => sameStep(n.step, o.step)));
+  return { ...next, offered: [...next.offered, ...kept] };
+}
+
 /** A row of the phone's list: a computer, or the one online service row. */
 type PhoneRow = { type: "step"; view: StepView } | { type: "online" };
 
@@ -2390,16 +2398,29 @@ function SummariesSection() {
     }
     (target ?? control("tick"))?.focus();
   });
-  // One change at a time: the section as stored, or the refusal (fixed copy) and nothing.
-  const apply = async (step: () => Promise<PhoneSummariesView>): Promise<PhoneSummariesView | null> => {
+  // One change at a time: the section as stored, or the refusal (fixed copy) and nothing. A
+  // change's answer lists no computers (only the opening asks the relay), so the ones last
+  // listed are kept; a change stored whose read failed is read again here without listing, and
+  // if that fails too the section says it could not be read (the change stands).
+  const apply = async (step: () => Promise<PhoneSummariesView | null>): Promise<PhoneSummariesView | null> => {
     if (busyNow.current) return null;
     busyNow.current = true;
     setBusy(true);
     setNotice(null);
     try {
-      const v = await step();
-      setView(v);
-      return v;
+      let v = await step();
+      if (v === null) {
+        try {
+          v = await ipc.phoneSummaries(false);
+        } catch (e) {
+          setReadError(errorText(e));
+          return null;
+        }
+      }
+      const answered = v;
+      setReadError(null);
+      setView((last) => keepListed(answered, last));
+      return answered;
     } catch (e) {
       setNotice(errorText(e));
       return null;
@@ -2601,8 +2622,8 @@ function SummariesSection() {
           settings={{
             value: view.endpoint,
             anthropic_url: view.anthropic_url,
-            endpoint_host: null,
-            endpoint_local: true,
+            endpoint_host: view.endpoint_host,
+            endpoint_local: view.endpoint_local,
           }}
           keySaved={view.key_problem !== null ? null : view.key_saved}
           inUse={endpointTicked}
@@ -2612,7 +2633,10 @@ function SummariesSection() {
           openRequest={endpointRequest}
           revealRequest={endpointReveal}
           keyHint={ORDER_COPY.phone.key_hint}
-          warnRemote={false}
+          serverHint={ORDER_COPY.phone.server_hint}
+          // The disclosure (PLAN 3.9) in the phone's words, shown before the service is ticked.
+          disclosure={(host) => fillCopy(ORDER_COPY.phone.remote_warning, { host })}
+          discloseTyped
         />
       )}
     </section>

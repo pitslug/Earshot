@@ -1,19 +1,25 @@
 // The phone's summaries (T10.9b): the Summaries section on Settings (the user's computers and
-// the one online service, ticked in order; the online setup with the API key), the waiting
-// banner with Stop on a meeting's page, the run note, the line for a meeting with no writer
-// chosen and the list's "Summarising on another computer...", over the phone's allow-list only.
-import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
+// the one online service, ticked in order; the online setup with the API key and the disclosure),
+// the waiting banner with Stop on a meeting's page, the run note, the line for a meeting with no
+// writer chosen and the list's "Summarising on another computer...", over the phone's allow-list
+// only. Waits are `untilShown` rounds inside `act`, never a time limit.
+import { act, cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { type Ipc, SAMPLE_NOW, createMockIpc, sampleMeetings } from "../ipc";
 import { sampleDetail } from "../ipc/mockDetail";
 import { createMockPhoneRecorder } from "../ipc/mockPhoneRecorder";
-import { MOCK_COMPUTERS, type MockPhoneSummariesOptions, createMockPhoneSummaries } from "../ipc/mockPhoneSummaries";
+import {
+  MOCK_COMPUTERS,
+  type MockPhoneSummaries,
+  type MockPhoneSummariesOptions,
+  createMockPhoneSummaries,
+} from "../ipc/mockPhoneSummaries";
 import { createMockPhoneVault } from "../ipc/mockPhoneVault";
 import { phoneIpc } from "../ipc/phone";
 import { ORDER_COPY, fillCopy } from "../ipc/summaryOrder";
-import { listLoaded as sharedListLoaded } from "../test/app";
+import { listLoaded as sharedListLoaded, untilShown } from "../test/app";
 import { recordingIpc } from "../test/recordingIpc";
 import { createManualTimer } from "../time";
 import { PhoneRoot, phoneLine } from "./PhoneShell";
@@ -30,6 +36,11 @@ const AGENT_CLI =
   "Claude Code and Codex run only on a computer. Choose the Anthropic API or your own server to write summaries on this phone.";
 const NOT_ON_PHONE = "not on this phone";
 const UNREADABLE = "This phone's secure storage could not be read. Try again.";
+const STOPPED = "You stopped this summary and asked {device} to stop writing it.";
+const SERVER_HINT =
+  "The server's API address without /chat/completions, for example http://192.168.1.10:8080/v1 for a server on your local network. Plain http only to the local network.";
+const REMOTE =
+  "The meeting's transcript, title, speaker names and notes are sent to {host}. Nothing else leaves this phone.";
 
 const KEY = "sk-ant-an-invented-ui-key-SECRET93";
 const WAITING = "Waiting for Invented desk to write the summary.";
@@ -38,23 +49,27 @@ const listLoaded = () => sharedListLoaded(() => document.body);
 const nav = () => screen.getByRole("navigation", { name: "Sections" });
 const main = () => screen.getByRole("main");
 
-function renderPhone(base: Ipc = createMockIpc({ now: SAMPLE_NOW }), summaries: MockPhoneSummariesOptions = {}) {
+/** The phone's own base mock (its Sync words, its stopped note). */
+function phoneBase(more: Parameters<typeof createMockIpc>[0] = {}): Ipc {
+  return createMockIpc({ now: SAMPLE_NOW, sync: { phone: true }, ...more });
+}
+
+function renderPhone(base: Ipc = phoneBase(), summaries: MockPhoneSummariesOptions = {}) {
   const timer = createManualTimer(SAMPLE_NOW);
+  const mock: MockPhoneSummaries = createMockPhoneSummaries(summaries);
   const { ipc, calls } = recordingIpc(
-    phoneIpc(base, createMockPhoneVault(), createMockPhoneRecorder({ now: timer.now }), {
-      summaries: createMockPhoneSummaries(summaries),
-    }),
+    phoneIpc(base, createMockPhoneVault(), createMockPhoneRecorder({ now: timer.now }), { summaries: mock }),
   );
   const user = userEvent.setup();
   render(<PhoneRoot ipc={ipc} timer={timer} />);
-  return { calls, user };
+  return { calls, user, mock };
 }
 
 async function openSummaries(user: ReturnType<typeof userEvent.setup>) {
   await listLoaded();
   await user.click(within(nav()).getByRole("button", { name: "Settings" }));
   const region = within(main()).getByRole("region", { name: "Summaries" });
-  await within(region).findByRole("list", { name: ORDER_COPY.page.list });
+  await untilShown(() => within(region).getByRole("list", { name: ORDER_COPY.page.list }));
   return region;
 }
 
@@ -69,6 +84,13 @@ const [DESK, LAPTOP] = MOCK_COMPUTERS;
 const deskName = `On ${DESK.name} (${DESK.writer})`;
 const laptopName = `On ${LAPTOP.name} (${LAPTOP.writer})`;
 
+/** Opens meeting `title` from the list and waits for its tabs. */
+async function openMeeting(user: ReturnType<typeof userEvent.setup>, title: string) {
+  await listLoaded();
+  await user.click(within(main()).getByRole("button", { name: new RegExp(`^${title}`) }));
+  await untilShown(() => screen.getByRole("tab", { name: "Summary" }));
+}
+
 describe("phone summaries", () => {
   it("phone summaries: the owner's words are the shared table's, verbatim", () => {
     expect(ORDER_COPY.phone).toEqual({
@@ -79,9 +101,13 @@ describe("phone summaries", () => {
       agent_cli: AGENT_CLI,
       not_on_this_phone: NOT_ON_PHONE,
       key_unreadable: UNREADABLE,
+      stopped_note: STOPPED,
+      server_hint: SERVER_HINT,
+      remote_warning: REMOTE,
     });
-    // The desktop keeps its own word.
+    // The desktop keeps its own words.
     expect(ORDER_COPY.words.not_installed).toBe("not installed");
+    expect(ORDER_COPY.stopped_note).toContain("Re-summarise");
   });
 
   it("phone summaries: ticks the user's computers in order, moves and unticks them", async () => {
@@ -90,21 +116,46 @@ describe("phone summaries", () => {
     expect(within(region).getByText(INTRO)).toBeInTheDocument();
     expect(within(region).getByText(NOTHING)).toBeInTheDocument();
     await user.click(within(region).getByRole("checkbox", { name: `Use ${laptopName}` }));
-    await user.click(await within(region).findByRole("checkbox", { name: `Use ${deskName}` }));
-    await waitFor(() => expect(ticked(region)).toEqual([`Computer:${LAPTOP.id}`, `Computer:${DESK.id}`]));
+    await untilShown(() => expect(ticked(region)).toEqual([`Computer:${LAPTOP.id}`]));
+    await user.click(within(region).getByRole("checkbox", { name: `Use ${deskName}` }));
+    await untilShown(() => expect(ticked(region)).toEqual([`Computer:${LAPTOP.id}`, `Computer:${DESK.id}`]));
     expect(within(region).queryByText(NOTHING)).toBeNull();
     // The desk up: first now.
     await user.click(within(region).getByRole("button", { name: `Move ${deskName} up` }));
-    await waitFor(() => expect(ticked(region)).toEqual([`Computer:${DESK.id}`, `Computer:${LAPTOP.id}`]));
-    // Every tick saves at once; nothing the phone does not register is asked.
+    await untilShown(() => expect(ticked(region)).toEqual([`Computer:${DESK.id}`, `Computer:${LAPTOP.id}`]));
     expect(calls.filter((c) => c === "setPhoneSummaryOrder")).toHaveLength(3);
     // Unticking both: nothing chosen again.
     await user.click(within(region).getByRole("checkbox", { name: `Use ${deskName}` }));
-    await user.click(await within(region).findByRole("checkbox", { name: `Use ${laptopName}` }));
-    await within(region).findByText(NOTHING);
+    await untilShown(() => expect(ticked(region)).toEqual([`Computer:${LAPTOP.id}`]));
+    await user.click(within(region).getByRole("checkbox", { name: `Use ${laptopName}` }));
+    await untilShown(() => within(region).getByText(NOTHING));
     expect(ticked(region)).toEqual([]);
     expect(calls).not.toContain("summaryOrder");
     expect(calls).not.toContain("setSummaryOrder");
+  });
+
+  it("phone summaries: only the opening asks the relay; a change keeps the computers it listed", async () => {
+    const { user, mock } = renderPhone();
+    const region = await openSummaries(user);
+    expect(mock.relayRequests()).toBe(1);
+    await user.click(within(region).getByRole("checkbox", { name: `Use ${deskName}` }));
+    await untilShown(() => expect(ticked(region)).toEqual([`Computer:${DESK.id}`]));
+    await user.selectOptions(within(region).getByRole("combobox", { name: ORDER_COPY.page.service_label }), "OwnServer");
+    await untilShown(() => within(region).getByRole("button", { name: "Set up your own server" }));
+    // Two changes, no request: the laptop the opening listed is still offered.
+    expect(mock.relayRequests()).toBe(1);
+    expect(within(region).getByRole("checkbox", { name: `Use ${laptopName}` })).not.toBeChecked();
+  });
+
+  it("phone summaries: a change stored whose read failed is read again and shown, never refused", async () => {
+    const { user, calls } = renderPhone(undefined, { rereadFails: true });
+    const region = await openSummaries(user);
+    await user.click(within(region).getByRole("checkbox", { name: `Use ${deskName}` }));
+    await untilShown(() => expect(ticked(region)).toEqual([`Computer:${DESK.id}`]));
+    // Read again without asking the relay, and nothing said as a refusal.
+    expect(calls.filter((c) => c === "phoneSummaries")).toHaveLength(2);
+    expect(within(region).queryByRole("alert")).toBeNull();
+    expect(within(region).getByRole("checkbox", { name: `Use ${laptopName}` })).toBeInTheDocument();
   });
 
   it("phone summaries: a fourth writer is refused with the desktop's words, nothing saved", async () => {
@@ -118,7 +169,7 @@ describe("phone summaries", () => {
     const region = await openSummaries(user);
     const before = calls.length;
     await user.click(within(region).getByRole("checkbox", { name: "Use Model server (models.example.test)" }));
-    expect(await within(region).findByText(fillCopy(ORDER_COPY.page.too_many, { n: "3" }))).toBeInTheDocument();
+    await untilShown(() => within(region).getByText(fillCopy(ORDER_COPY.page.too_many, { n: "3" })));
     expect(calls.slice(before)).not.toContain("setPhoneSummaryOrder");
   });
 
@@ -132,21 +183,51 @@ describe("phone summaries", () => {
     expect(options).toEqual([ORDER_COPY.page.choose_service, ORDER_COPY.steps.endpoint_anthropic, ORDER_COPY.steps.endpoint_unset]);
   });
 
-  it("phone summaries: your own server set up is ticked after the computers, named by its host", async () => {
+  it("phone summaries: your own server set up is ticked after the computers, with the phone's hint and disclosure", async () => {
     const { user, calls } = renderPhone(undefined, { steps: [{ kind: "Computer", device: DESK.id }] });
     const region = await openSummaries(user);
     await user.selectOptions(within(region).getByRole("combobox", { name: ORDER_COPY.page.service_label }), "OwnServer");
-    await user.click(await within(region).findByRole("button", { name: "Set up your own server" }));
+    await untilShown(() => within(region).getByRole("button", { name: "Set up your own server" }));
+    await user.click(within(region).getByRole("button", { name: "Set up your own server" }));
     const form = within(region).getByRole("group", { name: ORDER_COPY.steps.endpoint_unset });
+    expect(within(form).getByText(SERVER_HINT)).toBeInTheDocument();
     await user.type(within(form).getByRole("textbox", { name: "Address" }), "https://models.example.test/v1");
+    // The disclosure shows before the service can be ticked, in the phone's words.
+    const disclosure = fillCopy(REMOTE, { host: "models.example.test" });
+    expect(within(form).getByText(disclosure)).toBeInTheDocument();
+    expect(within(region).queryByText(/Nothing else leaves this computer/)).toBeNull();
     await user.type(within(form).getByRole("textbox", { name: "Model" }), "invented-model");
     await user.click(within(form).getByRole("button", { name: "Use this endpoint" }));
-    await waitFor(() => expect(ticked(region)).toEqual([`Computer:${DESK.id}`, "online"]));
+    await untilShown(() => expect(ticked(region)).toEqual([`Computer:${DESK.id}`, "online"]));
     expect(within(region).getByText("Model server (models.example.test)")).toBeInTheDocument();
     expect(within(region).getByText("Goes to models.example.test")).toBeInTheDocument();
+    // Stored and ticked: still disclosed.
+    expect(within(region).getByText(disclosure)).toBeInTheDocument();
     expect(calls).toContain("pickPhoneService");
-    // No remote warning in this computer's words on the phone.
-    expect(within(region).queryByText(/Nothing else leaves this computer/)).toBeNull();
+  });
+
+  it("phone summaries: an address on the local network needs no disclosure", async () => {
+    const { user } = renderPhone(undefined, {
+      pick: "OwnServer",
+      endpoint: { url: "http://192.168.1.10:8080/v1", model: "invented" },
+    });
+    const region = await openSummaries(user);
+    await user.click(within(region).getByRole("button", { name: /^Your own server, / }));
+    // Positive control: the form is open, its hint shown.
+    await untilShown(() => within(region).getByText(SERVER_HINT));
+    expect(within(region).queryByText(/Nothing else leaves this phone/)).toBeNull();
+  });
+
+  it("phone summaries: the Anthropic API at an address of the user's own names that host", async () => {
+    const { user } = renderPhone(undefined, {
+      steps: [{ kind: "Endpoint" }],
+      pick: "AnthropicApi",
+      endpoint: { url: "https://claude-gateway.example.test", model: "claude-invented" },
+    });
+    const region = await openSummaries(user);
+    // Ticked with no key: the setup is open by itself.
+    await untilShown(() => within(region).getByText(fillCopy(REMOTE, { host: "claude-gateway.example.test" })));
+    expect(within(region).queryByText(fillCopy(REMOTE, { host: "api.anthropic.com" }))).toBeNull();
   });
 
   it("phone summaries: the API key is saved with the phone's hint, never shown, and removed", async () => {
@@ -156,16 +237,16 @@ describe("phone summaries", () => {
       endpoint: { url: "https://api.anthropic.com", model: "claude-invented" },
     });
     const region = await openSummaries(user);
-    const field = await within(region).findByLabelText("API key");
+    await untilShown(() => within(region).getByLabelText("API key"));
     expect(within(region).getByText(KEY_HINT)).toBeInTheDocument();
-    await user.type(field, KEY);
+    await user.type(within(region).getByLabelText("API key"), KEY);
     await user.click(within(region).getByRole("button", { name: "Save key" }));
-    expect(await within(region).findByText("Key saved")).toBeInTheDocument();
+    await untilShown(() => within(region).getByText("Key saved"));
     // The key is in no field, text or attribute once saved.
     expect(document.body.innerHTML).not.toContain("SECRET93");
     expect(calls).toContain("setPhoneApiKey");
     await user.click(within(region).getByRole("button", { name: "Remove key" }));
-    expect(await within(region).findByLabelText("API key")).toHaveValue("");
+    await untilShown(() => expect(within(region).getByLabelText("API key")).toHaveValue(""));
     expect(calls).toContain("removePhoneApiKey");
   });
 
@@ -177,7 +258,7 @@ describe("phone summaries", () => {
       keystoreFails: true,
     });
     const region = await openSummaries(user);
-    expect(await within(region).findByText(UNREADABLE)).toBeInTheDocument();
+    await untilShown(() => within(region).getByText(UNREADABLE));
   });
 
   it("phone summaries: a stored pick of Claude Code says it runs only on a computer", async () => {
@@ -186,26 +267,25 @@ describe("phone summaries", () => {
     expect(within(region).getByText(AGENT_CLI)).toBeInTheDocument();
     // Positive control: picking a service the phone runs takes it away.
     await user.selectOptions(within(region).getByRole("combobox", { name: ORDER_COPY.page.service_label }), "OwnServer");
-    await waitFor(() => expect(within(region).queryByText(AGENT_CLI)).toBeNull());
+    await untilShown(() => expect(within(region).queryByText(AGENT_CLI)).toBeNull());
   });
 
-  it("phone summaries: the waiting banner names the computer, and Stop withdraws it", async () => {
+  it("phone summaries: the waiting banner names the computer, and Stop withdraws it in the phone's words", async () => {
     const meetings = sampleMeetings(SAMPLE_NOW);
     const item = meetings[1];
-    const { user, calls } = renderPhone(createMockIpc({ now: SAMPLE_NOW, meetings, waitingFor: { [item.id]: WAITING } }));
+    const { user, calls } = renderPhone(phoneBase({ meetings, waitingFor: { [item.id]: WAITING } }));
     await listLoaded();
     // The list says it, as the desktop does.
     expect(within(main()).getByText(new RegExp(ORDER_COPY.list_elsewhere.replace(/\./g, "\\.")))).toBeInTheDocument();
-    await user.click(within(main()).getByRole("button", { name: new RegExp(`^${item.title}`) }));
-    const banner = (await screen.findByText(WAITING)).closest("[role=status]") as HTMLElement;
+    await openMeeting(user, item.title);
+    await untilShown(() => screen.getByText(WAITING));
+    const banner = screen.getByText(WAITING).closest("[role=status]") as HTMLElement;
     expect(within(banner).getByText("Summary on another computer")).toBeInTheDocument();
     await user.click(within(banner).getByRole("button", { name: "Stop the summary on Invented desk" }));
-    await waitFor(() => expect(screen.queryByText(WAITING)).toBeNull());
+    await untilShown(() => expect(screen.queryByText(WAITING)).toBeNull());
     expect(calls).toContain("stopWaitingSummary");
-    // The run note says it was stopped.
-    expect(
-      await screen.findByText(fillCopy(ORDER_COPY.stopped_note, { device: "Invented desk" })),
-    ).toBeInTheDocument();
+    // The run note says it was stopped, with no Re-summarise.
+    await untilShown(() => screen.getByText(fillCopy(STOPPED, { device: "Invented desk" })));
   });
 
   it("phone summaries: the list line says a summary is written elsewhere only when it is", () => {
@@ -223,18 +303,16 @@ describe("phone summaries", () => {
     };
     const open = async (chosen: boolean) => {
       const { user, calls } = renderPhone(
-        createMockIpc({ now: SAMPLE_NOW, meetings: meetings.map((m, i) => (i === 1 ? item : m)), details }),
+        phoneBase({ meetings: meetings.map((m, i) => (i === 1 ? item : m)), details }),
         chosen ? { steps: [{ kind: "Computer", device: DESK.id }] } : {},
       );
-      await listLoaded();
-      await user.click(within(main()).getByRole("button", { name: new RegExp(`^${item.title}`) }));
-      await screen.findByRole("tab", { name: "Summary" });
-      // The order's read answered (one flush after it was asked).
-      await waitFor(() => expect(calls).toContain("phoneSummaries"));
+      await openMeeting(user, item.title);
+      // The order's read answered (one round after it was asked).
+      await untilShown(() => expect(calls).toContain("phoneSummaries"));
       await act(async () => {});
     };
     await open(false);
-    expect(await screen.findByText(NO_WRITER)).toBeInTheDocument();
+    await untilShown(() => screen.getByText(NO_WRITER));
     cleanup();
     // Positive control: with a computer chosen, nothing is said.
     await open(true);
@@ -246,10 +324,9 @@ describe("phone summaries", () => {
     const item = meetings[1];
     const note = `No summary. ${ORDER_COPY.writers.claude_code}: ${NOT_ON_PHONE}.`;
     const details = { [item.id]: { ...sampleDetail(item), summary: null, summary_run: note, waiting_for: null } };
-    const { user } = renderPhone(createMockIpc({ now: SAMPLE_NOW, meetings, details }));
-    await listLoaded();
-    await user.click(within(main()).getByRole("button", { name: new RegExp(`^${item.title}`) }));
-    expect(await screen.findByText(note)).toBeInTheDocument();
+    const { user } = renderPhone(phoneBase({ meetings, details }));
+    await openMeeting(user, item.title);
+    await untilShown(() => screen.getByText(note));
     // A run note is the account: the no-writer line is not said beside it.
     expect(screen.queryByText(NO_WRITER)).toBeNull();
   });

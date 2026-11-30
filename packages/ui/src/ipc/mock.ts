@@ -916,7 +916,9 @@ export function createMockIpc(data: MockIpcData = {}): Ipc {
       waitingFor.delete(meeting);
       const device = waitingDevice.get(meeting) ?? MOCK_WAITING_DEVICE;
       waitingDevice.delete(meeting);
-      summaryRuns.set(meeting, fillCopy(ORDER_COPY.stopped_note, { device }));
+      // The phone's own words (T10.9b): it has no Re-summarise.
+      const stopped = data.sync?.phone === true ? ORDER_COPY.phone.stopped_note : ORDER_COPY.stopped_note;
+      summaryRuns.set(meeting, fillCopy(stopped, { device }));
       return null;
     },
     // T11.3db: a meeting asked of another computer shows that it waits.

@@ -1,0 +1,19 @@
+{
+  "about": "The shape of earshot-android's PhoneSummariesView (phone_summary_page.rs) and the UI's PhoneSummariesView type (packages/ui/src/ipc/phone.ts), T10.9b: its top-level keys and the keys of its endpoint. Both suites read it (phone_summary_page_tests.rs, the UI mock's test); a field change edits both types and this table.",
+  "keys": [
+    "steps",
+    "offered",
+    "online",
+    "notes",
+    "max_steps",
+    "devices_problem",
+    "endpoint",
+    "anthropic_url",
+    "endpoint_host",
+    "endpoint_local",
+    "key_saved",
+    "key_problem",
+    "agent_cli_note"
+  ],
+  "endpoint_keys": ["provider", "url", "model"]
+}
