@@ -956,3 +956,93 @@ fn offload_asking_a_request_queued_again_starts_its_window_again() {
         assert_eq!(r.withdrawn, usize::from(!reset), "reset {reset}: {r:?}");
     }
 }
+
+// ---- the second re-review ----
+
+/// The first advisory: the check of the relay after an online step failed is given no more than
+/// what is left of that step's time. With none left it asks nothing and finds nothing (not
+/// offline); against a relay that takes connections and never answers it returns within the
+/// step's bound, far inside the lookup's own 30 s. The control: with no bound of its own, the
+/// relay down reads as unreachable.
+#[test]
+fn offload_asking_the_relay_check_is_bounded_by_the_steps_time() {
+    let relay = relay();
+    let (a, _b) = pair(&relay);
+    let writers = ComputersOnly::new(a.vault(), None);
+    let mut relay = Restartable::of(relay);
+    relay.down();
+    assert!(writers.relay_unreachable(&a.svc, None), "the control");
+    assert!(!writers.relay_unreachable(&a.svc, Some(Duration::ZERO)));
+    // A relay that accepts connections and never answers.
+    let silent = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, relay.port)).unwrap();
+    let begun = std::time::Instant::now();
+    assert!(writers.relay_unreachable(&a.svc, Some(Duration::from_millis(300))));
+    assert!(
+        begun.elapsed() < PEER_LOOKUP_LIMIT / 2,
+        "bounded by the step: {:?}",
+        begun.elapsed()
+    );
+    drop(silent);
+}
+
+/// The second advisory: only an unreachable relay is offline. A phone the relay no longer knows
+/// (removed on another device) is online with sync broken: the check says not offline, so an
+/// endpoint that cannot be reached is a writer failure that moves on. The control: the relay
+/// down reads as offline.
+#[test]
+fn offload_asking_only_an_unreachable_relay_counts_as_offline() {
+    let relay = relay();
+    let (a, b) = pair(&relay);
+    let writers = ComputersOnly::new(a.vault(), None);
+    crate::sync::remove_other_device(&b.svc, b.vault(), a.id()).unwrap();
+    assert!(matches!(
+        a.client().peers(),
+        Err(crate::sync::SyncProblem::UnknownDevice)
+    ));
+    assert!(
+        !writers.relay_unreachable(&a.svc, None),
+        "removed: not offline"
+    );
+    let mut relay = Restartable::of(relay);
+    relay.down();
+    assert!(writers.relay_unreachable(&a.svc, None), "down: offline");
+}
+
+/// The third advisory: a vault reset whose rows are sent again before any offload step sees the
+/// request queued (two ticks, no step between) still starts the request's window again, because
+/// the reset forgets the readings itself. The control: the same timeline without the reset
+/// withdraws.
+#[test]
+fn offload_asking_a_reset_sent_again_at_once_starts_the_window_again() {
+    for reset in [false, true] {
+        let relay = relay();
+        let (a, b) = pair(&relay);
+        let c = third(&relay, &a);
+        order_of(
+            &a.svc,
+            vec![OrderStep::Computer(b.id()), OrderStep::Computer(c.id())],
+        );
+        let mut relay = Restartable::of(relay);
+        relay.down();
+        let saved = relay.snapshot();
+        relay.up();
+        let m = meeting(&a.svc, "Invented handover", 119);
+        let (request, _) = asked(&a, m);
+        let host = phone_host(&a, inline);
+        reach(&a, &host);
+        a.clock.advance_ms(ASKING_CLAIM_WITHIN_MS - 60_000);
+        if reset {
+            // The relay comes back from a copy taken before the request: this device's next
+            // tick finds the vault reset and queues everything, and the tick after sends it.
+            relay.down();
+            relay.restore(&saved);
+            relay.up();
+            a.client().tick().unwrap();
+            a.client().tick().unwrap();
+            assert!(!a.svc.store().summary_request_queued(request).unwrap());
+        }
+        a.clock.advance_ms(2 * 60_000);
+        let r = a.step(&host);
+        assert_eq!(r.withdrawn, usize::from(!reset), "reset {reset}: {r:?}");
+    }
+}

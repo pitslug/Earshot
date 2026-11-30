@@ -239,17 +239,24 @@ impl StepWriters for ComputersOnly {
         true
     }
 
-    /// One bounded presence request to the paired relay fails (sync on and set up: with sync
-    /// off this device is not offline, only unsynced).
-    fn relay_unreachable(&self, services: &Services) -> bool {
+    /// One presence request to the paired relay could not reach it (the transport kind,
+    /// [`crate::sync::SyncProblem::Unreachable`]), given at most the lookup's own limit and what
+    /// is left of the failed step's time. Any other problem (this device removed, an update
+    /// needed, the relay's own error) means the device is online with sync broken: not offline,
+    /// so the step's failure moves on. With sync off, or no time left to ask, it is not offline
+    /// either (nothing shows that it is).
+    fn relay_unreachable(&self, services: &Services, within: Option<Duration>) -> bool {
+        let limit = within.map_or(self.limit, |w| w.min(self.limit));
         let sync_on = crate::sync::sync_settings(&services.store()).is_ok_and(|s| s.on);
-        if !sync_on || !self.vault.has().unwrap_or(false) {
+        if limit.is_zero() || !sync_on || !self.vault.has().unwrap_or(false) {
             return false;
         }
-        SyncClient::new(services.clone(), Arc::clone(&self.vault))
-            .map(|c| c.with_request_limit(time_left(self.limit, &self.clock)))
-            .and_then(|c| c.peers())
-            .is_err()
+        matches!(
+            SyncClient::new(services.clone(), Arc::clone(&self.vault))
+                .map(|c| c.with_request_limit(time_left(limit, &self.clock)))
+                .and_then(|c| c.peers()),
+            Err(crate::sync::SyncProblem::Unreachable)
+        )
     }
 }
 

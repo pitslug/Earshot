@@ -584,8 +584,9 @@ struct Since {
     /// When this device's offload step first found its request no longer waiting to be sent
     /// (after any tick: the relay has it), set by a device that writes no summary itself
     /// (T10.9c), which counts its claim windows from here, so time it spent offline never uses
-    /// one up; a window acts only after a tick that pulled to the end. Cleared whenever the step
-    /// finds the request queued again (a vault reset). Kept across the request's change of
+    /// one up; a window acts only after a tick that pulled to the end. Cleared wherever every
+    /// row is queued again ([`times_without_reached`]: a vault reset, a join) and whenever the
+    /// step finds the request queued. Kept across the request's change of
     /// state; left out of the JSON when `None`, so older readings keep their bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reached_ms: Option<u64>,
@@ -637,6 +638,19 @@ fn store_step_times(
         &encode_times(&stored),
     )?;
     Ok(())
+}
+
+/// `offload-times` with every reading of when a request reached the relay forgotten, or `None`
+/// when it holds none (T10.9c review): written wherever every row is queued again (a vault reset,
+/// a join), so a phone's claim window starts again once its request is back at the relay, even
+/// when the request is sent again before any offload step sees it queued.
+pub(crate) fn times_without_reached(bytes: Option<&[u8]>) -> Option<Vec<u8>> {
+    let mut times = read_times(bytes);
+    let mut changed = false;
+    for since in times.requests.values_mut() {
+        changed |= since.reached_ms.take().is_some();
+    }
+    changed.then(|| encode_times(&times))
 }
 
 /// Drops the readings of `meeting`'s requests, open and closed (T12.70): called by

@@ -736,6 +736,9 @@ pub struct SummaryService {
     audit: AuditLog,
     handovers: Handovers,
     record_failures: Arc<std::sync::Mutex<Vec<String>>>,
+    /// The time its requests have left in all, when its configuration bounds them
+    /// ([`SummaryConfig::time_left`]).
+    time_left: Option<earshot_net::TimeLeft>,
 }
 
 /// The handover log of an agent-CLI service.
@@ -803,7 +806,16 @@ impl SummaryService {
             audit,
             handovers: Handovers::None,
             record_failures: Arc::default(),
+            time_left: config.time_left.clone(),
         })
+    }
+
+    /// What is left of this service's own time for its requests, when its configuration bounds
+    /// it (T10.9c review: the phone's check of its relay after the endpoint failed is given no
+    /// more).
+    #[must_use]
+    pub fn time_left(&self) -> Option<std::time::Duration> {
+        self.time_left.as_ref().map(|left| left())
     }
 
     /// [`SummaryService::new`] for an OpenAI-compatible endpoint that is this device's own local
@@ -867,6 +879,7 @@ impl SummaryService {
             audit: AuditLog::new(),
             handovers: Handovers::ClaudeCode(handovers),
             record_failures: Arc::default(),
+            time_left: None,
         })
     }
 
@@ -907,6 +920,7 @@ impl SummaryService {
             audit: AuditLog::new(),
             handovers: Handovers::Codex(handovers),
             record_failures: Arc::default(),
+            time_left: None,
         })
     }
 
@@ -960,6 +974,7 @@ impl SummaryService {
             audit: AuditLog::new(),
             handovers: Handovers::None,
             record_failures: Arc::default(),
+            time_left: None,
         })
     }
 
