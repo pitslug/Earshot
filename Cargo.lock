@@ -1276,6 +1276,7 @@ dependencies = [
  "earshot-vault-android",
  "earshot-views",
  "earshot-views-testkit",
+ "jni 0.21.1",
  "rusqlite",
  "serde",
  "serde_json",

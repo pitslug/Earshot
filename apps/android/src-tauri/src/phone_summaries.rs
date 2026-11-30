@@ -114,6 +114,41 @@ pub fn phone_keys() -> Arc<dyn ApiKeyVault> {
     Arc::new(earshot_keystore_android::android::keystore_api_keys())
 }
 
+/// Off Android there is no Keystore (a host build of the crate, which ships nothing): no key is
+/// ever held, and a save is refused as unsupported. Exact, not a stand-in: no store exists here.
+#[cfg(not(target_os = "android"))]
+#[must_use]
+pub fn phone_keys() -> Arc<dyn ApiKeyVault> {
+    Arc::new(NoKeystore)
+}
+
+/// The key store of a build with no Keystore ([`phone_keys`] off Android).
+#[cfg(not(target_os = "android"))]
+#[derive(Debug, Clone, Copy)]
+struct NoKeystore;
+
+#[cfg(not(target_os = "android"))]
+impl earshot_runtime::summary_settings::ApiKeyStore for NoKeystore {
+    fn anthropic_key(
+        &self,
+    ) -> Result<Option<earshot_runtime::summary_settings::ApiKey>, ApiKeyError> {
+        Ok(None)
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+impl ApiKeyVault for NoKeystore {
+    fn save(&self, _key: &str) -> Result<(), ApiKeyError> {
+        Err(ApiKeyError::Unsupported)
+    }
+    fn has(&self) -> Result<bool, ApiKeyError> {
+        Ok(false)
+    }
+    fn remove(&self) -> Result<(), ApiKeyError> {
+        Ok(())
+    }
+}
+
 /// The online services the phone can run (the endpoint's two providers).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

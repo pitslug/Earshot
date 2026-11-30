@@ -43,6 +43,10 @@ pub mod android_models;
 /// The panic hook, installed first in `run()`: a panic prints its place, never its message.
 pub mod crash;
 
+/// The background sync run's JNI entry, `BackgroundSync.nativePass` (T10.8va; its worker is
+/// T10.8vb's).
+#[cfg(target_os = "android")]
+pub mod background_jni;
 /// Finishing a meeting whose cleanup did not complete (T10.4m).
 pub mod finish_meeting;
 /// The phone's models page: the folder, downloads, progress and removal (T10.4g).
@@ -56,6 +60,9 @@ pub mod phone_export;
 /// The phone's in-person meetings over the runtime's driver (T10.4).
 #[cfg(target_os = "android")]
 pub mod phone_meeting;
+/// The process's one store, sync host and cleanup claims, made by the screen's setup or a
+/// background sync run, whichever comes first (T10.8va).
+pub mod phone_shared;
 /// The phone's summaries through the one online service (T10.10a).
 pub mod phone_summaries;
 /// Pairing and the Sync screen (T10.8d), and sync while the screen is in front (T10.8e): the
@@ -232,6 +239,12 @@ struct SlotState {
     opened: Option<Result<Services, PhoneError>>,
     /// Commands waiting for the open now (the tests' witness).
     waiting: usize,
+    /// How many times the slot was filled or emptied for a new open (T10.8va: a thread that
+    /// found the open failed waits for it to change).
+    changes: u64,
+    /// The threads that waited on a failed open (the tests' witness, by thread name).
+    #[cfg(test)]
+    waited_on_failure: std::collections::BTreeSet<String>,
 }
 
 impl StoreSlot {
@@ -242,8 +255,86 @@ impl StoreSlot {
     /// Puts in the result of the open, once (a later fill changes nothing), and wakes every
     /// waiting command.
     fn fill(&self, opened: Result<Services, PhoneError>) {
-        self.lock().opened.get_or_insert(opened);
+        let mut state = self.lock();
+        if state.opened.is_none() {
+            state.opened = Some(opened);
+            state.changes += 1;
+        }
+        drop(state);
         self.changed.notify_all();
+    }
+
+    /// Empties the slot when its open failed, so a new open can fill it (T10.8va: a failed open
+    /// is started again by the next entry); whether it did. An open on its way or one that worked
+    /// is left alone.
+    fn take_failed(&self) -> bool {
+        let mut state = self.lock();
+        if matches!(state.opened, Some(Err(_))) {
+            state.opened = None;
+            state.changes += 1;
+            drop(state);
+            self.changed.notify_all();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The store as a thread that waits for it finds it, waiting at most `wait`: open, still
+    /// opening, or failed. A failed open is waited on too (T10.8va): until it changes (another
+    /// entry starts it again) or `wait` passes, so a thread that looks again never spins.
+    fn ready_within(&self, wait: Duration) -> phone_sync::StoreReady {
+        match self.services(wait) {
+            Ok(services) => return phone_sync::StoreReady::Open(services),
+            Err(e) if e.kind == opening_error().kind => {
+                return phone_sync::StoreReady::StillOpening;
+            }
+            Err(_) => {}
+        }
+        let deadline = Instant::now() + wait;
+        let mut state = self.lock();
+        let seen = state.changes;
+        #[cfg(test)]
+        if let Some(name) = std::thread::current().name() {
+            state.waited_on_failure.insert(name.to_owned());
+            self.changed.notify_all();
+        }
+        while state.changes == seen && matches!(state.opened, Some(Err(_))) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            state = self
+                .changed
+                .wait_timeout(state, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        match &state.opened {
+            Some(Ok(services)) => phone_sync::StoreReady::Open(services.clone()),
+            Some(Err(_)) => phone_sync::StoreReady::Failed,
+            None => phone_sync::StoreReady::StillOpening,
+        }
+    }
+
+    /// Waits at most `limit` until every thread named in `names` has waited on a failed open;
+    /// whether they did (tests).
+    #[cfg(test)]
+    fn wait_for_failure_waiters(&self, names: &[&str], limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        let mut state = self.lock();
+        while !names.iter().all(|n| state.waited_on_failure.contains(*n)) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            state = self
+                .changed
+                .wait_timeout(state, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        true
     }
 
     /// The services once the open has finished, waiting at most `wait` for it.
@@ -314,7 +405,9 @@ type Recover = fn(&Services) -> earshot_runtime::recover::RecoveryReport;
 /// The production [`Recover`]: the runtime's, as the desktop runs it at its start (T9.18).
 const RECOVER: Recover = earshot_runtime::recover::recover_interrupted;
 
-/// Opens the store in `root` on a thread of its own, recovers, and puts the result in `slot`.
+/// Opens the store in `root` on a thread of its own, recovers, and puts the result in `slot`
+/// (tests; the app opens through `phone_shared::production`).
+#[cfg(test)]
 fn start_opening(slot: &Arc<StoreSlot>, root: Result<PathBuf, PhoneError>) {
     start_opening_with(slot, opener(root, RECOVER), spawn_named);
 }
@@ -844,7 +937,8 @@ fn damage_listener(slot: Arc<StoreSlot>) -> earshot_runtime::sync::DamageListene
 }
 
 /// The start-up scan (docs/sync-spec.md 17.2), once the store has opened and recovery has run,
-/// on a thread started by `spawn`; nothing when the store cannot be opened.
+/// on a thread started by `spawn`. A failed open is waited on, so an open another entry starts
+/// again later still scans (T10.8va); the thread waits for the life of the process otherwise.
 fn start_damage_scan(slot: &Arc<StoreSlot>, spawn: Spawn) {
     let slot = Arc::clone(slot);
     let _ = spawn(
@@ -856,8 +950,8 @@ fn start_damage_scan(slot: &Arc<StoreSlot>, spawn: Spawn) {
                         slot.damage.scans(&services).scan_soon();
                         return;
                     }
-                    phone_sync::StoreReady::StillOpening => {}
-                    phone_sync::StoreReady::Failed => return,
+                    // A failed open may be started again by a later entry (T10.8va).
+                    phone_sync::StoreReady::StillOpening | phone_sync::StoreReady::Failed => {}
                 }
             }
         }),
@@ -873,8 +967,8 @@ pub const ASK_RECOVERY_THREAD: &str = "earshot-summary-ask-recover";
 /// (`offload::resume_continuations`), then the asks a meeting's cleanup did not reach
 /// (`offload::ask_pending`: the app ended or the cleanup was stopped while the ask waited behind a
 /// re-transcription), both stopped by `stop` (the app's exit: either may be an online summary's
-/// requests, T10.10a). Nothing when the store cannot be opened. Returns whether the thread started.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+/// requests, T10.10a). A failed open is waited on, as the start-up scan does (T10.8va). Returns
+/// whether the thread started.
 fn start_ask_recovery(
     slot: &Arc<StoreSlot>,
     writers: earshot_runtime::offload::ComputersAndOnline,
@@ -897,8 +991,8 @@ fn start_ask_recovery(
                         let _ = earshot_runtime::offload::ask_pending(&services, &writers, &cancel);
                         return;
                     }
-                    phone_sync::StoreReady::StillOpening => {}
-                    phone_sync::StoreReady::Failed => return,
+                    // A failed open may be started again by a later entry (T10.8va).
+                    phone_sync::StoreReady::StillOpening | phone_sync::StoreReady::Failed => {}
                 }
             }
         }),
@@ -1394,24 +1488,22 @@ fn exiting(app: &tauri::AppHandle) {
     }
 }
 
-/// The app's exit as a token (T10.10a review): start-up recovery's and every continuation's
-/// summary run is cancelled by it.
+/// The process's exit as a token (T10.10a review): `phone_shared::Shared::stop`, cancelled by
+/// [`exiting`], so start-up recovery's and every continuation's summary run, and the push before
+/// an online summary, stop with the app.
 struct AppStop(earshot_core::asr::CancelToken);
 
-/// The store for the sync lifecycle's start (T10.8e): waits at most `phone_sync::STORE_LOOK`, so
-/// a hide heard meanwhile is acted on soon; still opening is asked again, a failed open is not.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+/// The store for the threads that wait for it (the sync lifecycle's start, T10.8e; the start-up
+/// scan; the recovery of summary asks): waits at most `phone_sync::STORE_LOOK`, so a hide heard
+/// meanwhile is acted on soon. Still opening and failed are both looked at again by the callers
+/// (T10.8va: a later entry may start a failed open again); a failed one waits for a change.
 fn store_ready(slot: &StoreSlot) -> phone_sync::StoreReady {
     store_ready_within(slot, phone_sync::STORE_LOOK)
 }
 
 /// [`store_ready`], waiting at most `wait`.
 fn store_ready_within(slot: &StoreSlot, wait: Duration) -> phone_sync::StoreReady {
-    match slot.services(wait) {
-        Ok(services) => phone_sync::StoreReady::Open(services),
-        Err(e) if e.kind == opening_error().kind => phone_sync::StoreReady::StillOpening,
-        Err(_) => phone_sync::StoreReady::Failed,
-    }
+    slot.ready_within(wait)
 }
 
 /// The screen came to the front or left (T10.8e): recorded for the sync lifecycle, which acts on
@@ -1435,7 +1527,18 @@ pub fn run() {
     let builder = builder.plugin(vault_plugin::plugin());
     let built = builder
         .setup(|app| {
-            let slot = Arc::new(StoreSlot::default());
+            let root = app
+                .path()
+                .app_data_dir()
+                .map_err(|_| data_folder_error(None));
+            let cache = app.path().app_cache_dir().ok();
+            // The process's state (T10.8va): the store (opened on its own thread, recovery
+            // first), the sync host over the Android Keystore vault (T10.8d) with its listeners
+            // and offload host, and the cleanup claims; made here, or already by a background
+            // sync run (WorkManager, no screen) that came first in this process.
+            let shared = phone_shared::SHARED
+                .get_or_init(|| phone_shared::production(root.as_deref().ok(), cache.as_deref()));
+            let slot = Arc::clone(&shared.slot);
             // Damaged items (T10.8e2b): what the banner and Repair show goes to this app's own
             // web view, counts and flags only.
             {
@@ -1449,76 +1552,29 @@ pub fn run() {
             app.manage(PhoneState {
                 slot: Arc::clone(&slot),
             });
-            // The app's exit, for summary runs outside a cleanup (T10.10a).
-            let app_stop = earshot_core::asr::CancelToken::new();
-            app.manage(AppStop(app_stop.clone()));
-            let root = app
-                .path()
-                .app_data_dir()
-                .map_err(|_| data_folder_error(None));
-            // The phone's sync host over its Android Keystore vault (T10.8d), run while the screen
-            // is in front (T10.8e): what a tick brought goes to this app's own web view as ids
-            // only, a pulled meeting deletion sweeps the shared notes, and the lifecycle's own
-            // thread starts sync once the store has opened.
+            // The process's exit, for summary runs outside a cleanup (T10.10a).
+            app.manage(AppStop(shared.stop.clone()));
+            if let Some(sync) = &shared.sync {
+                app.manage(Arc::clone(sync));
+            }
+            // The meetings (Android, where the sync host always exists).
             #[cfg(target_os = "android")]
-            let sync = {
-                let sync = Arc::new(phone_sync::PhoneSync::on_phone());
-                let handle = app.handle().clone();
-                let shared_notes = app
-                    .path()
-                    .app_cache_dir()
-                    .ok()
-                    .map(|cache| cache.join(vault_folder::SHARED_NOTES_DIR));
-                let open = Arc::clone(&slot);
-                sync.hear_changes(
-                    Arc::new(move |e: &phone_sync::SyncEvent| {
-                        use tauri::Emitter;
-                        let _ = handle.emit(phone_sync::SYNC_EVENT, e);
-                    }),
-                    shared_notes,
-                    Arc::new(move || open.services(Duration::ZERO).ok()),
-                );
-                // What a tick says of damaged rows, and the end of a Repair (T10.8e2b), heard
-                // before the first start, as on the desktop.
-                sync.hear_damage(damage_listener(Arc::clone(&slot)));
-                // Summaries (T10.9a): the phone writes none; it goes on with a run a computer
-                // handed back and declines anything asked of it. Set before the first start.
-                let open = Arc::clone(&slot);
-                sync.ask_computers(
-                    Arc::new(move || open.services(Duration::ZERO).ok()),
-                    phone_summaries::writers(
-                        sync.computers_only(),
-                        phone_summaries::phone_keys(),
-                        Some(phone_summaries::push_first(&sync, app_stop.clone())),
-                    ),
-                    spawn_named,
-                    app_stop.clone(),
-                );
-                let open = Arc::clone(&slot);
-                sync.run_with_screen(Box::new(move || store_ready(&open)), spawn_named);
-                app.manage(Arc::clone(&sync));
-                sync
-            };
-            #[cfg(target_os = "android")]
-            if let Ok(root) = &root {
+            if let (Ok(root), Some(sync), Some(writers)) = (&root, &shared.sync, &shared.writers) {
                 let dir = models::models_dir(root);
                 let files = android_models::PhoneModelFiles::new(dir.clone());
                 let jobs = models::ModelJobs::new(Arc::new(files), spawn_named);
                 // The recording screen (T10.4h) over the recorder plugin's recorder and the
                 // phone's in-person meetings (T10.4), whose models it takes through the jobs.
                 if let Some(recorder) = recorder::recorder(app.handle()) {
-                    // The meetings a cleanup runs on, a recording's or a finish's (T10.4m).
-                    let cleaning = Arc::new(finish_meeting::Cleaning::default());
+                    // The meetings a cleanup runs on, a recording's or a finish's (T10.4m): the
+                    // process's, which a background sync run reads too (T10.8va).
+                    let cleaning = Arc::clone(&shared.cleaning);
                     let meetings = Arc::new(phone_meeting::PhoneMeetings::new(
                         Arc::clone(&slot),
                         earshot_runtime::backends::ModelDir::new(dir),
                         Arc::clone(&jobs),
                         Arc::clone(&cleaning),
-                        phone_summaries::writers(
-                            sync.computers_only(),
-                            phone_summaries::phone_keys(),
-                            Some(phone_summaries::push_first(&sync, app_stop.clone())),
-                        ),
+                        writers.clone(),
                     ));
                     app.manage(MeetingsHost(Arc::clone(&meetings)));
                     app.manage(FinishHost {
@@ -1527,7 +1583,7 @@ pub fn run() {
                     });
                     // Once a meeting's cleanup ends, one bounded sync pass on its thread
                     // (T10.8g), once the store is open.
-                    let after_sync = Arc::clone(&sync);
+                    let after_sync = Arc::clone(sync);
                     let after_slot = Arc::clone(&slot);
                     let after: record_screen::AfterCleanup = Arc::new(move || {
                         if let Ok(services) = after_slot.services(Duration::ZERO) {
@@ -1548,18 +1604,19 @@ pub fn run() {
                 );
                 app.manage(ModelsHost(jobs));
             }
-            start_opening(&slot, root);
-            start_damage_scan(&slot, spawn_named);
-            // Summary asks a cleanup did not reach (T10.9a), once the store has opened.
-            #[cfg(target_os = "android")]
-            start_ask_recovery(
-                &slot,
-                phone_summaries::writers(
-                    sync.computers_only(),
-                    phone_summaries::phone_keys(),
-                    Some(phone_summaries::push_first(&sync, app_stop.clone())),
-                ),
-                app_stop.clone(),
+            // What only a screen adds (T10.8va): what a tick brought goes to this app's own web
+            // view as ids only; sync runs while the screen is in front (T10.8e), its lifecycle's
+            // own thread starting it once the store has opened; the start-up damage scan; and
+            // the summary asks a cleanup did not reach (T10.9a).
+            let handle = app.handle().clone();
+            phone_shared::attach_screen(
+                shared,
+                root.as_deref().ok(),
+                cache.as_deref(),
+                Arc::new(move |e: &phone_sync::SyncEvent| {
+                    use tauri::Emitter;
+                    let _ = handle.emit(phone_sync::SYNC_EVENT, e);
+                }),
                 spawn_named,
             );
             Ok(())

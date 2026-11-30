@@ -170,7 +170,9 @@ fn sync_words() -> Vec<String> {
 /// screen leaves (never stop_soon, sync turned off, which hands back what this phone asked),
 /// and the kind switches' tick. Since T10.8g also the one bounded pass after a meeting's cleanup
 /// (the owner, 2026-11-30): the paired relay only, through the same host and client, on the
-/// cleanup's thread (not a screen step), stopped at `AFTER_MEETING_LIMIT`.
+/// cleanup's thread (not a screen step), stopped at `AFTER_MEETING_LIMIT`. Since T10.8va the
+/// same one call also serves the background run (`PhoneSync::pass_in_background`, stopped at
+/// `BACKGROUND_LIMIT`), through the private `PhoneSync::pass`.
 const HOST_THREAD_CALLS: &[&str] = &[
     concat!(".start_", "if_on("),
     concat!(".say_gone_", "within("),
