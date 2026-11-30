@@ -512,12 +512,23 @@ function EndpointForm({
             </Field>
           )}
           {state.keyError !== null && (
-            <MessageBar intent="error">
-              <MessageBarBody>
-                <MessageBarTitle>Earshot cannot tell whether a key is saved</MessageBarTitle>
-                {state.keyError}
-              </MessageBarBody>
-            </MessageBar>
+            <>
+              <MessageBar intent="error">
+                <MessageBarBody>
+                  <MessageBarTitle>Earshot cannot tell whether a key is saved</MessageBarTitle>
+                  {state.keyError}
+                </MessageBarBody>
+              </MessageBar>
+              {keySaved !== true && (
+                // The error may ask for the key to be removed (one that cannot be read, T10.10c):
+                // removing works even when reading does not.
+                <div className={styles.row}>
+                  <Button disabled={state.busy} onClick={() => void state.removeKey()}>
+                    Remove key
+                  </Button>
+                </div>
+              )}
+            </>
           )}
           {inUse && stored.provider === "Anthropic" && keySaved === false && (
             <MessageBar intent="warning">
