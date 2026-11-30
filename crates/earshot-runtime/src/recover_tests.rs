@@ -17,7 +17,7 @@ use crate::testutil::{T0, TempDir, services};
 
 /// A meeting whose process died while recording: rows as a live session writes them at its
 /// start (no duration), and each track's writer dropped unfinished after `audio`.
-fn crashed(svc: &Services, audio: &[(TrackId, &[f32])], seed: u64) -> EntityId {
+pub(crate) fn crashed(svc: &Services, audio: &[(TrackId, &[f32])], seed: u64) -> EntityId {
     let clock = Arc::clone(&svc.clock);
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
     let id = {
@@ -62,7 +62,7 @@ fn activity(svc: &Services, meeting: EntityId) -> MeetingActivity {
     svc.meeting_activity(meeting).unwrap().unwrap()
 }
 
-fn quiet(n: usize) -> Vec<f32> {
+pub(crate) fn quiet(n: usize) -> Vec<f32> {
     (0..n).map(|i| 0.1 * (i as f32 * 0.05).sin()).collect()
 }
 

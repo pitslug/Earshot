@@ -58,13 +58,15 @@ fn queue_a_meeting(svc: &Services) {
         hlc,
         rng: &mut rng,
     };
-    let m = Meeting::new(
+    let mut m = Meeting::new(
         "Invented engine meeting",
         1_800_000_000_000,
         600,
         Template::General,
         &mut stamp,
     );
+    // A finished meeting: one recorded here without a duration is not sent (T10.8h2).
+    m.duration_ms = Some(60_000);
     store.put_meeting(m).unwrap();
 }
 

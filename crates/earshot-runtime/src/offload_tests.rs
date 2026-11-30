@@ -3135,6 +3135,74 @@ mod order_steps {
         assert_eq!(stop_waiting(&a.svc, other).unwrap(), StopAnswer::NotWaiting);
     }
 
+    /// T10.8h2's limit: a request asked for a meeting recorded here that has no duration (an
+    /// interrupted meeting recovery could not finish) is held in the outbox, so no helper can
+    /// claim it. Stop still withdraws it, ends the run and the banner goes.
+    #[test]
+    fn offload_order_stop_ends_a_request_held_with_its_meeting() {
+        let a = Device::new("offload-stop-held");
+        let m = meeting(&a.svc, "Invented planning", 606);
+        {
+            let clock = Arc::clone(&a.svc.clock);
+            let mut db = a.svc.store();
+            let (store, hlc) = db.parts();
+            let mut row = store.meeting(m).unwrap().unwrap();
+            row.duration_ms = None;
+            row.meta.touch(hlc, &*clock);
+            store.put_meeting(row).unwrap();
+        }
+        let request = asked_of_desk(&a, m);
+        let me = a.svc.store().device();
+        let held = |a: &Device| {
+            let page = a
+                .svc
+                .store()
+                .outbox_page(1_000, &[], earshot_store::SyncKinds::ALL)
+                .unwrap();
+            !page.rows.iter().any(|r| r.id() == request)
+        };
+        assert!(held(&a), "the request is held with its meeting");
+        assert_eq!(
+            crate::offload::waiting_shown(&a.svc.store(), me, m).unwrap(),
+            Some(DESK),
+            "the banner shows"
+        );
+        assert_eq!(
+            stop_waiting(&a.svc, m).unwrap(),
+            StopAnswer::Stopped { device: DESK }
+        );
+        assert_eq!(a.request(request).state, RequestState::Withdrawn);
+        let r = record(&a.svc, m);
+        assert_eq!(
+            (r.state, r.waiting_on, r.stopped),
+            (RunState::Ended, None, Some(request))
+        );
+        assert_eq!(
+            crate::offload::waiting_shown(&a.svc.store(), me, m).unwrap(),
+            None,
+            "the banner goes"
+        );
+        assert!(held(&a), "still held: nothing of it leaves this device");
+        // Without Stop, a computer's run moves on by itself: the request is never claimed, so
+        // the 90 s rule withdraws it and the run goes on (here, handed back to write here).
+        let other = meeting(&a.svc, "Invented retro", 607);
+        {
+            let clock = Arc::clone(&a.svc.clock);
+            let mut db = a.svc.store();
+            let (store, hlc) = db.parts();
+            let mut row = store.meeting(other).unwrap().unwrap();
+            row.duration_ms = None;
+            row.meta.touch(hlc, &*clock);
+            store.put_meeting(row).unwrap();
+        }
+        let asked = asked_of_desk(&a, other);
+        let host = Recorder::default();
+        hand_back(&a, &host);
+        assert_eq!(a.request(asked).state, RequestState::Withdrawn);
+        assert_eq!(host.here().len(), 1);
+        assert_eq!(host.here()[0].meeting, other);
+    }
+
     #[test]
     fn offload_order_no_continuation_after_a_stop() {
         let a = Device::new("offload-stop-no-continuation");

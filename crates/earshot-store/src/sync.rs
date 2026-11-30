@@ -1235,6 +1235,39 @@ pub(crate) fn outbox_sent_in(
     Ok(gone)
 }
 
+/// The live meetings this device recorded that have no duration yet (T10.8h2, docs/sync-spec.md
+/// 6.2): a recording here, or one interrupted that recovery has not finished (one it cannot
+/// finish stays held until it is deleted). Their rows wait in the outbox until the duration is
+/// written, so another device first hears of a meeting once its recording has ended here. A
+/// tombstone is never held (a deleted meeting may have no duration, and its tombstones must
+/// go), nor a meeting another device recorded. A store whose device id was never made holds
+/// nothing.
+const UNFINISHED_HERE: &str = "SELECT m.id FROM meeting m WHERE m.deleted = 0 \
+     AND m.duration_ms IS NULL \
+     AND m.origin_device = (SELECT value FROM local_state WHERE key = 'device_id')";
+
+/// The outbox filter for `table` over its meeting column: the rows of [`UNFINISHED_HERE`]'s
+/// meetings, and of the `skipped` meetings the caller names (bound as `marks`), are left out.
+/// A voice sample without a meeting ("Your voice") is never left out. Returns the SQL to
+/// append and whether the caller's meeting ids are bound in it.
+fn meeting_filter(table: &str, skipped: usize, marks: &str) -> (String, bool) {
+    let col = match table {
+        "meeting" => "id",
+        "track" | "segment" | "speaker" | "note" | "summary" | "summary_request"
+        | "voiceprint_sample" => "meeting_id",
+        _ => return (String::new(), false),
+    };
+    let mut held = format!("r.{col} IN ({UNFINISHED_HERE})");
+    if skipped > 0 {
+        held = format!("{held} OR r.{col} IN ({marks})");
+    }
+    // `NOT (x IN ..)` with a NULL `x` is NULL, which would drop every sample without a meeting.
+    (
+        format!(" AND (r.{col} IS NULL OR NOT ({held}))"),
+        skipped > 0,
+    )
+}
+
 /// Counts a sample a repair erased and names its meeting (read in the repair's own query), so
 /// a window showing that meeting reloads.
 pub(crate) fn erased_sample(out: &mut Applied, meeting: Option<EntityId>) {
@@ -1283,10 +1316,13 @@ impl Store {
     }
 
     /// [`Store::outbox`] leaving out, in the query itself, the rows of the meetings in
-    /// `meetings` (a meeting being recorded: its rows wait until it is saved) and every row of a
-    /// kind switched off in `kinds` (voiceprints, Dictionary words). Left out in SQL rather than
-    /// after reading, so
-    /// a long recording's rows cannot fill every page and keep other rows from going.
+    /// `meetings` (a meeting being recorded: its rows wait until it is saved), the rows of every
+    /// live meeting this device recorded that has no duration yet (T10.8h2, whatever the
+    /// caller names: one this process records, one interrupted that recovery has not finished,
+    /// one another process records on the same data folder), and every row of a kind switched
+    /// off in `kinds` (voiceprints, Dictionary words). Left out in SQL rather than after
+    /// reading, so a long recording's rows cannot fill every page and keep other rows from
+    /// going.
     ///
     /// # Errors
     /// Store errors.
@@ -1360,23 +1396,13 @@ impl Store {
             if !kinds.syncs(table) {
                 continue;
             }
-            let meeting_col = match table {
-                "meeting" => Some("id"),
-                "track" | "segment" | "speaker" | "note" | "summary" | "summary_request" => {
-                    Some("meeting_id")
-                }
-                _ => None,
-            };
-            let except = match meeting_col {
-                Some(col) if !skip.is_empty() => format!(" AND r.{col} NOT IN ({marks})"),
-                _ => String::new(),
-            };
+            let (except, binds) = meeting_filter(table, skip.len(), &marks);
             let sql = format!(
                 "SELECT o.id FROM sync_outbox o JOIN {table} r ON r.id = o.id{join} WHERE o.tbl = ?{except} \
                  ORDER BY r.updated_wall, r.updated_logical, r.updated_node LIMIT ?"
             );
             let mut values: Vec<&dyn rusqlite::ToSql> = vec![&table];
-            if !except.is_empty() {
+            if binds {
                 values.extend(skip.iter().map(|b| b as &dyn rusqlite::ToSql));
             }
             values.push(&limit_sql);
@@ -1426,6 +1452,24 @@ impl Store {
             tx.send_lines_first(hlc, clock)?;
             Ok(queued)
         })
+    }
+
+    /// The live meetings this device recorded that have no duration yet, by id (T10.8h2): the
+    /// meetings whose rows the outbox reads leave out. One scan of the meeting table, whatever
+    /// the outbox holds, so the sync thread can watch it every poll: a meeting leaving this
+    /// list (its duration written, or deleted) releases rows without adding an outbox entry.
+    ///
+    /// # Errors
+    /// Store errors.
+    pub fn unfinished_here(&self) -> Result<Vec<EntityId>, StoreError> {
+        // An id that is not a 16-byte blob (a damaged row) is left out rather than failing the
+        // whole read.
+        let mut st = self.conn.prepare(&format!(
+            "SELECT id FROM ({UNFINISHED_HERE}) \
+             WHERE typeof(id) = 'blob' AND length(id) = 16 ORDER BY id"
+        ))?;
+        let ids: Vec<[u8; 16]> = st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        Ok(ids.into_iter().map(EntityId::from_bytes).collect())
     }
 
     /// How many rows wait to be sent.
@@ -1489,22 +1533,12 @@ impl Store {
             if !kinds.syncs(table) {
                 continue;
             }
-            let meeting_col = match table {
-                "meeting" => Some("id"),
-                "track" | "segment" | "speaker" | "note" | "summary" | "summary_request" => {
-                    Some("meeting_id")
-                }
-                _ => None,
-            };
-            let except = match meeting_col {
-                Some(col) if !skip.is_empty() => format!(" AND r.{col} NOT IN ({marks})"),
-                _ => String::new(),
-            };
+            let (except, binds) = meeting_filter(table, skip.len(), &marks);
             let sql = format!(
                 "SELECT count(*) FROM sync_outbox o JOIN {table} r ON r.id = o.id WHERE o.tbl = ?{except}"
             );
             let mut values: Vec<&dyn rusqlite::ToSql> = vec![&table];
-            if !except.is_empty() {
+            if binds {
                 values.extend(skip.iter().map(|b| b as &dyn rusqlite::ToSql));
             }
             let n: i64 = self.conn.query_row(&sql, values.as_slice(), |r| r.get(0))?;
@@ -1750,5 +1784,75 @@ impl Store {
             )
             .optional()?
             .is_some())
+    }
+}
+
+#[cfg(test)]
+mod unfinished_here_tests {
+    use super::{SYNCED_TABLES, meeting_filter};
+
+    /// The synced tables with a `meeting_id` column, by the schema itself (`PRAGMA table_info`
+    /// over every migration), plus `meeting`, for which `filter` gives no SQL: a table a meeting's
+    /// rows live in that the T10.8h2 hold would let through.
+    fn unfiltered(filter: impl Fn(&str) -> String) -> Vec<&'static str> {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        for m in crate::schema::migrations() {
+            conn.execute_batch(&m).unwrap();
+        }
+        SYNCED_TABLES
+            .into_iter()
+            .filter(|table| {
+                let mut st = conn
+                    .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))
+                    .unwrap();
+                let cols: Vec<String> = st
+                    .query_map([], |r| r.get(0))
+                    .unwrap()
+                    .collect::<Result<_, _>>()
+                    .unwrap();
+                assert!(!cols.is_empty(), "{table} has columns");
+                *table == "meeting" || cols.iter().any(|c| c == "meeting_id")
+            })
+            .filter(|table| filter(table).is_empty())
+            .collect()
+    }
+
+    /// Every synced table holding a meeting's rows gets the hold (T10.8h2): a new table with a
+    /// `meeting_id` column fails here until `meeting_filter` names it. Control: a filter that
+    /// forgets one table is caught, by name.
+    #[test]
+    fn store_sync_every_table_with_a_meeting_column_is_held_with_its_meeting() {
+        assert_eq!(
+            unfiltered(|t| meeting_filter(t, 0, "").0),
+            Vec::<&str>::new()
+        );
+        assert_eq!(
+            unfiltered(|t| if t == "segment" {
+                String::new()
+            } else {
+                meeting_filter(t, 0, "").0
+            }),
+            ["segment"]
+        );
+        // The tables the schema says hold a meeting's rows, written out: the pin above is not
+        // vacuous.
+        let mut held: Vec<&str> = SYNCED_TABLES
+            .into_iter()
+            .filter(|t| !meeting_filter(t, 0, "").0.is_empty())
+            .collect();
+        held.sort_unstable();
+        assert_eq!(
+            held,
+            [
+                "meeting",
+                "note",
+                "segment",
+                "speaker",
+                "summary",
+                "summary_request",
+                "track",
+                "voiceprint_sample"
+            ]
+        );
     }
 }

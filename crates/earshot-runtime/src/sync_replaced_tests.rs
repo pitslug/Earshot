@@ -45,7 +45,9 @@ fn recorded(dev: &Device, seed: u64) -> (EntityId, Track, Track, EntityId) {
         hlc,
         rng: &mut rng,
     };
-    let m = Meeting::new("Invented review", 0, 600, Template::General, &mut stamp);
+    let mut m = Meeting::new("Invented review", 0, 600, Template::General, &mut stamp);
+    // Its recording has ended (T10.8h2: a meeting syncs only then); no final pass yet.
+    m.duration_ms = Some(60_000);
     let mic = Track::new(m.id, TrackId::Mic, None, ClockDomain::Replay, &mut stamp);
     let them = Track::new(
         m.id,
@@ -469,7 +471,9 @@ fn recorded_with(dev: &Device, kinds: &[TrackId], seed: u64) -> (EntityId, Vec<T
         hlc,
         rng: &mut rng,
     };
-    let m = Meeting::new("Invented review", 0, 600, Template::General, &mut stamp);
+    let mut m = Meeting::new("Invented review", 0, 600, Template::General, &mut stamp);
+    // Its recording has ended (T10.8h2: a meeting syncs only then); no final pass yet.
+    m.duration_ms = Some(60_000);
     store.put_meeting(m.clone()).unwrap();
     let tracks: Vec<Track> = kinds
         .iter()

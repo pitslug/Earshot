@@ -36,6 +36,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use earshot_core::identity::EntityId;
+
 use super::presence::Beats;
 use super::{SyncClient, SyncProblem, record_problem};
 use crate::RuntimeError;
@@ -546,8 +548,20 @@ pub(super) fn step_after_tick(
     }
 }
 
-fn outbox_len(services: &Services) -> Option<u64> {
-    services.store().outbox_len().ok()
+/// What the thread watches for local writes: the outbox's length, and the meetings whose rows
+/// a push leaves out (this process's recordings and the meetings recorded here with no duration,
+/// T10.8h2), sorted. A write adds to the first; a recording's end or a held meeting's deletion
+/// adds no outbox entry and changes only the second. The list is one scan of the meeting table,
+/// whatever the outbox holds (no queued row is read), so it is cheap every poll. The recording leases
+/// are read before the store lock (the activity lock is a leaf).
+fn outbox_len(services: &Services) -> Option<(u64, Vec<EntityId>)> {
+    let mut held = services.recording_meetings();
+    let db = services.store();
+    let all = db.outbox_len().ok()?;
+    held.extend(db.unfinished_here().ok()?);
+    held.sort_unstable();
+    held.dedup();
+    Some((all, held))
 }
 
 /// After a tick, the one-off copy of legacy ignores (T12.93, [`crate::ignore_copy`]) runs only
@@ -666,14 +680,16 @@ fn run(
             next = Instant::now();
             next_presence = None;
         }
-        // A local write: tick once the outbox stops changing (only between failures).
+        // A local write: tick once the outbox stops changing (only between failures). A change
+        // in the meetings a push leaves out counts too: a recording that ends or a held meeting
+        // that is deleted (T10.8h2) adds no outbox entry, only rows that may now go.
         let len = outbox_len(&services);
         if len != seen {
             seen = len;
             changed = true;
         } else if changed {
             changed = false;
-            if failures == 0 && len.is_some_and(|n| n > 0) {
+            if failures == 0 && len.as_ref().is_some_and(|(all, _)| *all > 0) {
                 next = next.min(Instant::now());
             }
         }
