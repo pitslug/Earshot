@@ -865,11 +865,12 @@ fn start_damage_scan(slot: &Arc<StoreSlot>, spawn: Spawn) {
 /// The thread start-up recovery of summary asks runs on.
 pub const ASK_RECOVERY_THREAD: &str = "earshot-summary-ask-recover";
 
-/// Start-up recovery of the summary asks a meeting's cleanup did not reach (T10.9a: the app
-/// ended or the cleanup was stopped while the ask waited behind a re-transcription), once the
-/// store has opened (after recording recovery), on a thread started by `spawn`: the runtime's
-/// `offload::ask_pending` with the phone's asking writers. Nothing when the store cannot be
-/// opened. Returns whether the thread started.
+/// Start-up recovery of summaries the phone asks of its computers (T10.9a), once the store has
+/// opened (after recording recovery), on a thread started by `spawn`, with the phone's asking
+/// writers: continuations whose thread died with the process go on
+/// (`offload::resume_continuations`), then the asks a meeting's cleanup did not reach
+/// (`offload::ask_pending`: the app ended or the cleanup was stopped while the ask waited behind a
+/// re-transcription). Nothing when the store cannot be opened. Returns whether the thread started.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 fn start_ask_recovery(
     slot: &Arc<StoreSlot>,
@@ -883,11 +884,13 @@ fn start_ask_recovery(
             loop {
                 match store_ready(&slot) {
                     phone_sync::StoreReady::Open(services) => {
-                        let _ = earshot_runtime::offload::ask_pending(
-                            &services,
-                            &writers,
-                            &earshot_core::asr::CancelToken::new(),
+                        let cancel = earshot_core::asr::CancelToken::new();
+                        // A continuation whose thread died with the process goes on first;
+                        // then the asks a cleanup did not reach.
+                        let _ = earshot_runtime::offload::resume_continuations(
+                            &services, &writers, &cancel,
                         );
+                        let _ = earshot_runtime::offload::ask_pending(&services, &writers, &cancel);
                         return;
                     }
                     phone_sync::StoreReady::StillOpening => {}

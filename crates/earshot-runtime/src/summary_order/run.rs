@@ -643,6 +643,11 @@ pub enum RunStart {
     /// itself): in the transaction that starts the run, nothing starts when [`settled_tx`] says
     /// the meeting needs no ask; the outcome is then [`RunOutcome::settled`].
     OrderOnce(SummaryOrder),
+    /// A continuation whose thread ended before it did (the process died after a hand-back
+    /// recorded `continuing`): the record's own steps go on from its cursor, only while it still
+    /// reads `continuing`; otherwise nothing runs ([`RunOutcome::settled`]). T10.9a: start-up
+    /// recovery of a device that writes no summary itself.
+    Resume,
     /// A request asked before this version was handed back: written here with the order's first
     /// writer step under the meeting's privacy, as an ordinary re-summarise reads it.
     Legacy,
@@ -823,12 +828,12 @@ fn start_checked(
 }
 
 /// Whether `meeting` needs no ask from a device that writes no summary itself (T10.9a,
-/// [`RunStart::OrderOnce`]): it has a current summary; a request this device asked for it exists
-/// (open, or closed: its hand-back owns what follows, and a closed one was answered); or its run
-/// waits on a computer, continues after a hand-back, or was ended by the user's Stop. A run still
-/// running (it died before its request) or ended any other way without a request (cancelled by
-/// the app closing, no computer could be asked) is asked again: a stop of the cleanup is not a
-/// refusal of the summary.
+/// [`RunStart::OrderOnce`]): it has a current summary; a request this device asked for it is
+/// still open; or its run waits on a computer (a declined request whose hand-back is pending
+/// included), continues after a hand-back ([`RunStart::Resume`] restarts a dead continuation), or
+/// was ended by the user's Stop. A run still running (it died before its request) or ended any
+/// other way (cancelled by the app closing, no computer could be asked, every request closed
+/// unanswered) is asked again: a stop of the cleanup is not a refusal of the summary.
 ///
 /// # Errors
 /// Store errors.
@@ -844,6 +849,7 @@ pub(crate) fn settled_tx(
         r.meeting_id == meeting
             && r.asking_device == me
             && !r.meta.deleted
+            && r.state.is_open()
             && crate::offload::authored(r)
     });
     if asked {
@@ -947,6 +953,21 @@ pub fn run_summary_order_reporting(
             }
             run
         }
+        RunStart::Resume => match read(&services.store(), meeting) {
+            Ok(RunRecord::Read(run))
+                if run.state == RunState::Continuing && run.origin == RunOrigin::Order =>
+            {
+                run
+            }
+            Ok(_) => {
+                let mut out = RunOutcome::new(SummaryResult::Skipped {
+                    reason: SkipReason::NotRequested,
+                });
+                out.settled = true;
+                return out;
+            }
+            Err(e) => return RunOutcome::failed(e),
+        },
         RunStart::Continue { request, word } => {
             match begin_continue(services, meeting, request, word) {
                 Ok(Some(run)) => run,
