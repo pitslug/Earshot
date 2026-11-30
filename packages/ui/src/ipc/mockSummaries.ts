@@ -15,6 +15,7 @@ import {
   type ClaudeCodeStatusView,
   type CodexStatusView,
   IpcFailure,
+  KEY_UNREADABLE_KIND,
   type PersonItem,
   type SummarySettingsValue,
   type SummarySettingsView,
@@ -448,7 +449,7 @@ export function createSummariesMock(
     hasApiKey: async () => {
       store();
       if (keyUnreadable) {
-        fail("api_key", KEY_UNREADABLE_MESSAGE);
+        fail(KEY_UNREADABLE_KIND, KEY_UNREADABLE_MESSAGE);
       }
       const here = anthropicAddress();
       return keySaved && here !== null && here === (keyAddress ?? keyAddressOf(MOCK_ANTHROPIC_URL));

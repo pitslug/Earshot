@@ -268,6 +268,9 @@ describe("Settings, Summaries", () => {
     expect(await screen.findByText("Earshot cannot tell whether a key is saved")).toBeInTheDocument();
     // The owner's copy, word for word: the error number, never Windows' own message.
     expect(screen.getByText("Windows Credential Manager failed (error 0x80070005). Try again.")).toBeInTheDocument();
+    // Removing cannot work while Credential Manager fails: Remove key is not offered (the
+    // control for the unreadable-key test below, where it is).
+    expect(screen.queryByRole("button", { name: "Remove key" })).toBeNull();
   });
 
   it("offers Remove key when the stored key cannot be read, and removing it works", async () => {
