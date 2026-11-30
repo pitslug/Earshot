@@ -258,6 +258,35 @@ describe("phone summaries", () => {
     expect(within(region).getByText(stored)).toBeInTheDocument();
   });
 
+  it("phone summaries: a typed remote address over a different stored one is named before it is saved", async () => {
+    const { user } = renderPhone(undefined, {
+      steps: [{ kind: "Endpoint" }],
+      pick: "OwnServer",
+      endpoint: { url: "https://llm.example.test/v1", model: "invented" },
+    });
+    const region = await openSummaries(user);
+    await user.click(within(region).getByRole("button", { name: /^Your own server, / }));
+    await untilShown(() => within(region).getByText(fillCopy(REMOTE, { host: "llm.example.test" })));
+    const address = within(region).getByRole("textbox", { name: "Address" });
+    await user.clear(address);
+    await user.type(address, "https://other-llm.example.org/v1");
+    expect(within(region).getByText(fillCopy(REMOTE, { host: "other-llm.example.org" }))).toBeInTheDocument();
+    expect(within(region).queryByText(fillCopy(REMOTE, { host: "llm.example.test" }))).toBeNull();
+  });
+
+  it("phone summaries: nothing stored and a typed remote address names it; both local say nothing", async () => {
+    const { user } = renderPhone(undefined, { pick: "OwnServer" });
+    const region = await openSummaries(user);
+    await user.click(within(region).getByRole("button", { name: "Set up your own server" }));
+    const address = within(region).getByRole("textbox", { name: "Address" });
+    await user.type(address, "https://llm.example.test/v1");
+    expect(within(region).getByText(fillCopy(REMOTE, { host: "llm.example.test" }))).toBeInTheDocument();
+    await user.clear(address);
+    await user.type(address, "http://10.0.0.5:8080/v1");
+    expect(address).toHaveValue("http://10.0.0.5:8080/v1");
+    expect(within(region).queryByText(/Nothing else leaves this phone/)).toBeNull();
+  });
+
   it("phone summaries: an address on the local network needs no disclosure", async () => {
     const { user } = renderPhone(undefined, {
       pick: "OwnServer",
