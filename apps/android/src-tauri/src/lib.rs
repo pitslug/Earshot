@@ -65,6 +65,8 @@ pub mod phone_meeting;
 /// The process's one store, sync host and cleanup claims, made by the screen's setup or a
 /// background sync run, whichever comes first (T10.8va).
 pub mod phone_shared;
+/// The phone's summaries through the one online service (T10.10a).
+pub mod phone_summaries;
 /// Pairing and the Sync screen (T10.8d), and sync while the screen is in front (T10.8e): the
 /// phone's second network user, the paired relay.
 pub mod phone_sync;
@@ -966,11 +968,14 @@ pub const ASK_RECOVERY_THREAD: &str = "earshot-summary-ask-recover";
 /// writers: continuations whose thread died with the process go on
 /// (`offload::resume_continuations`), then the asks a meeting's cleanup did not reach
 /// (`offload::ask_pending`: the app ended or the cleanup was stopped while the ask waited behind a
-/// re-transcription). A failed open is waited on, as the start-up scan does (T10.8va). Returns
+/// re-transcription), both stopped by `stop` (the app's exit: either may be an online summary's
+/// requests, T10.10a). A failed open is waited on, as the start-up scan does (T10.8va), until
+/// `stop` is cancelled (looked at before each wait of at most `phone_sync::STORE_LOOK`). Returns
 /// whether the thread started.
 fn start_ask_recovery(
     slot: &Arc<StoreSlot>,
-    writers: earshot_runtime::offload::ComputersOnly,
+    writers: earshot_runtime::offload::ComputersAndOnline,
+    stop: earshot_core::asr::CancelToken,
     spawn: Spawn,
 ) -> bool {
     let slot = Arc::clone(slot);
@@ -978,9 +983,13 @@ fn start_ask_recovery(
         ASK_RECOVERY_THREAD,
         Box::new(move || {
             loop {
+                // The process's exit ends the wait too, not only the work (T10.10a review).
+                if stop.is_cancelled() {
+                    return;
+                }
                 match store_ready(&slot) {
                     phone_sync::StoreReady::Open(services) => {
-                        let cancel = earshot_core::asr::CancelToken::new();
+                        let cancel = stop;
                         // A continuation whose thread died with the process goes on first;
                         // then the asks a cleanup did not reach.
                         let _ = earshot_runtime::offload::resume_continuations(
@@ -1472,6 +1481,10 @@ fn exiting(app: &tauri::AppHandle) {
     if let Some(control) = record_host(app) {
         control.stop();
     }
+    // Summary runs outside a cleanup (start-up recovery, continuations; T10.10a).
+    if let Some(stop) = app.try_state::<AppStop>() {
+        stop.0.cancel();
+    }
     #[cfg(target_os = "android")]
     if let Some(host) = app.try_state::<MeetingsHost>() {
         host.0.stop_cleanups();
@@ -1481,6 +1494,11 @@ fn exiting(app: &tauri::AppHandle) {
         sync.close(phone_sync::CLOSE_WAIT);
     }
 }
+
+/// The process's exit as a token (T10.10a review): `phone_shared::Shared::stop`, cancelled by
+/// [`exiting`], so start-up recovery's and every continuation's summary run, and the push before
+/// an online summary, stop with the app.
+struct AppStop(earshot_core::asr::CancelToken);
 
 /// The store for the threads that wait for it (the sync lifecycle's start, T10.8e; the start-up
 /// scan; the recovery of summary asks): waits at most `phone_sync::STORE_LOOK`, so a hide heard
@@ -1541,12 +1559,14 @@ pub fn run() {
             app.manage(PhoneState {
                 slot: Arc::clone(&slot),
             });
+            // The process's exit, for summary runs outside a cleanup (T10.10a).
+            app.manage(AppStop(shared.stop.clone()));
             if let Some(sync) = &shared.sync {
                 app.manage(Arc::clone(sync));
             }
             // The meetings (Android, where the sync host always exists).
             #[cfg(target_os = "android")]
-            if let (Ok(root), Some(sync)) = (&root, &shared.sync) {
+            if let (Ok(root), Some(sync), Some(writers)) = (&root, &shared.sync, &shared.writers) {
                 let dir = models::models_dir(root);
                 let files = android_models::PhoneModelFiles::new(dir.clone());
                 let jobs = models::ModelJobs::new(Arc::new(files), spawn_named);
@@ -1561,7 +1581,7 @@ pub fn run() {
                         earshot_runtime::backends::ModelDir::new(dir),
                         Arc::clone(&jobs),
                         Arc::clone(&cleaning),
-                        sync.computers_only(),
+                        writers.clone(),
                     ));
                     app.manage(MeetingsHost(Arc::clone(&meetings)));
                     app.manage(FinishHost {

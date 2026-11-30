@@ -1363,3 +1363,7 @@ fn offload_asking_an_unreadable_meeting_does_not_stop_the_others() {
         RunView::Ended(_)
     ));
 }
+
+// T10.10a: the phone's online service path, with these devices and relay.
+#[path = "offload_online_tests.rs"]
+mod online;

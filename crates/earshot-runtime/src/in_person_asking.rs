@@ -1,12 +1,16 @@
-//! The phone's cleanup that asks a computer to write the meeting's summary (T10.9a): the work of
+//! The phone's cleanup that asks a computer to write the meeting's summary (T10.9a), or writes it
+//! with the one online service (T10.10a): the work of
 //! [`super::production_work`], whose final pass runs no summary writer, plus a summary step of
 //! its own, [`crate::offload::ask_computers`]. The cleanup runs it once its scheduler is done:
 //! after a re-transcription completed or was dropped (so the request counts the transcript the
 //! meeting keeps), only after a final pass that completed, never once stopped or after a step the
 //! watch left, and with the meeting's queue place already ended (a newer meeting's final pass
-//! never waits behind a peer lookup). The writers are [`ComputersOnly`]: they can build no local
-//! or online writer (pinned by `offload_asking_builds_no_writer` and a scan of this file).
-//! T10.10's online service is a path of its own.
+//! never waits behind a peer lookup). The writers are a sealed [`crate::offload::AskWriters`]:
+//! [`crate::offload::ComputersOnly`] asks computers and builds no writer (pinned by
+//! `offload_asking_builds_no_writer`); the phone passes [`crate::offload::ComputersAndOnline`]
+//! (T10.10a), whose endpoint step may write the summary on the phone with the one online
+//! service, bounded by `offload::ONLINE_SUMMARY_LIMIT`. This file names no writer itself (a scan
+//! of this file).
 //!
 //! The ask can wait a long time behind the re-transcription (up to `CLEANUP_DEADLINE`), so it is
 //! recorded as pending ([`crate::offload::mark_ask_pending`]) when the final pass starts, before
@@ -28,7 +32,7 @@ use earshot_core::identity::EntityId;
 use crate::Services;
 use crate::after_watch::AfterWork;
 use crate::backends::ModelDir;
-use crate::offload::{ComputersOnly, ask_computers, clear_ask_pending, mark_ask_pending};
+use crate::offload::{AskWriters, ask_computers, clear_ask_pending, mark_ask_pending};
 
 use super::{CleanupWork, InPersonPlan, production_work};
 
@@ -52,23 +56,24 @@ pub(crate) type Ask =
     Box<dyn FnOnce(&Services, EntityId, &CancelToken, AskCase) -> Option<AskOutcome> + Send>;
 
 /// [`production_work`] with a summary step that asks the computers of the stored order (module
-/// docs).
+/// docs), through `writers` ([`crate::offload::ComputersOnly`], or the phone's T10.10a path
+/// [`crate::offload::ComputersAndOnline`], which may also write with the one online service).
 #[must_use]
 pub fn production_work_asking(
     models: &ModelDir,
     plan: &InPersonPlan,
-    writers: ComputersOnly,
+    writers: impl AskWriters + 'static,
 ) -> CleanupWork {
     asking(production_work(models, plan), writers)
 }
 
 /// `work` with the production summary step over `writers`.
-pub(crate) fn asking(work: CleanupWork, writers: ComputersOnly) -> CleanupWork {
+pub(crate) fn asking(work: CleanupWork, writers: impl AskWriters + 'static) -> CleanupWork {
     asking_with(work, production_ask(writers))
 }
 
 /// The production summary step over `writers` (tests wrap it to watch its case).
-pub(crate) fn production_ask(writers: ComputersOnly) -> Ask {
+pub(crate) fn production_ask(writers: impl AskWriters + 'static) -> Ask {
     Box::new(move |svc, meeting, cancel, case| match case {
         AskCase::Ask => {
             // At most once per meeting ([`ask_computers`]): a summary, a request of this

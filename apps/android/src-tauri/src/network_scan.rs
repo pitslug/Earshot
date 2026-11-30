@@ -1,13 +1,16 @@
-//! The phone opens a network connection only to download a model (T10.4g) and to the sync relay
-//! it paired with (T10.8d; PLAN D26): the release APK holds INTERNET for those two alone.
+//! The phone opens a network connection only to download a model (T10.4g), to the sync relay it
+//! paired with (T10.8d; PLAN D26) and, since T10.10a, to the one online summary service the user
+//! set up (an OpenAI-compatible server or the Anthropic API, D19): the release APK holds INTERNET
+//! for those three alone.
 //!
 //! What these tests prove, and what they do not:
 //! - every HTTP request of a shipped crate goes through `earshot-net` (xtask's `net` ci step:
 //!   Tauri's own HTTP client only beneath `tauri`, compiled out by `custom-protocol`, D26);
 //! - the phone's Rust source (this crate and its Android adapter crates) names no network
 //!   client, no address lookup and none of the runtime entry points known to connect (the
-//!   summary writers' setup, sync setup, join and threads, updates), except exactly two network
-//!   users ([`network_requests_go_only_through_the_models_download_and_the_sync_relay`]): the
+//!   summary writers' setup, sync setup, join and threads, updates), except exactly three network
+//!   users ([`network_requests_go_only_through_the_models_download_and_the_sync_relay`] and
+//!   [`the_online_summary_service_is_built_in_one_file`]): the
 //!   model download, the manifest's downloader in `android_models.rs` (the manifest's hosts on
 //!   hop 0, its redirect hosts after), and pairing in `phone_sync.rs` (the runtime's sync host:
 //!   its join, device list and removal, whose one client's allowlist is exactly the paired
@@ -22,24 +25,33 @@
 //!   pass it, except that every public method of the sync host and every public function of the
 //!   runtime's sync module must be on a list (a call the phone makes, one it never makes, a
 //!   forbidden word, or one that opens no connection with its reason;
-//!   [`network_scan_classifies_every_sync_host_method_and_sync_function`], T10.8 closing review). A phone meeting (T10.4) runs no summary writer: its cleanup's work is built only by
-//!   `in_person_meeting::production_work_asking` (the runtime keeps `CleanupWork`'s fields to
-//!   itself, so the phone cannot hand it a writer; its final pass runs with no summary, pinned by
-//!   the runtime's `in_person_cleanup_work_runs_no_summary_writer`), and the runtime entry points
-//!   the phone's meetings call are a reviewed list
+//!   [`network_scan_classifies_every_sync_host_method_and_sync_function`], T10.8 closing review). A phone meeting's final pass (T10.4) runs no summary writer: its
+//!   cleanup's work is built only by `in_person_meeting::production_work_asking` (the runtime
+//!   keeps `CleanupWork`'s fields to itself, so the phone cannot hand it a writer; its final pass
+//!   runs with no summary, pinned by the runtime's `in_person_cleanup_work_runs_no_summary_writer`),
+//!   and the runtime entry points the phone's meetings call are a reviewed list
 //!   ([`phone_meetings_call_only_the_reviewed_runtime_entry_points`]). Since T10.9a that work
-//!   then asks the stored order's computers to write the summary (`offload::ComputersOnly`,
-//!   which builds no writer, pinned in the runtime): each lookup builds its own sync client,
+//!   then runs the stored order's summary step through the phone's writers, a sealed
+//!   `offload::AskWriters` (since T10.10a `offload::ComputersAndOnline`: its computer steps
+//!   through `offload::ComputersOnly`, which builds no writer, and the one online service, the
+//!   third user below): each lookup builds its own sync client,
 //!   whose allowlist is the paired relay only (the runtime's sync client, the same relay as
 //!   pairing), and its one request, redirect hops included, ends within `PEER_LOOKUP_LIMIT`. An
 //!   ask the cleanup did not reach is asked the same way at the next start (`lib.rs`'s
 //!   `start_ask_recovery`, `offload::ask_pending`). The
 //!   phone's offload host is set once, in `phone_sync.rs`
-//!   ([`phone_offload_names_only_reviewed_entry_points`]);
+//!   ([`phone_offload_names_only_reviewed_entry_points`]). The third user (T10.10a): those same
+//!   asks run with `offload::ComputersAndOnline`, built only in [`ONLINE_WRITERS_FILE`], whose
+//!   endpoint step builds the one summary service the runtime's path may (its pins and scan are
+//!   the runtime's, `offload_online.rs`): one client whose allowlist is exactly the endpoint's
+//!   address by the desktop's address rule, only while it is the online service picked, never for
+//!   a meeting kept on the phone, the Anthropic key sent only to the address it was saved for. The
+//!   endpoint's tests (`phone_online_tests.rs`, compiled only for tests) may name the summary
+//!   endpoint's mock crate, a dev edge only;
 //! - in the background (T10.8vb) the WorkManager worker `BackgroundSync.kt` reaches the network
 //!   only through its one native call, `background_jni.rs`'s pass (`PhoneSync::pass_in_background`,
-//!   the same host's bounded pass), so its one destination is the paired relay; WorkManager itself
-//!   schedules the work and opens no connection;
+//!   the same host's bounded pass, which runs no summary step), so its one destination is the
+//!   paired relay; WorkManager itself schedules the work and opens no connection;
 //! - the app's Kotlin and Java, in every source set, names no connection API of its own
 //!   ([`kotlin_opens_no_connection`]); Tauri's generated web view classes (regenerated by each
 //!   build, not in git) are scanned for every name but their own `loadUrl`, which only follows
@@ -211,40 +223,75 @@ const SET_OFFLOAD_HOST: &str = concat!(".set_offload_", "host(");
 /// The one file allowed to call [`SET_OFFLOAD_HOST`], exactly once (T10.9a).
 const SET_OFFLOAD_HOST_FILE: Option<&str> = Some("phone_sync.rs");
 
+/// The one file that builds the phone's writers with the online service (T10.10a), exactly once.
+const ONLINE_WRITERS_FILE: &str = "phone_summaries.rs";
+
+/// How the phone's writers with the online service are built.
+const ONLINE_WRITERS_BUILD: &str = concat!("ComputersAndOnline", "::new(");
+
+/// The test file of the third network user, which alone may name the endpoint mock's crate.
+const ONLINE_TESTS_FILE: &str = "phone_online_tests.rs";
+
+/// The endpoint mock's crate: one of the two names holding a forbidden word that the online
+/// tests use.
+const ENDPOINT_MOCK: &str = concat!("earshot_", "llm", "_replay");
+
+/// The other: one listener standing where the relay was, which accepts and never answers, so the
+/// push before the online step can be shown to stop with the app (T10.10a review). Once only.
+const BLACK_HOLE: &str = concat!("std::net::Tcp", "Listener::bind(");
+
 /// What the phone may name from the runtime's offload module, each with why (T10.9a, reviewed);
-/// the views' offload copy (`earshot_views::offload`) is not this module. None builds a summary
-/// writer: the asking path's own pins say so (`offload_asking_builds_no_writer` and the scan of
-/// its files, in the runtime).
+/// the views' offload copy (`earshot_views::offload`) is not this module. Only
+/// `ComputersAndOnline` builds a summary writer, the one online service's (T10.10a, the third
+/// network user, built only in [`ONLINE_WRITERS_FILE`]); `ComputersOnly` builds none
+/// (`offload_asking_builds_no_writer` and the scan of the asking path's files, in the runtime).
 const REVIEWED_OFFLOAD: &[(&str, &str)] = &[
     (
         "AskingHost",
-        "the phone's offload host: continues a handed-back run with computer steps only, \
-         declines every request asked of the phone",
+        "the phone's offload host: continues a handed-back run with the phone's writers \
+         (`ComputersAndOnline`, so a computer's hand-back may move on to the online service), \
+         each continuation cancelled by the app's exit; declines every request asked of the \
+         phone",
     ),
     (
         "ComputersOnly",
-        "the order's writers that build nothing: computer steps only, each peer lookup bounded \
-         (redirect hops included), on a sync client of its own whose allowlist is the paired \
-         relay only",
+        "the order's computer steps, building nothing: each peer lookup bounded (redirect hops \
+         included), on a sync client of its own whose allowlist is the paired relay only; the \
+         phone hands it to `ComputersAndOnline`",
+    ),
+    (
+        "ComputersAndOnline",
+        "T10.10a: the phone's writers, built only in `phone_summaries.rs` \
+         (`ONLINE_WRITERS_FILE`): computer steps through `ComputersOnly`; the endpoint step \
+         builds one summary service whose allowlist is exactly the endpoint's address, only \
+         while it is the online service picked and never for a kept meeting, every request \
+         within `ONLINE_SUMMARY_LIMIT` in all, after the phone's bounded push of the meeting's \
+         rows; Claude Code and Codex refused as not installed; the local model never built",
     ),
     (
         "ask_computers",
         "the cleanup's summary step (its caller is `in_person_meeting::production_work_asking`), \
-         named by the phone's tests only: the order's computer steps through `ComputersOnly`",
+         named by the phone's tests only: the order's computer steps and online service through \
+         `ComputersAndOnline`",
     ),
     (
         "ask_pending",
-        "start-up recovery of asks a cleanup did not reach: the same computer steps through \
-         `ComputersOnly`, on a thread of its own once the store has opened",
+        "start-up recovery of asks a cleanup did not reach: the same steps through \
+         `ComputersAndOnline`, on a thread of its own once the store has opened, stopped by the \
+         app's exit",
     ),
     (
         "resume_continuations",
-        "start-up recovery of a continuation whose thread died: the run's own computer steps \
-         through `ComputersOnly`, on the same thread as `ask_pending`",
+        "start-up recovery of a continuation whose thread died: the run's own steps through \
+         `ComputersAndOnline`, on the same thread as `ask_pending`",
     ),
     (
         "mark_ask_pending",
         "named by the phone's tests only: a pending ask for start-up recovery to find",
+    ),
+    (
+        "ask_is_pending",
+        "named by the phone's tests only: reads whether a pending ask is still stored",
     ),
     ("Spawn", "how the host starts a thread, a type"),
     ("WriterKind", "a presence word, kept with a device's name"),
@@ -477,7 +524,14 @@ fn network_requests_go_only_through_the_models_download_and_the_sync_relay() {
         for word in forbidden() {
             let allowed = (is(path, "phone_sync.rs") && sync.contains(&word))
                 || (is(path, "phone_sync_tests.rs")
-                    && (sync.contains(&word) || computer_side.contains(&word)));
+                    && (sync.contains(&word) || computer_side.contains(&word)))
+                || (is(path, ONLINE_TESTS_FILE)
+                    && ENDPOINT_MOCK.starts_with(word.as_str())
+                    && text.matches(word.as_str()).count() == text.matches(ENDPOINT_MOCK).count())
+                || (is(path, ONLINE_TESTS_FILE)
+                    && BLACK_HOLE.contains(word.as_str())
+                    && text.matches(word.as_str()).count() == 1
+                    && text.matches(BLACK_HOLE).count() == 1);
             if text.contains(&word) && !allowed {
                 found.push(format!("{} names {word}", path.display()));
             }
@@ -752,6 +806,7 @@ fn phone_offload_names_only_reviewed_entry_points() {
     let declared = [
         std::fs::read_to_string(runtime.join("offload.rs")).unwrap(),
         std::fs::read_to_string(runtime.join("offload_asking.rs")).unwrap(),
+        std::fs::read_to_string(runtime.join("offload_online.rs")).unwrap(),
     ]
     .concat();
     for (name, _) in REVIEWED_OFFLOAD {
@@ -880,9 +935,10 @@ fn module_names(text: &str, module: &str, not_after: &[&str]) -> Vec<String> {
 /// itself (`StartedMeeting` is gone): its models, ONNX Runtime included, load on the session's
 /// hold thread, which connects nowhere. Since T10.9a the cleanup's work is
 /// `production_work_asking`: the production work (its final pass still runs no summary writer),
-/// then the stored order's computer steps asked through the sync writers that build nothing
-/// (`offload::ComputersOnly`, in [`REVIEWED_OFFLOAD`]; an order with no computer step asks
-/// nothing). A new entry point joins this list only through a reviewed change.
+/// then the stored order's summary step through the phone's writers (since T10.10a
+/// `offload::ComputersAndOnline`, in [`REVIEWED_OFFLOAD`]: its computers asked, or the one online
+/// service writing on the phone, built only in [`ONLINE_WRITERS_FILE`]; an order with neither
+/// asks nothing). A new entry point joins this list only through a reviewed change.
 const REVIEWED_IN_PERSON: &[&str] = &[
     "CleanupClocks",
     "CleanupContext",
@@ -1111,4 +1167,78 @@ fn web_page_reaches_only_the_ipc() {
          'self' data:; font-src 'self'; media-src blob:; connect-src ipc: http://ipc.localhost; \
          object-src 'none'; base-uri 'none'; form-action 'none'"
     );
+}
+
+/// The third network user (T10.10a): the phone's writers with the online service are built once,
+/// in [`ONLINE_WRITERS_FILE`]'s shipped code, and nowhere else in the phone; the runtime's path
+/// builds exactly one summary service (the endpoint's), through the one constructor whose client
+/// allowlists only the configured address. The online tests name the endpoint mock's crate only
+/// as itself. Controls: a build in another file, a second build and a build after a test-only
+/// item are each found.
+#[test]
+fn the_online_summary_service_is_built_in_one_file() {
+    let files = phone_rust();
+    let mut builds = Vec::new();
+    for (path, text) in &files {
+        let n = calls_in(&code_of(text))
+            .matches(ONLINE_WRITERS_BUILD)
+            .count();
+        if n > 0 {
+            builds.push((path.file_name().unwrap().to_string_lossy().into_owned(), n));
+        }
+    }
+    assert_eq!(builds, [(ONLINE_WRITERS_FILE.to_owned(), 1)], "{builds:?}");
+    let runtime = std::fs::read_to_string(
+        crate_dir().join("../../../crates/earshot-runtime/src/offload_online.rs"),
+    )
+    .unwrap();
+    let code = calls_in(&code_of(&runtime));
+    let service = concat!("Summary", "Service::");
+    assert_eq!(code.matches(service).count(), 1, "one summary service");
+    assert_eq!(code.matches(concat!("Summary", "Service::new(")).count(), 1);
+    // The online tests name the mock's crate and no other part of the forbidden word.
+    let tests = &files
+        .iter()
+        .find(|(p, _)| is(p, ONLINE_TESTS_FILE))
+        .unwrap()
+        .1;
+    assert!(tests.contains(ENDPOINT_MOCK));
+    // Controls.
+    let planted = format!(
+        "fn f() {{
+    let w = {ONLINE_WRITERS_BUILD}c, k);
+}}
+"
+    );
+    assert_eq!(
+        calls_in(&code_of(&planted))
+            .matches(ONLINE_WRITERS_BUILD)
+            .count(),
+        1
+    );
+    let split = format!(
+        "fn f() {{
+    let w = {}
+        (c, k);
+}}
+",
+        ONLINE_WRITERS_BUILD.trim_end_matches('(')
+    );
+    assert_eq!(
+        calls_in(&code_of(&split))
+            .matches(ONLINE_WRITERS_BUILD)
+            .count(),
+        1
+    );
+    for after in
+        crate::source_scan::after_test_items(&format!("let w = {ONLINE_WRITERS_BUILD}c, k);"))
+    {
+        assert_eq!(
+            calls_in(&code_of(&after))
+                .matches(ONLINE_WRITERS_BUILD)
+                .count(),
+            1,
+            "{after}"
+        );
+    }
 }

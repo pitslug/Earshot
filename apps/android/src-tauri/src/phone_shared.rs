@@ -13,7 +13,9 @@
 //! Made here, by either entry: the slot, opened on a thread of its own with recovery first
 //! (`crate::opener`, T10.4m); the sync host over the phone's vault with its change listener
 //! (which tells the web view only once a screen has given it one: [`Shared::emit`]), its damage
-//! listener and its offload host (T10.9a: it writes nothing and asks computers); and the cleanup
+//! listener and its offload host (T10.9a, T10.10a: it asks computers, or writes with the one
+//! online service, through the process's summary writers [`Shared::writers`], every run stopped
+//! by the process's exit [`Shared::stop`]); and the cleanup
 //! claims a recording and its cleanup hold, so a background run in a process with a screen sees
 //! them ([`crate::phone_sync::PhoneSync::pass_in_background`]).
 //!
@@ -26,8 +28,8 @@
 //! open.
 //!
 //! Not made by a background run: the recovery of summary asks (`crate::start_ask_recovery`). It
-//! is offload work (asking computers, each lookup on the wire), which the background pass takes up
-//! only in T10.8vc, and it would run on a thread of its own past the worker's run, which Android
+//! is offload work (asking computers, each lookup on the wire, or since T10.10a a summary written
+//! with the one online service), which the background pass takes up only in T10.8vc, and it would run on a thread of its own past the worker's run, which Android
 //! may freeze as soon as the run ends. It still runs once per process: a screen opened later in
 //! the same process runs it from its setup.
 //!
@@ -40,6 +42,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
+
+use earshot_core::asr::CancelToken;
+use earshot_runtime::offload::ComputersAndOnline;
 
 use crate::finish_meeting::Cleaning;
 use crate::phone_sync::{Background, PhoneSync, SyncEvent};
@@ -60,6 +65,12 @@ pub struct Shared {
     pub(crate) sync: Option<Arc<PhoneSync>>,
     /// The meetings that start, record or are cleaned up now.
     pub(crate) cleaning: Arc<Cleaning>,
+    /// The process's exit (T10.10a): cancelled by the screen's `exiting`; stops start-up
+    /// recovery, every continuation and the push before an online summary.
+    pub(crate) stop: CancelToken,
+    /// The phone's summary writers (T10.10a, `phone_summaries::writers`): what the offload host,
+    /// the meetings' cleanups and start-up recovery ask with. `None` without a sync host.
+    pub(crate) writers: Option<ComputersAndOnline>,
     /// Who in the web view hears a tick: none until a screen's setup gives one.
     emit: Arc<Mutex<Option<Emit>>>,
     /// The folder a pulled meeting deletion sweeps: none until an entry knew it.
@@ -84,6 +95,7 @@ impl Shared {
         spawn: Spawn,
     ) -> Self {
         let slot = Arc::new(StoreSlot::default());
+        let stop = CancelToken::new();
         let emit: Arc<Mutex<Option<Emit>>> = Arc::default();
         let notes = Arc::new(Mutex::new(shared_notes));
         if let Some(sync) = &sync {
@@ -107,12 +119,25 @@ impl Shared {
             );
             // What a tick says of damaged rows, and the end of a Repair (T10.8e2b).
             sync.hear_damage(crate::damage_listener(Arc::clone(&slot)));
-            // Summaries (T10.9a): the phone writes none; it goes on with a run a computer handed
-            // back and declines anything asked of it.
+        }
+        // The phone's summary writers (T10.10a): its computers, or the one online service
+        // after the bounded push, every run stopped by the process's exit.
+        let writers = sync.as_ref().map(|sync| {
+            crate::phone_summaries::writers(
+                sync.computers_only(),
+                crate::phone_summaries::phone_keys(),
+                Some(crate::phone_summaries::push_first(sync, stop.clone())),
+            )
+        });
+        if let (Some(sync), Some(writers)) = (&sync, &writers) {
+            // Summaries (T10.9a): the phone writes none with a model of its own; it goes on with
+            // a run a computer handed back and declines anything asked of it.
             let open_slot = Arc::clone(&slot);
             sync.ask_computers(
                 Arc::new(move || open_slot.services(Duration::ZERO).ok()),
+                writers.clone(),
                 spawn,
+                stop.clone(),
             );
         }
         // Every open, the first and any again after a failed one, refreshes the background work.
@@ -122,6 +147,8 @@ impl Shared {
             slot,
             sync,
             cleaning: Arc::new(Cleaning::default()),
+            stop,
+            writers,
             emit,
             notes,
             data,
@@ -275,9 +302,10 @@ pub(crate) fn attach_screen(
         sync.run_with_screen(Box::new(move || crate::store_ready(&open)), spawn);
     }
     crate::start_damage_scan(&shared.slot, spawn);
-    if let Some(sync) = &shared.sync {
-        // Summary asks a cleanup did not reach (T10.9a), once the store has opened.
-        crate::start_ask_recovery(&shared.slot, sync.computers_only(), spawn);
+    if let Some(writers) = &shared.writers {
+        // Summary asks a cleanup did not reach (T10.9a), once the store has opened, stopped by
+        // the process's exit (T10.10a).
+        crate::start_ask_recovery(&shared.slot, writers.clone(), shared.stop.clone(), spawn);
     }
 }
 

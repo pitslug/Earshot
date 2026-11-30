@@ -152,7 +152,7 @@ impl Provider {
 }
 
 /// Settings for one endpoint.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LlmConfig {
     /// Which API the endpoint speaks.
     pub provider: Provider,
@@ -171,6 +171,26 @@ pub struct LlmConfig {
     /// Sampling temperature. OpenAI-compatible only: current Claude models reject
     /// non-default sampling parameters, so the Anthropic client never sends it.
     pub temperature: f32,
+    /// The time every request of this config has left in all, read before each hop
+    /// ([`earshot_net::NetRequest::time_left`], T10.10a); `None` bounds each request by
+    /// [`LlmConfig::request_timeout`] alone. A request with none left is not sent
+    /// ([`earshot_net::NetError::TimeUp`]).
+    pub time_left: Option<earshot_net::TimeLeft>,
+}
+
+impl fmt::Debug for LlmConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LlmConfig")
+            .field("provider", &self.provider)
+            .field("endpoint", &self.endpoint)
+            .field("model", &self.model)
+            .field("api_key", &self.api_key)
+            .field("request_timeout", &self.request_timeout)
+            .field("budget", &self.budget)
+            .field("temperature", &self.temperature)
+            .field("time_left", &self.time_left.is_some())
+            .finish()
+    }
 }
 
 impl LlmConfig {
@@ -205,6 +225,7 @@ impl LlmConfig {
                 Provider::Anthropic => ANTHROPIC_DEFAULT_BUDGET,
             },
             temperature: 0.2,
+            time_left: None,
         })
     }
 

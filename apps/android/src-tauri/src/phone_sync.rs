@@ -37,13 +37,14 @@
 //! ask a running thread for a tick now. What a tick brought reaches the screen as ids only
 //! ([`SyncEvent`]), and a pulled meeting deletion sweeps the shared notes ([`sweep_shared_notes`]).
 //!
-//! Summaries (T10.9a, PLAN D19): the phone writes none itself. The host's offload seam is set
-//! here, before the first start ([`PhoneSync::ask_computers`]): the runtime's
-//! `offload::AskingHost`, which goes on with a meeting's run when a computer hands its request
-//! back (only computer steps, on a thread of its own under the meeting's lease) and declines any
-//! request addressed to the phone (`no_writer`). A meeting's cleanup asks through the same
-//! writers ([`PhoneSync::computers_only`]: they build no local or online writer; each peer
-//! lookup bounded). The names the other devices give themselves are kept in process
+//! Summaries (T10.9a, T10.10a, PLAN D19): the phone writes none with a model of its own. The
+//! host's offload seam is set before the first start ([`PhoneSync::ask_computers`]): the
+//! runtime's `offload::AskingHost`, which goes on with a meeting's run when a computer hands its
+//! request back (the phone's writers, `phone_summaries::writers`, on a thread of its own under
+//! the meeting's lease, stopped by the process's exit) and declines any request addressed to the
+//! phone (`no_writer`). A meeting's cleanup asks through the same writers: its computers through
+//! [`PhoneSync::computers_only`] (no writer built; each peer lookup bounded) and the one online
+//! service. The names the other devices give themselves are kept in process
 //! ([`PhoneSync::names`]): from the presence the sync thread reads, the Sync page's device list
 //! and each lookup, so the meeting page's waiting banner names the computer with no request of
 //! its own. Stop ([`stop_waiting`]) withdraws the request and asks a running thread for a tick; its
@@ -83,7 +84,7 @@ use std::time::{Duration, Instant};
 
 use earshot_core::identity::DeviceId;
 use earshot_runtime::Services;
-use earshot_runtime::offload::{AskingHost, ComputersOnly};
+use earshot_runtime::offload::{AskingHost, ComputersAndOnline, ComputersOnly};
 use earshot_runtime::sync::{
     Heard, Join, PassOutcome, PresenceListener, SyncChanges, SyncHost, SyncProblem, SyncTiming,
     SyncVault, check_address,
@@ -574,22 +575,27 @@ impl PhoneSync {
         self.known.names()
     }
 
-    /// The writers a meeting's cleanup asks its computers with (T10.9a): no local or online
-    /// writer, each peer lookup bounded, what each lookup hears kept in [`Self::names`].
+    /// The computer steps of the phone's writers (T10.9a; T10.10a wraps them with the online
+    /// service in `phone_summaries::writers`): no writer built, each peer lookup bounded, what
+    /// each lookup hears kept in [`Self::names`].
     #[must_use]
     pub fn computers_only(&self) -> ComputersOnly {
         ComputersOnly::new(self.host.vault(), Some(Self::listener_of(&self.known)))
     }
 
-    /// Makes the phone an offload host that writes nothing (T10.9a, module docs), before the
-    /// first start: a hand-back goes on with [`Self::computers_only`] on a thread `spawn` starts,
-    /// over the store `services` gives once open; a request addressed to the phone is declined.
+    /// Makes the phone an offload host that writes for no other device (T10.9a, module docs),
+    /// before the first start: a hand-back goes on with `writers` (the phone's, T10.10a:
+    /// `phone_summaries::writers`) on a thread `spawn` starts, over the store `services` gives
+    /// once open, each cancelled by `stop` (the app's exit); a request addressed to the phone is
+    /// declined.
     pub fn ask_computers(
         &self,
         services: Arc<dyn Fn() -> Option<Services> + Send + Sync>,
+        writers: ComputersAndOnline,
         spawn: earshot_runtime::offload::Spawn,
+        stop: earshot_core::asr::CancelToken,
     ) {
-        let host = AskingHost::new(services, self.computers_only(), spawn);
+        let host = AskingHost::new(services, writers, spawn).stopped_by(stop);
         self.host.set_offload_host(Arc::new(host));
     }
 

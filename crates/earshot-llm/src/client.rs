@@ -179,6 +179,9 @@ impl ChatClient {
             .header("accept", "application/json")
             .body(body)
             .timeout(self.config.request_timeout);
+        if let Some(left) = &self.config.time_left {
+            req = req.time_left(std::sync::Arc::clone(left));
+        }
         if let Some(key) = &self.config.api_key {
             req = req.header("authorization", format!("Bearer {}", key.expose()));
         }

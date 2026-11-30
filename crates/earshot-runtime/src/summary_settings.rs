@@ -329,6 +329,103 @@ pub trait ApiKeyStore {
     fn anthropic_key(&self) -> Result<Option<ApiKey>, ApiKeyError>;
 }
 
+/// Longest API key accepted, in bytes (Credential Manager allows 2560 for a generic blob; the
+/// phone's Keystore keeps the same limit).
+pub const MAX_KEY_BYTES: usize = 1024;
+
+/// `key` trimmed, or why it cannot be stored: empty, longer than [`MAX_KEY_BYTES`], or with
+/// spaces or control characters inside (a paste that took more than the key). The one rule of
+/// both apps (T10.10a moved it here from the desktop). The reason never quotes the key.
+///
+/// # Errors
+/// [`ApiKeyError::Invalid`].
+pub fn checked_key(key: &str) -> Result<&str, ApiKeyError> {
+    let key = key.trim();
+    if key.is_empty() {
+        return Err(ApiKeyError::Invalid("it is empty"));
+    }
+    if key.len() > MAX_KEY_BYTES {
+        return Err(ApiKeyError::Invalid("it is longer than an API key can be"));
+    }
+    if key.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(ApiKeyError::Invalid(
+            "it holds spaces or line breaks; paste only the key",
+        ));
+    }
+    Ok(key)
+}
+
+/// What the endpoint writer step gets from the stored settings (T10.10a: the one rule, used by
+/// the desktop's `host` and the phone's writers).
+pub enum EndpointSetup {
+    /// The service configuration to build (Anthropic: with the key).
+    Config(SummaryConfig),
+    /// Anthropic without a usable key: no summary, with why. Never another provider.
+    NoKey(ApiKeyError),
+}
+
+/// Whether the endpoint under `settings` needs the Anthropic key, judged with the store (the
+/// key's binding to its address, T14.31) but without reading the key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyNeed {
+    /// OpenAI-compatible: sent no key.
+    None,
+    /// Anthropic, and the saved key (if any) was saved for another address: never read or sent.
+    NotBound,
+    /// Anthropic with a key saved for this address: read it.
+    Bound,
+}
+
+/// The [`KeyNeed`] of `settings`.
+///
+/// # Errors
+/// Store errors.
+pub fn key_need(store: &Store, settings: &SummarySettings) -> Result<KeyNeed, RuntimeError> {
+    Ok(match settings.provider {
+        EndpointProvider::OpenAiCompatible => KeyNeed::None,
+        EndpointProvider::Anthropic if api_key_bound(store, settings)? => KeyNeed::Bound,
+        EndpointProvider::Anthropic => KeyNeed::NotBound,
+    })
+}
+
+/// The endpoint's configuration under `settings` with `need` ([`key_need`]): the key read from
+/// `keys` only for [`KeyNeed::Bound`], so a caller can read it with no store lock held.
+#[must_use]
+pub fn endpoint_with_key(
+    settings: &SummarySettings,
+    need: KeyNeed,
+    keys: &dyn ApiKeyStore,
+) -> EndpointSetup {
+    match need {
+        KeyNeed::None => EndpointSetup::Config(settings.endpoint_config(None)),
+        // A key saved for another address is never read or sent: it asks to be saved again.
+        KeyNeed::NotBound => EndpointSetup::NoKey(ApiKeyError::Missing),
+        KeyNeed::Bound => match keys.anthropic_key() {
+            Ok(Some(key)) => EndpointSetup::Config(settings.endpoint_config(Some(key))),
+            Ok(None) => EndpointSetup::NoKey(ApiKeyError::Missing),
+            Err(e) => EndpointSetup::NoKey(e),
+        },
+    }
+}
+
+/// The endpoint's configuration under `settings`: OpenAI-compatible with no key; Anthropic with
+/// the key from `keys`, read only when it was saved for this address ([`api_key_bound`]),
+/// else [`EndpointSetup::NoKey`]. [`key_need`] then [`endpoint_with_key`].
+///
+/// # Errors
+/// Store errors.
+pub fn endpoint_setup(
+    store: &Store,
+    settings: &SummarySettings,
+    keys: &dyn ApiKeyStore,
+) -> Result<EndpointSetup, RuntimeError> {
+    Ok(endpoint_with_key(
+        settings,
+        key_need(store, settings)?,
+        keys,
+    ))
+}
+
 /// No key anywhere (hosts without a credential store, and tests).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NoApiKeys;

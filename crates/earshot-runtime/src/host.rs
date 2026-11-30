@@ -1001,7 +1001,7 @@ fn summary_for(
     keys: &dyn crate::summary_settings::ApiKeyStore,
     privacy: SummaryPrivacy,
 ) -> Result<SettingsSummary, RuntimeError> {
-    use crate::summary_settings::{ApiKeyError, EndpointProvider, SummaryWriter, summary_settings};
+    use crate::summary_settings::{EndpointSetup, SummaryWriter, summary_settings};
     let (settings, unknown) = summary_settings(store)?;
     let chosen = writer.unwrap_or(settings.writer);
     let mut placement = local_summary_placement(store, order, hardware)?;
@@ -1038,25 +1038,15 @@ fn summary_for(
                 ..Default::default()
             });
         }
-        SummaryWriter::OwnEndpoint => match settings.provider {
-            EndpointProvider::OpenAiCompatible => {
-                request.remote = Some(settings.endpoint_config(None));
+        // Read once; without a key the summary is skipped with the reason (the owner,
+        // 2026-11-04: a summary setting never costs a recording). The rule exists once
+        // (`summary_settings::endpoint_setup`, T10.10a), with the phone's writers.
+        SummaryWriter::OwnEndpoint => {
+            match crate::summary_settings::endpoint_setup(store, &settings, keys)? {
+                EndpointSetup::Config(config) => request.remote = Some(config),
+                EndpointSetup::NoKey(e) => request.no_key = Some(e),
             }
-            // Read once; without a key the summary is skipped with the reason (the owner,
-            // 2026-11-04: a summary setting never costs a recording).
-            // A key saved for another address is never read or sent: it asks to be saved
-            // again (T14.31, `summary_settings::api_key_bound`).
-            EndpointProvider::Anthropic
-                if !crate::summary_settings::api_key_bound(store, &settings)? =>
-            {
-                request.no_key = Some(ApiKeyError::Missing);
-            }
-            EndpointProvider::Anthropic => match keys.anthropic_key() {
-                Ok(Some(key)) => request.remote = Some(settings.endpoint_config(Some(key))),
-                Ok(None) => request.no_key = Some(ApiKeyError::Missing),
-                Err(e) => request.no_key = Some(e),
-            },
-        },
+        }
     }
     if writer != SummaryWriter::OnThisComputer {
         placement.note = None;
@@ -1123,10 +1113,9 @@ impl crate::summary_order::run::StepWriters for SettingsWriters<'_> {
             // T14.72 (docs/summary-order.md 12.9a): an online step runs only when it is the one
             // online service picked, read under the same lock as the settings it is built from.
             if step.is_online() {
-                match crate::summary_order::online_service(&db) {
-                    Ok((pick, _))
-                        if pick.map(crate::summary_order::Service::step) == Some(step) => {}
-                    Ok(_) => return Built::Skip(SkipReason::NotChosen),
+                match crate::summary_order::is_the_pick(&db, step) {
+                    Ok(true) => {}
+                    Ok(false) => return Built::Skip(SkipReason::NotChosen),
                     Err(e) => return Built::Stop(e),
                 }
             }

@@ -17,8 +17,10 @@
 //! A meeting kept on its device keeps today's rule: computer steps are asked, and a helper writes
 //! only with its own local model, else declines (`kept_local_no_model`).
 //!
-//! T10.10 (the phone's online service) is its own named path: nothing here may build a writer
-//! (pinned by `offload_asking_builds_no_writer` and the scan of this file).
+//! T10.10 (the phone's online service) is its own named path, `offload::ComputersAndOnline`
+//! (`offload_online.rs`): nothing here may build a writer (pinned by
+//! `offload_asking_builds_no_writer` and the scan of this file). The ask, its recovery and the
+//! host take any [`AskWriters`], so the phone hands them that path's writers.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -44,7 +46,10 @@ use crate::{RuntimeError, Services};
 pub const PEER_LOOKUP_LIMIT: Duration = Duration::from_secs(30);
 
 /// The time left of `limit` from now on `clock`: what each request of a bounded lookup is given.
-fn time_left(limit: Duration, clock: &earshot_proc::AwakeClock) -> crate::sync::TimeLeft {
+pub(super) fn time_left(
+    limit: Duration,
+    clock: &earshot_proc::AwakeClock,
+) -> crate::sync::TimeLeft {
     let (clock, begun) = (clock.clone(), clock.now());
     Arc::new(move || limit.saturating_sub(clock.since(begun)))
 }
@@ -119,6 +124,30 @@ impl std::fmt::Debug for ComputersOnly {
     }
 }
 
+/// The seal of [`AskWriters`]: a trait no code outside the offload module can name, so no other
+/// type can implement it (T10.10a review).
+pub(super) mod sealed {
+    /// Implemented only by [`super::ComputersOnly`] and [`super::super::ComputersAndOnline`].
+    pub trait Sealed {}
+}
+
+impl sealed::Sealed for ComputersOnly {}
+
+/// The writers a device that writes no summary itself asks with: which steps of the stored
+/// order it runs, and how each is tried ([`StepWriters`]). [`ComputersOnly`] runs its computer
+/// steps only; T10.10a's [`super::ComputersAndOnline`] adds the one online service. Sealed: no
+/// other type implements it (pinned by `offload_online_ask_writers_has_exactly_two_impls`).
+pub trait AskWriters: sealed::Sealed + StepWriters + Send + Sync {
+    /// The steps of `order` this device runs, in order; `None` when none (nothing is asked).
+    fn steps(&self, order: &SummaryOrder) -> Option<SummaryOrder>;
+}
+
+impl AskWriters for ComputersOnly {
+    fn steps(&self, order: &SummaryOrder) -> Option<SummaryOrder> {
+        computer_steps(order)
+    }
+}
+
 impl StepWriters for ComputersOnly {
     /// Never a service: every writer step is not chosen here.
     fn writer(&self, _services: &Services, _step: WriterStep) -> Built {
@@ -153,7 +182,8 @@ pub fn computer_steps(order: &SummaryOrder) -> Option<SummaryOrder> {
 }
 
 /// A run of `meeting`'s summary that only asks computers (module docs): the stored order, read
-/// now, its computer steps only, under the meeting's lease (taken here: the caller holds none).
+/// now, the steps `writers` runs ([`AskWriters::steps`]: with [`ComputersOnly`] its computer
+/// steps only), under the meeting's lease (taken here: the caller holds none).
 ///
 /// It asks at most once per meeting (T10.9a review), decided in the transaction that starts the
 /// run ([`RunStart::OrderOnce`], [`crate::summary_order::run::settled_tx`]), so a summary synced in
@@ -167,11 +197,11 @@ pub fn computer_steps(order: &SummaryOrder) -> Option<SummaryOrder> {
 pub fn ask_computers(
     services: &Services,
     meeting: EntityId,
-    writers: &ComputersOnly,
+    writers: &dyn AskWriters,
     cancel: &CancelToken,
 ) -> Option<RunOutcome> {
     let order = match crate::summary_order::summary_order(&services.store()) {
-        Ok((order, _)) => computer_steps(&order)?,
+        Ok((order, _)) => writers.steps(&order)?,
         Err(e) => return Some(RunOutcome::from_error(e)),
     };
     let _lease = match services.lease_meeting_alone(meeting, MeetingJob::Processing) {
@@ -188,7 +218,7 @@ pub fn ask_computers(
     (!run.settled).then_some(run)
 }
 
-fn plan(writers: &ComputersOnly) -> RunPlan<'_> {
+fn plan(writers: &dyn AskWriters) -> RunPlan<'_> {
     RunPlan {
         writers,
         local_not_now: &|| false,
@@ -266,7 +296,7 @@ pub struct PendingAsks {
 /// Store errors listing the records or clearing one.
 pub fn ask_pending(
     services: &Services,
-    writers: &ComputersOnly,
+    writers: &dyn AskWriters,
     cancel: &CancelToken,
 ) -> Result<PendingAsks, RuntimeError> {
     use earshot_core::model::MeetingRepo;
@@ -343,7 +373,7 @@ pub struct Resumed {
 /// as [`Resumed::unreadable`] and the others go on.
 pub fn resume_continuations(
     services: &Services,
-    writers: &ComputersOnly,
+    writers: &dyn AskWriters,
     cancel: &CancelToken,
 ) -> Result<Resumed, RuntimeError> {
     use crate::summary_order::run::{RunOrigin, RunRecord, RunState, read};
@@ -402,8 +432,9 @@ pub const CONTINUE_THREAD: &str = "earshot-summary-continue";
 /// The offload host of a device that writes no summary itself (module docs).
 pub struct AskingHost {
     services: Arc<dyn Fn() -> Option<Services> + Send + Sync>,
-    writers: ComputersOnly,
+    writers: Arc<dyn AskWriters>,
     spawn: Spawn,
+    stop: CancelToken,
 }
 
 impl AskingHost {
@@ -412,14 +443,23 @@ impl AskingHost {
     #[must_use]
     pub fn new(
         services: Arc<dyn Fn() -> Option<Services> + Send + Sync>,
-        writers: ComputersOnly,
+        writers: impl AskWriters + 'static,
         spawn: Spawn,
     ) -> Self {
         Self {
             services,
-            writers,
+            writers: Arc::new(writers),
             spawn,
+            stop: CancelToken::new(),
         }
+    }
+
+    /// This host with every continuation it starts cancelled by `stop` (T10.10a review: the app's
+    /// exit; a continuation may now be an endpoint's request).
+    #[must_use]
+    pub fn stopped_by(mut self, stop: CancelToken) -> Self {
+        self.stop = stop;
+        self
     }
 }
 
@@ -436,7 +476,8 @@ impl OffloadHost for AskingHost {
         let Ok(lease) = services.lease_meeting_alone(job.meeting, MeetingJob::Processing) else {
             return ContinueAnswer::Refused;
         };
-        let writers = self.writers.clone();
+        let writers = Arc::clone(&self.writers);
+        let stop = self.stop.clone();
         let started = (self.spawn)(
             CONTINUE_THREAD,
             Box::new(move || {
@@ -449,8 +490,8 @@ impl OffloadHost for AskingHost {
                             request: job.request,
                             word,
                         },
-                        &plan(&writers),
-                        &CancelToken::new(),
+                        &plan(&*writers),
+                        &stop,
                     )
                 }));
             }),

@@ -20,8 +20,8 @@ use earshot_runtime::summary_settings::{ApiKey, ApiKeyError, ApiKeyStore};
 pub const ANTHROPIC_KEY_TARGET: &str = "Earshot/anthropic-api-key";
 /// The user name stored with it (Credential Manager shows it; not a secret).
 const KEY_USER: &str = "Earshot";
-/// Longest key accepted, in bytes (Credential Manager allows 2560 for a generic blob).
-pub const MAX_KEY_BYTES: usize = 1024;
+/// The key's form: the one rule of both apps, in the runtime (T10.10a).
+pub use earshot_runtime::summary_settings::checked_key;
 
 /// What the Summaries page may do with the key: store it, ask whether one is stored,
 /// remove it. Reading it is only [`ApiKeyStore`] (the runtime, at use time).
@@ -41,28 +41,6 @@ pub trait KeyVault: ApiKeyStore + Send + Sync {
     /// # Errors
     /// The store failing.
     fn remove(&self) -> Result<(), ApiKeyError>;
-}
-
-/// `key` trimmed, or why it cannot be stored: empty, longer than [`MAX_KEY_BYTES`], or with
-/// spaces or control characters inside (a paste that took more than the key). The reason
-/// never quotes the key.
-///
-/// # Errors
-/// [`ApiKeyError::Invalid`].
-pub fn checked_key(key: &str) -> Result<&str, ApiKeyError> {
-    let key = key.trim();
-    if key.is_empty() {
-        return Err(ApiKeyError::Invalid("it is empty"));
-    }
-    if key.len() > MAX_KEY_BYTES {
-        return Err(ApiKeyError::Invalid("it is longer than an API key can be"));
-    }
-    if key.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err(ApiKeyError::Invalid(
-            "it holds spaces or line breaks; paste only the key",
-        ));
-    }
-    Ok(key)
 }
 
 /// Zeroes and drops a string that held the key (the IPC argument), where the platform code
@@ -228,6 +206,7 @@ impl KeyVault for MemoryVault {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use earshot_runtime::summary_settings::MAX_KEY_BYTES;
 
     const SECRET: &str = "sk-ant-api03-credential-test-0123456789";
 
